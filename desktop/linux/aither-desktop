@@ -434,7 +434,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "left_rail": True,
         "right_rail": True,
         "bottom_dock": False,
-        "gestures": True,
+        "gestures": False,
         "port9001": True,
         "fairy_pin": True,
     },
@@ -3755,15 +3755,38 @@ def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
     return False
 
 
+def _awdesk_env(home: Optional[Path] = None, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build headless `:47931` bridge env for Electron `awdesk` on native awnix Linux.
+
+    Native `awnix-fairy-voice.service` owns the Wayland layer-shell fairy orb on awnix
+    (even when `desktop.json` has `fairy_pin: true` or `avatar-dock.json` has
+    `displayMode: "swarm"` / `"both"` with `explicit: true`), so Electron `awdesk` must
+    ALWAYS suppress its duplicate X11 orb/avatar overlay (`AWDESK_DISABLE_ORB=1` +
+    `AWDESK_DISABLE_AVATAR=1`).
+    """
+    env = dict(base_env) if base_env is not None else _hypr_env()
+    env.setdefault("DISPLAY", ":0")
+    env["AWDESK_NO_UPDATE"] = "1"
+    env.setdefault("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000")
+    env["AWDESK_DISABLE_ORB"] = "1"
+    env["AWDESK_DISABLE_AVATAR"] = "1"
+    env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
+    env["AWDESK_DISABLE_TRAY"] = "1"
+    env["AWKIT_UNIFIED_SHELL"] = "0"
+    _resolve_aitherd_user_env(env)
+    return env
+
+
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
     """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
 
-    Suppresses the duplicate golden orb / 6-dot swarm / amber whisper windows unless
-    explicitly enabled (`displayMode: "swarm"` enables multi-fairy swarm orbs),
-    sets `cast.json` `overlay.doNotDisturb = true` (which silences Electron OS
-    card/P0 toasts even on ostree `/opt/awdesk/resources/app.asar` builds that
-    predate `AWDESK_DISABLE_CARD_TOASTS`), and disables the redundant Electron
-    Windows-style inner taskbar so awnix never gets double-taskbar inception.
+    Unconditionally suppresses the duplicate X11 golden orb / 6-dot swarm / amber
+    whisper / avatar windows (`orb.json` `visible=false`, `desk-companion.json`
+    `avatarHidden=true`) because native Wayland `awnix-fairy-voice.service` owns
+    the desktop orb on awnix even when `fairy_pin: true` or `avatar-dock.json`
+    has `explicit: true` + `displayMode: "swarm"` / `"both"`. Also sets
+    `cast.json` `overlay.doNotDisturb = true` and disables the redundant Electron
+    Windows-style inner taskbar.
     """
     h = home or HOME
     desk_dir = h / ".config" / "Desk"
@@ -3772,11 +3795,8 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     if comp_path.is_file():
         try:
             raw = json.loads(comp_path.read_text(encoding="utf-8", errors="ignore"))
-            want_avatar, want_fairy, _want_swarm = _desk_display_mode_flags(h)
-            if _hypr_mutes_desk_avatar(h):
-                want_avatar = False
-            target_hidden = not want_avatar
-            target_comp = "both" if (want_avatar and want_fairy) else ("avatar" if want_avatar else "fairy")
+            target_hidden = True
+            target_comp = "fairy"
             if isinstance(raw, dict) and (raw.get("avatarHidden") is not target_hidden or raw.get("companion") != target_comp):
                 raw["avatarHidden"] = target_hidden
                 raw["companion"] = target_comp
@@ -3793,11 +3813,10 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
             raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 dirty = False
-                _wa, _wf, _ws = _desk_display_mode_flags(h)
                 for k, v in (
-                    ("visible", _wf),
-                    ("swarm", _ws),
-                    ("cluster", _ws),
+                    ("visible", False),
+                    ("swarm", False),
+                    ("cluster", False),
                     ("desktopRing", False),
                     ("autoSpeak", False),
                     ("muteUntil", 4102444800000),
@@ -3936,9 +3955,9 @@ def _ensure_headless_awdesk_bridge() -> bool:
         return False
 
     desk_pid = _find_awdesk_main_pid()
-    _wa_e, _wf_e, _ws_e = _desk_display_mode_flags()
     # If a stale /opt/awdesk/desk is running while a newer user overlay exists,
-    # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it.
+    # or an atomic swap replaced the running binary on disk ("(deleted)"), upgrade it,
+    # or restart any running Electron awdesk missing AWDESK_DISABLE_ORB=1.
     stale_exe = False
     env_orb_mismatch = False
     if desk_pid is not None:
@@ -3956,7 +3975,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
         except OSError:
             pass
         running_orb_disabled = _awdesk_proc_disable_orb(desk_pid)
-        if _wf_e and running_orb_disabled is True:
+        if running_orb_disabled is not True:
             env_orb_mismatch = True
 
     need_restart = bool(
@@ -4019,18 +4038,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
                 except OSError:
                     pass
 
-    env = _hypr_env()
-    env.setdefault("DISPLAY", ":0")
-    env["AWDESK_NO_UPDATE"] = "1"
-    env.setdefault("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000")
-    _wa_e, _wf_e = _desk_display_prefs()
-    env["AWDESK_DISABLE_ORB"] = "0" if _wf_e else "1"
-    env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
-    env["AWDESK_DISABLE_TRAY"] = "1"
-    env["AWKIT_UNIFIED_SHELL"] = "0"
-    # Prefer per-UID Unix-first aitherd-user (user.sock + stt.sock), falling back cleanly
-    # to legacy :8362 (adk-harness.service) when user.sock is absent.
-    _resolve_aitherd_user_env(env)
+    env = _awdesk_env()
     launch_cmd = [str(desk_bin), f"--ozone-platform={env.get('AWDESK_OZONE_PLATFORM', 'x11')}", "--background"]
     if shutil.which("systemd-run"):
         # Place awdesk in its own transient user scope so restarting aither-desktop.service
@@ -5179,6 +5187,8 @@ def reconcile_modules(
         "awnix-hearth-desktop.service",
         "awnix-agent-port9001.service",
         "awnix-gestures.service",
+        "awnix-xr.service",
+        "awnix-xr-overlay.service",
         "awnix-mmo-hotbar.service",
         "awnix-right-handle.service",
         "awnix-stage.service",
@@ -5304,8 +5314,9 @@ def reconcile_modules(
         st["port9001"] = False
 
     # 3. Touchpad gestures & Edition-default AI / Spatial OS services
-    # Strictly respect mods["gestures"] — never force-enable gestures/XR behind the user's back on OS switch!
-    if mods.get("gestures", True):
+    # Strictly respect mods["gestures"] (default False) & mods["xr"] (default False) —
+    # never force-enable gestures/XR behind the user's back on OS switch or initial boot!
+    if mods.get("gestures", False):
         if not active_map.get("awnix-gestures.service"):
             units_to_start.append("awnix-gestures.service")
         st["gestures"] = True
@@ -5313,6 +5324,14 @@ def reconcile_modules(
         if active_map.get("awnix-gestures.service"):
             units_to_stop.append("awnix-gestures.service")
         st["gestures"] = False
+
+    if mods.get("xr", False):
+        st["xr"] = True
+    else:
+        for xr_unit in ("awnix-xr.service", "awnix-xr-overlay.service"):
+            if active_map.get(xr_unit):
+                units_to_stop.append(xr_unit)
+        st["xr"] = False
 
     if is_hearth_shell:
         st["default_ai"] = "gobbonet"
@@ -5338,12 +5357,12 @@ def reconcile_modules(
             if not active_map.get(u):
                 units_to_start.append(u)
         st["spatial_controls"] = {
-            "gestures": bool(mods.get("gestures", True)),
+            "gestures": bool(mods.get("gestures", False)),
             "voice": True,
             "a2ui": "awnix-a2ui-host.service" in installed_spatial,
             "mcp_to_ui": True,
             "awkit": True,
-            "xr": bool(active_map.get("awnix-xr.service", False)),
+            "xr": bool(mods.get("xr", False)) and bool(active_map.get("awnix-xr.service", False)),
         }
     elif is_fairies_shell:
         st["default_ai"] = "awzeal-cluster"

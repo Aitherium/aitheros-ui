@@ -39,14 +39,11 @@ if [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/awnix/unified-shell" ]; then
     export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-1}"
 else
     export AWKIT_UNIFIED_SHELL="${AWKIT_UNIFIED_SHELL:-0}"
-    if [ -z "${AWDESK_DISABLE_ORB:-}" ]; then
-        _awdesk_orb_default="1"
-        _awdesk_dock="${XDG_CONFIG_HOME:-$HOME/.config}/Desk/avatar-dock.json"
-        if [ -r "$_awdesk_dock" ] && grep -Eq '"displayMode"[[:space:]]*:[[:space:]]*"(both|swarm|fairy|orb)"' "$_awdesk_dock" 2>/dev/null; then
-            _awdesk_orb_default="0"
-        fi
-        export AWDESK_DISABLE_ORB="$_awdesk_orb_default"
-    fi
+    # Native awnix Linux renders the Wayland fairy orb via awnix-fairy-voice.service,
+    # so Electron awdesk stays strictly in headless :47931 bridge mode even if
+    # ~/.config/Desk/avatar-dock.json has displayMode "both" or "swarm".
+    export AWDESK_DISABLE_ORB="${AWDESK_DISABLE_ORB:-1}"
+    export AWDESK_DISABLE_AVATAR="${AWDESK_DISABLE_AVATAR:-1}"
     export AWDESK_DISABLE_CARD_TOASTS="${AWDESK_DISABLE_CARD_TOASTS:-1}"
 fi
 

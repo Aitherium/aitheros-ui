@@ -507,13 +507,13 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         assert ctx["wait_idle"](timeout=3.0) is True
 
         # Burst coalesced: intermediate stale gens were skipped (<=2 executions instead of 5),
-        # and the final execution converged on Zen with allow_web_overlay=False -> zen_web_overlay=False!
+        # and the final execution converged on Zen launching the standalone OpenAW app (zen_web_overlay=True).
         assert len(executed) <= 2, f"Expected coalescing (<=2 runs), got {len(executed)}: {executed}"
         last = executed[-1]
         assert last["gen"] == 5
         assert last["layout_mode"] == "zen"
         assert last["mmo_hotbar"] is False
-        assert last["zen_web_overlay"] is False
+        assert last["zen_web_overlay"] is True
 
         # Switching to UprizeOS via POST /stage disables mmo_hotbar & left_rail and sets emerald theme
         executed.clear()
@@ -524,8 +524,8 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         assert executed[-1]["mmo_hotbar"] is False
         assert executed[-1]["left_rail"] is False
         saved = json.loads(cfg_p.read_text(encoding="utf-8"))
-        assert saved["theme"]["preset"] == "uprizeos"
-        assert saved["theme"]["accent"] == "#10b981"
+        assert saved["theme"]["preset"] == "uprizeos-obsidian"
+        assert saved["theme"]["accent"] == "#e8b04a"
         assert saved["modules"]["mmo_hotbar"] is False
 
         # Switching to AitherOS enables left_rail and default-ON Action Bar (mmo_hotbar) unless user opted out

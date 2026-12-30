@@ -538,3 +538,116 @@ def test_m3_desktop_anywhere_openaw_deployed_apps_and_3part_catalog(tmp_path: Pa
     hjs = (linux_dir / "hearth-web/hearth.js").read_text(encoding="utf-8")
     assert 'data-ext-tab="catalog"' in idx_html
     assert "/api/apps/catalog" in hjs and "/api/openaw/deployed-apps" in hjs
+
+
+def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Screenshot #7 regression: Electron awdesk stays strictly headless (:47931 bridge only) on native awnix Linux even with fairy_pin=True & explicit swarm/both avatar-dock.json; gestures/XR default off; zero cyan/teal in fairy-voice/electron tokens."""
+    import re as _re
+    from unittest import mock
+
+    ad = _load("ad_screenshot7_test", "aither-desktop")
+    linux_dir = Path(__file__).resolve().parent.parent
+    repo_root = linux_dir.parent.parent
+
+    # 1. fairy_pin=True + avatar-dock.json explicit swarm / both MUST keep AWDESK_DISABLE_ORB=1,
+    # AWDESK_DISABLE_AVATAR=1, orb.json visible=False, desk-companion.json avatarHidden=True.
+    for mode in ("swarm", "both"):
+        home = tmp_path / f"home_{mode}"
+        (home / ".config" / "awnix").mkdir(parents=True)
+        (home / ".config" / "Desk").mkdir(parents=True)
+        (home / ".aither").mkdir(parents=True)
+        (home / ".config" / "awnix" / "desktop.json").write_text(
+            json.dumps({"ui_shell": "uprizeos", "modules": {"fairy_pin": True, "gestures": False}}),
+            encoding="utf-8",
+        )
+        (home / ".config" / "Desk" / "avatar-dock.json").write_text(
+            json.dumps({"displayMode": mode, "displaySwarm": 6, "explicit": True}),
+            encoding="utf-8",
+        )
+        (home / ".config" / "Desk" / "orb.json").write_text(
+            json.dumps({"visible": True, "swarm": True, "cluster": True, "card": {"mode": "open"}}),
+            encoding="utf-8",
+        )
+        (home / ".aither" / "desk-companion.json").write_text(
+            json.dumps({"avatarHidden": False, "companion": "both"}),
+            encoding="utf-8",
+        )
+
+        ch = ad.converge_desk_headless_config(home=home)
+        assert ch["orb_json"] is True and ch["companion_json"] is True
+        orb_cfg = json.loads((home / ".config" / "Desk" / "orb.json").read_text(encoding="utf-8"))
+        comp_cfg = json.loads((home / ".aither" / "desk-companion.json").read_text(encoding="utf-8"))
+        assert orb_cfg["visible"] is False and orb_cfg["swarm"] is False and orb_cfg["cluster"] is False
+        assert comp_cfg["avatarHidden"] is True and comp_cfg["companion"] == "fairy"
+
+        env = ad._awdesk_env(home=home, base_env={"HOME": str(home)})
+        assert env["AWDESK_DISABLE_ORB"] == "1"
+        assert env["AWDESK_DISABLE_AVATAR"] == "1"
+        assert env["AWDESK_DISABLE_CARD_TOASTS"] == "1"
+
+    # 2. DEFAULT_CONFIG["modules"]["gestures"] is False, and reconcile_modules stops
+    # active gestures/XR services on uprizeos unless explicitly toggled True.
+    assert ad.DEFAULT_CONFIG["modules"]["gestures"] is False
+
+    cfg_dir = tmp_path / "cfg_xr" / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True)
+    monkeypatch.setattr(ad, "CFG_DIR", cfg_dir)
+    monkeypatch.setattr(ad, "WAYBAR_DIR", tmp_path / "cfg_xr" / ".config" / "waybar")
+    monkeypatch.setattr(ad, "THEME_DIR", cfg_dir / "theme")
+    monkeypatch.setattr(ad, "is_unified_shell_enabled", lambda *_a, **_kw: False)
+    monkeypatch.setattr(ad, "focused_monitor_name", lambda _env=None: "eDP-1")
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda *_a, **_kw: [])
+    monkeypatch.setattr(ad, "_ensure_spawn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_proc_running", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda: 0)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda env=None: None)
+    monkeypatch.setattr(ad.shutil, "which", lambda c: f"/usr/bin/{c}" if c in ("systemctl", "hyprctl", "pkill") else None)
+
+    run_calls = []
+    active_units = {
+        "awnix-gestures.service": True,
+        "awnix-xr.service": True,
+        "awnix-xr-overlay.service": True,
+        "awnix-uprize-desktop.service": True,
+        "awnix-waybar-top.service": True,
+        "awnix-stage.service": True,
+    }
+
+    def fake_run(cmd, **_kw):
+        cmd_l = list(cmd)
+        run_calls.append(cmd_l)
+        if len(cmd_l) >= 4 and cmd_l[:3] == ["systemctl", "--user", "is-active"]:
+            return mock.Mock(returncode=0, stdout="\n".join("active" if active_units.get(u, False) else "inactive" for u in cmd_l[3:]) + "\n")
+        return mock.Mock(returncode=0, stdout="")
+
+    monkeypatch.setattr(ad.subprocess, "run", fake_run)
+    cfg_up = {
+        "schema": 3,
+        "ui_shell": "uprizeos",
+        "layout_mode": "command",
+        "top_bar_mode": "single",
+        "modules": {"canvas": True, "mmo_hotbar": True, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": False, "port9001": False, "fairy_pin": True},
+        "theme": {"preset": "uprizeos", **ad.PRESETS["uprizeos"]},
+    }
+    st = ad.reconcile_modules(cfg_up, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    assert st["gestures"] is False and st["xr"] is False
+    stop_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
+    start_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "start"]]
+    stopped = set(stop_calls[0][4:]) if stop_calls else set()
+    started = set(start_calls[0][4:]) if start_calls else set()
+    assert {"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"}.issubset(stopped)
+    assert not ({"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"} & started)
+
+    # 3. Zero banned teal/cyan tokens in awnix-fairy-voice and Electron desk theme/orb files
+    banned_re = _re.compile(r"(#5ec9cc|#4fd8dc|#0b7a83|#a8faff|#00e5ff|#7adde0|#22d3ee|#2dd4bf)", _re.IGNORECASE)
+    for rel in (
+        "desktop/linux/awnix-fairy-voice",
+        "apps/desk/electron/aither-tokens.css",
+        "apps/desk/electron/aither-themes.json",
+        "apps/desk/electron/aither-beadspace.html",
+        "apps/desk/electron/orb.html",
+    ):
+        txt = (repo_root / rel).read_text(encoding="utf-8")
+        assert not banned_re.search(txt), f"Banned cyan/teal hex in {rel}"
+    fv = (repo_root / "desktop/linux/awnix-fairy-voice").read_text(encoding="utf-8")
+    assert "0.0, 0.90, 1.0" not in fv and "0.0, 0.92, 1.0" not in fv and "0.0, 0.86, 1.0" not in fv
