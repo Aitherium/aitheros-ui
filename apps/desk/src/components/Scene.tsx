@@ -152,19 +152,36 @@ function FullBodyCamera({
     }
 
     const box = new THREE.Box3();
+    const bonePos = new THREE.Vector3();
     for (const object of framed) {
       object.updateWorldMatrix(true, true);
-      box.union(new THREE.Box3().setFromObject(object));
+      const objBox = new THREE.Box3().setFromObject(object);
+      // SkinnedMesh Box3.setFromObject uses bind-pose geometry and can underestimate
+      // the animated head crown + hair height; expand explicitly using live bone world
+      // positions (head + 0.30m crown/hair headroom, feet floor) so Aither's head is
+      // never sliced off at the top edge of the companion window.
+      object.traverse((node) => {
+        const n = (node.name || '').toLowerCase();
+        if (n.includes('head') || n.includes('hair') || n.includes('foot') || n.includes('toe')) {
+          node.getWorldPosition(bonePos);
+          if (Number.isFinite(bonePos.x) && Number.isFinite(bonePos.y) && Number.isFinite(bonePos.z)) {
+            objBox.expandByPoint(bonePos);
+            if (n.includes('head')) {
+              objBox.expandByPoint(new THREE.Vector3(bonePos.x, bonePos.y + 0.32, bonePos.z));
+            }
+          }
+        }
+      });
+      box.union(objBox);
     }
     if (box.isEmpty()) return;
 
-    // Fit the full head-to-toe bounding box (zoom=1, margin=1.12) for both solo
-    // and multi-avatar stages so zooming Aither's window never clips her head or feet.
+    // Fit the full head-to-toe bounding box with generous crown headroom (margin=1.22, zoom=1)
     const framing = calculateFullBodyFraming(
       box,
       camera.fov,
       camera.aspect,
-      1.12,
+      1.22,
       1,
     );
     camera.position.copy(framing.position);

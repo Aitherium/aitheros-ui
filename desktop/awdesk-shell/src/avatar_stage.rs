@@ -2808,13 +2808,15 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
     } catch (_) {}
   }
 
+  let currentWaitingCount = 0;
   function setWaiting(n) {
     const count = Math.max(0, Number(n) || 0);
+    currentWaitingCount = count;
     badgeNum.textContent = count > 0 ? String(count) : "";
     badge.classList.toggle("on", count > 0);
     badge.dataset.waiting = String(count);
     const label = count + " waiting";
-    badge.title = count > 0 ? (label + " - click to open Inbox") : "0 waiting";
+    badge.title = count > 0 ? (label + " - click to review waiting decision") : "0 waiting";
     badge.setAttribute("aria-label", label);
   }
 
@@ -2874,8 +2876,19 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
     const recentlyDragged = dragged || (Date.now() - dragAt < 450);
     dragged = false;
     if (!recentlyDragged) {
-      post("shell:run", { cmd: "chat.open" });
+      if (currentWaitingCount > 0) {
+        post("shell:run", { cmd: "bubble.toggle" });
+      } else {
+        post("shell:run", { cmd: "bubble.toggle" });
+        post("shell:run", { cmd: "chat.open" });
+      }
     }
+  });
+
+  orbBtn.addEventListener("dblclick", (e) => {
+    e.stopPropagation();
+    wake();
+    post("radial:open", { page: 1 });
   });
 
   window.addEventListener("blur", () => { downPos = null; dragged = false; });
@@ -2884,6 +2897,7 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   badge.addEventListener("click", (e) => {
     e.stopPropagation();
     wake();
+    post("shell:run", { cmd: "bubble.open" });
     post("shell:run", { cmd: "inbox.open" });
   });
 
