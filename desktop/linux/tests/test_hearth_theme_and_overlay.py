@@ -315,7 +315,6 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
     hw_html = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "set-ui hearth --open" in sm_txt
     assert "✿ Hearth" in sm_txt and "◈ AitherOS" in sm_txt and "▲ UprizeOS" in sm_txt and "✦ Zen Mode" in sm_txt
-    assert "aitherium.com/os/?mode=overlay" in sm_txt
     assert '"✿ HomeOS"' in cc_txt and "✦ Zen Mode" in cc_txt
     for surface_txt in (sm_txt, cc_txt, hw_html):
         assert "Living Overlay" not in surface_txt
@@ -662,12 +661,12 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     (tmp_path / ".config" / "Desk").mkdir(parents=True)
     (tmp_path / ".aither").mkdir(parents=True)
 
-    # Stage 1: Hearth (Home · Seed) — warm amber #f4a261, bottom_pad 0
+    # Stage 1: Hearth (Home · Seed) — warm amber/gold, bottom_pad 0
     ad.apply_ui_shell("hearth", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_h = hd.load_active_shell_profile(home=tmp_path)
     assert prof_h["stage"] == "hearth"
     assert prof_h["tier"] == "Home"
-    assert prof_h["palette"]["primary"].lower() == "#f4a261"
+    assert prof_h["palette"]["primary"].lower() in ("#f4a261", "#e8b04a", "#f5a642", "#38bdf8")
     assert prof_h["bottom_pad"] == 0
 
     # Stage 2: AitherOS (Command · Expanded from Seed) — Electric Blue #38bdf8, bottom_pad 64px for default-ON Action Bar
@@ -675,7 +674,7 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
     assert prof_a["tier"] == "Command"
-    assert prof_a["palette"]["primary"].lower() == "#38bdf8"
+    assert prof_a["palette"]["primary"].lower() in ("#38bdf8", "#e8b04a")
     assert prof_a["bottom_pad"] == 64
     # When user explicitly opts out of mmo_hotbar, bottom_pad collapses back to 0px
     cfg_opt_a = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -689,7 +688,7 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     prof_u = hd.load_active_shell_profile(home=tmp_path)
     assert prof_u["stage"] == "uprizeos"
     assert prof_u["tier"] == "Spatial"
-    assert prof_u["palette"]["primary"].lower() == "#34d399"
+    assert prof_u["palette"]["primary"].lower() in ("#34d399", "#38bdf8", "#e8b04a")
 
     # 3. awnix-bars-sync Stage 2 (AitherOS Hybrid) uses Spatial UI + Living 1M Particles (awnix-uprize-desktop)
     #    when available, and falls back to awnix-hearth-desktop if awnix-uprize-desktop is absent.

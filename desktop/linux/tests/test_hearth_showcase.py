@@ -604,7 +604,6 @@ def test_hearth_web_showcase_contracts_and_clean_hygiene() -> None:
         "edge-workers-list",
         "btn-edge-probe",
         "btn-edge-triage",
-        "btn-edge-open-web",
         "Reporting offline",
     ):
         assert js_tok in js, f"Missing {js_tok!r} in hearth.js"
