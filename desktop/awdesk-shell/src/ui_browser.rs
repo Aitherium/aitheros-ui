@@ -9,17 +9,28 @@ use crate::browser_engines;
 use crate::browser_extensions;
 use crate::browser_parity;
 use crate::daemon::{aither_home, now_unix, BrowserApiState, BrowserTabMeta};
-use crate::ui_gui::{base_webview_zoom, build_aither_window_icon, build_window_webview, UserEvent};
+use crate::ui_gui::{
+    base_webview_zoom, build_aither_window_icon, build_window_webview, ManagedSurface, UserEvent,
+};
+use crate::win32_ops;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tao::dpi::{PhysicalPosition, PhysicalSize};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
-use tao::window::{Window, WindowBuilder};
+use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
+#[cfg(windows)]
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+
 const BROWSER_CHROME_DIP: f64 = 92.0;
-const BROWSER_SIDECAR_DIP: f64 = 380.0;
+const BROWSER_RAIL_DIP: f64 = 220.0;
+const BROWSER_SIDECAR_DIP: f64 = 432.0;
+const BROWSER_TERM_DIP: f64 = 220.0;
+const BROWSER_BG_RGBA: (u8, u8, u8, u8) = (7, 8, 11, 255);
+const BROWSER_MENU_BG_RGBA: (u8, u8, u8, u8) = (12, 14, 19, 255);
 
 pub(crate) struct BrowserTab {
     pub(crate) id: u64,
@@ -39,7 +50,17 @@ pub(crate) struct NativeBrowserWindow {
     #[cfg(target_os = "linux")]
     pub(crate) gtk_fixed: gtk::Fixed,
     pub(crate) chrome: WebView,
+    pub(crate) rail: Option<WebView>,
+    pub(crate) rail_open: bool,
+    pub(crate) bookmarks_bar_open: bool,
+    pub(crate) closed_tabs: Vec<(String, String)>,
     pub(crate) sidecar: Option<WebView>,
+    pub(crate) terminal: Option<WebView>,
+    pub(crate) terminal_open: bool,
+    pub(crate) rails_docked: bool,
+    pub(crate) menu_popup: Option<ManagedSurface>,
+    pub(crate) menu_open: bool,
+    pub(crate) menu_opened_at: Option<Instant>,
     pub(crate) sidecar_open: bool,
     pub(crate) split_open: bool,
     pub(crate) split_tab_id: Option<u64>,
@@ -290,12 +311,23 @@ impl NativeBrowserWindow {
         let w = w_in.max(480);
         let h = h_in.max(ch + 160);
         let content_h = h.saturating_sub(ch);
-        let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w / 2)
+        let rw = if self.rail_open {
+            ((BROWSER_RAIL_DIP * live_scale).round() as u32).min(w / 3)
         } else {
             0
         };
-        let content_w = w.saturating_sub(sw);
+        let sw = if self.sidecar_open {
+            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w.saturating_sub(rw) / 2)
+        } else {
+            0
+        };
+        let content_w = w.saturating_sub(rw + sw);
+        let term_h = if self.terminal_open {
+            ((BROWSER_TERM_DIP * live_scale).round() as u32).min(content_h / 2)
+        } else {
+            0
+        };
+        let body_h = content_h.saturating_sub(term_h);
         let base_zoom = base_webview_zoom();
         let tab_zoom = base_zoom * ((self.zoom_pct as f64) / 100.0);
 
@@ -304,13 +336,33 @@ impl NativeBrowserWindow {
             position: PhysicalPosition::new(0, 0).into(),
             size: PhysicalSize::new(w, ch).into(),
         });
+        if let Some(ref rl) = self.rail {
+            let _ = rl.zoom(base_zoom);
+            let _ = rl.set_visible(self.rail_open);
+            if self.rail_open {
+                let _ = rl.set_bounds(Rect {
+                    position: PhysicalPosition::new(0, ch as i32).into(),
+                    size: PhysicalSize::new(rw, content_h).into(),
+                });
+            }
+        }
         if let Some(ref sc) = self.sidecar {
             let _ = sc.zoom(base_zoom);
             let _ = sc.set_visible(self.sidecar_open);
             if self.sidecar_open {
                 let _ = sc.set_bounds(Rect {
-                    position: PhysicalPosition::new(content_w as i32, ch as i32).into(),
+                    position: PhysicalPosition::new((rw + content_w) as i32, ch as i32).into(),
                     size: PhysicalSize::new(sw, content_h).into(),
+                });
+            }
+        }
+        if let Some(ref tm) = self.terminal {
+            let _ = tm.zoom(base_zoom);
+            let _ = tm.set_visible(self.terminal_open);
+            if self.terminal_open {
+                let _ = tm.set_bounds(Rect {
+                    position: PhysicalPosition::new(rw as i32, (ch + body_h) as i32).into(),
+                    size: PhysicalSize::new(content_w, term_h).into(),
                 });
             }
         }
@@ -330,14 +382,14 @@ impl NativeBrowserWindow {
             if is_active {
                 let _ = t.webview.zoom(tab_zoom);
                 let _ = t.webview.set_bounds(Rect {
-                    position: PhysicalPosition::new(0, ch as i32).into(),
-                    size: PhysicalSize::new(left_w, content_h).into(),
+                    position: PhysicalPosition::new(rw as i32, ch as i32).into(),
+                    size: PhysicalSize::new(left_w, body_h).into(),
                 });
             } else if is_split {
                 let _ = t.webview.zoom(tab_zoom);
                 let _ = t.webview.set_bounds(Rect {
-                    position: PhysicalPosition::new(left_w as i32, ch as i32).into(),
-                    size: PhysicalSize::new(right_w, content_h).into(),
+                    position: PhysicalPosition::new((rw + left_w) as i32, ch as i32).into(),
+                    size: PhysicalSize::new(right_w, body_h).into(),
                 });
             }
         }
@@ -363,15 +415,21 @@ impl NativeBrowserWindow {
         let payload = json!({
             "tabs": metas,
             "activeTabId": self.active_tab_id,
+            "railOpen": self.rail_open,
+            "bookmarksBarOpen": self.bookmarks_bar_open,
             "sidecarOpen": self.sidecar_open,
             "splitOpen": self.split_open && self.resolved_split_tab().is_some(),
+            "terminalOpen": self.terminal_open,
+            "railsDocked": self.rails_docked,
             "adblock": browser_parity::adblock_status_json(&adblock_cfg),
         });
-        let js = format!(
-            "window.__setBrowserState && window.__setBrowserState({});",
-            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
-        );
+        let payload_s = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        let js = format!("window.__setBrowserState && window.__setBrowserState({payload_s});");
         let _ = self.chrome.evaluate_script(&js);
+        if let Some(ref rl) = self.rail {
+            let rjs = format!("window.__setBrowserRailState && window.__setBrowserRailState({payload_s});");
+            let _ = rl.evaluate_script(&rjs);
+        }
     }
 
     pub(crate) fn open_tab(&mut self, profile: &str, url: &str, api: &Arc<Mutex<BrowserApiState>>) {
@@ -422,6 +480,7 @@ impl NativeBrowserWindow {
         };
         let wv_builder = base_builder
             .with_incognito(clean_profile == "private")
+            .with_background_color(BROWSER_BG_RGBA)
             .with_url(target)
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req| {
@@ -521,6 +580,12 @@ impl NativeBrowserWindow {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let removed = self.tabs.remove(pos);
             let _ = removed.webview.set_visible(false);
+            if removed.profile != "private" && !removed.url.is_empty() {
+                self.closed_tabs.push((removed.profile.clone(), removed.url.clone()));
+                if self.closed_tabs.len() > 24 {
+                    self.closed_tabs.remove(0);
+                }
+            }
             if self.split_tab_id == Some(id) {
                 self.split_tab_id = None;
             }
@@ -603,7 +668,7 @@ impl NativeBrowserWindow {
             format!("http://127.0.0.1:{}/right", self.port)
         };
         let sidecar_init =
-            build_awdesk_init_script_with_cap("right", self.port, sidecar_cap.as_deref());
+            build_awdesk_init_script_with_cap("browser-sidecar", self.port, sidecar_cap.as_deref());
         let proxy_sc = self.proxy.clone();
         let sz = self.window.inner_size();
         let live_scale = self.window.scale_factor().max(1.0);
@@ -625,6 +690,7 @@ impl NativeBrowserWindow {
             WebContext::new(Some(dir))
         });
         let sidecar_builder = WebViewBuilder::with_web_context(sc_ctx)
+            .with_background_color(BROWSER_BG_RGBA)
             .with_url(&sidecar_url)
             .with_initialization_script(&sidecar_init)
             .with_bounds(Rect {
@@ -648,6 +714,114 @@ impl NativeBrowserWindow {
         self.sidecar_open = !self.sidecar_open;
         if self.sidecar_open {
             self.ensure_sidecar(api);
+        }
+        let sz = self.window.inner_size();
+        self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    fn ensure_terminal(&mut self) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let term_url = format!("http://127.0.0.1:{}/browser-terminal", self.port);
+        let proxy_tm = self.proxy.clone();
+        let sz = self.window.inner_size();
+        let live_scale = self.window.scale_factor().max(1.0);
+        let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
+        let ch = self.chrome_h_phys.max(min_ch);
+        let w = sz.width.max(480);
+        let sw = if self.sidecar_open {
+            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w / 2)
+        } else {
+            0
+        };
+        let content_w = w.saturating_sub(sw);
+        let content_h = sz.height.max(ch + 160).saturating_sub(ch);
+        let term_h = ((BROWSER_TERM_DIP * live_scale).round() as u32).min(content_h / 2);
+        let body_h = content_h.saturating_sub(term_h);
+
+        let term_builder = WebViewBuilder::new()
+            .with_background_color(BROWSER_BG_RGBA)
+            .with_url(&term_url)
+            .with_bounds(Rect {
+                position: PhysicalPosition::new(0, (ch + body_h) as i32).into(),
+                size: PhysicalSize::new(content_w, term_h).into(),
+            })
+            .with_ipc_handler(move |req| {
+                let _ = proxy_tm.send_event(UserEvent::IpcMessage(req.body().to_string()));
+            });
+        #[cfg(target_os = "linux")]
+        let tm_res = build_browser_child(term_builder, &self.window, &self.gtk_fixed);
+        #[cfg(not(target_os = "linux"))]
+        let tm_res = build_browser_child(term_builder, &self.window);
+        if let Ok(tm) = tm_res {
+            let _ = tm.zoom(base_webview_zoom());
+            self.terminal = Some(tm);
+        }
+    }
+
+    fn ensure_rail(&mut self) {
+        if self.rail.is_some() {
+            return;
+        }
+        let rail_url = format!("http://127.0.0.1:{}/browser-rail", self.port);
+        let proxy_rl = self.proxy.clone();
+        let sz = self.window.inner_size();
+        let live_scale = self.window.scale_factor().max(1.0);
+        let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
+        let ch = self.chrome_h_phys.max(min_ch);
+        let rw = ((BROWSER_RAIL_DIP * live_scale).round() as u32).min(sz.width.max(480) / 3);
+        let content_h = sz.height.max(ch + 160).saturating_sub(ch);
+
+        let rail_builder = WebViewBuilder::new()
+            .with_background_color(BROWSER_BG_RGBA)
+            .with_url(&rail_url)
+            .with_bounds(Rect {
+                position: PhysicalPosition::new(0, ch as i32).into(),
+                size: PhysicalSize::new(rw, content_h).into(),
+            })
+            .with_ipc_handler(move |req| {
+                let _ = proxy_rl.send_event(UserEvent::IpcMessage(req.body().to_string()));
+            });
+        #[cfg(target_os = "linux")]
+        let rl_res = build_browser_child(rail_builder, &self.window, &self.gtk_fixed);
+        #[cfg(not(target_os = "linux"))]
+        let rl_res = build_browser_child(rail_builder, &self.window);
+        if let Ok(rl) = rl_res {
+            let _ = rl.zoom(base_webview_zoom());
+            self.rail = Some(rl);
+        }
+    }
+
+    pub(crate) fn toggle_rail(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        self.rail_open = !self.rail_open;
+        if self.rail_open {
+            self.ensure_rail();
+        }
+        let sz = self.window.inner_size();
+        self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    pub(crate) fn toggle_bookmarks_bar(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        self.bookmarks_bar_open = !self.bookmarks_bar_open;
+        let _ = self
+            .chrome
+            .evaluate_script("window.__handleBrowserShortcut && window.__handleBrowserShortcut('toggle-bookmarks-bar');");
+        self.sync_state(api);
+    }
+
+    pub(crate) fn reopen_closed_tab(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        if let Some((prof, url)) = self.closed_tabs.pop() {
+            self.open_tab(&prof, &url, api);
+        }
+    }
+
+    pub(crate) fn toggle_terminal(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        self.terminal_open = !self.terminal_open;
+        if self.terminal_open {
+            self.ensure_terminal();
         }
         let sz = self.window.inner_size();
         self.layout(sz.width, sz.height);
@@ -735,6 +909,7 @@ impl NativeBrowserWindow {
         };
         let pop_builder = base_builder
             .with_incognito(profile == "private")
+            .with_background_color(BROWSER_BG_RGBA)
             .with_url(&url)
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req| {
@@ -770,6 +945,167 @@ impl NativeBrowserWindow {
             let _ = p.webview.evaluate_script(&js);
         }
         self.sync_state(api);
+    }
+
+    pub(crate) fn close_menu(&mut self) {
+        self.menu_open = false;
+        self.menu_opened_at = None;
+        if let Some(ref mp) = self.menu_popup {
+            mp.window.set_visible(false);
+        }
+        let _ = self
+            .chrome
+            .evaluate_script("window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(false);");
+    }
+
+    pub(crate) fn menu_window_id(&self) -> Option<WindowId> {
+        self.menu_popup.as_ref().map(|m| m.window.id())
+    }
+
+    pub(crate) fn handle_menu_focus_lost(&mut self) {
+        if !self.menu_open {
+            return;
+        }
+        let within_grace = self
+            .menu_opened_at
+            .map(|t| t.elapsed() < Duration::from_millis(250))
+            .unwrap_or(false);
+        #[cfg(windows)]
+        let still_focused = self
+            .menu_popup
+            .as_ref()
+            .map(|m| win32_ops::is_window_or_child_focused(m.window.hwnd()))
+            .unwrap_or(false);
+        #[cfg(not(windows))]
+        let still_focused = false;
+        if !within_grace && !still_focused {
+            self.close_menu();
+        }
+    }
+
+    pub(crate) fn open_menu_popup(
+        &mut self,
+        elwt: &EventLoopWindowTarget<UserEvent>,
+        mode: &str,
+        url: &str,
+        tab_id: u64,
+        anchor_x_dip: Option<f64>,
+        anchor_y_dip: Option<f64>,
+    ) {
+        let live_scale = self.window.scale_factor().max(1.0);
+        let (w_dip, h_dip) = if mode == "tab" {
+            (196.0, 146.0)
+        } else {
+            (268.0, 524.0)
+        };
+        let mw = (w_dip * live_scale).round() as i32;
+        let mh = (h_dip * live_scale).round() as i32;
+        let win_pos = self
+            .window
+            .outer_position()
+            .unwrap_or(PhysicalPosition::new(100, 100));
+        let inner = self.window.inner_size();
+        let (mx, my) = if mode == "tab" {
+            let ax = anchor_x_dip.unwrap_or(120.0);
+            let ay = anchor_y_dip.unwrap_or(36.0);
+            (
+                win_pos.x + (ax * live_scale).round() as i32,
+                win_pos.y + (ay * live_scale).round() as i32 + (4.0 * live_scale).round() as i32,
+            )
+        } else {
+            let pad = (8.0 * live_scale).round() as i32;
+            (
+                win_pos.x + (inner.width as i32) - mw - pad,
+                win_pos.y + (self.chrome_h_phys as i32) + (4.0 * live_scale).round() as i32,
+            )
+        };
+
+        if self.menu_popup.is_none() {
+            let mut wb = WindowBuilder::new()
+                .with_title("AitherBrowser Menu")
+                .with_decorations(false)
+                .with_transparent(false)
+                .with_always_on_top(true)
+                .with_resizable(false)
+                .with_visible(false)
+                .with_inner_size(PhysicalSize::new(mw.max(1) as u32, mh.max(1) as u32))
+                .with_position(PhysicalPosition::new(mx, my));
+            #[cfg(windows)]
+            {
+                wb = wb.with_skip_taskbar(true).with_undecorated_shadow(true);
+            }
+            if let Ok(win) = wb.build(elwt) {
+                #[cfg(windows)]
+                {
+                    let h = win.hwnd();
+                    win32_ops::appbar::make_dock_toolwindow(h, false);
+                    win32_ops::appbar::set_dark_window_backdrop(h);
+                }
+                let menu_url = format!("http://127.0.0.1:{}/browser-menu", self.port);
+                let proxy_m = self.proxy.clone();
+                let wv_builder = WebViewBuilder::new()
+                    .with_background_color(BROWSER_MENU_BG_RGBA)
+                    .with_url(&menu_url)
+                    .with_ipc_handler(move |req| {
+                        let _ = proxy_m.send_event(UserEvent::IpcMessage(req.body().to_string()));
+                    });
+                if let Ok(wv) = build_window_webview(wv_builder, &win) {
+                    let _ = wv.zoom(base_webview_zoom());
+                    self.menu_popup = Some(ManagedSurface {
+                        window: win,
+                        webview: wv,
+                    });
+                }
+            }
+        }
+
+        if let Some(ref mp) = self.menu_popup {
+            mp.window.set_outer_position(PhysicalPosition::new(mx, my));
+            mp.window
+                .set_inner_size(PhysicalSize::new(mw.max(1) as u32, mh.max(1) as u32));
+            #[cfg(windows)]
+            win32_ops::appbar::set_exact_bounds(mp.window.hwnd(), mx, my, mw, mh);
+            let _ = mp.webview.zoom(base_webview_zoom());
+            let payload = json!({
+                "mode": mode,
+                "url": url,
+                "tabId": tab_id,
+                "zoomPct": self.zoom_pct,
+            });
+            let js = format!(
+                "window.__setBrowserMenuMode && window.__setBrowserMenuMode({});",
+                serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
+            );
+            let _ = mp.webview.evaluate_script(&js);
+            mp.window.set_visible(true);
+            mp.window.set_focus();
+            self.menu_open = true;
+            self.menu_opened_at = Some(Instant::now());
+            if mode != "tab" {
+                let _ = self.chrome.evaluate_script(
+                    "window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(true);",
+                );
+            }
+        }
+    }
+
+    pub(crate) fn duplicate_tab(&mut self, tab_id: u64, api: &Arc<Mutex<BrowserApiState>>) {
+        let tid = if tab_id > 0 { tab_id } else { self.active_tab_id };
+        if let Some((url, prof)) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| (t.url.clone(), t.profile.clone()))
+        {
+            self.open_tab(&prof, &url, api);
+        }
+    }
+
+    pub(crate) fn reload_tab(&self, tab_id: u64) {
+        let tid = if tab_id > 0 { tab_id } else { self.active_tab_id };
+        if let Some(t) = self.tabs.iter().find(|t| t.id == tid) {
+            let _ = t.webview.evaluate_script("location.reload();");
+        }
     }
 
     #[allow(dead_code)]
@@ -808,15 +1144,22 @@ pub(crate) fn spawn_native_browser(
     let x = mon_x_phys + (mon_w_phys - w) / 2;
     let y = mon_y_phys + (mon_h_phys - h) / 2;
 
-    let window = WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title("AitherBrowser")
         .with_window_icon(build_aither_window_icon())
-        .with_decorations(true)
+        .with_decorations(false)
         .with_resizable(true)
         .with_inner_size(PhysicalSize::new(w.max(640) as u32, h.max(480) as u32))
-        .with_position(PhysicalPosition::new(x, y))
+        .with_position(PhysicalPosition::new(x, y));
+    #[cfg(windows)]
+    {
+        wb = wb.with_undecorated_shadow(true);
+    }
+    let window = wb
         .build(event_loop)
         .map_err(|e| format!("Failed to build AitherBrowser window: {e}"))?;
+    #[cfg(windows)]
+    win32_ops::appbar::set_dark_window_backdrop(window.hwnd());
 
     let live_scale = window.scale_factor().max(scale).max(1.0);
     let inner = window.inner_size();
@@ -853,6 +1196,7 @@ pub(crate) fn spawn_native_browser(
     let chrome_shortcut_js = build_shortcut_init_script("\"human\"", 0, true);
     let proxy_chrome = proxy.clone();
     let chrome_builder = WebViewBuilder::new()
+        .with_background_color(BROWSER_BG_RGBA)
         .with_url(&chrome_url)
         .with_initialization_script(&chrome_shortcut_js)
         .with_bounds(Rect {
@@ -900,6 +1244,7 @@ pub(crate) fn spawn_native_browser(
     };
     let content_builder = first_builder
         .with_incognito(clean_profile == "private")
+        .with_background_color(BROWSER_BG_RGBA)
         .with_url(&resolved_initial)
         .with_initialization_script(&init_js)
         .with_ipc_handler(move |req| {
@@ -950,7 +1295,17 @@ pub(crate) fn spawn_native_browser(
         #[cfg(target_os = "linux")]
         gtk_fixed,
         chrome,
+        rail: None,
+        rail_open: false,
+        bookmarks_bar_open: false,
+        closed_tabs: Vec::new(),
         sidecar: None,
+        terminal: None,
+        terminal_open: false,
+        rails_docked: false,
+        menu_popup: None,
+        menu_open: false,
+        menu_opened_at: None,
         sidecar_open: false,
         split_open: false,
         split_tab_id: None,
@@ -1076,6 +1431,26 @@ pub(crate) fn handle_browser_http_cmds(
                     nb.toggle_sidecar(browser_arc);
                 }
             }
+            "toggle-rail" => {
+                if let Some(ref mut nb) = browser_slot {
+                    nb.toggle_rail(browser_arc);
+                }
+            }
+            "toggle-bookmarks-bar" => {
+                if let Some(ref mut nb) = browser_slot {
+                    nb.toggle_bookmarks_bar(browser_arc);
+                }
+            }
+            "toggle-terminal" => {
+                if let Some(ref mut nb) = browser_slot {
+                    nb.toggle_terminal(browser_arc);
+                }
+            }
+            "reopen-closed-tab" => {
+                if let Some(ref mut nb) = browser_slot {
+                    nb.reopen_closed_tab(browser_arc);
+                }
+            }
             "toggle-split" => {
                 if let Some(ref mut nb) = browser_slot {
                     nb.toggle_split(browser_arc);
@@ -1092,7 +1467,9 @@ fn apply_chrome_height(nb: &mut NativeBrowserWindow, v: &Value) {
         .or_else(|| v.get("neededCss"))
         .and_then(|x| x.as_f64())
         .unwrap_or(BROWSER_CHROME_DIP);
-    let clamped_dip = needed_css.clamp(BROWSER_CHROME_DIP, 680.0);
+    // Chrome height grows only for optional Bookmarks Bar (+30 DIPs) and Ctrl+F Find bar (+38 DIPs).
+    // The `⋯` overflow menu floats in its own popup window so content NEVER jumps or flashes.
+    let clamped_dip = needed_css.clamp(BROWSER_CHROME_DIP, 176.0);
     let live_scale = nb.window.scale_factor().max(1.0);
     nb.scale = live_scale;
     let target = (clamped_dip * live_scale).ceil() as u32;
@@ -1135,7 +1512,11 @@ pub(crate) fn handle_browser_ipc(
                     "next-tab" => nb.cycle_tab(1, browser_arc),
                     "prev-tab" => nb.cycle_tab(-1, browser_arc),
                     "close-tab" => nb.close_tab(tid, browser_arc),
+                    "toggle-rail" => nb.toggle_rail(browser_arc),
+                    "toggle-bookmarks-bar" => nb.toggle_bookmarks_bar(browser_arc),
+                    "reopen-closed-tab" => nb.reopen_closed_tab(browser_arc),
                     "toggle-sidecar" => nb.toggle_sidecar(browser_arc),
+                    "toggle-terminal" => nb.toggle_terminal(browser_arc),
                     "toggle-split" => nb.toggle_split(browser_arc),
                     "popout-tab" => nb.popout_tab(elwt, tid, browser_arc),
                     "adblock-sync" => nb.sync_adblock(browser_arc),
@@ -1157,6 +1538,58 @@ pub(crate) fn handle_browser_ipc(
                     "back" => nb.eval_active("history.back();"),
                     "forward" => nb.eval_active("history.forward();"),
                     "reload" => nb.eval_active("location.reload();"),
+                    "reload-tab" => nb.reload_tab(tid),
+                    "duplicate-tab" => nb.duplicate_tab(tid, browser_arc),
+                    "win-drag" => {
+                        nb.close_menu();
+                        let _ = nb.window.drag_window();
+                    }
+                    "win-minimize" => {
+                        nb.close_menu();
+                        nb.window.set_minimized(true);
+                    }
+                    "win-maximize" => {
+                        nb.close_menu();
+                        nb.window.set_maximized(!nb.window.is_maximized());
+                    }
+                    "win-close" => {
+                        nb.close_menu();
+                        nb.window.set_visible(false);
+                    }
+                    "toggle-menu" => {
+                        if nb.menu_open {
+                            nb.close_menu();
+                        } else {
+                            let active_url = if !url.is_empty() {
+                                url.to_string()
+                            } else {
+                                nb.tabs
+                                    .iter()
+                                    .find(|t| t.id == nb.active_tab_id)
+                                    .map(|t| t.url.clone())
+                                    .unwrap_or_default()
+                            };
+                            nb.open_menu_popup(elwt, "main", &active_url, nb.active_tab_id, None, None);
+                        }
+                    }
+                    "open-tab-menu" => {
+                        let ax = v.get("x").and_then(|x| x.as_f64());
+                        let ay = v.get("y").and_then(|x| x.as_f64());
+                        let tab_url = nb
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .map(|t| t.url.clone())
+                            .unwrap_or_default();
+                        nb.open_menu_popup(elwt, "tab", &tab_url, tid, ax, ay);
+                    }
+                    "close-menu" => nb.close_menu(),
+                    "menu-find" => {
+                        let _ = nb.chrome.focus();
+                        let _ = nb.chrome.evaluate_script(
+                            "window.__handleBrowserShortcut && window.__handleBrowserShortcut('open-find');",
+                        );
+                    }
                     _ => {}
                 }
             }

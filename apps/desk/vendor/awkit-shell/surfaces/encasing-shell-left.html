@@ -16,7 +16,7 @@
     height: 100vh; width: 100%; display: flex; flex-direction: column;
     padding: 6px 8px 8px; gap: 6px; overflow: hidden;
     background: linear-gradient(180deg, #090C12 0%, #06070A 100%);
-    border-right: 1px solid #1C2333;
+    border-right: 1px solid #26324A;
   }
   .card-box {
     background: #0C0F17; border: 1px solid #1B2435; border-radius: 10px;
@@ -242,7 +242,7 @@
       </div>
     </div>
     <div class="btn-row btn-row-3">
-      <button class="pill-dim" id="awconnectBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awconnect sidecar, Right-click: Open Harness cockpit">awconnect</button>
+      <button class="pill-dim" id="awconnectBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awcopilot sidecar, Right-click: Open Harness cockpit">awcopilot</button>
       <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Fairy, Right-click: cycle 3D / Fairy / Both">3D+Fairy</button>
       <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">Apps</button>
     </div>
@@ -464,7 +464,7 @@
       const dot = document.createElement("span");
       dot.className = "d-dot cyan";
       const lbl = document.createElement("span");
-      lbl.textContent = "Action Desk: awconnect";
+      lbl.textContent = "Action Desk: awcopilot";
       hdr.append(dot, lbl);
       compactSummary.appendChild(hdr);
       for (const item of inb.slice(0, 4)) {
@@ -620,7 +620,7 @@
       }
       const awconnectBtn = document.getElementById("awconnectBtn");
       if (awconnectBtn) {
-        awconnectBtn.textContent = workingCount > 0 ? `awconnect · ${workingCount}` : "awconnect";
+        awconnectBtn.textContent = workingCount > 0 ? `awcopilot · ${workingCount}` : "awcopilot";
         awconnectBtn.classList.toggle("has-live", workingCount > 0);
       }
       renderExpeditions();
@@ -645,10 +645,11 @@
         : "Push mode active (reserves screen space — click to float over apps)";
     }
     if (pinBtn) {
-      pinBtn.classList.toggle("active", isAutoHide);
+      // Lit cyan = Pinned ON; neutral = Auto-Hide ON (standard pushpin semantics)
+      pinBtn.classList.toggle("active", !isAutoHide);
       pinBtn.title = isAutoHide
-        ? "Auto-Hide ON (hover left edge to slide out — click to pin)"
-        : "Pinned ON (click to auto-hide on edge hover)";
+        ? "Auto-Hide ON (hover left edge to reveal — click to pin)"
+        : "Pinned ON (click to enable Auto-Hide on left edge)";
     }
     const zenBtn = document.getElementById("zenTileBtn");
     const zenSub = document.getElementById("tZenSub");

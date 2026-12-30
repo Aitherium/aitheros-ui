@@ -135,7 +135,7 @@ pub fn get_work_area(
     fallback_h: i32,
 ) -> (i32, i32, i32, i32) {
     #[cfg(windows)]
-    if let Some(wa) = appbar::get_work_area() {
+    if let Some(wa) = appbar::get_effective_work_area(fallback_x, fallback_y, fallback_w, fallback_h) {
         return wa;
     }
     (fallback_x, fallback_y, fallback_w, fallback_h)
@@ -1205,24 +1205,75 @@ pub fn toggle_mic_mute() -> Value {
 
 #[cfg(windows)]
 pub mod appbar {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+    };
     use windows_sys::Win32::UI::Shell::{
-        SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_NEW, ABM_QUERYPOS,
-        ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+        SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_NEW,
+        ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, ABS_AUTOHIDE, APPBARDATA,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, SetWindowLongPtrW,
-        SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, MSG,
-        MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        CallNextHookEx, CallWindowProcW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
+        GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+        IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
+        SystemParametersInfoW, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG, MSLLHOOKSTRUCT,
+        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL,
+        WM_ERASEBKGND, WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDPROC, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn FillRect(hdc: isize, lprc: *const RECT, hbr: isize) -> i32;
+    }
+
+    static DARK_ORIG_WNDPROC: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    static DARK_OBSIDIAN_BRUSH: OnceLock<isize> = OnceLock::new();
+
+    unsafe extern "system" fn dark_erase_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd as isize;
+        if msg == WM_ERASEBKGND {
+            let mut rc: RECT = std::mem::zeroed();
+            if GetClientRect(hwnd, &mut rc) != 0 {
+                let brush = *DARK_OBSIDIAN_BRUSH.get_or_init(|| CreateSolidBrush(0x000B_0807));
+                if brush != 0 {
+                    FillRect(wparam as isize, &rc, brush);
+                    return 1;
+                }
+            }
+        }
+        let orig = DARK_ORIG_WNDPROC
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|mut g| {
+                if msg == WM_NCDESTROY {
+                    g.remove(&key)
+                } else {
+                    g.get(&key).copied()
+                }
+            })
+            .unwrap_or(0);
+        if orig != 0 {
+            let proc: WNDPROC = std::mem::transmute(orig);
+            CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+        } else {
+            0
+        }
+    }
 
     static REGISTERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
     static M4_DOWN: AtomicBool = AtomicBool::new(false);
@@ -1249,6 +1300,91 @@ pub mod appbar {
         }
     }
 
+    /// Returns the usable desktop work area clamped cleanly above a visible non-autohide
+    /// Windows taskbar, or leaving a crisp 4px hover margin at the bottom edge when the
+    /// taskbar is set to auto-hide so panels never trap taskbar reveal or clip underneath.
+    pub fn get_effective_work_area(
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let (x, y, w, mut h) = get_work_area()?;
+        let mon_bottom = mon_y + mon_h;
+        unsafe {
+            let mut abd: APPBARDATA = std::mem::zeroed();
+            abd.cbSize = std::mem::size_of::<APPBARDATA>() as u32;
+            let state = SHAppBarMessage(ABM_GETSTATE, &mut abd);
+            let tb_autohide = (state & (ABS_AUTOHIDE as usize)) != 0;
+            if tb_autohide {
+                if y + h >= mon_bottom {
+                    h = (mon_bottom - 4 - y).max(240);
+                }
+            } else {
+                let cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+                let tray = FindWindowW(cls.as_ptr(), std::ptr::null());
+                if !tray.is_null() && IsWindowVisible(tray) != 0 {
+                    let mut tr: RECT = std::mem::zeroed();
+                    if GetWindowRect(tray, &mut tr) != 0
+                        && tr.top > mon_y + 300
+                        && tr.top < y + h
+                        && tr.bottom >= mon_bottom - 4
+                    {
+                        h = (tr.top - y).max(240);
+                    }
+                }
+            }
+        }
+        let _ = (mon_x, mon_w);
+        Some((x, y, w, h))
+    }
+
+    /// Applies Windows 11 dark immersive chrome + Obsidian border color + dark WM_ERASEBKGND
+    /// subclass so resize, sidecar open, and menu open NEVER flash a white Win32 backdrop.
+    pub fn set_dark_window_backdrop(hwnd: isize) {
+        unsafe {
+            let h = hwnd as HWND;
+            let dark: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                h,
+                20, // DWMWA_USE_IMMERSIVE_DARK_MODE
+                &dark as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_bgr: u32 = 0x004A_3226; // #26324A in 0x00BBGGRR
+            let _ = DwmSetWindowAttribute(
+                h,
+                34, // DWMWA_BORDER_COLOR
+                &border_bgr as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let caption_bgr: u32 = 0x000B_0807; // #07080B in 0x00BBGGRR
+            let _ = DwmSetWindowAttribute(
+                h,
+                35, // DWMWA_CAPTION_COLOR
+                &caption_bgr as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let round: u32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                h,
+                33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                &round as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // Install per-HWND dark WM_ERASEBKGND subclass (leaves shared tao WNDCLASS untouched for transparent windows)
+            let map = DARK_ORIG_WNDPROC.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut g) = map.lock() {
+                if !g.contains_key(&hwnd) {
+                    let prev = SetWindowLongPtrW(h, GWLP_WNDPROC, dark_erase_wndproc as *const () as isize);
+                    if prev != 0 {
+                        g.insert(hwnd, prev);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn get_cursor_pos() -> Option<(i32, i32)> {
         unsafe {
             let mut pt: POINT = std::mem::zeroed();
@@ -1257,6 +1393,16 @@ pub mod appbar {
             } else {
                 None
             }
+        }
+    }
+
+    /// True while the primary (left) mouse button is physically held down — used so
+    /// auto-hide never collapses a rail while the user is drag-resizing its border or
+    /// selecting text inside it.
+    pub fn is_left_mouse_down() -> bool {
+        unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+            (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0
         }
     }
 
@@ -1402,8 +1548,16 @@ pub mod appbar {
                     abd.rc.bottom = top + (bottom - top);
                 }
                 ABE_BOTTOM => abd.rc.top = abd.rc.bottom - (bottom - top),
-                ABE_LEFT => abd.rc.right = abd.rc.left + (right - left),
-                ABE_RIGHT => abd.rc.left = abd.rc.right - (right - left),
+                ABE_LEFT => {
+                    abd.rc.top = top;
+                    abd.rc.bottom = bottom;
+                    abd.rc.right = abd.rc.left + (right - left);
+                }
+                ABE_RIGHT => {
+                    abd.rc.top = top;
+                    abd.rc.bottom = bottom;
+                    abd.rc.left = abd.rc.right - (right - left);
+                }
                 _ => {}
             }
             SHAppBarMessage(ABM_SETPOS, &mut abd);
@@ -1537,14 +1691,14 @@ pub mod appbar {
         }
     }
 
-    pub fn unregister_edge(hwnd: isize) {
+    pub fn unregister_edge(hwnd: isize) -> bool {
         let removed = if let Ok(mut set) = reg_set().lock() {
             set.remove(&hwnd)
         } else {
             false
         };
         if !removed {
-            return;
+            return false;
         }
         unsafe {
             let mut abd: APPBARDATA = std::mem::zeroed();
@@ -1552,6 +1706,7 @@ pub mod appbar {
             abd.hWnd = hwnd as HWND;
             SHAppBarMessage(ABM_REMOVE, &mut abd);
         }
+        true
     }
 
     pub fn unregister_all() {

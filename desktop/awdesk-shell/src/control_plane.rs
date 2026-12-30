@@ -553,9 +553,16 @@ pub fn handle_command_run(
             cp.push_event("command", json!({ "id": cmd, "tabId": tab_id }));
             json!({ "ok": true, "id": cmd, "queued": true, "tabId": tab_id })
         }
-        "browser.sidecar" => {
+        "browser.sidecar" | "browser.rail" | "browser.bookmarks-bar" | "browser.terminal" | "browser.reopen-tab" => {
+            let act = match cmd {
+                "browser.rail" => "toggle-rail",
+                "browser.bookmarks-bar" => "toggle-bookmarks-bar",
+                "browser.terminal" => "toggle-terminal",
+                "browser.reopen-tab" => "reopen-closed-tab",
+                _ => "toggle-sidecar",
+            };
             if let Ok(mut b) = browser_state.lock() {
-                b.pending_cmds.push(json!({ "action": "toggle-sidecar" }));
+                b.pending_cmds.push(json!({ "action": act }));
             }
             cp.push_event("command", json!({ "id": cmd }));
             json!({ "ok": true, "id": cmd, "queued": true })

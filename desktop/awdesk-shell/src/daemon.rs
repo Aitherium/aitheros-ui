@@ -2012,7 +2012,7 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
         { id: "display.mode.both", g: "❖", l: "Both" },
         { id: "display.mode.swarm", g: "✧", l: "Swarm" },
         { id: "fairy.toggle", g: "✨", l: "3D Stage" },
-        { id: "shell.sidecar", g: "◌", l: "awconnect" },
+        { id: "shell.sidecar", g: "◌", l: "awcopilot" },
         { id: "shell.layout-toggle", g: "⇄", l: "Zen / Cmd" },
         { id: "console.open", g: "⌘", l: "AitherOne" },
         { id: "page:0", g: "‹", l: "‹ Tools" },
@@ -2133,6 +2133,18 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     if (n >= 1 && n <= p.items.length) pick(p.items[n - 1]);
   });
   window.addEventListener("resize", render);
+  let lastWheelAt = 0;
+  window.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const now = Date.now();
+    if (now - lastWheelAt < 140) return;
+    lastWheelAt = now;
+    const dir = (e.deltaY || e.deltaX || 0) >= 0 ? 1 : -1;
+    page = (page + dir + PAGES.length) % PAGES.length;
+    hotIdx = -1;
+    clearHot();
+    render();
+  }, { passive: false });
   window.__setRadialPage = (p) => {
     page = Math.max(0, Math.min(PAGES.length - 1, Number(p) || 0));
     hotIdx = -1;
@@ -2295,15 +2307,17 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
         Ok(mut data) => {
             if path.extension().and_then(|e| e.to_str()) == Some("html") {
                 if let Ok(s) = String::from_utf8(data.clone()) {
-                    let relaxed = s
-                        .replace(
-                            "default-src 'none'",
-                            "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
-                        )
-                        .replace(
+                    let mut relaxed = s.replace(
+                        "default-src 'none'",
+                        "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
+                    );
+                    if !relaxed.contains("default-src 'self' http://127.0.0.1:*") {
+                        relaxed = relaxed.replace(
                             "default-src 'self'",
                             "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
-                        )
+                        );
+                    }
+                    relaxed = relaxed
                         .replace(
                             "img-src file: data:",
                             "img-src 'self' http://127.0.0.1:* http://localhost:* file: data: blob:",
@@ -2315,11 +2329,13 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
                         .replace(
                             "frame-src file: 'self'",
                             "frame-src 'self' http://127.0.0.1:* http://localhost:* file:",
-                        )
-                        .replace(
+                        );
+                    if !relaxed.contains("connect-src 'self' http://127.0.0.1:*") {
+                        relaxed = relaxed.replace(
                             "connect-src 'self'",
                             "connect-src 'self' http://127.0.0.1:* http://localhost:*",
                         );
+                    }
                     data = relaxed.into_bytes();
                 }
             }
@@ -4110,6 +4126,106 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                     priv_json(200, &json!({ "ok": true, "opened": true }))
                 }
                 (Method::Get, "/browser-chrome") => html_resp(browser_parity::AITHER_BROWSER_CHROME_V2_HTML),
+                (Method::Get, "/browser-menu") => html_resp(browser_parity::AITHER_BROWSER_MENU_HTML),
+                (Method::Get, "/browser-terminal") => html_resp(browser_parity::AITHER_BROWSER_TERMINAL_HTML),
+                (Method::Get, "/browser-rail") => html_resp(browser_parity::AITHER_BROWSER_RAIL_HTML),
+                (Method::Get, p) if p == "/api/openaw-frame" || p.starts_with("/api/openaw-frame/") => {
+                    // Strict host-pinned iframe proxy for awcopilot -> Messenger -> openAW (strips ONLY X-Frame-Options / frame-ancestors).
+                    let sub_raw = req.url().strip_prefix("/api/openaw-frame").unwrap_or("");
+                    let sub = if sub_raw.is_empty() { "/" } else { sub_raw };
+                    if sub.contains("..") || sub.contains('\\') || sub.chars().any(|c| c.is_control()) {
+                        Response::from_string("Forbidden").with_status_code(StatusCode(403))
+                    } else {
+                        let target_url = if sub.starts_with('/') {
+                            format!("https://www.openaw.org{sub}")
+                        } else {
+                            format!("https://www.openaw.org/{sub}")
+                        };
+                        let agent = ureq::AgentBuilder::new()
+                            .timeout(Duration::from_secs(12))
+                            .redirects(3)
+                            .build();
+                        let mut builder = agent
+                            .get(&target_url)
+                            .set("User-Agent", "AitherOS-Desktop/0.8 (awcopilot)")
+                            .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+                        if let Ok(raw) = fs::read_to_string(aither_home().join("auth.json")) {
+                            if let Ok(av) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(tok) = av
+                                    .get("access_token")
+                                    .or_else(|| av.get("token"))
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()))
+                                {
+                                    builder = builder.set("Authorization", &format!("Bearer {tok}"));
+                                }
+                            }
+                        }
+                        match builder.call() {
+                            Ok(r) => {
+                                let final_url = r.get_url().to_string();
+                                let allowed_host = final_url.starts_with("https://www.openaw.org/")
+                                    || final_url == "https://www.openaw.org"
+                                    || final_url.starts_with("https://openaw.org/")
+                                    || final_url == "https://openaw.org";
+                                if !allowed_host {
+                                    Response::from_string("Blocked cross-origin redirect")
+                                        .with_status_code(StatusCode(502))
+                                } else {
+                                    let status = r.status();
+                                    let ct = r
+                                        .header("Content-Type")
+                                        .unwrap_or("text/html; charset=utf-8")
+                                        .to_string();
+                                    let mut bytes = Vec::new();
+                                    let _ = std::io::Read::take(r.into_reader(), 4 * 1024 * 1024)
+                                        .read_to_end(&mut bytes);
+                                    if ct.to_ascii_lowercase().contains("text/html") {
+                                        if let Ok(mut html) = String::from_utf8(bytes.clone()) {
+                                            let base_tag = "<base href=\"https://www.openaw.org/\">";
+                                            if !html.to_ascii_lowercase().contains("<base ") {
+                                                if let Some(idx) = html.to_ascii_lowercase().find("<head>") {
+                                                    html.insert_str(idx + 6, base_tag);
+                                                } else if let Some(idx) = html.to_ascii_lowercase().find("<head ") {
+                                                    if let Some(end) = html[idx..].find('>') {
+                                                        html.insert_str(idx + end + 1, base_tag);
+                                                    }
+                                                } else {
+                                                    html.insert_str(0, base_tag);
+                                                }
+                                            }
+                                            bytes = html.into_bytes();
+                                        }
+                                    }
+                                    let mut out = Response::from_data(bytes)
+                                        .with_status_code(StatusCode(status))
+                                        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                                    if let Ok(h) = Header::from_bytes("Content-Type", ct.as_bytes()) {
+                                        out = out.with_header(h);
+                                    }
+                                    out
+                                }
+                            }
+                            Err(ureq::Error::Status(code, r)) => {
+                                let ct = r.header("Content-Type").unwrap_or("text/html; charset=utf-8").to_string();
+                                let mut bytes = Vec::new();
+                                let _ = std::io::Read::take(r.into_reader(), 1024 * 1024)
+                                    .read_to_end(&mut bytes);
+                                let mut out = Response::from_data(bytes)
+                                    .with_status_code(StatusCode(code))
+                                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+                                if let Ok(h) = Header::from_bytes("Content-Type", ct.as_bytes()) {
+                                    out = out.with_header(h);
+                                }
+                                out
+                            }
+                            Err(e) => html_resp(&format!(
+                                "<!doctype html><html><body style='background:#07080B;color:#cbd5e1;font:13px/1.5 Inter,sans-serif;padding:24px'><h3>openAW unreachable</h3><p>{}</p></body></html>",
+                                e.to_string().replace('<', "&lt;")
+                            )),
+                        }
+                    }
+                }
                 (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
                 (Method::Get, "/fairy") => html_resp(avatar_stage::AITHER_FAIRY_ORB_HTML),
                 (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>AitherOS 2D MMO Hotbar</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <script src="../shared/window-classifier.js"></script>
@@ -15,9 +15,9 @@
   }
   .bar {
     height: 100%; width: 100%; display: flex; align-items: center; justify-content: space-between;
-    padding: 3px 10px; gap: 8px; overflow: hidden;
-    background: linear-gradient(180deg, #090C12 0%, #05070B 100%);
-    border-top: 1px solid #1B2333;
+    padding: 4px 10px; gap: 8px; overflow: hidden;
+    background: linear-gradient(180deg, #0A0E16 0%, #06080D 100%);
+    border: 1px solid #26324A; border-radius: 11px;
   }
   button {
     all: unset; box-sizing: border-box; cursor: pointer;
@@ -37,10 +37,10 @@
   }
   .q-ic:hover { color: #F1F5F9; background: #111725; border-color: #222D44; }
   .wing {
-    display: flex; align-items: center; gap: 5px; height: 100%; max-height: 52px; padding: 2px 5px; border-radius: 9px;
-    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08); flex: 0 1 auto; min-width: 0;
+    display: flex; align-items: center; gap: 5px; height: 100%; max-height: 60px; padding: 3px 6px; border-radius: 9px;
+    background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08); flex: 0 0 auto; min-width: 0;
   }
-  .wing .slot { min-width: 72px; max-width: 94px; flex: 0 1 84px; }
+  .wing .slot { min-width: 82px; max-width: 102px; flex: 0 0 86px; }
   .wing-badge {
     font: 700 9px/1 var(--font-mono, "JetBrains Mono", monospace);
     letter-spacing: 0.8px; color: var(--accent-primary, #6ea8fe); padding: 0 6px; text-transform: uppercase;
@@ -69,13 +69,13 @@
     padding: 1px 5px; border-radius: 4px; pointer-events: none; letter-spacing: 0.15px;
   }
   .deck {
-    display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: 100%; max-height: 52px; max-width: 1260px; margin: 0 auto;
-    padding: 2px 5px; border-radius: 9px;
+    display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; height: 100%; max-height: 60px; max-width: 1360px; margin: 0 auto;
+    padding: 3px 6px; border-radius: 9px;
     background: #07080B; border: 1px solid rgba(255, 255, 255, 0.08);
   }
   .pager {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    gap: 3px; height: 100%; max-height: 44px; min-width: 148px; padding: 0 8px;
+    gap: 4px; height: 100%; max-height: 52px; min-width: 176px; padding: 0 9px;
     border-radius: 8px; background: #0C101A; border: 1px solid #1D2638; flex: none;
   }
   .pager-row { display: flex; align-items: center; gap: 6px; }
@@ -105,10 +105,10 @@
   .dot.spirits.on { background: #F472B6; box-shadow: 0 0 8px rgba(244,114,182,0.65); }
   .slots { display: flex; flex: 1; height: 100%; align-items: stretch; gap: 5px; min-width: 0; }
   .slot {
-    flex: 1; min-width: 0; height: 100%; min-height: 0; max-height: 48px; padding: 2px 4px;
+    flex: 1; min-width: 0; height: 100%; min-height: 0; max-height: 54px; padding: 3px 5px;
     border-radius: 7px; background: #0C0E13;
     border: 1px solid rgba(255, 255, 255, 0.10);
-    flex-direction: column; justify-content: center; gap: 1px; position: relative; overflow: hidden;
+    flex-direction: column; justify-content: center; gap: 2px; position: relative; overflow: hidden;
   }
   .slot:hover { background: #141822; border-color: rgba(255, 255, 255, 0.25); transform: translateY(-1px); opacity: 1 !important; }
   .slot.hi { border-color: rgba(255, 255, 255, 0.28); background: #121620; }
@@ -142,7 +142,7 @@
   .slot.heat-warm .heat-bar { background: #F59E0B; box-shadow: 0 0 6px rgba(245, 158, 11, 0.55); }
   .slot .k {
     display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    font: 700 8.5px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace); color: #67E8F9;
+    font: 700 8.5px/1.15 var(--font-mono, "JetBrains Mono", Consolas, monospace); color: #67E8F9;
     background: rgba(34, 211, 238, 0.12); border: 1px solid rgba(34, 211, 238, 0.30);
     padding: 1px 4px; border-radius: 3px; pointer-events: none; flex: none;
   }
@@ -150,8 +150,8 @@
     color: #FDE047; background: rgba(250, 204, 21, 0.14); border-color: rgba(250, 204, 21, 0.42);
   }
   .slot .ic { display: flex; align-items: center; justify-content: center; color: #CBD5E1; line-height: 1; flex: none; }
-  .slot .ic svg { width: 12px; height: 12px; }
-  .slot .lb { font-size: 9px; font-weight: 600; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; line-height: 1; flex: none; }
+  .slot .ic svg { width: 13px; height: 13px; }
+  .slot .lb { font-size: 9.5px; font-weight: 600; color: #F1F5F9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; line-height: 1.25; padding-bottom: 1px; flex: none; }
   .right-dock {
     display: flex; align-items: center; gap: 7px; padding-left: 10px;
     border-left: 1px solid #182030; flex: none;
@@ -745,14 +745,16 @@
     api.run?.("stratagem.toggle");
   });
 
-  document.getElementById("prev")?.addEventListener("click", () => stepLevelInCategory(-1));
-  document.getElementById("next")?.addEventListener("click", () => stepLevelInCategory(1));
+  document.getElementById("prev")?.addEventListener("click", () => setIdx(idx - 1, true));
+  document.getElementById("next")?.addEventListener("click", () => setIdx(idx + 1, true));
   document.getElementById("rowLbl")?.addEventListener("click", () => stepCategory(1));
   document.querySelectorAll("[data-qcmd]").forEach((el) => {
     el.addEventListener("click", () => api.run?.(el.getAttribute("data-qcmd")));
   });
 
   let wheelLock = 0;
+  let wheelAccum = 0;
+  let wheelLastAt = 0;
   let horizMode = false;
   let rightDown = false;
   let rightUsed = false;
@@ -777,17 +779,28 @@
   window.addEventListener("mouseup", (e) => { if (e.button === 2) rightDown = false; });
   barEl.addEventListener("auxclick", (e) => { if (e.button === 1 || e.button === 3 || e.button === 4) e.preventDefault(); });
   barEl.addEventListener("contextmenu", (e) => { if (rightUsed) { e.preventDefault(); rightUsed = false; } });
-  barEl.addEventListener("wheel", (e) => {
-    const now = Date.now();
-    if (now - wheelLock < 110) return;
-    const ax = Math.abs(e.deltaX), ay = Math.abs(e.deltaY);
-    if (ax < 6 && ay < 6) return;
+  // Capture-phase window wheel listener with smooth detent accumulator so 1 mouse notch = 1 layer
+  // across ALL 12 rows (and Shift+Wheel / horizontal wheel jumps whole categories).
+  window.addEventListener("wheel", (e) => {
     e.preventDefault();
+    const now = Date.now();
+    if (now - wheelLastAt > 260) wheelAccum = 0;
+    wheelLastAt = now;
+    const ax = Math.abs(e.deltaX), ay = Math.abs(e.deltaY);
+    const primary = ax > ay ? e.deltaX : e.deltaY;
+    if (Math.abs(primary) < 1) return;
+    // Normalize line/page wheel modes (Windows mice often report deltaMode=1 with deltaY=±3)
+    const norm = e.deltaMode === 1 ? primary * 40 : (e.deltaMode === 2 ? primary * 120 : primary);
+    wheelAccum += norm;
+    if (now - wheelLock < 90) return;
+    if (Math.abs(wheelAccum) < 30) return;
+    const dir = wheelAccum > 0 ? 1 : -1;
+    wheelAccum = 0;
     wheelLock = now;
     if (rightDown) rightUsed = true;
-    if (ax > ay || e.shiftKey || horizMode || rightDown) stepCategory((ax > ay ? e.deltaX : e.deltaY) > 0 ? 1 : -1);
-    else setIdx(idx + (e.deltaY > 0 ? 1 : -1), true);
-  }, { passive: false });
+    if (ax > ay || e.shiftKey || horizMode || rightDown) stepCategory(dir);
+    else setIdx(idx + dir, true);
+  }, { passive: false, capture: true });
 
   api.onHotbarLayer?.((name) => {
     const n = String(name || "").toLowerCase();

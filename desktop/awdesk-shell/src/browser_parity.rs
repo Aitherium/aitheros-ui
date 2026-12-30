@@ -1332,7 +1332,7 @@ pub fn register_default_browser_hkcu(exe_path: &str) -> Value {
 // 6. Upgraded AitherBrowser Chrome v2 HTML (DarkGlass Obsidian, zero innerHTML)
 // ---------------------------------------------------------------------------
 
-pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
+pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -1348,13 +1348,35 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   .chrome-root {
     width: 100%; display: flex; flex-direction: column;
     background: #07080b; overflow: visible; position: relative;
+    border: 1px solid #26324a; border-bottom: none;
   }
   .tabs {
-    height: 38px; display: flex; align-items: flex-end; gap: 4px;
-    padding: 4px 8px 0; background: #07080b; border-bottom: 1px solid #161d2d;
+    height: 40px; display: flex; align-items: flex-end; gap: 4px;
+    padding: 4px 6px 0 8px; background: #07080b; border-bottom: 1px solid #161d2d;
+    overflow: hidden;
+  }
+  .tabs-list {
+    display: flex; align-items: flex-end; gap: 4px; min-width: 0; flex: 0 1 auto;
     overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   }
-  .tabs::-webkit-scrollbar { display: none; }
+  .tabs-list::-webkit-scrollbar { display: none; }
+  .brand-mark {
+    width: 22px; height: 28px; margin-bottom: 2px; display: grid; place-items: center;
+    color: #00e5ff; font-size: 13px; flex-shrink: 0; cursor: grab;
+  }
+  .drag-spacer {
+    flex: 1 1 36px; min-width: 28px; height: 34px; cursor: grab;
+  }
+  .drag-spacer:active { cursor: grabbing; }
+  .win-ctls {
+    display: flex; align-items: center; gap: 3px; margin-bottom: 4px; flex-shrink: 0;
+  }
+  .win-btn {
+    width: 28px; height: 26px; padding: 0; border-radius: 6px; font-size: 12px; font-weight: 600;
+    background: transparent; border: 1px solid transparent; color: #94a3b8;
+  }
+  .win-btn:hover { background: #141b29; border-color: #26324a; color: #ffffff; }
+  .win-btn.close-win:hover { background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.55); color: #fecaca; }
   .tab {
     height: 30px; max-width: 210px; min-width: 92px; display: flex; align-items: center; gap: 6px;
     padding: 0 8px 0 10px; border-radius: 7px 7px 0 0; cursor: pointer;
@@ -1395,7 +1417,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   .tab-add.private-btn { color: #c084fc; border-color: rgba(168,85,247,0.38); }
   .tab-add.private-btn:hover { border-color: #a855f7; color: #f3e8ff; }
   .profile-pill {
-    margin-left: auto; margin-bottom: 5px;
+    margin-bottom: 5px; margin-right: 4px;
     font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 8px; border-radius: 999px;
     border: 1px solid rgba(0,229,255,0.32); color: #00e5ff; background: rgba(0,229,255,0.08);
     white-space: nowrap; flex-shrink: 0;
@@ -1470,6 +1492,20 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     background: #07080b; color: #f8fafc; border: 1px solid #00e5ff;
     font: 11.5px "JetBrains Mono", Consolas, monospace; outline: none;
   }
+  #bmBar {
+    display: none; align-items: center; gap: 4px; height: 30px;
+    padding: 0 8px; background: #090c12; border-bottom: 1px solid #1c2538;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  }
+  #bmBar::-webkit-scrollbar { display: none; }
+  #bmBar.open { display: flex; }
+  .bm-chip {
+    height: 22px; max-width: 170px; padding: 0 8px; border-radius: 6px;
+    background: #101521; border: 1px solid #1c2538; color: #cbd5e1;
+    font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .bm-chip:hover { border-color: #00e5ff; color: #fff; background: #161e2e; }
+  .bm-add { color: #00e5ff; border-color: rgba(0,229,255,0.32); }
   #moreMenu {
     display: none; position: fixed; top: 86px; right: 8px; width: 256px; z-index: 9999;
     background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
@@ -1494,14 +1530,24 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
 </head>
 <body>
 <div class="chrome-root">
-  <div class="tabs" id="tabStrip">
-    <button class="tab-add plus-btn" id="newHumanTab" title="New Human Tab (Ctrl+T)">+</button>
-    <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
-    <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
+  <div class="tabs" id="tabBar">
+    <span class="brand-mark" id="brandDrag" title="AitherBrowser">◈</span>
+    <div class="tabs-list" id="tabStrip">
+      <button class="tab-add plus-btn" id="newHumanTab" title="New Human Tab (Ctrl+T)">+</button>
+      <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
+      <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
+    </div>
+    <div class="drag-spacer" id="winDragSpacer" title="Drag window · Double-click to maximize"></div>
     <span class="profile-pill" id="profilePill">HUMAN</span>
+    <div class="win-ctls">
+      <button class="win-btn" id="winMinBtn" title="Minimize">─</button>
+      <button class="win-btn" id="winMaxBtn" title="Maximize / Restore">□</button>
+      <button class="win-btn close-win" id="winCloseBtn" title="Close AitherBrowser">✕</button>
+    </div>
   </div>
   <div class="bar">
     <div class="nav-group">
+      <button id="railBtn" title="Toggle App Rail &amp; Vertical Tabs (Ctrl+B)">Rail</button>
       <button class="nav-btn" id="backBtn" title="Back">&lt;</button>
       <button class="nav-btn" id="fwdBtn" title="Forward">&gt;</button>
       <button class="nav-btn" id="relBtn" title="Reload">↻</button>
@@ -1514,7 +1560,9 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     </div>
     <div class="right-group">
       <button id="splitBtn" title="Toggle Split-Pane View">Split</button>
-      <button id="sidecarBtn" title="Toggle awconnect Sidecar">awconnect</button>
+      <button id="termBtn" title="Toggle Bottom awsh Terminal Drawer">Term</button>
+      <button id="dockRailsBtn" title="Attach/Detach Left Rail &amp; Right awcopilot to Browser Edges">Dock</button>
+      <button id="sidecarBtn" title="Toggle awcopilot Sidecar">awcopilot</button>
       <button class="eng-pill" id="engPill" title="Browser Engines (Chuzz / Obscura)">
         <span class="dot" id="chuzzDot"></span>
         <span class="dot" id="obscuraDot"></span>
@@ -1523,35 +1571,13 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       <button id="menuBtn" title="More Tools &amp; Pages">⋯</button>
     </div>
   </div>
+  <div id="bmBar" role="toolbar" aria-label="Bookmarks Bar"></div>
   <div id="findWrap">
     <input id="findIn" type="text" placeholder="Find in page..." spellcheck="false" />
     <button id="findPrev" title="Previous">Prev</button>
     <button id="findNext" title="Next">Next</button>
     <button id="findClose" title="Close Find">x</button>
   </div>
-</div>
-<div id="moreMenu">
-  <button class="menu-item" data-u="aither://start"><span>Obsidian Start</span><span>aither://start</span></button>
-  <button class="menu-item" data-u="aither://bookmarks"><span>Bookmarks</span><span>Ctrl+B</span></button>
-  <button class="menu-item" data-u="aither://history"><span>History</span><span>Ctrl+H</span></button>
-  <button class="menu-item" data-u="aither://downloads"><span>Downloads</span><span>Ctrl+J</span></button>
-  <button class="menu-item" data-u="aither://passwords"><span>Passwords</span><span>Vault</span></button>
-  <button class="menu-item" data-u="aither://extensions"><span>Extensions</span><span>awconnect</span></button>
-  <button class="menu-item" data-u="aither://engines"><span>Engines</span><span>WebView2 / Chuzz / Obscura</span></button>
-  <div class="menu-sep"></div>
-  <button class="menu-item" id="findBtn"><span>Find in Page</span><span>Ctrl+F</span></button>
-  <div class="menu-row">
-    <span class="menu-lbl">Zoom</span>
-    <div class="nav-group">
-      <button class="menu-z" id="zoomOutBtn" title="Zoom Out (Ctrl+-)">-</button>
-      <button class="menu-z" id="zoomResetBtn" title="Reset Zoom (Ctrl+0)">100%</button>
-      <button class="menu-z" id="zoomInBtn" title="Zoom In (Ctrl+=)">+</button>
-    </div>
-  </div>
-  <button class="menu-item" id="importBtn"><span>Import Bookmarks</span><span>Edge / Chrome</span></button>
-  <button class="menu-item" id="popoutBtn"><span>Popout Tab</span><span>New Window</span></button>
-  <button class="menu-item" id="chuzzBtn"><span>Open in Chuzz</span><span>Blitz</span></button>
-  <button class="menu-item" id="obscuraBtn"><span>Open in Obscura</span><span>:3000</span></button>
 </div>
 <script>
 (() => {
@@ -1562,22 +1588,31 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   const newAgentBtn = document.getElementById("newAgentTab");
   const newPrivateBtn = document.getElementById("newPrivateTab");
   const profilePill = document.getElementById("profilePill");
+  const railBtn = document.getElementById("railBtn");
   const sidecarBtn = document.getElementById("sidecarBtn");
   const splitBtn = document.getElementById("splitBtn");
-  const popoutBtn = document.getElementById("popoutBtn");
+  const termBtn = document.getElementById("termBtn");
+  const dockRailsBtn = document.getElementById("dockRailsBtn");
   const shieldBtn = document.getElementById("shieldBtn");
   const shieldCount = document.getElementById("shieldCount");
-  const importBtn = document.getElementById("importBtn");
   const starBtn = document.getElementById("starBtn");
+  const bmBar = document.getElementById("bmBar");
   const findWrap = document.getElementById("findWrap");
   const findIn = document.getElementById("findIn");
   const menuBtn = document.getElementById("menuBtn");
-  const moreMenu = document.getElementById("moreMenu");
   const chuzzDot = document.getElementById("chuzzDot");
   const obscuraDot = document.getElementById("obscuraDot");
   let activeId = 1;
   let bookmarkedUrls = new Set();
+  let bookmarksCache = [];
+  let bookmarksBarOpen = false;
   let adblockEnabled = true;
+
+  // Suppress default WebView2 browser context menu on chrome (keep native copy/paste in URL/Find inputs)
+  document.addEventListener("contextmenu", (e) => {
+    if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
+    e.preventDefault();
+  });
 
   function send(act, extra) {
     if (window.ipc && window.ipc.postMessage) {
@@ -1596,31 +1631,47 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       }));
     }
   }
-  function currentBaseChromeHeight() {
-    return findWrap.classList.contains("open") ? 130 : 92;
+  function computeTargetChromeCss() {
+    return 92 + (bookmarksBarOpen ? 30 : 0) + (findWrap.classList.contains("open") ? 38 : 0);
   }
-  function setMenuOpen(open) {
-    const next = Boolean(open);
-    moreMenu.classList.toggle("open", next);
-    menuBtn.classList.toggle("active-toggle", next);
-    if (next) {
-      postChromeHeight(540);
-      requestAnimationFrame(() => {
-        if (!moreMenu.classList.contains("open")) return;
-        const rect = moreMenu.getBoundingClientRect();
-        const needed = Math.max(540, Math.ceil(rect.bottom + 14));
-        postChromeHeight(needed);
+  function renderBookmarksBar() {
+    if (!bmBar) return;
+    bmBar.textContent = "";
+    const defaults = [
+      { title: "Start", url: "aither://start" },
+      { title: "AitherOne", url: "https://app.aitherium.com/one" },
+      { title: "openAW", url: "https://www.openaw.org" },
+      { title: "Mission Control", url: "http://127.0.0.1:9446" },
+      { title: "Engines", url: "aither://engines" },
+    ];
+    const items = bookmarksCache.length > 0 ? bookmarksCache.slice(0, 14) : defaults;
+    for (const bm of items) {
+      const btn = document.createElement("button");
+      btn.className = "bm-chip";
+      btn.textContent = String(bm.title || bm.url || "Bookmark").slice(0, 26);
+      btn.title = String(bm.url || "");
+      btn.addEventListener("click", () => send("navigate", { url: bm.url }));
+      btn.addEventListener("auxclick", (ev) => {
+        if (ev.button === 1) { ev.preventDefault(); send("new-tab", { profile: "human", url: bm.url }); }
       });
-    } else {
-      postChromeHeight(currentBaseChromeHeight());
+      bmBar.appendChild(btn);
     }
+    const manageBtn = document.createElement("button");
+    manageBtn.className = "bm-chip bm-add";
+    manageBtn.textContent = "All Bookmarks";
+    manageBtn.addEventListener("click", () => send("navigate", { url: "aither://bookmarks" }));
+    bmBar.appendChild(manageBtn);
+  }
+  function setBookmarksBarOpen(open) {
+    bookmarksBarOpen = Boolean(open);
+    if (bmBar) bmBar.classList.toggle("open", bookmarksBarOpen);
+    if (bookmarksBarOpen) renderBookmarksBar();
+    postChromeHeight(computeTargetChromeCss());
   }
   function setFindOpen(open) {
     const next = Boolean(open);
     findWrap.classList.toggle("open", next);
-    if (!moreMenu.classList.contains("open")) {
-      postChromeHeight(next ? 130 : 92);
-    }
+    postChromeHeight(computeTargetChromeCss());
     if (next) {
       findIn.focus();
       findIn.select();
@@ -1700,26 +1751,29 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     if (!u) return;
     inp.value = u;
     refreshStar();
-    setMenuOpen(false);
+    send("close-menu");
     send("navigate", { url: u });
   }
+  document.getElementById("winDragSpacer").addEventListener("mousedown", (e) => {
+    if (e.button === 0) send("win-drag");
+  });
+  document.getElementById("winDragSpacer").addEventListener("dblclick", () => send("win-maximize"));
+  document.getElementById("brandDrag").addEventListener("mousedown", (e) => {
+    if (e.button === 0) send("win-drag");
+  });
+  document.getElementById("winMinBtn").addEventListener("click", () => send("win-minimize"));
+  document.getElementById("winMaxBtn").addEventListener("click", () => send("win-maximize"));
+  document.getElementById("winCloseBtn").addEventListener("click", () => send("win-close"));
+
   document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
   inp.addEventListener("keydown", (e) => { if (e.key === "Enter") nav(inp.value); });
   document.getElementById("backBtn").addEventListener("click", () => send("back"));
   document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
   document.getElementById("relBtn").addEventListener("click", () => send("reload"));
   document.getElementById("engPill").addEventListener("click", () => nav("aither://engines"));
-  document.getElementById("zoomOutBtn").addEventListener("click", () => send("zoom-out"));
-  document.getElementById("zoomResetBtn").addEventListener("click", () => send("zoom-reset"));
-  document.getElementById("zoomInBtn").addEventListener("click", () => send("zoom-in"));
   menuBtn.addEventListener("click", (e) => {
     e.stopPropagation();
-    setMenuOpen(!moreMenu.classList.contains("open"));
-  });
-  document.addEventListener("click", (e) => {
-    if (moreMenu.classList.contains("open") && !moreMenu.contains(e.target) && e.target !== menuBtn) {
-      setMenuOpen(false);
-    }
+    send("toggle-menu", { url: normUrl(inp.value) });
   });
   starBtn.addEventListener("click", async () => {
     const u = inp.value.trim();
@@ -1730,8 +1784,10 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
         body: JSON.stringify({ url: u, title: u.replace(/^https?:\/\//, "").split("/")[0] || u }),
       }).then((r) => r.json());
       if (res && Array.isArray(res.bookmarks)) {
+        bookmarksCache = res.bookmarks;
         bookmarkedUrls = new Set(res.bookmarks.map((b) => b.url));
         refreshStar();
+        if (bookmarksBarOpen) renderBookmarksBar();
       }
     } catch {}
   });
@@ -1747,23 +1803,6 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       send("adblock-sync", { enabled: next });
     } catch {}
   });
-  importBtn.addEventListener("click", async () => {
-    const lbl = importBtn.querySelector("span");
-    if (lbl) lbl.textContent = "Importing…";
-    try {
-      const res = await fetch(API + "/browser/import-chromium", { method: "POST" }).then((r) => r.json());
-      const added = Number(res && res.imported) || 0;
-      if (lbl) lbl.textContent = added > 0 ? ("Imported +" + added) : "Bookmarks Synced";
-      syncEnginesAndLibrary();
-    } catch {
-      if (lbl) lbl.textContent = "Import Err";
-    }
-    setTimeout(() => { if (lbl) lbl.textContent = "Import Bookmarks"; setMenuOpen(false); }, 1800);
-  });
-  document.getElementById("findBtn").addEventListener("click", () => {
-    setMenuOpen(false);
-    setFindOpen(!findWrap.classList.contains("open"));
-  });
   document.getElementById("findClose").addEventListener("click", () => setFindOpen(false));
   document.getElementById("findNext").addEventListener("click", () => send("find", { query: findIn.value, backward: false }));
   document.getElementById("findPrev").addEventListener("click", () => send("find", { query: findIn.value, backward: true }));
@@ -1771,42 +1810,26 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     if (e.key === "Enter") send("find", { query: findIn.value, backward: e.shiftKey });
     else if (e.key === "Escape") setFindOpen(false);
   });
-  document.getElementById("chuzzBtn").addEventListener("click", async () => {
-    const u = normUrl(inp.value);
-    setMenuOpen(false);
-    try {
-      const r = await fetch(API + "/chuzz/open", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: u }),
-      }).then((x) => x.json());
-      if (!r || !r.ok) nav("aither://engines");
-    } catch { nav("aither://engines"); }
-  });
-  document.getElementById("obscuraBtn").addEventListener("click", async () => {
-    const u = normUrl(inp.value);
-    setMenuOpen(false);
-    try {
-      const r = await fetch(API + "/obscura/call", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tool: "browser_navigate", args: { url: u } }),
-      }).then((x) => x.json());
-      if (!r || !r.ok) nav("aither://engines");
-    } catch { nav("aither://engines"); }
-  });
   newHumanBtn.addEventListener("click", () => send("new-tab", { profile: "human", url: "aither://start" }));
   newAgentBtn.addEventListener("click", () => send("new-tab", { profile: "agent", url: "aither://start" }));
   newPrivateBtn.addEventListener("click", () => send("new-tab", { profile: "private", url: "aither://start" }));
+  railBtn.addEventListener("click", () => send("toggle-rail"));
   splitBtn.addEventListener("click", () => send("toggle-split"));
-  popoutBtn.addEventListener("click", () => { setMenuOpen(false); send("popout-tab", { id: activeId }); });
+  termBtn.addEventListener("click", () => send("toggle-terminal"));
+  dockRailsBtn.addEventListener("click", () => send("dock-rails"));
   sidecarBtn.addEventListener("click", () => send("toggle-sidecar"));
-  document.querySelectorAll("[data-u]").forEach((b) => b.addEventListener("click", () => nav(b.dataset.u)));
   window.__handleBrowserShortcut = (kind) => {
-    if (kind === "focus-url") { setMenuOpen(false); inp.focus(); inp.select(); }
-    else if (kind === "open-find") { setMenuOpen(false); setFindOpen(true); }
+    if (kind === "focus-url") { send("close-menu"); inp.focus(); inp.select(); }
+    else if (kind === "open-find") { send("close-menu"); setFindOpen(true); }
+    else if (kind === "toggle-bookmarks-bar") { send("close-menu"); setBookmarksBarOpen(!bookmarksBarOpen); }
+  };
+  window.__setBrowserMenuOpen = (open) => {
+    menuBtn.classList.toggle("active-toggle", Boolean(open));
   };
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && moreMenu.classList.contains("open")) {
-      e.preventDefault();
-      setMenuOpen(false);
+    if (e.key === "Escape") {
+      send("close-menu");
+      if (findWrap.classList.contains("open")) setFindOpen(false);
       return;
     }
     if (window.__aitherChromeShortcutsInstalled) return;
@@ -1815,6 +1838,15 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     if (e.shiftKey && k === "n") {
       e.preventDefault();
       send("new-tab", { profile: "private", url: "aither://start" });
+    } else if (e.shiftKey && k === "t") {
+      e.preventDefault();
+      send("reopen-closed-tab");
+    } else if (e.shiftKey && k === "b") {
+      e.preventDefault();
+      setBookmarksBarOpen(!bookmarksBarOpen);
+    } else if (!e.shiftKey && k === "b") {
+      e.preventDefault();
+      send("toggle-rail");
     } else if (e.key === "Tab") {
       e.preventDefault();
       send(e.shiftKey ? "prev-tab" : "next-tab");
@@ -1844,15 +1876,9 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   });
   function reportChromeHeight() {
     try {
-      if (moreMenu.classList.contains("open")) {
-        const rect = moreMenu.getBoundingClientRect();
-        const needed = Math.max(540, Math.ceil(rect.bottom + 14));
-        postChromeHeight(needed);
-      } else {
-        const rootEl = document.querySelector(".chrome-root");
-        const measured = rootEl ? rootEl.getBoundingClientRect().height : 92;
-        postChromeHeight(Math.max(92, Math.ceil(measured || 92)));
-      }
+      const rootEl = document.querySelector(".chrome-root");
+      const measured = rootEl ? rootEl.getBoundingClientRect().height : computeTargetChromeCss();
+      postChromeHeight(Math.max(92, Math.min(176, Math.ceil(measured || computeTargetChromeCss()))));
     } catch {}
   }
   window.addEventListener("resize", () => {
@@ -1869,8 +1895,14 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   window.__setBrowserState = (st) => {
     if (!st || !Array.isArray(st.tabs)) return;
     activeId = st.activeTabId || 0;
+    railBtn.classList.toggle("active-toggle", Boolean(st.railOpen));
     sidecarBtn.classList.toggle("active-toggle", Boolean(st.sidecarOpen));
     splitBtn.classList.toggle("active-toggle", Boolean(st.splitOpen));
+    termBtn.classList.toggle("active-toggle", Boolean(st.terminalOpen));
+    dockRailsBtn.classList.toggle("active-toggle", Boolean(st.railsDocked));
+    if (typeof st.bookmarksBarOpen === "boolean" && st.bookmarksBarOpen !== bookmarksBarOpen) {
+      setBookmarksBarOpen(st.bookmarksBarOpen);
+    }
     if (st.adblock) renderShield(st.adblock);
     while (tabStrip.firstChild && tabStrip.firstChild !== newHumanBtn) {
       tabStrip.removeChild(tabStrip.firstChild);
@@ -1895,6 +1927,11 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       close.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
       el.append(badge, title, close);
       el.addEventListener("click", () => send("switch-tab", { id: t.id }));
+      el.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        send("open-tab-menu", { id: t.id, x: Math.round(ev.clientX), y: Math.round(ev.clientY) });
+      });
       tabStrip.insertBefore(el, newHumanBtn);
     }
     if (activeTab) {
@@ -1909,7 +1946,467 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
 })();
 </script>
 </body>
-</html>"#;
+</html>"##;
+
+/// Dedicated floating frameless Obsidian popup menu for AitherBrowser (`⋯` overflow & tab right-click).
+/// Floats directly over the webpage with ZERO chrome resize, ZERO page jump, and ZERO white flash.
+pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AitherBrowser Menu</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0c0e13; color: #e8edf5;
+    font-family: Inter, "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  .menu-shell {
+    width: 100%; height: 100%; display: flex; flex-direction: column; gap: 3px;
+    padding: 6px; background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
+  }
+  .menu-item {
+    width: 100%; height: 28px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 9px; background: transparent; border: 1px solid transparent; border-radius: 6px;
+    font-size: 11.5px; color: #d8e2f0; cursor: pointer;
+  }
+  .menu-item:hover { background: #141b29; border-color: rgba(0,229,255,0.35); color: #ffffff; }
+  .menu-item .k { font: 600 10px/1 "JetBrains Mono", Consolas, monospace; color: #64748b; }
+  .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; flex: none; }
+  .menu-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 4px;
+  }
+  .menu-lbl { font-size: 11px; color: #94a3b8; padding-left: 5px; }
+  .z-grp { display: flex; align-items: center; gap: 4px; }
+  .menu-z {
+    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
+    background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
+  }
+  .menu-z:hover { border-color: #00e5ff; color: #ffffff; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="menu-shell" id="mainMenu">
+  <button class="menu-item" data-u="aither://start"><span>Obsidian Start</span><span class="k">aither://start</span></button>
+  <button class="menu-item" data-u="aither://bookmarks"><span>Bookmarks</span><span class="k">Ctrl+B</span></button>
+  <button class="menu-item" data-u="aither://history"><span>History</span><span class="k">Ctrl+H</span></button>
+  <button class="menu-item" data-u="aither://downloads"><span>Downloads</span><span class="k">Ctrl+J</span></button>
+  <button class="menu-item" data-u="aither://passwords"><span>Passwords</span><span class="k">Vault</span></button>
+  <button class="menu-item" data-u="aither://extensions"><span>Extensions</span><span class="k">awconnect</span></button>
+  <button class="menu-item" data-u="aither://engines"><span>Engines</span><span class="k">WebView2 / Chuzz</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" id="findBtn"><span>Find in Page</span><span class="k">Ctrl+F</span></button>
+  <div class="menu-row">
+    <span class="menu-lbl">Zoom</span>
+    <div class="z-grp">
+      <button class="menu-z" id="zoomOutBtn">-</button>
+      <button class="menu-z" id="zoomResetBtn">100%</button>
+      <button class="menu-z" id="zoomInBtn">+</button>
+    </div>
+  </div>
+  <button class="menu-item" id="bmBarBtn"><span>Bookmarks Bar</span><span class="k">Ctrl+Shift+B</span></button>
+  <button class="menu-item" id="railToggleBtn"><span>App Rail &amp; Tabs</span><span class="k">Ctrl+B</span></button>
+  <button class="menu-item" id="reopenTabBtn"><span>Reopen Closed Tab</span><span class="k">Ctrl+Shift+T</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" id="importBtn"><span>Import Bookmarks</span><span class="k">Edge / Chrome</span></button>
+  <button class="menu-item" id="popoutBtn"><span>Popout Tab</span><span class="k">New Window</span></button>
+  <button class="menu-item" id="chuzzBtn"><span>Open in Chuzz</span><span class="k">Blitz</span></button>
+  <button class="menu-item" id="obscuraBtn"><span>Open in Obscura</span><span class="k">:3000</span></button>
+</div>
+<div class="menu-shell hidden" id="tabMenu">
+  <button class="menu-item" id="tmReload"><span>Reload Tab</span><span class="k">Ctrl+R</span></button>
+  <button class="menu-item" id="tmDup"><span>Duplicate Tab</span><span class="k">Clone</span></button>
+  <button class="menu-item" id="tmPopout"><span>Popout to Window</span><span class="k">Window</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" id="tmClose"><span>Close Tab</span><span class="k">Ctrl+W</span></button>
+</div>
+<script>
+(() => {
+  const API = window.location.origin;
+  const mainMenu = document.getElementById("mainMenu");
+  const tabMenu = document.getElementById("tabMenu");
+  const zoomResetBtn = document.getElementById("zoomResetBtn");
+  let currentUrl = "";
+  let targetTabId = 0;
+
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  function send(act, extra) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
+    }
+  }
+  window.__setBrowserMenuMode = (opts) => {
+    const o = opts || {};
+    currentUrl = String(o.url || "");
+    targetTabId = Number(o.tabId || 0);
+    if (o.zoomPct) zoomResetBtn.textContent = String(o.zoomPct) + "%";
+    const isTab = o.mode === "tab";
+    mainMenu.classList.toggle("hidden", isTab);
+    tabMenu.classList.toggle("hidden", !isTab);
+  };
+  document.querySelectorAll("[data-u]").forEach((b) => {
+    b.addEventListener("click", () => {
+      send("close-menu");
+      send("navigate", { url: b.dataset.u });
+    });
+  });
+  document.getElementById("findBtn").addEventListener("click", () => { send("close-menu"); send("menu-find"); });
+  document.getElementById("bmBarBtn").addEventListener("click", () => { send("close-menu"); send("toggle-bookmarks-bar"); });
+  document.getElementById("railToggleBtn").addEventListener("click", () => { send("close-menu"); send("toggle-rail"); });
+  document.getElementById("reopenTabBtn").addEventListener("click", () => { send("close-menu"); send("reopen-closed-tab"); });
+  document.getElementById("zoomOutBtn").addEventListener("click", () => send("zoom-out"));
+  document.getElementById("zoomResetBtn").addEventListener("click", () => send("zoom-reset"));
+  document.getElementById("zoomInBtn").addEventListener("click", () => send("zoom-in"));
+  document.getElementById("popoutBtn").addEventListener("click", () => { send("close-menu"); send("popout-tab", { id: 0 }); });
+  document.getElementById("importBtn").addEventListener("click", async () => {
+    const lbl = document.querySelector("#importBtn span");
+    if (lbl) lbl.textContent = "Importing...";
+    try {
+      const res = await fetch(API + "/browser/import-chromium", { method: "POST" }).then((r) => r.json());
+      const added = Number(res && res.imported) || 0;
+      if (lbl) lbl.textContent = added > 0 ? ("Imported +" + added) : "Bookmarks Synced";
+    } catch {
+      if (lbl) lbl.textContent = "Import Err";
+    }
+    setTimeout(() => { if (lbl) lbl.textContent = "Import Bookmarks"; send("close-menu"); }, 900);
+  });
+  document.getElementById("chuzzBtn").addEventListener("click", async () => {
+    send("close-menu");
+    try {
+      const r = await fetch(API + "/chuzz/open", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: currentUrl }),
+      }).then((x) => x.json());
+      if (!r || !r.ok) send("navigate", { url: "aither://engines" });
+    } catch { send("navigate", { url: "aither://engines" }); }
+  });
+  document.getElementById("obscuraBtn").addEventListener("click", async () => {
+    send("close-menu");
+    try {
+      const r = await fetch(API + "/obscura/call", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "browser_navigate", args: { url: currentUrl || "https://www.openaw.org" } }),
+      }).then((x) => x.json());
+      if (!r || !r.ok) send("navigate", { url: "aither://engines" });
+    } catch { send("navigate", { url: "aither://engines" }); }
+  });
+  document.getElementById("tmReload").addEventListener("click", () => { send("close-menu"); send("reload-tab", { id: targetTabId }); });
+  document.getElementById("tmDup").addEventListener("click", () => { send("close-menu"); send("duplicate-tab", { id: targetTabId }); });
+  document.getElementById("tmPopout").addEventListener("click", () => { send("close-menu"); send("popout-tab", { id: targetTabId }); });
+  document.getElementById("tmClose").addEventListener("click", () => { send("close-menu"); send("close-tab", { id: targetTabId }); });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") send("close-menu");
+  });
+})();
+</script>
+</body>
+</html>"##;
+
+/// Embedded bottom interactive `awsh` / command terminal drawer for AitherBrowser (`/browser-terminal`).
+pub const AITHER_BROWSER_TERMINAL_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AitherBrowser Terminal</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #07080b; color: #e2e8f0;
+    font: 12px/1.45 "JetBrains Mono", Consolas, monospace;
+  }
+  .term-root {
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    border-top: 1px solid #26324a; background: #07080b;
+  }
+  .term-bar {
+    height: 28px; flex: none; display: flex; align-items: center; gap: 6px;
+    padding: 0 8px; background: #0c0e13; border-bottom: 1px solid #1c2538;
+    font-size: 11px; color: #94a3b8; user-select: none;
+  }
+  .term-title { color: #00e5ff; font-weight: 700; letter-spacing: 0.04em; }
+  .term-bar .sp { flex: 1; }
+  .tbtn {
+    height: 20px; padding: 0 7px; border-radius: 5px; cursor: pointer;
+    background: #141925; color: #cbd5e1; border: 1px solid #1e293b;
+    font: 600 10.5px/1 Inter, "Segoe UI", sans-serif;
+  }
+  .tbtn:hover { border-color: #00e5ff; color: #ffffff; }
+  #termOut {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px;
+    white-space: pre-wrap; word-break: break-word; font-size: 11.5px; color: #cbd5e1;
+  }
+  .line-cmd { color: #00e5ff; margin-top: 4px; }
+  .line-err { color: #f87171; }
+  .term-in-row {
+    height: 32px; flex: none; display: flex; align-items: center; gap: 6px;
+    padding: 0 10px; background: #0a0d14; border-top: 1px solid #1c2538;
+  }
+  .prompt { color: #00e5ff; font-weight: 700; }
+  #termIn {
+    flex: 1; height: 26px; background: transparent; border: none; outline: none;
+    color: #f8fafc; font: 12px "JetBrains Mono", Consolas, monospace;
+  }
+</style>
+</head>
+<body>
+<div class="term-root">
+  <div class="term-bar">
+    <span class="term-title">awsh · TERMINAL</span>
+    <button class="tbtn" data-q="status">status</button>
+    <button class="tbtn" data-q="health">health</button>
+    <button class="tbtn" data-q="gpu">gpu</button>
+    <button class="tbtn" data-q="mesh">mesh</button>
+    <span class="sp"></span>
+    <button class="tbtn" id="openWtBtn" title="Open full Windows Terminal">Popout wt</button>
+    <button class="tbtn" id="clearBtn">Clear</button>
+    <button class="tbtn" id="closeBtn" title="Hide Terminal">✕</button>
+  </div>
+  <div id="termOut"></div>
+  <div class="term-in-row">
+    <span class="prompt">&gt;</span>
+    <input id="termIn" type="text" placeholder="Run awsh / shell command (e.g. status, health, gpu, mesh, help)..." spellcheck="false" />
+  </div>
+</div>
+<script>
+(() => {
+  const API = window.location.origin;
+  const out = document.getElementById("termOut");
+  const inp = document.getElementById("termIn");
+  const hist = [];
+  let hIdx = -1;
+
+  document.addEventListener("contextmenu", (e) => {
+    if (e.target && e.target.closest && e.target.closest("input, #termOut")) return;
+    e.preventDefault();
+  });
+
+  function appendLine(text, cls) {
+    const d = document.createElement("div");
+    if (cls) d.className = cls;
+    d.textContent = String(text || "");
+    out.appendChild(d);
+    out.scrollTop = out.scrollHeight;
+  }
+
+  async function runCmd(raw) {
+    const cmd = String(raw || "").trim();
+    if (!cmd) return;
+    hist.unshift(cmd);
+    if (hist.length > 50) hist.pop();
+    hIdx = -1;
+    appendLine("> " + cmd, "line-cmd");
+    if (cmd === "clear") { out.textContent = ""; return; }
+    try {
+      const res = await fetch(API + "/api/mc/exec", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cmd }),
+      }).then((r) => r.json());
+      const body = (res && (res.output || res.text || res.stdout || res.message))
+        || JSON.stringify(res, null, 2);
+      appendLine(body, res && res.ok === false ? "line-err" : "");
+    } catch (e) {
+      appendLine("exec error: " + String(e), "line-err");
+    }
+  }
+
+  appendLine("AitherOS Bottom Terminal ready — type a command or click Popout wt for full Windows Terminal.", "");
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      const v = inp.value;
+      inp.value = "";
+      runCmd(v);
+    } else if (e.key === "ArrowUp" && hist.length) {
+      e.preventDefault();
+      hIdx = Math.min(hist.length - 1, hIdx + 1);
+      inp.value = hist[hIdx];
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      hIdx = Math.max(-1, hIdx - 1);
+      inp.value = hIdx >= 0 ? hist[hIdx] : "";
+    }
+  });
+  document.querySelectorAll("[data-q]").forEach((b) => b.addEventListener("click", () => runCmd(b.dataset.q)));
+  document.getElementById("clearBtn").addEventListener("click", () => { out.textContent = ""; });
+  document.getElementById("openWtBtn").addEventListener("click", () => {
+    fetch(API + "/terminal/open", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "awsh" }),
+    }).catch(() => {});
+  });
+  document.getElementById("closeBtn").addEventListener("click", () => {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({ type: "browser:ctl", action: "toggle-terminal" }));
+    }
+  });
+})();
+</script>
+</body>
+</html>"##;
+
+/// Collapsible internal AitherBrowser Left App Rail & Vertical Tab Strip (`/browser-rail`).
+pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>AitherBrowser App Rail</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0a0d14; color: #e2e8f0;
+    font: 12px/1.35 "Inter", "Segoe UI", system-ui, sans-serif;
+    user-select: none;
+  }
+  .rail-root {
+    width: 100%; height: 100%; display: flex; flex-direction: column;
+    border-right: 1px solid #26324a; background: #0a0d14;
+  }
+  .rail-hdr {
+    height: 36px; flex: 0 0 36px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 10px; border-bottom: 1px solid #1c2538; background: #0c0e13;
+  }
+  .rail-brand {
+    display: inline-flex; align-items: center; gap: 6px;
+    font: 700 11.5px/1 "JetBrains Mono", Consolas, monospace; color: #00e5ff; letter-spacing: 0.04em;
+  }
+  .rail-close {
+    width: 22px; height: 22px; border-radius: 6px; border: 1px solid #1c2538;
+    background: #141925; color: #94a3b8; cursor: pointer; font-size: 11px;
+  }
+  .rail-close:hover { border-color: #00e5ff; color: #fff; }
+  .rail-scroll { flex: 1 1 auto; overflow-y: auto; padding: 8px 7px; display: flex; flex-direction: column; gap: 10px; }
+  .rail-scroll::-webkit-scrollbar { width: 5px; }
+  .rail-scroll::-webkit-scrollbar-thumb { background: #1c2538; border-radius: 99px; }
+  .sec-lbl {
+    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace;
+    letter-spacing: 0.09em; text-transform: uppercase; color: #64748b; padding: 0 6px 4px;
+  }
+  .sec-list { display: flex; flex-direction: column; gap: 2px; }
+  .r-item {
+    width: 100%; height: 28px; display: flex; align-items: center; gap: 8px;
+    padding: 0 8px; border-radius: 7px; border: 1px solid transparent;
+    background: transparent; color: #cbd5e1; font-size: 12px; text-align: left; cursor: pointer;
+  }
+  .r-item:hover { background: #131926; border-color: rgba(0,229,255,0.28); color: #fff; }
+  .r-item.active { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.45); color: #fff; }
+  .r-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #00e5ff; }
+  .r-dot.agent { background: #fbbf24; }
+  .r-dot.private { background: #c084fc; }
+  .r-txt { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .r-x {
+    width: 18px; height: 18px; border-radius: 4px; border: none; background: transparent;
+    color: #64748b; font-size: 11px; cursor: pointer; flex: 0 0 18px;
+  }
+  .r-x:hover { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .rail-layers {
+    flex: 0 0 auto; padding: 8px; border-top: 1px solid #1c2538; background: #0c0e13;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
+  }
+  .l-btn {
+    height: 28px; border-radius: 7px; border: 1px solid #1c2538; background: #131926;
+    color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  .l-btn:hover { border-color: #00e5ff; color: #fff; }
+  .l-btn.on { border-color: #00e5ff; color: #00e5ff; background: rgba(0,229,255,0.12); }
+</style>
+</head>
+<body>
+<div class="rail-root">
+  <div class="rail-hdr">
+    <span class="rail-brand">◈ AITHER RAIL</span>
+    <button class="rail-close" id="closeRailBtn" title="Hide App Rail (Ctrl+B)">«</button>
+  </div>
+  <div class="rail-scroll">
+    <div>
+      <div class="sec-lbl">Aither Apps</div>
+      <div class="sec-list">
+        <button class="r-item" data-url="aither://start"><span class="r-dot"></span><span class="r-txt">Start Page</span></button>
+        <button class="r-item" data-url="https://app.aitherium.com/one"><span class="r-dot"></span><span class="r-txt">AitherOne</span></button>
+        <button class="r-item" data-url="https://app.aitherium.com/studio"><span class="r-dot"></span><span class="r-txt">Aither Studio</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9446"><span class="r-dot"></span><span class="r-txt">Mission Control</span></button>
+        <button class="r-item" data-url="https://www.openaw.org"><span class="r-dot"></span><span class="r-txt">openAW</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9445"><span class="r-dot"></span><span class="r-txt">Files / Strata</span></button>
+      </div>
+    </div>
+    <div>
+      <div class="sec-lbl">Open Tabs</div>
+      <div class="sec-list" id="railTabs"></div>
+    </div>
+    <div>
+      <div class="sec-lbl">Library &amp; Engines</div>
+      <div class="sec-list">
+        <button class="r-item" data-url="aither://bookmarks"><span class="r-txt">Bookmarks</span></button>
+        <button class="r-item" data-url="aither://history"><span class="r-txt">History</span></button>
+        <button class="r-item" data-url="aither://downloads"><span class="r-txt">Downloads</span></button>
+        <button class="r-item" data-url="aither://passwords"><span class="r-txt">Passwords</span></button>
+        <button class="r-item" data-url="aither://extensions"><span class="r-txt">Extensions</span></button>
+        <button class="r-item" data-url="aither://engines"><span class="r-txt">Chuzz &amp; Obscura</span></button>
+      </div>
+    </div>
+  </div>
+  <div class="rail-layers">
+    <button class="l-btn" id="rSplit">Split</button>
+    <button class="l-btn" id="rTerm">Term</button>
+    <button class="l-btn" id="rDock">Dock Rails</button>
+    <button class="l-btn" id="rSidecar">awcopilot</button>
+  </div>
+</div>
+<script>
+(() => {
+  const railTabs = document.getElementById("railTabs");
+  const rSplit = document.getElementById("rSplit");
+  const rTerm = document.getElementById("rTerm");
+  const rDock = document.getElementById("rDock");
+  const rSidecar = document.getElementById("rSidecar");
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  function send(act, extra) {
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
+    }
+  }
+  document.querySelectorAll("[data-url]").forEach((b) => {
+    b.addEventListener("click", () => send("navigate", { url: b.dataset.url }));
+  });
+  document.getElementById("closeRailBtn").addEventListener("click", () => send("toggle-rail"));
+  rSplit.addEventListener("click", () => send("toggle-split"));
+  rTerm.addEventListener("click", () => send("toggle-terminal"));
+  rDock.addEventListener("click", () => send("dock-rails"));
+  rSidecar.addEventListener("click", () => send("toggle-sidecar"));
+
+  window.__setBrowserRailState = (st) => {
+    if (!st || !Array.isArray(st.tabs)) return;
+    rSplit.classList.toggle("on", Boolean(st.splitOpen));
+    rTerm.classList.toggle("on", Boolean(st.terminalOpen));
+    rDock.classList.toggle("on", Boolean(st.railsDocked));
+    rSidecar.classList.toggle("on", Boolean(st.sidecarOpen));
+    railTabs.textContent = "";
+    for (const t of st.tabs) {
+      const row = document.createElement("div");
+      row.className = "r-item" + (t.id === st.activeTabId ? " active" : "");
+      const dot = document.createElement("span");
+      const p = String(t.profile || "human").toLowerCase();
+      dot.className = "r-dot" + (p === "agent" ? " agent" : (p === "private" ? " private" : ""));
+      const txt = document.createElement("span");
+      txt.className = "r-txt";
+      txt.textContent = String(t.title || t.url || "Tab");
+      const x = document.createElement("button");
+      x.className = "r-x";
+      x.textContent = "×";
+      x.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
+      row.append(dot, txt, x);
+      row.addEventListener("click", () => send("switch-tab", { id: t.id }));
+      railTabs.appendChild(row);
+    }
+  };
+})();
+</script>
+</body>
+</html>"##;
 
 // ---------------------------------------------------------------------------
 // 7. Unit Tests
@@ -2239,67 +2736,89 @@ mod tests {
     #[test]
     fn chrome_v2_html_and_adblock_script_sanity() {
         let html = AITHER_BROWSER_CHROME_V2_HTML;
+        let menu = AITHER_BROWSER_MENU_HTML;
 
-        // v0.6.0 preserved features
+        // Frameless browser chrome controls + tab/address/window buttons
         for needle in [
             "AitherBrowser",
             "newHumanTab",
             "newAgentTab",
+            "newPrivateTab",
+            "+ Private",
+            "profile: \"private\"",
             "backBtn",
             "fwdBtn",
             "relBtn",
             "urlIn",
             "starBtn",
             "findWrap",
-            "zoomOutBtn",
-            "zoomInBtn",
-            "chuzzBtn",
-            "obscuraBtn",
             "sidecarBtn",
-            "awconnect",
-            "menuBtn",
-            "moreMenu",
-            "omnibox",
-            "/api/debug/webview-metrics",
-        ] {
-            assert!(html.contains(needle), "missing v0.6.0/R3 control: {needle}");
-        }
-
-        // v0.7.0 + R3 parity additions
-        for needle in [
-            "newPrivateTab",
-            "+ Private",
-            "profile: \"private\"",
+            "awcopilot",
+            "termBtn",
+            "dockRailsBtn",
             "splitBtn",
             "Split",
             "toggle-split",
-            "popoutBtn",
-            "Popout",
-            "popout-tab",
             "shieldBtn",
             "shieldCount",
             "/api/browser/adblock",
-            "aither://start",
-            "aither://downloads",
-            "aither://extensions",
-            "aither://engines",
-            "zoomResetBtn",
-            "zoom-reset",
-            "next-tab",
-            "prev-tab",
+            "menuBtn",
+            "toggle-menu",
+            "open-tab-menu",
+            "winDragSpacer",
+            "winMinBtn",
+            "winMaxBtn",
+            "winCloseBtn",
+            "contextmenu",
+            "omnibox",
             "chrome-root",
             "browser:chrome-height",
             "__handleBrowserShortcut",
+            "/api/debug/webview-metrics",
+            "next-tab",
+            "prev-tab",
+        ] {
+            assert!(html.contains(needle), "missing browser chrome control: {needle}");
+        }
+
+        // Dedicated floating overflow + tab context menu controls (zero chrome resize / zero flash)
+        for needle in [
+            "aither://start",
+            "aither://bookmarks",
+            "aither://history",
+            "aither://downloads",
+            "aither://passwords",
+            "aither://extensions",
+            "aither://engines",
+            "zoomOutBtn",
+            "zoomResetBtn",
+            "zoomInBtn",
+            "zoom-reset",
             "importBtn",
             "Import Bookmarks",
             "/browser/import-chromium",
+            "popoutBtn",
+            "Popout Tab",
+            "popout-tab",
+            "chuzzBtn",
+            "obscuraBtn",
+            "tmReload",
+            "tmDup",
+            "tmPopout",
+            "tmClose",
+            "__setBrowserMenuMode",
         ] {
-            assert!(html.contains(needle), "missing v0.7.0/R3 control: {needle}");
+            assert!(menu.contains(needle), "missing browser menu control: {needle}");
         }
 
         // Security: no unescaped innerHTML or document.write
         assert!(!html.contains("innerHTML"), "chrome v2 must never use innerHTML");
         assert!(!html.contains("document.write"), "chrome v2 must never use document.write");
+        assert!(!menu.contains("innerHTML"), "browser menu must never use innerHTML");
+        assert!(!menu.contains("document.write"), "browser menu must never use document.write");
+        assert!(AITHER_BROWSER_TERMINAL_HTML.contains("/api/mc/exec"));
+        assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("innerHTML"));
+        assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("document.write"));
 
         // Adblock init script checks
         assert!(ADBLOCK_INIT_SCRIPT.contains("window.fetch"));

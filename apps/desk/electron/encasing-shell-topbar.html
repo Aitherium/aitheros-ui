@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
 <title>AitherOS Top Bar</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
@@ -17,7 +17,7 @@
     display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center; padding: 0 8px; gap: 6px;
     background: linear-gradient(180deg, #0B0E15 0%, #07080B 100%);
-    border-bottom: 1px solid #1C2333;
+    border-bottom: 1px solid #26324A;
   }
   .grp { display: flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; height: 100%; }
   .grp-left { justify-self: start; }
@@ -567,6 +567,7 @@
     if (!st || typeof st !== "object") return;
     latestShellState = st;
     updateConsolidatedPill();
+    void refresh(true);
   }
 
   api.onShellState?.(syncShellState);
@@ -627,21 +628,26 @@
   }
   api.onWidgetsChanged?.(renderWidgets);
 
-  async function refresh() {
-    if (document.hidden) return;
+  let hasLoadedOnce = false;
+  async function refresh(force = false) {
+    if (document.hidden && hasLoadedOnce && !force) return;
+    hasLoadedOnce = true;
+    void refreshVolume(Boolean(force));
     try {
-      const [vd, ws, t, p, inb, inp, rec, hHealth, hSess, widgets] = await Promise.all([
-        api.getVirtualDesktops?.()?.catch(() => null),
-        api.getWorkspaces?.()?.catch(() => null),
-        api.getTelemetry?.()?.catch(() => null),
-        api.getPulse?.()?.catch(() => null),
-        api.getInbox?.()?.catch(() => null),
-        api.getInputState?.()?.catch(() => null),
-        api.getRecordingState?.()?.catch(() => null),
-        api.getHarnessHealth?.()?.catch(() => null),
-        api.listHarnessSessions?.()?.catch(() => null),
-        api.getWidgets?.()?.catch(() => null),
+      const settled = await Promise.allSettled([
+        Promise.resolve().then(() => api.getVirtualDesktops?.()),
+        Promise.resolve().then(() => api.getWorkspaces?.()),
+        Promise.resolve().then(() => api.getTelemetry?.()),
+        Promise.resolve().then(() => api.getPulse?.()),
+        Promise.resolve().then(() => api.getInbox?.()),
+        Promise.resolve().then(() => api.getInputState?.()),
+        Promise.resolve().then(() => api.getRecordingState?.()),
+        Promise.resolve().then(() => api.getHarnessHealth?.()),
+        Promise.resolve().then(() => api.listHarnessSessions?.()),
+        Promise.resolve().then(() => api.getWidgets?.()),
       ]);
+      const val = (i) => (settled[i] && settled[i].status === "fulfilled" ? settled[i].value : null);
+      const vd = val(0), ws = val(1), t = val(2), p = val(3), inb = val(4), inp = val(5), rec = val(6), hHealth = val(7), hSess = val(8), widgets = val(9);
       if (widgets) renderWidgets(widgets);
       if (vd) renderVirtualDesktops(vd);
       if (ws) renderWorkspace(ws);
@@ -679,11 +685,14 @@
         mp.textContent = String(inp.mouse_mode || "browse").toUpperCase();
       }
       if (rec) renderRecording(rec);
-      await refreshVolume();
     } catch {}
   }
-  refresh();
-  setInterval(refresh, 5000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void refresh(true);
+  });
+  window.addEventListener("focus", () => { void refresh(true); });
+  void refresh(true);
+  setInterval(() => { void refresh(false); }, 5000);
 })();
 </script>
 </body>

@@ -26,6 +26,8 @@ pub(crate) struct AvatarFairyState {
     pub(crate) av_x_phys: i32,
     pub(crate) av_y_phys: i32,
     pub(crate) radial_bounds: (i32, i32, i32, i32),
+    /// (mon_x, top_limit_y, mon_right, work_bottom) for clamping avatar zoom/position on-screen.
+    pub(crate) work_bounds: (i32, i32, i32, i32),
 }
 
 /// Parses zoom scroll delta from either `{ delta }` (up = positive) or Web `{ deltaY }` (up = negative).
@@ -118,8 +120,8 @@ pub(crate) fn spawn_avatar_and_fairy(
     let has_desk_vrm = resolve_desk_dist_dir().is_some();
     let (av_w_phys, av_h_phys, av_path) = if has_desk_vrm {
         (
-            dip(380.0),
-            dip(620.0),
+            dip(360.0),
+            dip(580.0),
             format!(
                 "/desk-vrm/index.html?model=http://127.0.0.1:{}/desk-vrm/assets/model-avreg-aither-v2.vrm",
                 port
@@ -128,8 +130,8 @@ pub(crate) fn spawn_avatar_and_fairy(
     } else {
         (dip(128.0), dip(128.0), "/avatar".to_string())
     };
-    let av_x_phys = mon_x_phys + mon_w_phys - av_w_phys - dip(18.0);
-    let av_y_phys = work_bottom_phys - av_h_phys - dip(10.0);
+    let av_x_phys = (mon_x_phys + mon_w_phys - av_w_phys - dip(18.0)).max(mon_x_phys + dip(8.0));
+    let av_y_phys = (work_bottom_phys - av_h_phys - dip(10.0)).max(mon_y_phys + top_h_phys + dip(8.0));
     let avatar_host = spawn_surface(
         event_loop,
         proxy.clone(),
@@ -203,6 +205,12 @@ pub(crate) fn spawn_avatar_and_fairy(
         av_x_phys,
         av_y_phys,
         radial_bounds: (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys),
+        work_bounds: (
+            mon_x_phys,
+            mon_y_phys + top_h_phys,
+            mon_x_phys + mon_w_phys,
+            work_bottom_phys,
+        ),
     };
 
     Ok((radial, avatar_host, fairy_orb, state))
@@ -223,6 +231,12 @@ pub(crate) fn reflow_avatar_and_fairy(
     let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
     let base_zoom = crate::ui_gui::base_webview_zoom();
     st.radial_bounds = (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
+    st.work_bounds = (
+        mon_x_phys,
+        mon_y_phys + top_h_phys,
+        mon_x_phys + mon_w_phys,
+        work_bottom_phys,
+    );
     if let Some(r) = surfaces.get("radial") {
         r.window
             .set_outer_position(PhysicalPosition::new(mon_x_phys, mon_y_phys));
@@ -234,12 +248,12 @@ pub(crate) fn reflow_avatar_and_fairy(
     }
     let has_desk_vrm = resolve_desk_dist_dir().is_some();
     let (av_w_phys, av_h_phys) = if has_desk_vrm {
-        (dip(380.0), dip(620.0))
+        (dip(360.0), dip(580.0))
     } else {
         (dip(128.0), dip(128.0))
     };
-    st.av_x_phys = mon_x_phys + mon_w_phys - av_w_phys - dip(18.0);
-    st.av_y_phys = work_bottom_phys - av_h_phys - dip(10.0);
+    st.av_x_phys = (mon_x_phys + mon_w_phys - av_w_phys - dip(18.0)).max(mon_x_phys + dip(8.0));
+    st.av_y_phys = (work_bottom_phys - av_h_phys - dip(10.0)).max(mon_y_phys + top_h_phys + dip(8.0));
     st.avatar_boxes.clear();
     st.avatar_js_interactive = None;
     if let Some(av) = surfaces.get("avatar") {
@@ -535,9 +549,14 @@ pub(crate) fn handle_avatar_fairy_ipc(
                 };
                 let cur = av.window.outer_size();
                 let sf = av.window.scale_factor().max(1.0);
+                let (wb_l, wb_t, wb_r, wb_b) = st.work_bounds;
+                let max_h_dip = (((wb_b - wb_t).max(360) as f64) / sf * 0.72).clamp(360.0, 740.0);
+                let max_w_dip = (max_h_dip * (360.0 / 580.0)).min(460.0);
                 let cur_w_dip = (cur.width as f64) / sf;
-                let next_w_dip = (cur_w_dip * step).clamp(220.0, 640.0);
-                let next_h_dip = next_w_dip * (620.0 / 380.0);
+                let next_w_dip = (cur_w_dip * step).clamp(300.0, max_w_dip);
+                let next_h_dip = next_w_dip * (580.0 / 360.0);
+                let next_w_phys = (next_w_dip * sf).round() as i32;
+                let next_h_phys = (next_h_dip * sf).round() as i32;
                 let ratio = if cur_w_dip > 1.0 { next_w_dip / cur_w_dip } else { 1.0 };
                 for b in &mut st.avatar_boxes {
                     b.0 *= ratio;
@@ -546,9 +565,17 @@ pub(crate) fn handle_avatar_fairy_ipc(
                     b.3 *= ratio;
                 }
                 st.avatar_js_interactive = None;
+                let cur_pos = av
+                    .window
+                    .outer_position()
+                    .unwrap_or(PhysicalPosition::new(st.av_x_phys, st.av_y_phys));
+                let clamped_x = cur_pos.x.clamp(wb_l, (wb_r - next_w_phys).max(wb_l));
+                let clamped_y = cur_pos.y.clamp(wb_t, (wb_b - next_h_phys).max(wb_t));
+                av.window
+                    .set_outer_position(PhysicalPosition::new(clamped_x, clamped_y));
                 av.window.set_inner_size(PhysicalSize::new(
-                    (next_w_dip * sf).round() as u32,
-                    (next_h_dip * sf).round() as u32,
+                    next_w_phys.max(1) as u32,
+                    next_h_phys.max(1) as u32,
                 ));
                 let _ = av.webview.zoom(crate::ui_gui::base_webview_zoom());
                 #[cfg(windows)]

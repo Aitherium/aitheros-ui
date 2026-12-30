@@ -662,39 +662,112 @@ pub fn build_awdesk_init_script_with_cap(
 
     if (isAwconnectExt) {{
       const mountAwconnectHostBar = () => {{
-        if (!document.body || document.getElementById("aither-awc-hostbar")) return;
-        document.documentElement.style.height = "100%";
-        document.documentElement.style.overflow = "hidden";
-        document.body.style.margin = "0";
-        document.body.style.height = "100vh";
-        document.body.style.display = "flex";
-        document.body.style.flexDirection = "column";
-        document.body.style.overflow = "hidden";
-        document.body.style.background = "#07080B";
+        if (!document.body) return;
+        const isBrowserSidecar = ROLE === "browser-sidecar";
+        const barH = isBrowserSidecar ? 0 : 28;
+
+        // Override sidepanel.html's .awc-app (height 100vh) and #root (min-height 100vh)
+        // so the composer at the bottom is NEVER clipped off by the host bar or viewport edge.
+        if (!document.getElementById("aither-awc-host-fix")) {{
+          const st = document.createElement("style");
+          st.id = "aither-awc-host-fix";
+          st.textContent = [
+            "html, body {{ height: 100% !important; min-height: 0 !important; max-height: 100% !important; overflow: hidden !important; margin: 0 !important; padding: 0 !important; background: #07080B !important; }}",
+            "body {{ display: flex !important; flex-direction: column !important; border-left: 1px solid #26324A !important; box-sizing: border-box !important; }}",
+            "#root {{ flex: 1 1 0 !important; min-height: 0 !important; height: auto !important; max-height: " + (barH > 0 ? ("calc(100vh - " + barH + "px)") : "100%") + " !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }}",
+            "#root > .awc-app, .awc-app {{ height: 100% !important; max-height: 100% !important; min-height: 0 !important; flex: 1 1 0 !important; overflow: hidden !important; }}",
+            "#aither-awc-autohide-btn.active {{ color: #00E5FF !important; border-color: rgba(0,229,255,0.65) !important; background: rgba(0,229,255,0.14) !important; }}",
+          ].join("\n");
+          (document.head || document.documentElement).appendChild(st);
+        }}
+
+        // Rewrite openAW iframes inside awcopilot Messenger through our host-pinned local frame proxy
+        // so X-Frame-Options / frame-ancestors never blocks openAW inside WebView2.
+        if (!window.__aitherOpenAwIframeRewriter) {{
+          window.__aitherOpenAwIframeRewriter = true;
+          const rewriteOpenAwUrl = (raw) => {{
+            try {{
+              const u = new URL(String(raw || ""), location.href);
+              const h = (u.hostname || "").toLowerCase();
+              if ((u.protocol === "https:" || u.protocol === "http:") && (h === "www.openaw.org" || h === "openaw.org")) {{
+                return BASE + "/api/openaw-frame" + (u.pathname || "/") + (u.search || "");
+              }}
+            }} catch (_e) {{}}
+            return null;
+          }};
+          const fixIframe = (el) => {{
+            if (!el || el.tagName !== "IFRAME") return;
+            const cur = el.getAttribute("src") || "";
+            const next = rewriteOpenAwUrl(cur);
+            if (next && cur !== next) el.setAttribute("src", next);
+          }};
+          try {{
+            const desc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src");
+            if (desc && desc.set) {{
+              Object.defineProperty(HTMLIFrameElement.prototype, "src", {{
+                configurable: true,
+                get: desc.get,
+                set: function(v) {{
+                  const next = rewriteOpenAwUrl(v);
+                  return desc.set.call(this, next || v);
+                }}
+              }});
+            }}
+          }} catch (_e) {{}}
+          try {{
+            document.querySelectorAll("iframe").forEach(fixIframe);
+            const mo = new MutationObserver((muts) => {{
+              for (const m of muts) {{
+                if (m.type === "attributes" && m.target && m.target.tagName === "IFRAME") fixIframe(m.target);
+                if (m.addedNodes) {{
+                  m.addedNodes.forEach((n) => {{
+                    if (n && n.tagName === "IFRAME") fixIframe(n);
+                    else if (n && n.querySelectorAll) n.querySelectorAll("iframe").forEach(fixIframe);
+                  }});
+                }}
+              }}
+            }});
+            mo.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, attributeFilter: ["src"] }});
+          }} catch (_e) {{}}
+        }}
+
+        if (isBrowserSidecar || document.getElementById("aither-awc-hostbar")) return;
 
         const bar = document.createElement("div");
         bar.id = "aither-awc-hostbar";
         bar.setAttribute("data-drag-region", "1");
-        bar.style.cssText = "height:30px;min-height:30px;flex:0 0 30px;display:flex;align-items:center;gap:6px;padding:0 10px;background:#0C0E13;border-bottom:1px solid #1C2333;color:#E2E8F0;font:600 11.5px/1 Inter,'Segoe UI',system-ui,sans-serif;user-select:none;cursor:grab;";
+        bar.style.cssText = "height:28px;min-height:28px;flex:0 0 28px;display:flex;align-items:center;gap:6px;padding:0 8px 0 10px;background:#0C0E13;border-bottom:1px solid #1C2333;color:#E2E8F0;font:600 11px/1 Inter,'Segoe UI',system-ui,sans-serif;user-select:none;cursor:grab;";
 
         const dot = document.createElement("span");
         dot.textContent = "✦";
-        dot.style.cssText = "color:#6ea8fe;font-size:11px;pointer-events:none;";
+        dot.style.cssText = "color:#00E5FF;font-size:10.5px;pointer-events:none;";
 
         const title = document.createElement("span");
-        title.textContent = "awconnect";
+        title.textContent = "awcopilot";
         title.style.cssText = "flex:1;letter-spacing:0.02em;pointer-events:none;";
 
         const autoBtn = document.createElement("button");
+        autoBtn.id = "aither-awc-autohide-btn";
         autoBtn.type = "button";
         autoBtn.className = "icon-btn";
         autoBtn.textContent = "Auto-Hide";
-        autoBtn.title = "Toggle Right Sidecar Auto-Hide";
+        autoBtn.title = "Toggle Right Sidecar Auto-Hide (hover right screen edge)";
         autoBtn.style.cssText = "all:unset;cursor:pointer;height:20px;padding:0 8px;border-radius:6px;font:600 10.5px/20px Inter,'Segoe UI',sans-serif;color:#94A3B8;background:#101521;border:1px solid #1E2738;";
+        const syncAutoBtn = (shellSt) => {{
+          if (!shellSt || typeof shellSt !== "object") return;
+          const on = Boolean(shellSt.autoHideRight);
+          autoBtn.classList.toggle("active", on);
+          autoBtn.textContent = on ? "Auto-Hide: ON" : "Auto-Hide";
+          autoBtn.title = on
+            ? "Auto-Hide ON (move mouse away to hide; touch right edge to reveal) — click to pin"
+            : "Pinned — click to enable Auto-Hide on right screen edge";
+        }};
         autoBtn.addEventListener("click", (ev) => {{
           ev.stopPropagation();
           window.aitherShell.run("shell.autohide-right");
         }});
+        window.aitherShell.onShellState(syncAutoBtn);
+        window.aitherShell.getShellState().then(syncAutoBtn).catch(() => {{}});
 
         const closeBtn = document.createElement("button");
         closeBtn.type = "button";
@@ -709,14 +782,6 @@ pub fn build_awdesk_init_script_with_cap(
 
         bar.append(dot, title, autoBtn, closeBtn);
         document.body.prepend(bar);
-
-        const root = document.getElementById("root");
-        if (root) {{
-          root.style.flex = "1 1 auto";
-          root.style.height = "calc(100vh - 30px)";
-          root.style.maxHeight = "calc(100vh - 30px)";
-          root.style.overflow = "hidden";
-        }}
       }};
       if (document.readyState === "loading") {{
         document.addEventListener("DOMContentLoaded", mountAwconnectHostBar, {{ once: true }});
@@ -1002,17 +1067,33 @@ pub fn build_awdesk_init_script_with_cap(
 
     // ── Per-pixel WebGL gl.readPixels Hit-Tester, Post-Render rAF 16x24 Silhouette Reporter, Drag, Click & Zoom ──
     const GRID_COLS = 16;
-    const GRID_ROWS = 24;
-    let glFullBuf = null;
-    const glGridPixel = new Uint8Array(4);
+    const GRID_ROWS = 28;
+    const SCAN_W = 36;
+    const SCAN_H = 60;
     let fallbackScanCanvas = null;
     let fallbackScanCtx = null;
+    let cachedAlphaGrid = null;
+    let cachedCanvasRect = null;
+    let contextLostBound = new WeakSet();
+
+    // Lightweight 3s liveness heartbeat so ui_gui.rs can auto-heal WebView2 RESULT_CODE_KILLED
+    postNative("avatar:alive", {{}});
+    setInterval(() => {{ postNative("avatar:alive", {{}}); }}, 3000);
 
     function findPrimaryCanvas() {{
       const canvases = document.querySelectorAll("canvas");
       for (const c of canvases) {{
         const r = c.getBoundingClientRect();
-        if (r.width >= 32 && r.height >= 32) return c;
+        if (r.width >= 32 && r.height >= 32) {{
+          if (!contextLostBound.has(c)) {{
+            contextLostBound.add(c);
+            c.addEventListener("webglcontextlost", (ev) => {{
+              try {{ ev.preventDefault(); }} catch (_e) {{}}
+              setTimeout(() => {{ try {{ location.reload(); }} catch (_e) {{}} }}, 1800);
+            }}, false);
+          }}
+          return c;
+        }}
       }}
       return null;
     }}
@@ -1022,39 +1103,26 @@ pub fn build_awdesk_init_script_with_cap(
       if (topEl && topEl.closest && topEl.closest("button, select, input, a, [role='button']")) {{
         return true;
       }}
+      if (cachedAlphaGrid && cachedCanvasRect && cachedCanvasRect.width > 8 && cachedCanvasRect.height > 8) {{
+        const r = cachedCanvasRect;
+        if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return false;
+        const gx = Math.min(SCAN_W - 1, Math.max(0, Math.floor(((clientX - r.left) / r.width) * SCAN_W)));
+        const gy = Math.min(SCAN_H - 1, Math.max(0, Math.floor(((clientY - r.top) / r.height) * SCAN_H)));
+        for (let dy = -1; dy <= 1; dy++) {{
+          for (let dx = -1; dx <= 1; dx++) {{
+            const nx = gx + dx;
+            const ny = gy + dy;
+            if (nx >= 0 && nx < SCAN_W && ny >= 0 && ny < SCAN_H) {{
+              if (cachedAlphaGrid[(ny * SCAN_W + nx) * 4 + 3] > 12) return true;
+            }}
+          }}
+        }}
+        return false;
+      }}
       const cvs = findPrimaryCanvas();
       if (!cvs) return false;
       const r = cvs.getBoundingClientRect();
-      if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return false;
-
-      const gl = cvs.getContext("webgl2") || cvs.getContext("webgl");
-      if (gl) {{
-        const dw = gl.drawingBufferWidth || cvs.width;
-        const dh = gl.drawingBufferHeight || cvs.height;
-        if (dw > 0 && dh > 0) {{
-          let prevFb = null;
-          try {{
-            prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-            if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-            const px = Math.round(((clientX - r.left) / Math.max(1, r.width)) * dw);
-            const py = Math.round(dh - ((clientY - r.top) / Math.max(1, r.height)) * dh);
-            const patch = new Uint8Array(9 * 4);
-            gl.readPixels(
-              Math.min(Math.max(0, dw - 3), Math.max(0, px - 1)),
-              Math.min(Math.max(0, dh - 3), Math.max(0, py - 1)),
-              3, 3, gl.RGBA, gl.UNSIGNED_BYTE, patch
-            );
-            for (let i = 3; i < patch.length; i += 4) {{
-              if (patch[i] > 14) return true;
-            }}
-            return false;
-          }} catch (_e) {{
-          }} finally {{
-            try {{ if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb); }} catch (_e2) {{}}
-          }}
-        }}
-      }}
-      return false;
+      return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom;
     }}
 
     function scanAndReportAvatarBoxes() {{
@@ -1065,83 +1133,37 @@ pub fn build_awdesk_init_script_with_cap(
       const cvs = findPrimaryCanvas();
       if (cvs) {{
         const r = cvs.getBoundingClientRect();
-        const gl = cvs.getContext("webgl2") || cvs.getContext("webgl");
-        if (gl && r.width > 8 && r.height > 8) {{
-          const dw = gl.drawingBufferWidth || cvs.width;
-          const dh = gl.drawingBufferHeight || cvs.height;
-          if (dw > 0 && dh > 0) {{
-            let prevFb = null;
-            try {{
-              prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
-              if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-              const totalBytes = dw * dh * 4;
-              const useBulk = totalBytes > 0 && totalBytes <= 16777216;
-              if (useBulk) {{
-                if (!glFullBuf || glFullBuf.length !== totalBytes) {{
-                  glFullBuf = new Uint8Array(totalBytes);
-                }}
-                gl.readPixels(0, 0, dw, dh, gl.RGBA, gl.UNSIGNED_BYTE, glFullBuf);
-              }}
-              for (let row = 0; row < GRID_ROWS; row++) {{
-                let minCol = GRID_COLS;
-                let maxCol = -1;
-                const glY = Math.min(dh - 1, Math.max(0, Math.floor((1 - (row + 0.5) / GRID_ROWS) * dh)));
-                for (let col = 0; col < GRID_COLS; col++) {{
-                  const glX = Math.min(dw - 1, Math.max(0, Math.floor(((col + 0.5) / GRID_COLS) * dw)));
-                  let alpha = 0;
-                  if (useBulk) {{
-                    alpha = glFullBuf[(glY * dw + glX) * 4 + 3];
-                  }} else {{
-                    gl.readPixels(glX, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, glGridPixel);
-                    alpha = glGridPixel[3];
-                  }}
-                  if (alpha > 12) {{
-                    if (col < minCol) minCol = col;
-                    if (col > maxCol) maxCol = col;
-                  }}
-                }}
-                if (maxCol >= minCol) {{
-                  boxes.push({{
-                    x: Math.round(r.left + (minCol / GRID_COLS) * r.width),
-                    y: Math.round(r.top + (row / GRID_ROWS) * r.height),
-                    w: Math.max(10, Math.round(((maxCol - minCol + 1) / GRID_COLS) * r.width)),
-                    h: Math.max(10, Math.ceil(r.height / GRID_ROWS))
-                  }});
-                }}
-              }}
-            }} catch (_e) {{
-            }} finally {{
-              try {{ if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb); }} catch (_e2) {{}}
-            }}
-          }}
-        }}
-        // Fallback ONLY if WebGL gl.readPixels produced 0 silhouette boxes (e.g. MSAA/FBO pipeline)
-        if (boxes.length === 0 && r.width > 8 && r.height > 8 && cvs.width > 0 && cvs.height > 0) {{
+        cachedCanvasRect = r;
+        // Downsample to 36x60 (8.6 KB) via 2D canvas instead of full-res 1.9 MB gl.readPixels stalls
+        // that starve Chromium's GPU process and trigger RESULT_CODE_KILLED under heavy VRAM load.
+        if (r.width > 8 && r.height > 8 && cvs.width > 0 && cvs.height > 0) {{
           try {{
             if (!fallbackScanCanvas) {{
               fallbackScanCanvas = document.createElement("canvas");
-              fallbackScanCanvas.width = GRID_COLS;
-              fallbackScanCanvas.height = GRID_ROWS;
+              fallbackScanCanvas.width = SCAN_W;
+              fallbackScanCanvas.height = SCAN_H;
               fallbackScanCtx = fallbackScanCanvas.getContext("2d", {{ willReadFrequently: true }});
             }}
             if (fallbackScanCtx) {{
-              fallbackScanCtx.clearRect(0, 0, GRID_COLS, GRID_ROWS);
-              fallbackScanCtx.drawImage(cvs, 0, 0, GRID_COLS, GRID_ROWS);
-              const imgData = fallbackScanCtx.getImageData(0, 0, GRID_COLS, GRID_ROWS).data;
+              fallbackScanCtx.clearRect(0, 0, SCAN_W, SCAN_H);
+              fallbackScanCtx.drawImage(cvs, 0, 0, SCAN_W, SCAN_H);
+              const imgData = fallbackScanCtx.getImageData(0, 0, SCAN_W, SCAN_H).data;
+              cachedAlphaGrid = imgData;
               for (let row = 0; row < GRID_ROWS; row++) {{
-                let minCol = GRID_COLS;
+                const sy = Math.min(SCAN_H - 1, Math.floor(((row + 0.5) / GRID_ROWS) * SCAN_H));
+                let minCol = SCAN_W;
                 let maxCol = -1;
-                for (let col = 0; col < GRID_COLS; col++) {{
-                  if (imgData[(row * GRID_COLS + col) * 4 + 3] > 12) {{
+                for (let col = 0; col < SCAN_W; col++) {{
+                  if (imgData[(sy * SCAN_W + col) * 4 + 3] > 12) {{
                     if (col < minCol) minCol = col;
                     if (col > maxCol) maxCol = col;
                   }}
                 }}
                 if (maxCol >= minCol) {{
                   boxes.push({{
-                    x: Math.round(r.left + (minCol / GRID_COLS) * r.width),
+                    x: Math.round(r.left + (minCol / SCAN_W) * r.width),
                     y: Math.round(r.top + (row / GRID_ROWS) * r.height),
-                    w: Math.max(10, Math.round(((maxCol - minCol + 1) / GRID_COLS) * r.width)),
+                    w: Math.max(10, Math.round(((maxCol - minCol + 1) / SCAN_W) * r.width)),
                     h: Math.max(10, Math.ceil(r.height / GRID_ROWS))
                   }});
                 }}
@@ -1169,7 +1191,7 @@ pub fn build_awdesk_init_script_with_cap(
       }}
     }}
 
-    // Wrap requestAnimationFrame so scanAndReportAvatarBoxes runs post-render while the WebGL backbuffer is populated.
+    // Wrap requestAnimationFrame at a calm 650ms cadence so WebGL stays smooth and zero GPU stalls occur.
     try {{
       const origRAF = window.requestAnimationFrame.bind(window);
       let lastRafScanAt = 0;
@@ -1178,7 +1200,7 @@ pub fn build_awdesk_init_script_with_cap(
           try {{
             return cb(ts);
           }} finally {{
-            if (ts - lastRafScanAt >= 160) {{
+            if (ts - lastRafScanAt >= 650) {{
               lastRafScanAt = ts;
               try {{ scanAndReportAvatarBoxes(); }} catch (_e) {{}}
             }}
@@ -1394,9 +1416,11 @@ mod tests {
             "window.deskBridge",
             "preserveDrawingBuffer: true",
             "requestAnimationFrame",
-            "gl.readPixels",
-            "GRID_COLS = 16",
-            "GRID_ROWS = 24",
+            "SCAN_W = 36",
+            "GRID_ROWS = 28",
+            "getImageData",
+            "avatar:alive",
+            "webglcontextlost",
             "getSnapshot",
             "runCommand",
             "reportAvatarBoxes",

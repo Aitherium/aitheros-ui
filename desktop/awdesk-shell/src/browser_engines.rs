@@ -523,10 +523,19 @@ pub fn chuzz_open(url: &str, compare_engines: bool) -> Value {
             "error": "chuzz-gui binary not found (install chuzz-gui in PATH, ~/.local/bin, or C:\\AitherOS-Data\\chuzz\\chuzz-gui.exe)"
         });
     };
-    let clean = url.trim();
-    if !clean.is_empty() && !is_web_url(clean) {
+    let clean_raw = url.trim();
+    if !clean_raw.is_empty() && !is_web_url(clean_raw) {
         return json!({ "ok": false, "error": "chuzz only opens http(s) URLs" });
     }
+    // Chuzz (Blitz) is a pure-Rust static/HTML engine; default empty launches or internal
+    // JS-driven `/aither-page/` URLs to a real live page so Chuzz never opens as a 0B blank window.
+    let target_url = if clean_raw.is_empty()
+        || clean_raw.to_ascii_lowercase().contains("/aither-page/")
+    {
+        "https://www.openaw.org"
+    } else {
+        clean_raw
+    };
     let mut cmd = Command::new(&bin);
     cmd.env("AWNIX_BROWSER_REENTRY", "1")
         .stdin(Stdio::null())
@@ -535,15 +544,13 @@ pub fn chuzz_open(url: &str, compare_engines: bool) -> Value {
     if compare_engines {
         cmd.arg("--compare-engines");
     }
-    if !clean.is_empty() {
-        cmd.arg(clean);
-    }
+    cmd.arg(target_url);
     match cmd.spawn() {
         Ok(child) => json!({
             "ok": true,
             "launched": true,
             "binary": bin.to_string_lossy(),
-            "url": if clean.is_empty() { Value::Null } else { json!(clean) },
+            "url": json!(target_url),
             "pid": child.id(),
         }),
         Err(e) => json!({ "ok": false, "error": format!("chuzz-gui launch failed: {e}") }),
