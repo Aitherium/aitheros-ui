@@ -80,8 +80,16 @@ def test_catalog_embedded_and_external_plus_open_core_licensing(tmp_path: Path, 
     assert cat["catalog_source"] == "embedded"
     assert cat["domain_controller"] == "zeroauthy-dc"
     assert len(cat["core_roles"]) == 9
-    assert len(cat["solutions"]) == 11
+    assert len(cat["solutions"]) == 15
     assert len(cat["blueprints"]) == 4
+    assert len(cat["sovereign_foundation_roles"]) == 4
+    assert {r["id"] for r in cat["sovereign_foundation_roles"]} == {
+        "ai-governance", "secure-networking", "secure-storage", "secure-secrets",
+    }
+    sec_secrets = next(r for r in cat["sovereign_foundation_roles"] if r["id"] == "secure-secrets")
+    assert sec_secrets["plane2_isolated"] is True
+    sol_ids = {s["id"] for s in cat["solutions"]}
+    assert {"hr-serenehr", "chat-whisperwell", "support-greetwell", "obs-datawell"} <= sol_ids
     role_ids = {r["id"] for r in cat["core_roles"]}
     assert "patch-awpatch" in role_ids
     patch_role = next(r for r in cat["core_roles"] if r["id"] == "patch-awpatch")
@@ -397,7 +405,8 @@ def test_uprize_desktop_http_server_routes_and_oobe_one_code_join(tmp_path: Path
 
         # 1. GET /api/server/catalog
         c, cat = _req("GET", "api/server/catalog?org=acme&domain=acme.internal&probe_live=0")
-        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 9 and len(cat["solutions"]) == 11
+        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 9 and len(cat["solutions"]) == 15
+        assert len(cat["sovereign_foundation_roles"]) == 4
 
         # 2. POST /api/server/plan (dry-run)
         c, plan = _req("POST", "api/server/plan", {"org": "acme", "internal_domain": "acme.internal", "blueprint_id": "smb-in-a-box"})

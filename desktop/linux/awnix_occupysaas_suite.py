@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""awnix_occupysaas_suite — Full 6-App OccupySaaS WorkOS Business Suite & Multi-Engine Deployer.
+"""awnix_occupysaas_suite — Full 10-Headed Occupy Hydra WorkOS Business Suite & Multi-Engine Deployer.
 
 Stdlib-only. Shared by the UprizeOS (:47940) loopback bridge so UprizeOS ("WorkOS")
-unifies all 6 clean-room Apache-2.0 OccupySaaS enterprise applications with live
+unifies all 10 clean-room Apache-2.0 Occupy Hydra enterprise applications with live
 Aitherium infrastructure (`awrun`, `AitherComet`, `AitherZero`, `AitherIdentity`,
 `AitherSecrets`, `AitherStrata`, `AitherMail`, `AitherNexus`, and `awdit`):
 
@@ -12,6 +12,10 @@ Aitherium infrastructure (`awrun`, `AitherComet`, `AitherZero`, `AitherIdentity`
   4. SignXLine   (DocuSign eSignature REST API v2.1)            — :8444
   5. Sophidora   (Confluence-compatible team wiki)              — :8086
   6. Servidora   (ServiceNow Table API IT service desk)         — :8088
+  7. SereneHR    (BambooHR People Ops & ADA medical vault)      — :8089
+  8. Whisperwell (Zulip /api/v1/* team & agent messaging)       — :8091
+  9. Greetwell   (Intercom / Fin support & $0.00 local AI)      — :8093
+ 10. DataWell    (Datadog metrics, SLO monitors & .anb receipts)— :8095
 
 Modes (explicit on every response, never fabricated):
   live-<app>               Upstream container answered health/REST probe.
@@ -167,6 +171,82 @@ OCCUPYSAAS_APPS: Dict[str, Dict[str, Any]] = {
         "summary": "ServiceNow Table API-compatible IT service desk, incidents, CMDB & change tables",
         "integrations": ["zeroauthy-oidc", "gidora-escalation", "sophidora-kb", "aithermail-smtp", "awdit"],
     },
+    "serenehr": {
+        "id": "serenehr",
+        "name": "SereneHR",
+        "replaces": "BambooHR",
+        "category": "HR & People Ops",
+        "license": "Apache-2.0",
+        "repo": "https://github.com/occupysaas/serenehr",
+        "image": "ghcr.io/occupysaas/serenehr:dev",
+        "release": "main",
+        "scheme": "http",
+        "host_port": 8089,
+        "container_port": 8080,
+        "default_url": "http://127.0.0.1:8089",
+        "health_path": "/healthz",
+        "unit_name": "aither-serenehr",
+        "accent": "#EC4899",
+        "summary": "BambooHR-compatible employee directory, PTO, reviews, onboarding & segregated ADA medical vault",
+        "integrations": ["zeroauthy-oidc", "signxline-offers", "servidora-onboarding", "whisperwell-rooms", "awdit"],
+    },
+    "whisperwell": {
+        "id": "whisperwell",
+        "name": "Whisperwell",
+        "replaces": "Slack / Zulip",
+        "category": "Team Messaging",
+        "license": "Apache-2.0",
+        "repo": "https://github.com/Aitherium/whisperwell-mobile",
+        "image": "ghcr.io/aitherium/aither-relay-zulip:latest",
+        "release": "v1.0.0",
+        "scheme": "http",
+        "host_port": 8091,
+        "container_port": 8091,
+        "default_url": "http://127.0.0.1:8091",
+        "health_path": "/healthz",
+        "unit_name": "aither-whisperwell",
+        "accent": "#22D3EE",
+        "summary": "Zulip /api/v1/* team & agent rooms over hosted AitherRelay + AitherMesh wire",
+        "integrations": ["zeroauthy-oidc", "aither-relay", "hydra-ops-brief", "awdit"],
+    },
+    "greetwell": {
+        "id": "greetwell",
+        "name": "Greetwell",
+        "replaces": "Intercom / Fin",
+        "category": "Customer Support",
+        "license": "Apache-2.0",
+        "repo": "https://github.com/occupysaas/greetwell",
+        "image": "ghcr.io/occupysaas/greetwell:dev",
+        "release": "main",
+        "scheme": "http",
+        "host_port": 8093,
+        "container_port": 8080,
+        "default_url": "http://127.0.0.1:8093",
+        "health_path": "/healthz",
+        "unit_name": "aither-greetwell",
+        "accent": "#14B8A6",
+        "summary": "Intercom-compatible shared inbox, website chat widget, help center & $0.00/resolution local AI (SalesCompel + Gidora + Sophidora linked)",
+        "integrations": ["zeroauthy-oidc", "salescompel-context", "gidora-escalation", "sophidora-kb", "datawell-receipts", "awdit"],
+    },
+    "datawell": {
+        "id": "datawell",
+        "name": "DataWell",
+        "replaces": "Datadog",
+        "category": "Observability & Data",
+        "license": "Apache-2.0",
+        "repo": "https://github.com/occupysaas/datawell",
+        "image": "ghcr.io/occupysaas/datawell:dev",
+        "release": "main",
+        "scheme": "http",
+        "host_port": 8095,
+        "container_port": 8080,
+        "default_url": "http://127.0.0.1:8095",
+        "health_path": "/healthz",
+        "unit_name": "aither-datawell",
+        "accent": "#8B5CF6",
+        "summary": "Datadog-compatible metrics, logs, OTLP traces, SLO monitors & Chronicle .anb replay receipts across all 10 Hydra heads",
+        "integrations": ["zeroauthy-oidc", "chronicle-anb", "hydra-ops-brief", "awlert", "awdit"],
+    },
 }
 
 OCCUPYSAAS_APP_ORDER: Tuple[str, ...] = (
@@ -176,14 +256,36 @@ OCCUPYSAAS_APP_ORDER: Tuple[str, ...] = (
     "signxline",
     "sophidora",
     "servidora",
+    "serenehr",
+    "whisperwell",
+    "greetwell",
+    "datawell",
 )
 
 OCCUPYSAAS_BUNDLES: Dict[str, Dict[str, Any]] = {
+    "occupy-hydra-10": {
+        "id": "occupy-hydra-10",
+        "name": "Full 10-Headed Occupy Hydra Suite (All 10)",
+        "description": "Complete 10-head sovereign enterprise suite: ZeroAuthy, SalesCompel, Gidora, SignXLine, Sophidora, Servidora, SereneHR, Whisperwell, Greetwell & DataWell",
+        "apps": list(OCCUPYSAAS_APP_ORDER),
+    },
+    "occupy-hydra-8": {
+        "id": "occupy-hydra-8",
+        "name": "Occupy Hydra Core 8",
+        "description": "8-head enterprise suite: ZeroAuthy, SalesCompel, Gidora, SignXLine, Sophidora, Servidora, SereneHR & Whisperwell",
+        "apps": ["zeroauthy", "salescompel", "gidora", "signxline", "sophidora", "servidora", "serenehr", "whisperwell"],
+    },
     "full-suite": {
         "id": "full-suite",
-        "name": "Full OccupySaaS WorkOS (All 6)",
-        "description": "Complete sovereign enterprise suite: Identity, CRM, Jira Issues, DocuSign eSign, Confluence Wiki & ServiceNow ITSM",
+        "name": "Full Occupy Hydra WorkOS (All 10)",
+        "description": "Complete sovereign enterprise suite: Identity, CRM, Jira Issues, DocuSign eSign, Confluence Wiki, ServiceNow ITSM, BambooHR People Ops, Whisperwell Rooms, Greetwell Support & DataWell Observability",
         "apps": list(OCCUPYSAAS_APP_ORDER),
+    },
+    "people-comms": {
+        "id": "people-comms",
+        "name": "People Ops & Team Comms Stack",
+        "description": "ZeroAuthy SSO + SereneHR Directory/PTO + Whisperwell Zulip Rooms + SignXLine Offer Letters",
+        "apps": ["zeroauthy", "serenehr", "whisperwell", "signxline"],
     },
     "identity-core": {
         "id": "identity-core",
@@ -217,6 +319,10 @@ GIDORA_PRIORITIES = ("critical", "high", "medium", "low")
 SIGNX_STATUSES = ("draft", "sent", "viewed", "signed", "voided")
 SERVIDORA_STATES = ("new", "in_progress", "on_hold", "resolved", "closed")
 SERVIDORA_PRIORITIES = ("P1", "P2", "P3", "P4")
+SERENEHR_PTO_STATUSES = ("pending", "approved", "rejected", "cancelled")
+GREETWELL_CHANNELS = ("widget", "email", "help_center", "in_app", "api")
+GREETWELL_PRIORITIES = ("urgent", "high", "normal", "low")
+DATAWELL_SEVERITIES = ("critical", "error", "warning", "info")
 DEPLOY_ENGINES = ("auto", "quadlet", "aitherzero", "awrun", "aithercomet")
 
 DEFAULT_STRATA_S3_URL = "http://127.0.0.1:8119"
@@ -389,8 +495,13 @@ def _tcp_open(host: str, port: int, timeout: float = 0.4) -> bool:
         return False
 
 
+_AUDIT_SUPPRESS = threading.local()
+
+
 def _audit(event: str, *, target: str = "", outcome: str = "allow", fields: Optional[Dict[str, Any]] = None, home_dir: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Best-effort tamper-evident audit append via sibling awnix_workos_bridge."""
+    if getattr(_AUDIT_SUPPRESS, "depth", 0) > 0:
+        return None
     try:
         import awnix_workos_bridge as _wb  # type: ignore
         return _wb.awdit_append(
@@ -503,6 +614,136 @@ CREATE TABLE IF NOT EXISTS deploy_runs (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_deploy_created ON deploy_runs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS serenehr_employees (
+    id TEXT PRIMARY KEY,
+    emp_number TEXT NOT NULL UNIQUE,
+    org TEXT NOT NULL DEFAULT 'acme',
+    name TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    department TEXT NOT NULL DEFAULT 'Engineering',
+    status TEXT NOT NULL DEFAULT 'active',
+    start_date TEXT NOT NULL DEFAULT '',
+    manager TEXT NOT NULL DEFAULT '',
+    ada_vault_isolated INTEGER NOT NULL DEFAULT 1,
+    onboarding_status TEXT NOT NULL DEFAULT 'in_progress',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_serenehr_emp_org ON serenehr_employees(org);
+
+CREATE TABLE IF NOT EXISTS serenehr_pto (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    employee_id TEXT NOT NULL,
+    employee_name TEXT NOT NULL DEFAULT '',
+    start_date TEXT NOT NULL,
+    end_date TEXT NOT NULL,
+    days REAL NOT NULL DEFAULT 1.0,
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    approved_by TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_serenehr_pto_org ON serenehr_pto(org);
+
+CREATE TABLE IF NOT EXISTS serenehr_onboarding (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    employee_id TEXT NOT NULL,
+    employee_name TEXT NOT NULL DEFAULT '',
+    task_title TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'people',
+    status TEXT NOT NULL DEFAULT 'pending',
+    linked_app TEXT NOT NULL DEFAULT '',
+    linked_ref TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_serenehr_onb_org ON serenehr_onboarding(org);
+
+CREATE TABLE IF NOT EXISTS whisperwell_streams (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_private INTEGER NOT NULL DEFAULT 0,
+    member_count INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(org, name)
+);
+CREATE INDEX IF NOT EXISTS idx_ww_streams_org ON whisperwell_streams(org);
+
+CREATE TABLE IF NOT EXISTS whisperwell_messages (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    stream TEXT NOT NULL,
+    topic TEXT NOT NULL DEFAULT 'general',
+    sender TEXT NOT NULL DEFAULT 'operator',
+    content TEXT NOT NULL,
+    relay_forwarded INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ww_msgs_org_stream ON whisperwell_messages(org, stream, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS greetwell_conversations (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    customer_name TEXT NOT NULL,
+    customer_email TEXT NOT NULL DEFAULT '',
+    subject TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'widget',
+    priority TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'open',
+    ai_resolved INTEGER NOT NULL DEFAULT 0,
+    resolution_cost_usd REAL NOT NULL DEFAULT 0.0,
+    linked_gidora_key TEXT NOT NULL DEFAULT '',
+    linked_deal_id TEXT NOT NULL DEFAULT '',
+    linked_kb_page_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gw_conv_org ON greetwell_conversations(org, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS greetwell_messages (
+    id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    body TEXT NOT NULL,
+    is_ai INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gw_msg_conv ON greetwell_messages(conversation_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS datawell_monitors (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    name TEXT NOT NULL,
+    query TEXT NOT NULL,
+    threshold REAL NOT NULL DEFAULT 95.0,
+    severity TEXT NOT NULL DEFAULT 'warning',
+    target_head TEXT NOT NULL DEFAULT 'all',
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dw_mon_org ON datawell_monitors(org);
+
+CREATE TABLE IF NOT EXISTS datawell_events (
+    id TEXT PRIMARY KEY,
+    org TEXT NOT NULL DEFAULT 'acme',
+    source_head TEXT NOT NULL DEFAULT 'all',
+    metric_or_event TEXT NOT NULL,
+    value_text TEXT NOT NULL DEFAULT '',
+    severity TEXT NOT NULL DEFAULT 'info',
+    receipt_id TEXT NOT NULL DEFAULT '',
+    anb_digest TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_dw_ev_org ON datawell_events(org, created_at DESC);
 """
 
 
@@ -759,7 +1000,20 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
     pwsh_bin = _find_pwsh_bin()
     podman_bin = shutil.which("podman")
 
-    counts = {"gidora_issues": 0, "signxline_envelopes": 0, "sophidora_pages": 0, "servidora_incidents": 0, "deploy_runs": 0}
+    counts = {
+        "gidora_issues": 0,
+        "signxline_envelopes": 0,
+        "sophidora_pages": 0,
+        "servidora_incidents": 0,
+        "serenehr_employees": 0,
+        "serenehr_pto": 0,
+        "whisperwell_streams": 0,
+        "whisperwell_messages": 0,
+        "greetwell_conversations": 0,
+        "datawell_monitors": 0,
+        "datawell_events": 0,
+        "deploy_runs": 0,
+    }
     try:
         with _DB_LOCK:
             conn = _connect(home_dir)
@@ -768,6 +1022,13 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
                 counts["signxline_envelopes"] = int(conn.execute("SELECT COUNT(*) FROM signxline_envelopes").fetchone()[0])
                 counts["sophidora_pages"] = int(conn.execute("SELECT COUNT(*) FROM sophidora_pages").fetchone()[0])
                 counts["servidora_incidents"] = int(conn.execute("SELECT COUNT(*) FROM servidora_incidents").fetchone()[0])
+                counts["serenehr_employees"] = int(conn.execute("SELECT COUNT(*) FROM serenehr_employees WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["serenehr_pto"] = int(conn.execute("SELECT COUNT(*) FROM serenehr_pto WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["whisperwell_streams"] = int(conn.execute("SELECT COUNT(*) FROM whisperwell_streams WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["whisperwell_messages"] = int(conn.execute("SELECT COUNT(*) FROM whisperwell_messages WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["greetwell_conversations"] = int(conn.execute("SELECT COUNT(*) FROM greetwell_conversations WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["datawell_monitors"] = int(conn.execute("SELECT COUNT(*) FROM datawell_monitors WHERE org = ?", (org_slug,)).fetchone()[0])
+                counts["datawell_events"] = int(conn.execute("SELECT COUNT(*) FROM datawell_events WHERE org = ?", (org_slug,)).fetchone()[0])
                 counts["deploy_runs"] = int(conn.execute("SELECT COUNT(*) FROM deploy_runs").fetchone()[0])
             finally:
                 conn.close()
@@ -784,25 +1045,25 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
             "enabled": bool(integrations.get("enable_oidc", True)),
             "issuer": str(integrations.get("oidc_issuer") or za_app.get("url") or OCCUPYSAAS_APPS["zeroauthy"]["default_url"]),
             "live": bool(za_app.get("healthy")),
-            "wired_apps": ["salescompel", "gidora", "sophidora", "servidora"],
+            "wired_apps": ["salescompel", "gidora", "sophidora", "servidora", "serenehr", "whisperwell", "greetwell", "datawell"],
         },
         "strata_s3": {
             "enabled": bool(integrations.get("enable_strata_s3", True)),
             "url": str(integrations.get("strata_s3_url") or DEFAULT_STRATA_S3_URL),
             "live": bool(strata_up),
-            "wired_apps": ["gidora", "sophidora", "signxline"],
+            "wired_apps": ["gidora", "sophidora", "signxline", "serenehr", "datawell"],
         },
         "aithermail_smtp": {
             "enabled": bool(integrations.get("enable_aithermail", True)),
             "addr": str(integrations.get("smtp_addr") or DEFAULT_AITHERMAIL_SMTP),
             "live": bool(smtp_up),
-            "wired_apps": ["salescompel", "gidora", "signxline", "sophidora", "servidora"],
+            "wired_apps": ["salescompel", "gidora", "signxline", "sophidora", "servidora", "serenehr", "greetwell"],
         },
         "company_brain_nexus": {
             "enabled": True,
             "url": _clean_url(os.environ.get("AITHER_NEXUS_URL")) or DEFAULT_NEXUS_URL,
             "live": bool(nexus_up),
-            "wired_apps": ["salescompel", "gidora", "signxline", "sophidora", "servidora"],
+            "wired_apps": ["salescompel", "gidora", "signxline", "sophidora", "servidora", "serenehr", "whisperwell", "greetwell", "datawell"],
         },
         "cross_app_workflows": {
             "enabled": bool(integrations.get("enable_cross_links", True)),
@@ -810,7 +1071,11 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
                 {"id": "crm_to_esign", "from": "salescompel", "to": "signxline", "label": "Deal -> Contract eSignature + awdit Seal"},
                 {"id": "itsm_to_jira", "from": "servidora", "to": "gidora", "label": "Incident -> Engineering Issue Escalation"},
                 {"id": "wiki_to_itsm", "from": "sophidora", "to": "servidora", "label": "Team Wiki Runbook -> Service Desk KB"},
-                {"id": "oidc_to_suite", "from": "zeroauthy", "to": "all", "label": "ZeroAuthy / WorkOS SSO -> All 6 Apps"},
+                {"id": "oidc_to_suite", "from": "zeroauthy", "to": "all", "label": "ZeroAuthy / WorkOS SSO -> All 10 Hydra Heads"},
+                {"id": "hr_to_onboard", "from": "serenehr", "to": "servidora", "label": "Hire -> SignXLine Offer + Servidora Provisioning + Whisperwell"},
+                {"id": "hydra_to_chat", "from": "whisperwell", "to": "all", "label": "Whisperwell Zulip Rooms -> Hydra Ops Morning Brief & Alerts"},
+                {"id": "support_to_jira_data", "from": "greetwell", "to": "gidora", "label": "Greetwell $0.00 AI Support -> Gidora Bug Escalation + DataWell .anb Receipt"},
+                {"id": "obs_to_hydra", "from": "datawell", "to": "all", "label": "DataWell SLO Monitors & Chronicle .anb Receipts -> All 10 Hydra Heads"},
             ],
         },
     }
@@ -818,9 +1083,12 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
     return {
         "ok": True,
         "org": org_slug,
-        "suite_version": "1.0.0",
+        "suite_version": "2.1.0",
         "apps": apps,
-        "bundles": [OCCUPYSAAS_BUNDLES[k] for k in ("full-suite", "revenue-ops", "engineering-ops", "it-ops", "identity-core")],
+        "bundles": [
+            OCCUPYSAAS_BUNDLES[k]
+            for k in ("occupy-hydra-10", "occupy-hydra-8", "full-suite", "people-comms", "revenue-ops", "engineering-ops", "it-ops", "identity-core")
+        ],
         "summary": {
             "total_apps": len(apps),
             "live_apps": live_count,
@@ -1459,6 +1727,833 @@ def servidora_escalate_to_gidora(incident_id: str, *, project: str = "ITSM", hom
     return {"ok": True, "incident": updated_inc, "issue": issue}
 
 
+# ── SereneHR (BambooHR-Compatible People Ops & Segregated ADA Medical Vault) ──
+
+def _calc_pto_days(start_date: str, end_date: str) -> float:
+    try:
+        from datetime import date as _date
+        d1 = _date.fromisoformat(str(start_date).strip()[:10])
+        d2 = _date.fromisoformat(str(end_date).strip()[:10])
+        delta = (d2 - d1).days + 1
+        return float(max(1, min(delta, 90)))
+    except Exception:
+        return 1.0
+
+
+def list_serenehr_employees(
+    org: str = "acme",
+    *,
+    department: str = "",
+    status: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    dept = _clean_text(department, 80)
+    st = _clean_text(status, 32).lower()
+    url = _resolve_app_url("serenehr", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            clauses = ["org = ?"]
+            params: List[Any] = [org_slug]
+            if dept:
+                clauses.append("LOWER(department) = LOWER(?)")
+                params.append(dept)
+            if st:
+                clauses.append("LOWER(status) = ?")
+                params.append(st)
+            sql = f"SELECT * FROM serenehr_employees WHERE {' AND '.join(clauses)} ORDER BY emp_number ASC"
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        finally:
+            conn.close()
+    emps = []
+    for r in rows:
+        d = dict(r)
+        d["ada_vault_isolated"] = bool(d.get("ada_vault_isolated", 1))
+        emps.append(d)
+    return {
+        "ok": True,
+        "org": org_slug,
+        "mode": "local-sovereign-ledger",
+        "url": url,
+        "ada_vault_policy": "segregated-plane2-encrypted",
+        "employees": emps,
+        "count": len(emps),
+    }
+
+
+def create_serenehr_employee(
+    org: str = "acme",
+    name: str = "",
+    email: str = "",
+    role: str = "",
+    department: str = "Engineering",
+    start_date: str = "",
+    ada_vault_isolated: bool = True,
+    *,
+    manager: str = "",
+    status: str = "active",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    clean_name = _clean_text(name, 140)
+    if not clean_name:
+        return {"ok": False, "error": "name is required"}
+    clean_email = _clean_text(email, 160).lower()
+    if clean_email and not _EMAIL_RE.match(clean_email):
+        return {"ok": False, "error": "invalid email"}
+    if not clean_email:
+        slug_name = re.sub(r"[^a-z0-9]+", ".", clean_name.lower()).strip(".") or "employee"
+        clean_email = f"{slug_name}@{org_slug}.example.com"
+    clean_role = _clean_text(role or "Team Member", 120)
+    clean_dept = _clean_text(department or "Engineering", 80)
+    clean_start = _clean_text(start_date or time.strftime("%Y-%m-%d", time.gmtime()), 32)
+    clean_mgr = _clean_text(manager, 120)
+    clean_status = _clean_text(status or "active", 32).lower()
+    if clean_status not in ("active", "onboarding", "on_leave", "offboarding", "terminated"):
+        clean_status = "active"
+    iso_flag = 1 if bool(ada_vault_isolated) else 0
+    now = _now_iso()
+    eid = _new_id("emp")
+
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM serenehr_employees").fetchone()[0])
+            emp_num = f"EMP-{1001 + cnt}"
+            while conn.execute("SELECT 1 FROM serenehr_employees WHERE emp_number = ?", (emp_num,)).fetchone():
+                cnt += 1
+                emp_num = f"EMP-{1001 + cnt}"
+            conn.execute(
+                """INSERT INTO serenehr_employees
+                   (id, emp_number, org, name, email, role, department, status, start_date, manager,
+                    ada_vault_isolated, onboarding_status, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (eid, emp_num, org_slug, clean_name, clean_email, clean_role, clean_dept, clean_status, clean_start, clean_mgr, iso_flag, "in_progress", now, now),
+            )
+            default_tasks = (
+                ("SignXLine Offer Letter & NDA", "legal", "signxline"),
+                ("ZeroAuthy Passkey & OIDC Enrollment", "identity", "zeroauthy"),
+                ("Servidora Workstation Provisioning", "it", "servidora"),
+                ("Whisperwell Team Rooms & Orientation", "comms", "whisperwell"),
+            )
+            for t_title, t_cat, t_app in default_tasks:
+                conn.execute(
+                    """INSERT INTO serenehr_onboarding
+                       (id, org, employee_id, employee_name, task_title, category, status, linked_app, linked_ref, created_at, updated_at)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                    (_new_id("onb"), org_slug, emp_num, clean_name, t_title, t_cat, "pending", t_app, "", now, now),
+                )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM serenehr_employees WHERE id = ?", (eid,)).fetchone())
+        finally:
+            conn.close()
+    row["ada_vault_isolated"] = bool(row.get("ada_vault_isolated", 1))
+    _audit("serenehr.employee.created", target=row["emp_number"], fields={"org": org_slug, "department": clean_dept, "ada_vault_isolated": bool(iso_flag)}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "employee": row}
+
+
+def list_serenehr_pto(
+    org: str = "acme",
+    *,
+    status: str = "",
+    employee_id: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    st = _clean_text(status, 32).lower()
+    if st and st not in SERENEHR_PTO_STATUSES:
+        return {"ok": False, "error": f"invalid status (expected {', '.join(SERENEHR_PTO_STATUSES)})", "requests": [], "count": 0}
+    emp_f = _clean_text(employee_id, 80)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            clauses = ["org = ?"]
+            params: List[Any] = [org_slug]
+            if st:
+                clauses.append("status = ?")
+                params.append(st)
+            if emp_f:
+                clauses.append("employee_id = ?")
+                params.append(emp_f)
+            rows = conn.execute(
+                f"SELECT * FROM serenehr_pto WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC",
+                tuple(params),
+            ).fetchall()
+        finally:
+            conn.close()
+    reqs = [dict(r) for r in rows]
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "requests": reqs, "pto": reqs, "count": len(reqs)}
+
+
+def create_serenehr_pto(
+    org: str = "acme",
+    employee_id: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    reason: str = "",
+    status: str = "pending",
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    emp_ref = _clean_text(employee_id, 80)
+    if not emp_ref:
+        return {"ok": False, "error": "employee_id is required"}
+    s_date = _clean_text(start_date or time.strftime("%Y-%m-%d", time.gmtime()), 32)
+    e_date = _clean_text(end_date or s_date, 32)
+    clean_reason = _clean_text(reason or "Paid Time Off", 400)
+    st = _clean_text(status or "pending", 32).lower()
+    if st not in SERENEHR_PTO_STATUSES:
+        st = "pending"
+    days = _calc_pto_days(s_date, e_date)
+    now = _now_iso()
+    pid = _new_id("pto")
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            emp_row = conn.execute(
+                "SELECT id, emp_number, name FROM serenehr_employees WHERE org = ? AND (id = ? OR emp_number = ?)",
+                (org_slug, emp_ref, emp_ref),
+            ).fetchone()
+            emp_id_norm = str(emp_row["emp_number"]) if emp_row else emp_ref
+            emp_name = str(emp_row["name"]) if emp_row else emp_ref
+            conn.execute(
+                """INSERT INTO serenehr_pto
+                   (id, org, employee_id, employee_name, start_date, end_date, days, reason, status, approved_by, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (pid, org_slug, emp_id_norm, emp_name, s_date, e_date, days, clean_reason, st, "auto" if st == "approved" else "", now, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM serenehr_pto WHERE id = ?", (pid,)).fetchone())
+        finally:
+            conn.close()
+    _audit("serenehr.pto.created", target=pid, fields={"org": org_slug, "employee_id": emp_id_norm, "days": days, "status": st}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "request": row, "pto": row}
+
+
+def update_serenehr_pto(
+    org: str = "acme",
+    pto_id: str = "",
+    status: str = "",
+    *,
+    approved_by: str = "operator",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    pid = _clean_text(pto_id, 80)
+    if not pid or not _ID_RE.match(pid):
+        return {"ok": False, "error": "invalid pto_id"}
+    st = _clean_text(status, 32).lower()
+    if st not in SERENEHR_PTO_STATUSES:
+        return {"ok": False, "error": f"invalid status (expected {', '.join(SERENEHR_PTO_STATUSES)})"}
+    approver = _clean_text(approved_by or "operator", 80)
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            existing = conn.execute("SELECT * FROM serenehr_pto WHERE id = ?", (pid,)).fetchone()
+            if not existing:
+                return {"ok": False, "error": "pto_not_found"}
+            conn.execute(
+                "UPDATE serenehr_pto SET status = ?, approved_by = ?, updated_at = ? WHERE id = ?",
+                (st, approver if st in ("approved", "rejected") else existing["approved_by"], now, pid),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM serenehr_pto WHERE id = ?", (pid,)).fetchone())
+        finally:
+            conn.close()
+    _audit("serenehr.pto.updated", target=pid, fields={"org": org_slug, "status": st, "approved_by": approver}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "request": row, "pto": row}
+
+
+def list_serenehr_onboarding(
+    org: str = "acme",
+    *,
+    employee_id: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    emp_f = _clean_text(employee_id, 80)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            if emp_f:
+                rows = conn.execute(
+                    "SELECT * FROM serenehr_onboarding WHERE org = ? AND employee_id = ? ORDER BY created_at ASC",
+                    (org_slug, emp_f),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM serenehr_onboarding WHERE org = ? ORDER BY created_at DESC",
+                    (org_slug,),
+                ).fetchall()
+        finally:
+            conn.close()
+    tasks = [dict(r) for r in rows]
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "tasks": tasks, "onboarding": tasks, "count": len(tasks)}
+
+
+# ── Whisperwell (Zulip /api/v1/* Team & Agent Rooms over AitherRelay) ────────
+
+def _clean_stream_name(raw: Any) -> str:
+    s = str(raw or "").strip().lstrip("#").lower()
+    s = re.sub(r"[^a-z0-9._-]+", "-", s).strip("-")[:64]
+    return s
+
+
+def list_whisperwell_streams(org: str = "acme", *, home: Optional[Any] = None) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    url = _resolve_app_url("whisperwell", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            rows = conn.execute(
+                "SELECT * FROM whisperwell_streams WHERE org = ? ORDER BY name ASC",
+                (org_slug,),
+            ).fetchall()
+            streams = []
+            for r in rows:
+                d = dict(r)
+                d["is_private"] = bool(d.get("is_private"))
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM whisperwell_messages WHERE org = ? AND stream = ?",
+                    (org_slug, d["name"]),
+                ).fetchone()
+                d["message_count"] = int(cnt_row[0]) if cnt_row else 0
+                streams.append(d)
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "org": org_slug,
+        "mode": "local-sovereign-ledger",
+        "protocol": "zulip-api-v1",
+        "url": url,
+        "streams": streams,
+        "count": len(streams),
+    }
+
+
+def create_whisperwell_stream(
+    org: str = "acme",
+    name: str = "",
+    description: str = "",
+    is_private: bool = False,
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    sname = _clean_stream_name(name)
+    if not sname:
+        return {"ok": False, "error": "stream name is required"}
+    desc = _clean_text(description, 400)
+    priv = 1 if bool(is_private) else 0
+    now = _now_iso()
+    sid = _new_id("str")
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            existing = conn.execute(
+                "SELECT * FROM whisperwell_streams WHERE org = ? AND name = ?",
+                (org_slug, sname),
+            ).fetchone()
+            if existing:
+                row = dict(existing)
+                row["is_private"] = bool(row.get("is_private"))
+                return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "already_exists": True, "stream": row}
+            conn.execute(
+                """INSERT INTO whisperwell_streams
+                   (id, org, name, description, is_private, member_count, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (sid, org_slug, sname, desc, priv, 4, now, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM whisperwell_streams WHERE id = ?", (sid,)).fetchone())
+        finally:
+            conn.close()
+    row["is_private"] = bool(row.get("is_private"))
+    _audit("whisperwell.stream.created", target=f"#{sname}", fields={"org": org_slug, "is_private": bool(priv)}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "stream": row}
+
+
+def list_whisperwell_messages(
+    org: str = "acme",
+    stream: str = "",
+    *,
+    limit: int = 50,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    sname = _clean_stream_name(stream) if stream else ""
+    lim = max(1, min(int(limit or 50), 200))
+    url = _resolve_app_url("whisperwell", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            if sname:
+                rows = conn.execute(
+                    "SELECT * FROM whisperwell_messages WHERE org = ? AND stream = ? ORDER BY created_at DESC LIMIT ?",
+                    (org_slug, sname, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM whisperwell_messages WHERE org = ? ORDER BY created_at DESC LIMIT ?",
+                    (org_slug, lim),
+                ).fetchall()
+        finally:
+            conn.close()
+    msgs = []
+    for r in rows:
+        d = dict(r)
+        d["relay_forwarded"] = bool(d.get("relay_forwarded"))
+        msgs.append(d)
+    return {
+        "ok": True,
+        "org": org_slug,
+        "stream": sname,
+        "mode": "local-sovereign-ledger",
+        "protocol": "zulip-api-v1",
+        "url": url,
+        "messages": msgs,
+        "count": len(msgs),
+    }
+
+
+def post_whisperwell_message(
+    org: str = "acme",
+    stream: str = "",
+    topic: str = "general",
+    sender: str = "operator",
+    content: str = "",
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    sname = _clean_stream_name(stream or "ops-events")
+    if not sname:
+        return {"ok": False, "error": "stream is required"}
+    clean_content = _clean_text(content, 4000)
+    if not clean_content:
+        return {"ok": False, "error": "content is required"}
+    clean_topic = _clean_text(topic or "general", 120) or "general"
+    clean_sender = _clean_text(sender or "operator", 80) or "operator"
+
+    # Best-effort forward to live local AitherRelay Zulip-compat API; always persist honestly locally
+    relay_forwarded = False
+    url = _resolve_app_url("whisperwell", home_dir)
+    probe = _http("GET", f"{url}/healthz", timeout=0.25)
+    if probe["status"] in (200, 204):
+        fwd = _http(
+            "POST",
+            f"{url}/api/v1/messages",
+            payload={"type": "stream", "to": sname, "topic": clean_topic, "content": clean_content, "sender": clean_sender},
+            timeout=0.6,
+        )
+        relay_forwarded = bool(fwd["status"] in (200, 201, 202))
+
+    now = _now_iso()
+    mid = _new_id("wmsg")
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            conn.execute(
+                """INSERT OR IGNORE INTO whisperwell_streams
+                   (id, org, name, description, is_private, member_count, created_at, updated_at)
+                   VALUES (?,?,?,?,0,4,?,?)""",
+                (_new_id("str"), org_slug, sname, f"Auto-created stream #{sname}", now, now),
+            )
+            conn.execute(
+                """INSERT INTO whisperwell_messages
+                   (id, org, stream, topic, sender, content, relay_forwarded, created_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (mid, org_slug, sname, clean_topic, clean_sender, clean_content, 1 if relay_forwarded else 0, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM whisperwell_messages WHERE id = ?", (mid,)).fetchone())
+        finally:
+            conn.close()
+    row["relay_forwarded"] = bool(row.get("relay_forwarded"))
+    _audit("whisperwell.message.posted", target=f"#{sname}/{clean_topic}", fields={"org": org_slug, "sender": clean_sender, "relay_forwarded": relay_forwarded}, home_dir=home_dir)
+    return {
+        "ok": True,
+        "org": org_slug,
+        "mode": "live-whisperwell" if relay_forwarded else "local-sovereign-ledger",
+        "relay_forwarded": relay_forwarded,
+        "message": row,
+    }
+
+
+# ── Greetwell (Intercom / Fin Drop-In Support & $0.00/Resolution Local AI) ───
+
+def list_greetwell_conversations(
+    org: str = "acme",
+    *,
+    status: str = "",
+    channel: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    st = _clean_text(status, 32).lower()
+    ch = _clean_text(channel, 32).lower()
+    url = _resolve_app_url("greetwell", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            clauses = ["org = ?"]
+            params: List[Any] = [org_slug]
+            if st:
+                clauses.append("LOWER(status) = ?")
+                params.append(st)
+            if ch:
+                clauses.append("LOWER(channel) = ?")
+                params.append(ch)
+            rows = conn.execute(
+                f"SELECT * FROM greetwell_conversations WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC",
+                tuple(params),
+            ).fetchall()
+            convs: List[Dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["ai_resolved"] = bool(d.get("ai_resolved"))
+                mrows = conn.execute(
+                    "SELECT * FROM greetwell_messages WHERE conversation_id = ? ORDER BY created_at ASC",
+                    (d["id"],),
+                ).fetchall()
+                d["messages"] = [{**dict(m), "is_ai": bool(m["is_ai"])} for m in mrows]
+                convs.append(d)
+        finally:
+            conn.close()
+    return {
+        "ok": True,
+        "org": org_slug,
+        "mode": "local-sovereign-ledger",
+        "url": url,
+        "ai_cost_per_resolution_usd": 0.0,
+        "conversations": convs,
+        "count": len(convs),
+    }
+
+
+def create_greetwell_conversation(
+    org: str = "acme",
+    customer_name: str = "",
+    customer_email: str = "",
+    subject: str = "",
+    channel: str = "widget",
+    priority: str = "normal",
+    message: str = "",
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    cname = _clean_text(customer_name, 140)
+    subj = _clean_text(subject, 240)
+    if not cname or not subj:
+        return {"ok": False, "error": "customer_name and subject are required"}
+    cemail = _clean_text(customer_email, 160).lower()
+    if cemail and not _EMAIL_RE.match(cemail):
+        return {"ok": False, "error": "invalid customer_email"}
+    if not cemail:
+        slug_c = re.sub(r"[^a-z0-9]+", ".", cname.lower()).strip(".") or "customer"
+        cemail = f"{slug_c}@customer.example.com"
+    ch = _clean_text(channel or "widget", 32).lower()
+    if ch not in GREETWELL_CHANNELS:
+        ch = "widget"
+    pr = _clean_text(priority or "normal", 32).lower()
+    if pr not in GREETWELL_PRIORITIES:
+        pr = "normal"
+    init_msg = _clean_text(message or subj, 4000)
+
+    cid = _new_id("gwc")
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO greetwell_conversations
+                   (id, org, customer_name, customer_email, subject, channel, priority, status,
+                    ai_resolved, resolution_cost_usd, linked_gidora_key, linked_deal_id, linked_kb_page_id, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,'open',0,0.0,'','','',?,?)""",
+                (cid, org_slug, cname, cemail, subj, ch, pr, now, now),
+            )
+            conn.execute(
+                """INSERT INTO greetwell_messages (id, conversation_id, sender, body, is_ai, created_at)
+                   VALUES (?,?,?,?,0,?)""",
+                (_new_id("gwm"), cid, cname, init_msg, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM greetwell_conversations WHERE id = ?", (cid,)).fetchone())
+            mrows = conn.execute("SELECT * FROM greetwell_messages WHERE conversation_id = ? ORDER BY created_at ASC", (cid,)).fetchall()
+        finally:
+            conn.close()
+    row["ai_resolved"] = bool(row.get("ai_resolved"))
+    row["messages"] = [{**dict(m), "is_ai": bool(m["is_ai"])} for m in mrows]
+    _audit("greetwell.conversation.created", target=cid, fields={"org": org_slug, "channel": ch, "priority": pr}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "conversation": row}
+
+
+def reply_greetwell_conversation(
+    org: str = "acme",
+    conversation_id: str = "",
+    sender: str = "operator",
+    body: str = "",
+    ai_resolved: bool = False,
+    escalate_gidora: bool = False,
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    cid = _clean_text(conversation_id, 80)
+    if not cid or not _ID_RE.match(cid):
+        return {"ok": False, "error": "invalid conversation_id"}
+    clean_body = _clean_text(body, 4000)
+    if not clean_body:
+        return {"ok": False, "error": "body is required"}
+    clean_sender = _clean_text(sender or ("@greetwell-agent (Local AI · $0.00)" if ai_resolved else "operator"), 120)
+
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            existing = conn.execute("SELECT * FROM greetwell_conversations WHERE id = ?", (cid,)).fetchone()
+            if not existing:
+                return {"ok": False, "error": "conversation_not_found"}
+            conv = dict(existing)
+        finally:
+            conn.close()
+
+    gidora_issue: Optional[Dict[str, Any]] = None
+    linked_key = str(conv.get("linked_gidora_key") or "")
+    if escalate_gidora:
+        prio_map = {"urgent": "critical", "high": "high", "normal": "medium", "low": "low"}
+        g_res = gidora_create_issue(
+            {
+                "project": "SUP",
+                "title": f"[Greetwell {cid}] {conv['subject']}",
+                "description": f"Escalated from Greetwell customer {conv['customer_name']} ({conv['customer_email']}).\n\n{clean_body}",
+                "issue_type": "bug",
+                "priority": prio_map.get(str(conv.get("priority") or "normal"), "medium"),
+                "assignee": "platform-team",
+            },
+            home=home_dir,
+        )
+        if g_res.get("ok") and isinstance(g_res.get("issue"), dict):
+            gidora_issue = g_res["issue"]
+            linked_key = str(gidora_issue.get("issue_key") or "")
+
+    now = _now_iso()
+    new_status = "escalated" if escalate_gidora else ("resolved" if ai_resolved else str(conv.get("status") or "open"))
+    ai_flag = 1 if (ai_resolved or int(conv.get("ai_resolved") or 0)) else 0
+    mid = _new_id("gwm")
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO greetwell_messages (id, conversation_id, sender, body, is_ai, created_at)
+                   VALUES (?,?,?,?,?,?)""",
+                (mid, cid, clean_sender, clean_body, 1 if ai_resolved else 0, now),
+            )
+            conn.execute(
+                """UPDATE greetwell_conversations
+                   SET status = ?, ai_resolved = ?, resolution_cost_usd = 0.0, linked_gidora_key = ?, updated_at = ?
+                   WHERE id = ?""",
+                (new_status, ai_flag, linked_key, now, cid),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM greetwell_conversations WHERE id = ?", (cid,)).fetchone())
+            mrows = conn.execute("SELECT * FROM greetwell_messages WHERE conversation_id = ? ORDER BY created_at ASC", (cid,)).fetchall()
+        finally:
+            conn.close()
+    row["ai_resolved"] = bool(row.get("ai_resolved"))
+    row["messages"] = [{**dict(m), "is_ai": bool(m["is_ai"])} for m in mrows]
+    _audit(
+        "greetwell.conversation.replied",
+        target=cid,
+        fields={"org": org_slug, "ai_resolved": bool(ai_resolved), "escalate_gidora": bool(escalate_gidora), "linked_gidora_key": linked_key},
+        home_dir=home_dir,
+    )
+    out: Dict[str, Any] = {
+        "ok": True,
+        "org": org_slug,
+        "mode": "local-sovereign-ledger",
+        "resolution_cost_usd": 0.0,
+        "conversation": row,
+    }
+    if gidora_issue is not None:
+        out["gidora_issue"] = gidora_issue
+    return out
+
+
+# ── DataWell (Datadog-Compatible SLO Monitors, Metrics & Chronicle .anb Receipts) ──
+
+def list_datawell_monitors(
+    org: str = "acme",
+    *,
+    target_head: str = "",
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    th = _clean_text(target_head, 64).lower()
+    url = _resolve_app_url("datawell", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            if th:
+                rows = conn.execute(
+                    "SELECT * FROM datawell_monitors WHERE org = ? AND LOWER(target_head) = ? ORDER BY updated_at DESC",
+                    (org_slug, th),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM datawell_monitors WHERE org = ? ORDER BY updated_at DESC",
+                    (org_slug,),
+                ).fetchall()
+        finally:
+            conn.close()
+    mons = [dict(r) for r in rows]
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "url": url, "monitors": mons, "count": len(mons)}
+
+
+def create_datawell_monitor(
+    org: str = "acme",
+    name: str = "",
+    query: str = "",
+    threshold: float = 95.0,
+    severity: str = "warning",
+    target_head: str = "all",
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    clean_name = _clean_text(name, 160)
+    clean_query = _clean_text(query, 400)
+    if not clean_name or not clean_query:
+        return {"ok": False, "error": "name and query are required"}
+    try:
+        thr = float(threshold)
+    except (TypeError, ValueError):
+        thr = 95.0
+    sev = _clean_text(severity or "warning", 32).lower()
+    if sev not in DATAWELL_SEVERITIES:
+        sev = "warning"
+    thead = _clean_text(target_head or "all", 64).lower() or "all"
+    mid = _new_id("dwm")
+    now = _now_iso()
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO datawell_monitors
+                   (id, org, name, query, threshold, severity, target_head, status, created_at, updated_at)
+                   VALUES (?,?,?,?,?,?,?,'ok',?,?)""",
+                (mid, org_slug, clean_name, clean_query, thr, sev, thead, now, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM datawell_monitors WHERE id = ?", (mid,)).fetchone())
+        finally:
+            conn.close()
+    _audit("datawell.monitor.created", target=mid, fields={"org": org_slug, "target_head": thead, "severity": sev}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "monitor": row}
+
+
+def list_datawell_events(
+    org: str = "acme",
+    *,
+    source_head: str = "",
+    severity: str = "",
+    limit: int = 50,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    sh = _clean_text(source_head, 64).lower()
+    sev = _clean_text(severity, 32).lower()
+    lim = max(1, min(int(limit or 50), 200))
+    url = _resolve_app_url("datawell", home_dir)
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            clauses = ["org = ?"]
+            params: List[Any] = [org_slug]
+            if sh:
+                clauses.append("LOWER(source_head) = ?")
+                params.append(sh)
+            if sev:
+                clauses.append("LOWER(severity) = ?")
+                params.append(sev)
+            rows = conn.execute(
+                f"SELECT * FROM datawell_events WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                (*params, lim),
+            ).fetchall()
+        finally:
+            conn.close()
+    evs = []
+    for r in rows:
+        d = dict(r)
+        d["value"] = d.get("value_text", "")
+        evs.append(d)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "url": url, "events": evs, "count": len(evs)}
+
+
+def ingest_datawell_event(
+    org: str = "acme",
+    source_head: str = "all",
+    metric_or_event: str = "",
+    value: Any = "",
+    severity: str = "info",
+    receipt_id: str = "",
+    *,
+    home: Optional[Any] = None,
+) -> Dict[str, Any]:
+    home_dir = _home(home)
+    org_slug = _clean_org(org, home_dir)
+    sh = _clean_text(source_head or "all", 64).lower() or "all"
+    metric = _clean_text(metric_or_event, 200)
+    if not metric:
+        return {"ok": False, "error": "metric_or_event is required"}
+    val_str = _clean_text(str(value if value is not None else ""), 400)
+    sev = _clean_text(severity or "info", 32).lower()
+    if sev not in DATAWELL_SEVERITIES:
+        sev = "info"
+    rcpt = _clean_text(receipt_id, 80)
+    eid = _new_id("dwe")
+    now = _now_iso()
+    anb_digest = hashlib.sha256(
+        json.dumps({"id": eid, "org": org_slug, "source_head": sh, "metric": metric, "value": val_str, "receipt_id": rcpt, "ts": now}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    with _DB_LOCK:
+        conn = _connect(home_dir)
+        try:
+            conn.execute(
+                """INSERT INTO datawell_events
+                   (id, org, source_head, metric_or_event, value_text, severity, receipt_id, anb_digest, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (eid, org_slug, sh, metric, val_str, sev, rcpt, anb_digest, now),
+            )
+            conn.commit()
+            row = dict(conn.execute("SELECT * FROM datawell_events WHERE id = ?", (eid,)).fetchone())
+        finally:
+            conn.close()
+    row["value"] = row.get("value_text", "")
+    _audit("datawell.event.ingested", target=f"{sh}:{metric}", fields={"org": org_slug, "severity": sev, "anb_digest": anb_digest[:16]}, home_dir=home_dir)
+    return {"ok": True, "org": org_slug, "mode": "local-sovereign-ledger", "anb_digest": anb_digest, "event": row}
+
+
 # ── Company Brain Sync & Explicit Demo Seed ──────────────────────────────────
 
 def sync_record_to_nexus(app_id: str, record_id: str, home: Optional[Any] = None) -> Dict[str, Any]:
@@ -1530,65 +2625,184 @@ def sync_record_to_nexus(app_id: str, record_id: str, home: Optional[Any] = None
 
 
 def seed_occupysaas_workos_demo(org: str = "acme", home: Optional[Any] = None) -> Dict[str, Any]:
-    """Explicitly seed linked demo data across Gidora, SignXLine, Sophidora, and Servidora."""
+    """Explicitly seed linked demo data across all 10 Occupy Hydra heads (incl. SereneHR, Whisperwell, Greetwell & DataWell)."""
     home_dir = _home(home)
     org_slug = _clean_org(org, home_dir)
-    created = {"gidora": 0, "signxline": 0, "sophidora": 0, "servidora": 0}
+    created = {
+        "gidora": 0,
+        "signxline": 0,
+        "sophidora": 0,
+        "servidora": 0,
+        "serenehr_employees": 0,
+        "serenehr_pto": 0,
+        "whisperwell_streams": 0,
+        "whisperwell_messages": 0,
+        "greetwell_conversations": 0,
+        "datawell_monitors": 0,
+        "datawell_events": 0,
+    }
 
-    if gidora_list_issues(home=home_dir)["count"] == 0:
-        for item in (
-            {"project": "WORKOS", "title": "Enable ZeroAuthy OIDC SSO across all 6 OccupySaaS services", "issue_type": "epic", "status": "in_progress", "priority": "high", "sprint": "WorkOS Q1", "assignee": "platform-team"},
-            {"project": "WORKOS", "title": "Wire SignXLine MSA envelopes to SalesCompel deal close", "issue_type": "story", "status": "in_review", "priority": "high", "sprint": "WorkOS Q1", "assignee": "revops"},
-            {"project": "ITSM", "title": "Configure AitherStrata S3 lifecycle retention for Gidora & Sophidora attachments", "issue_type": "task", "status": "todo", "priority": "medium", "sprint": "WorkOS Q1", "assignee": "infra"},
-        ):
-            if gidora_create_issue(item, home=home_dir).get("ok"):
-                created["gidora"] += 1
+    _AUDIT_SUPPRESS.depth = getattr(_AUDIT_SUPPRESS, "depth", 0) + 1
+    try:
+        if gidora_list_issues(home=home_dir)["count"] == 0:
+            for item in (
+                {"project": "WORKOS", "title": "Enable ZeroAuthy OIDC SSO across all 10 Occupy Hydra services", "issue_type": "epic", "status": "in_progress", "priority": "high", "sprint": "WorkOS Q1", "assignee": "platform-team"},
+                {"project": "WORKOS", "title": "Wire SignXLine MSA envelopes to SalesCompel deal close", "issue_type": "story", "status": "in_review", "priority": "high", "sprint": "WorkOS Q1", "assignee": "revops"},
+                {"project": "ITSM", "title": "Configure AitherStrata S3 lifecycle retention for Gidora & Sophidora attachments", "issue_type": "task", "status": "todo", "priority": "medium", "sprint": "WorkOS Q1", "assignee": "infra"},
+            ):
+                if gidora_create_issue(item, home=home_dir).get("ok"):
+                    created["gidora"] += 1
 
-    if signxline_list_envelopes(home=home_dir)["count"] == 0:
-        for item in (
-            {"title": f"Enterprise Master Services Agreement — {org_slug.title()}", "recipient_name": "Alex Rivera", "recipient_email": f"alex@{org_slug}.example.com", "status": "sent", "document_summary": "Annual WorkOS + FAIRIES Server deployment MSA ($120,000 ARR)", "linked_account": f"{org_slug.title()} Holdings"},
-            {"title": "Mutual NDA & Data Processing Addendum (Zero-Egress)", "recipient_name": "Jordan Chen", "recipient_email": f"legal@{org_slug}.example.com", "status": "signed", "document_summary": "Sovereign local-first DPA with cryptographic awseal & awdit audit receipts", "linked_account": "Northwind Logistics"},
-        ):
-            if signxline_create_envelope(item, home=home_dir).get("ok"):
-                created["signxline"] += 1
+        if signxline_list_envelopes(home=home_dir)["count"] == 0:
+            for item in (
+                {"title": f"Enterprise Master Services Agreement — {org_slug.title()}", "recipient_name": "Alex Rivera", "recipient_email": f"alex@{org_slug}.example.com", "status": "sent", "document_summary": "Annual WorkOS + FAIRIES Server deployment MSA ($120,000 ARR)", "linked_account": f"{org_slug.title()} Holdings"},
+                {"title": "Mutual NDA & Data Processing Addendum (Zero-Egress)", "recipient_name": "Jordan Chen", "recipient_email": f"legal@{org_slug}.example.com", "status": "signed", "document_summary": "Sovereign local-first DPA with cryptographic awseal & awdit audit receipts", "linked_account": "Northwind Logistics"},
+            ):
+                if signxline_create_envelope(item, home=home_dir).get("ok"):
+                    created["signxline"] += 1
 
-    kb_id = ""
-    if sophidora_list_pages(home=home_dir)["count"] == 0:
-        r1 = sophidora_create_page(
-            {
-                "space_key": "ITSM",
-                "title": "ZeroAuthy OIDC + WorkOS Failover Runbook",
-                "body_markdown": "# ZeroAuthy OIDC Failover\n\n1. Verify `https://127.0.0.1:8443/healthz`.\n2. Run `awrun queue --json` to inspect active deploys.\n3. Verify tamper-evident `awdit` audit chain before promoting.",
-                "tags": ["runbook", "oidc", "zeroauthy", "workos"],
-                "linked_service": "zeroauthy",
-            },
-            home=home_dir,
-        )
-        if r1.get("ok"):
-            created["sophidora"] += 1
-            kb_id = str(r1["page"]["id"])
-        r2 = sophidora_create_page(
-            {
-                "space_key": "ENG",
-                "title": "OccupySaaS Architecture on Aitherium Infrastructure",
-                "body_markdown": "# OccupySaaS WorkOS\n\nAll 6 clean-room Apache-2.0 apps orchestrated by **AitherZero** `.psd1` playbooks, **AitherComet** Quadlets, and **awrun** priority queues.",
-                "tags": ["architecture", "aitherzero", "aithercomet", "awrun"],
-                "linked_service": "aithercomet",
-            },
-            home=home_dir,
-        )
-        if r2.get("ok"):
-            created["sophidora"] += 1
+        kb_id = ""
+        if sophidora_list_pages(home=home_dir)["count"] == 0:
+            r1 = sophidora_create_page(
+                {
+                    "space_key": "ITSM",
+                    "title": "ZeroAuthy OIDC + WorkOS Failover Runbook",
+                    "body_markdown": "# ZeroAuthy OIDC Failover\n\n1. Verify `https://127.0.0.1:8443/healthz`.\n2. Run `awrun queue --json` to inspect active deploys.\n3. Verify tamper-evident `awdit` audit chain before promoting.",
+                    "tags": ["runbook", "oidc", "zeroauthy", "workos"],
+                    "linked_service": "zeroauthy",
+                },
+                home=home_dir,
+            )
+            if r1.get("ok"):
+                created["sophidora"] += 1
+                kb_id = str(r1["page"]["id"])
+            r2 = sophidora_create_page(
+                {
+                    "space_key": "ENG",
+                    "title": "Occupy Hydra 10-Head Architecture on Aitherium Infrastructure",
+                    "body_markdown": "# Occupy Hydra WorkOS\n\nAll 10 clean-room Apache-2.0 apps orchestrated by **AitherZero** `.psd1` playbooks, **AitherComet** Quadlets, **Hydra Ops** autopilot, **Greetwell** `$0.00` AI support, **DataWell** `.anb` observability, and **awrun** priority queues.",
+                    "tags": ["architecture", "aitherzero", "aithercomet", "awrun", "hydra"],
+                    "linked_service": "aithercomet",
+                },
+                home=home_dir,
+            )
+            if r2.get("ok"):
+                created["sophidora"] += 1
 
-    if servidora_list_incidents(home=home_dir)["count"] == 0:
-        for item in (
-            {"short_description": "Verify AitherMail SMTP relay TLS cert for SignXLine envelope notifications", "description": "Ensure port 1025 Proton/AitherMail bridge delivers e-sign invites.", "priority": "P2", "state": "in_progress", "category": "email", "assigned_to": "it-ops", "linked_kb_page_id": kb_id},
-            {"short_description": "Onboard new engineering workstation into FAIRIES WorkOS + Gidora SSO", "description": "Standard workstation enrollment + SCIM group sync via awiam.", "priority": "P3", "state": "new", "category": "access", "assigned_to": "helpdesk", "linked_kb_page_id": kb_id},
-        ):
-            if servidora_create_incident(item, home=home_dir).get("ok"):
-                created["servidora"] += 1
+        if servidora_list_incidents(home=home_dir)["count"] == 0:
+            for item in (
+                {"short_description": "Verify AitherMail SMTP relay TLS cert for SignXLine envelope notifications", "description": "Ensure port 1025 Proton/AitherMail bridge delivers e-sign invites.", "priority": "P2", "state": "in_progress", "category": "email", "assigned_to": "it-ops", "linked_kb_page_id": kb_id},
+                {"short_description": "Onboard new engineering workstation into FAIRIES WorkOS + Gidora SSO", "description": "Standard workstation enrollment + SCIM group sync via awiam.", "priority": "P3", "state": "new", "category": "access", "assigned_to": "helpdesk", "linked_kb_page_id": kb_id},
+            ):
+                if servidora_create_incident(item, home=home_dir).get("ok"):
+                    created["servidora"] += 1
 
+        if list_serenehr_employees(org_slug, home=home_dir)["count"] == 0:
+            seeded_emps = []
+            for emp_spec in (
+                ("Maya Lin", f"maya@{org_slug}.example.com", "Principal Systems Engineer", "Engineering", "2025-02-01"),
+                ("Devon Brooks", f"devon@{org_slug}.example.com", "Staff Security Architect", "Security", "2025-05-15"),
+                ("Priya Nair", f"priya@{org_slug}.example.com", "Revenue Operations Lead", "Revenue", "2025-09-01"),
+            ):
+                er = create_serenehr_employee(
+                    org_slug,
+                    emp_spec[0],
+                    emp_spec[1],
+                    emp_spec[2],
+                    emp_spec[3],
+                    emp_spec[4],
+                    ada_vault_isolated=True,
+                    home=home_dir,
+                )
+                if er.get("ok"):
+                    created["serenehr_employees"] += 1
+                    seeded_emps.append(er["employee"]["emp_number"])
+            if seeded_emps and list_serenehr_pto(org_slug, home=home_dir)["count"] == 0:
+                if create_serenehr_pto(org_slug, seeded_emps[0], "2027-01-18", "2027-01-20", "Winter recharge", status="pending", home=home_dir).get("ok"):
+                    created["serenehr_pto"] += 1
+                if len(seeded_emps) > 1 and create_serenehr_pto(org_slug, seeded_emps[1], "2027-02-08", "2027-02-09", "Security conference", status="approved", home=home_dir).get("ok"):
+                    created["serenehr_pto"] += 1
+
+        if list_whisperwell_streams(org_slug, home=home_dir)["count"] == 0:
+            for sname, sdesc in (
+                ("ops-events", "Live Occupy Hydra cross-app telemetry, incidents, and awdit receipts"),
+                ("morning-brief", "60-second autonomous Hydra Ops T0/T1/T2 daily briefing room"),
+                ("engineering", "Platform, Gidora sprint handoffs, and A2A architecture discussions"),
+            ):
+                sr = create_whisperwell_stream(org_slug, sname, sdesc, is_private=False, home=home_dir)
+                if sr.get("ok"):
+                    created["whisperwell_streams"] += 1
+            if list_whisperwell_messages(org_slug, home=home_dir)["count"] == 0:
+                starter_msgs = (
+                    ("ops-events", "hydra-status", "@hydra-ops-agent", "All 10 Occupy Hydra heads registered; ZeroAuthy OIDC, Greetwell $0.00 AI support, DataWell .anb observability & awdit active."),
+                    ("morning-brief", "daily-digest", "@hydra-ops-agent", "60-Second Morning Brief ready: 3 T1 routine cards queued for 1-click approval, 2 T2 decision cards awaiting explicit sign-off."),
+                    ("engineering", "a2a-bridge", "@demi", "A2A/1.0 + A2UI v0.9 MCP-to-UI studio online across all 10 Occupy Hydra heads."),
+                )
+                for st_name, topic, sender, body_txt in starter_msgs:
+                    mr = post_whisperwell_message(org_slug, st_name, topic, sender, body_txt, home=home_dir)
+                    if mr.get("ok"):
+                        created["whisperwell_messages"] += 1
+
+        if list_greetwell_conversations(org_slug, home=home_dir)["count"] == 0:
+            c1 = create_greetwell_conversation(
+                org_slug,
+                "Taylor Morgan",
+                "taylor@northwind.example.com",
+                "Passkey SSO enrollment on Linux workstation",
+                channel="widget",
+                priority="high",
+                message="How do I enroll our team's Linux workstations using the 1-code ZeroAuthy domain join?",
+                home=home_dir,
+            )
+            if c1.get("ok"):
+                created["greetwell_conversations"] += 1
+                reply_greetwell_conversation(
+                    org_slug,
+                    c1["conversation"]["id"],
+                    "@greetwell-agent (Local AI · $0.00)",
+                    "Per Sophidora ZeroAuthy Runbook: open UprizeOS Server Manager -> Join Codes, issue UPRIZE-<ORG> code, and run awnix-oobe Join Organization. Resolution cost: $0.00.",
+                    ai_resolved=True,
+                    escalate_gidora=False,
+                    home=home_dir,
+                )
+            c2 = create_greetwell_conversation(
+                org_slug,
+                "Casey Rivera",
+                "casey@helios.example.com",
+                "Webhook retry timeout on SignXLine PDF seal callback",
+                channel="email",
+                priority="urgent",
+                message="Our webhook receiver timed out on large 40MB contract bundles — can engineering inspect retry backoff?",
+                home=home_dir,
+            )
+            if c2.get("ok"):
+                created["greetwell_conversations"] += 1
+
+        if list_datawell_monitors(org_slug, home=home_dir)["count"] == 0:
+            for m_name, m_q, m_thr, m_sev, m_head in (
+                ("ZeroAuthy OIDC Auth Availability SLO", "avg(last_5m):uptime{head:zeroauthy} < 99.9", 99.9, "critical", "zeroauthy"),
+                ("Greetwell Local AI p95 Latency", "p95(last_5m):greetwell.ai.latency_ms > 1500", 1500.0, "warning", "greetwell"),
+                ("10-Head Hydra awdit Receipt Continuity", "sum(last_15m):hydra.awdit.chain_breaks > 0", 0.0, "critical", "all"),
+            ):
+                if create_datawell_monitor(org_slug, m_name, m_q, m_thr, m_sev, m_head, home=home_dir).get("ok"):
+                    created["datawell_monitors"] += 1
+
+        if list_datawell_events(org_slug, home=home_dir)["count"] == 0:
+            for s_head, metric, val, sev in (
+                ("zeroauthy", "oidc.health.slo_pct", "99.98", "info"),
+                ("greetwell", "ai.resolution.cost_usd", "0.00", "info"),
+                ("datawell", "chronicle.anb.chain_verified", "10_heads_sealed", "info"),
+            ):
+                if ingest_datawell_event(org_slug, s_head, metric, val, sev, home=home_dir).get("ok"):
+                    created["datawell_events"] += 1
+    finally:
+        _AUDIT_SUPPRESS.depth = max(0, getattr(_AUDIT_SUPPRESS, "depth", 1) - 1)
+
+    _audit("occupysaas.demo.seeded", target=org_slug, fields={"created": created}, home_dir=home_dir)
     return {"ok": True, "org": org_slug, "created": created}
+
+
+seed_occupysaas_demo = seed_occupysaas_workos_demo
 
 
 # ── Real Multi-Engine Deployment Orchestrator (AitherZero / awrun / Comet / Quadlet) ──
@@ -1690,6 +2904,20 @@ def _render_quadlet_and_env(
             if "sophidora" in selected_apps:
                 env_lines.append("SERVIDORA_SOPHIDORA_URL=http://127.0.0.1:8086")
                 env_lines.append("SERVIDORA_SOPHIDORA_SPACE=ITSM")
+        if app_id == "serenehr":
+            env_lines.append("SERENEHR_ADA_VAULT_ISOLATED=true")
+            if en_links and "signxline" in selected_apps:
+                env_lines.append("SERENEHR_SIGNXLINE_URL=https://127.0.0.1:8444")
+        if app_id == "whisperwell":
+            env_lines.append("WHISPERWELL_ZULIP_API_V1=true")
+            env_lines.append(f"WHISPERWELL_RELAY_URL={app_url}")
+        if app_id == "greetwell":
+            env_lines.append("GREETWELL_LOCAL_AI_COST_USD=0.00")
+            if en_links and "gidora" in selected_apps:
+                env_lines.append("GREETWELL_GIDORA_URL=http://127.0.0.1:8084")
+        if app_id == "datawell":
+            env_lines.append("DATAWELL_CHRONICLE_ANB_ENABLED=true")
+            env_lines.append("DATAWELL_OTLP_ENABLED=true")
 
     quadlet_text = (
         "[Unit]\n"
@@ -2137,12 +3365,17 @@ def control_suite_app(app_id: str, action: str, home: Optional[Any] = None) -> D
 
 
 def get_suite_beadspace_items(home: Optional[Any] = None) -> Dict[str, Any]:
-    """Return Gidora issues, SignXLine envelopes, Sophidora pages & Servidora incidents for BeadSpace."""
+    """Return entities across all 10 Occupy Hydra heads for BeadSpace."""
     home_dir = _home(home)
+    org_slug = _clean_org(None, home_dir)
     return {
         "ok": True,
         "gidora_issues": gidora_list_issues(home=home_dir).get("issues", [])[:25],
         "signxline_envelopes": signxline_list_envelopes(home=home_dir).get("envelopes", [])[:25],
         "sophidora_pages": sophidora_list_pages(home=home_dir).get("pages", [])[:25],
         "servidora_incidents": servidora_list_incidents(home=home_dir).get("incidents", [])[:25],
+        "serenehr_employees": list_serenehr_employees(org_slug, home=home_dir).get("employees", [])[:25],
+        "whisperwell_streams": list_whisperwell_streams(org_slug, home=home_dir).get("streams", [])[:25],
+        "greetwell_conversations": list_greetwell_conversations(org_slug, home=home_dir).get("conversations", [])[:25],
+        "datawell_monitors": list_datawell_monitors(org_slug, home=home_dir).get("monitors", [])[:25],
     }

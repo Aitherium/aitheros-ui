@@ -350,7 +350,11 @@ _RUNTIME_AVAILABLE = _WEBKIT_AVAILABLE
 _RUNTIME_IMPORT_ERROR = _WEBKIT_IMPORT_ERROR
 
 _HEX_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,20}$")
-_VALID_SCENES = frozenset({"beadspace", "globe", "rolodex", "workspaces", "prompt", "server", "server-manager"})
+_VALID_SCENES = frozenset({
+    "beadspace", "globe", "rolodex", "workspaces", "prompt",
+    "server", "server-manager", "occupysaas",
+    "a2a", "mcp-ui", "hydra", "serenehr", "whisperwell", "greetwell", "datawell",
+})
 
 
 def is_trusted_bridge_origin(uri: str) -> bool:
@@ -540,7 +544,15 @@ def resolve_bridge_action(
             "signxline": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8444/", "signxline-esign"],
             "sophidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8086/", "sophidora-wiki"],
             "servidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8088/", "servidora-itsm"],
+            "serenehr": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8089/", "serenehr-people"],
+            "whisperwell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8091/", "whisperwell-chat"],
+            "greetwell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8093/", "greetwell-support"],
+            "datawell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8095/", "datawell-obs"],
             "occupysaas": [str(lbin / "awnix-uprize-desktop"), "--scene", "occupysaas"],
+            "a2a": [str(lbin / "awnix-uprize-desktop"), "--scene", "a2a"],
+            "a2a-studio": [str(lbin / "awnix-uprize-desktop"), "--scene", "a2a"],
+            "mcp-ui": [str(lbin / "awnix-uprize-desktop"), "--scene", "mcp-ui"],
+            "hydra": [str(lbin / "awnix-uprize-desktop"), "--scene", "hydra"],
             "server": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
             "server-manager": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
             "server_manager": [str(lbin / "awnix-uprize-desktop"), "--scene", "server-manager"],
@@ -1139,7 +1151,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap.add_argument(
         "--scene",
         default="",
-        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|server|server-manager|brain|extensions|backends|salescompel|zeroauthy|workos|occupysaas|gidora|signxline|sophidora|servidora|deploy|proton|mcp-ui|search|research|close-drawers) and exit",
+        help="Switch running Spatial Desktop scene (beadspace|globe|rolodex|workspaces|server|server-manager|brain|extensions|backends|salescompel|zeroauthy|workos|occupysaas|gidora|signxline|sophidora|servidora|serenehr|whisperwell|greetwell|datawell|a2a|hydra|deploy|proton|mcp-ui|search|research|close-drawers) and exit",
     )
     ap.add_argument(
         "--native-fallback",
@@ -1502,6 +1514,7 @@ BACKENDS_MODULE = "awnix_backends_api"
 WORKOS_MODULE = "awnix_workos_bridge"
 OCCUPYSAAS_MODULE = "awnix_occupysaas_suite"
 SERVER_MANAGER_MODULE = "awnix_server_manager"
+HYDRA_A2A_MODULE = "awnix_hydra_a2a"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
@@ -1510,6 +1523,7 @@ PLATFORM_API_PREFIXES = (
     "/api/workos/",
     "/api/occupysaas/",
     "/api/server/",
+    "/api/hydra/",
     "/api/search/",
     "/api/research/",
     "/api/browse",
@@ -2543,20 +2557,45 @@ def _platform_route_m4_m5(
             return http_c, res
         return _platform_payload(inv)
 
-    # ── M5: A2A Delegation · MCP-to-UI Auto-Projection · SkyDive / awdive dispatch ──
-    if path == "/api/a2a/delegate" and m == "POST":
-        agent = _clean_str(body.get("agent") or "@atlas", 64).lstrip("@").lower()
-        prompt = _clean_str(body.get("prompt"), 1000)
-        workspace = _clean_str(body.get("workspace") or body.get("workspace_id") or "default", 80)
-        if not _SAFE_TOKEN_RE.fullmatch(agent) or not prompt:
-            return 400, {"ok": False, "error": "agent_and_prompt_required"}
-        inv = platform_invoke(
-            ENTERPRISE_MODULE,
-            ("a2a_delegate",),
-            positional=(agent, prompt, workspace),
-            named={"agent": agent, "prompt": prompt, "workspace": workspace},
-        )
+    # ── M5: A2A Protocol · MCP-to-UI Studio · SkyDive / awdive dispatch ──
+    if path.startswith("/api/a2a/"):
+        a2a_res = _platform_route_a2a(m, path, query, body)
+        if a2a_res is not None:
+            return a2a_res
+
+    if path == "/api/mcp-ui/catalog" and m == "GET":
+        org = _clean_str((query.get("org") or ["acme"])[0], 32).lower() or "acme"
+        probe_live = (query.get("probe_live") or ["1"])[0] != "0"
+        inv = platform_invoke(HYDRA_A2A_MODULE, ("get_mcp_ui_catalog",), named={"org": org, "probe_live": probe_live})
         return _platform_payload(inv)
+
+    if path == "/api/mcp-ui/invoke" and m == "POST":
+        pack = _clean_str(body.get("pack"), 64).lower()
+        tool = _clean_str(body.get("tool") or body.get("tool_name"), 80).lower()
+        if not pack or not tool:
+            return 400, {"ok": False, "error": "pack_and_tool_required"}
+        args_obj = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+        inv = platform_invoke(
+            HYDRA_A2A_MODULE,
+            ("invoke_mcp_ui_tool",),
+            named={
+                "pack": pack,
+                "tool": tool,
+                "arguments": args_obj,
+                "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+                "confirm_t2": body.get("confirm_t2") is True,
+                "approval_card_id": _clean_str(body.get("approval_card_id"), 120),
+                "dry_run": body.get("dry_run") is True,
+            },
+        )
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict):
+            explicit = res.get("http_status")
+            if isinstance(explicit, int) and 400 <= explicit <= 599:
+                code = explicit
+            elif not res.get("ok") and code == 200:
+                code = 400
+        return code, res
 
     if path == "/api/spatial/capabilities" and m == "GET":
         return 200, {
@@ -2645,6 +2684,26 @@ def _platform_route_m4_m5(
                 if not isinstance(doc.get("hotbar_actions"), list) or not doc["hotbar_actions"]:
                     doc["hotbar_actions"] = synth["hotbar_actions"]
             return code, doc
+        inv = platform_invoke(
+            HYDRA_A2A_MODULE,
+            ("project_mcp_ui",),
+            named={
+                "pack": _clean_str(body.get("pack") or body.get("awpack"), 64),
+                "tool": _clean_str(body.get("tool") or body.get("tool_name"), 80),
+                "prompt": _clean_str(body.get("prompt"), 600),
+                "schema": body.get("schema") if isinstance(body.get("schema"), dict) else None,
+                "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            },
+        )
+        p_code, p_res = _platform_payload(inv)
+        if (
+            p_code == 200
+            and isinstance(p_res, dict)
+            and p_res.get("ok") is True
+            and isinstance(p_res.get("a2uiSource"), str)
+            and "createSurface" in p_res["a2uiSource"]
+        ):
+            return 200, p_res
         return 200, _fallback_mcp_ui_projection(body)
 
     if path == "/api/skydive/status" and m == "GET":
@@ -3165,7 +3224,187 @@ def platform_route(
         srv_res = _platform_route_server(m, path, query, body)
         if srv_res is not None:
             return srv_res
+
+    # ── Hydra Ops Autopilot (/api/hydra/*) ──
+    if path.startswith("/api/hydra/"):
+        hy_res = _platform_route_hydra(m, path, query, body)
+        if hy_res is not None:
+            return hy_res
     return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def _platform_route_a2a(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/a2a/* requests to awnix_hydra_a2a (14 Agent Cards, delegate, handoff, tasks, events, bidirectional UI events)."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        inv = platform_invoke(HYDRA_A2A_MODULE, (fn_name,), named=named or {})
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict):
+            explicit = res.get("http_status")
+            if isinstance(explicit, int) and 400 <= explicit <= 599:
+                code = explicit
+            elif not res.get("ok") and code == 200:
+                code = 400
+        return code, res
+
+    if path == "/api/a2a/agents" and m == "GET":
+        return _call("list_a2a_agents", {"org": q1("org", "acme") or "acme"})
+
+    if path == "/api/a2a/tasks" and m == "GET":
+        lim, err = _safe_int_param(q1("limit"), 30, min_val=1, max_val=200, field="limit")
+        if err is not None:
+            return err
+        return _call("list_a2a_tasks", {
+            "limit": lim,
+            "agent": q1("agent"),
+            "org": q1("org"),
+        })
+
+    if path == "/api/a2a/events" and m == "GET":
+        lim, err = _safe_int_param(q1("limit"), 40, min_val=1, max_val=200, field="limit")
+        if err is not None:
+            return err
+        return _call("list_agui_events", {
+            "limit": lim,
+            "task_id": q1("task_id"),
+            "org": q1("org"),
+        })
+
+    if path == "/api/a2a/delegate" and m == "POST":
+        agent = _clean_str(body.get("agent") or "@atlas", 64).lstrip("@").lower()
+        prompt = _clean_str(body.get("prompt"), 2000)
+        workspace = _clean_str(body.get("workspace") or body.get("workspace_id") or "default", 80)
+        if not _SAFE_TOKEN_RE.fullmatch(agent) or not prompt:
+            return 400, {"ok": False, "error": "agent_and_prompt_required"}
+        code, res = _call("delegate_a2a_task", {
+            "agent": agent,
+            "prompt": prompt,
+            "workspace": workspace,
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "generate_ui": body.get("generate_ui", True) is not False,
+            "parent_task_id": _clean_str(body.get("parent_task_id"), 80),
+            "handoff_from": _clean_str(body.get("handoff_from"), 64),
+            "context_envelope": body.get("context_envelope") if isinstance(body.get("context_envelope"), dict) else None,
+            "payload": body.get("payload") if isinstance(body.get("payload"), dict) else None,
+        })
+        if code == 503 and isinstance(res, dict) and not res.get("available"):
+            inv = platform_invoke(
+                ENTERPRISE_MODULE,
+                ("a2a_delegate",),
+                positional=(agent, prompt, workspace),
+                named={"agent": agent, "prompt": prompt, "workspace": workspace},
+            )
+            return _platform_payload(inv)
+        return code, res
+
+    if path == "/api/a2a/handoff" and m == "POST":
+        from_agent = _clean_str(body.get("from_agent") or "hydra", 64).lstrip("@").lower()
+        to_agent = _clean_str(body.get("to_agent") or "", 64).lstrip("@").lower()
+        prompt = _clean_str(body.get("prompt"), 2000)
+        if not _SAFE_TOKEN_RE.fullmatch(from_agent) or not _SAFE_TOKEN_RE.fullmatch(to_agent) or not prompt:
+            return 400, {"ok": False, "error": "from_agent_to_agent_and_prompt_required"}
+        return _call("handoff_a2a_task", {
+            "from_agent": from_agent,
+            "to_agent": to_agent,
+            "parent_task_id": _clean_str(body.get("parent_task_id"), 80),
+            "prompt": prompt,
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "payload": body.get("payload") if isinstance(body.get("payload"), dict) else None,
+            "generate_ui": body.get("generate_ui", True) is not False,
+        })
+
+    if path.startswith("/api/a2a/tasks/") and path.endswith("/event") and m == "POST":
+        tid = path[len("/api/a2a/tasks/"):-len("/event")].strip("/")
+        if not _SAFE_ID_RE.fullmatch(tid) or "/" in tid:
+            return 400, {"ok": False, "error": "invalid_task_id"}
+        action_name = _clean_str(body.get("action_name") or body.get("action"), 80)
+        if not action_name:
+            return 400, {"ok": False, "error": "action_name_required"}
+        return _call("handle_a2a_task_event", {
+            "task_id": tid,
+            "action_name": action_name,
+            "source_component_id": _clean_str(body.get("source_component_id"), 80),
+            "context": body.get("context") if isinstance(body.get("context"), dict) else None,
+            "data_model": body.get("data_model") if isinstance(body.get("data_model"), dict) else None,
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+        })
+
+    return None
+
+
+def _platform_route_hydra(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/hydra/* requests to awnix_hydra_a2a (60s Morning Brief, T0/T1/T2, Playbooks, Rollback)."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    def _call(fn_name: str, named: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+        inv = platform_invoke(HYDRA_A2A_MODULE, (fn_name,), named=named or {})
+        code, res = _platform_payload(inv)
+        if isinstance(res, dict):
+            explicit = res.get("http_status")
+            if isinstance(explicit, int) and 400 <= explicit <= 599:
+                code = explicit
+            elif not res.get("ok") and code == 200:
+                code = 400
+        return code, res
+
+    if path == "/api/hydra/ops/brief" and m == "GET":
+        return _call("get_hydra_ops_brief", {
+            "org": q1("org", "acme") or "acme",
+            "remote_url": q1("remote_url"),
+        })
+
+    if path == "/api/hydra/ops/approve-t1" and m == "POST":
+        cids = body.get("card_ids") if isinstance(body.get("card_ids"), list) else None
+        return _call("approve_t1_batch", {
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "card_ids": cids,
+        })
+
+    if path == "/api/hydra/ops/decide-t2" and m == "POST":
+        return _call("decide_t2_card", {
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "card_id": _clean_str(body.get("card_id"), 80),
+            "decision": _clean_str(body.get("decision") or "approve", 32),
+            "approval_card_id": _clean_str(body.get("approval_card_id"), 120),
+        })
+
+    if path == "/api/hydra/ops/playbook" and m == "POST":
+        return _call("run_hydra_playbook", {
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "playbook_id": _clean_str(body.get("playbook_id"), 64),
+            "payload": body.get("payload") if isinstance(body.get("payload"), dict) else body,
+            "dry_run": body.get("dry_run", True) is not False,
+            "confirm_t2": body.get("confirm_t2") is True,
+            "approval_card_id": _clean_str(body.get("approval_card_id"), 120),
+        })
+
+    if path == "/api/hydra/ops/rollback" and m == "POST":
+        return _call("rollback_hydra_receipt", {
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+            "receipt_id": _clean_str(body.get("receipt_id") or body.get("id"), 80),
+        })
+
+    if path == "/api/hydra/ops/seed-demo" and m == "POST":
+        return _call("seed_hydra_demo", {
+            "org": _clean_str(body.get("org") or "acme", 32).lower() or "acme",
+        })
+
+    return None
 
 
 def _platform_route_server(
@@ -3491,6 +3730,159 @@ def _platform_route_occupysaas(
         if not _SAFE_ID_RE.fullmatch(inc_id) or "/" in inc_id:
             return 400, {"ok": False, "error": "invalid_incident_id"}
         return _call("servidora_update_incident", {"incident_id": inc_id, "patch": body})
+
+    # SereneHR (BambooHR People Ops + Segregated ADA Medical Vault)
+    if path == "/api/occupysaas/serenehr/employees":
+        if m == "GET":
+            return _call("list_serenehr_employees", {
+                "org": q1("org", "acme") or "acme",
+                "department": q1("department"),
+                "status": q1("status"),
+            })
+        if m == "POST":
+            return _call("create_serenehr_employee", {
+                "org": str(body.get("org") or "acme"),
+                "name": str(body.get("name") or ""),
+                "email": str(body.get("email") or ""),
+                "role": str(body.get("role") or ""),
+                "department": str(body.get("department") or "Engineering"),
+                "start_date": str(body.get("start_date") or ""),
+                "ada_vault_isolated": body.get("ada_vault_isolated", True) is not False,
+                "manager": str(body.get("manager") or ""),
+            })
+    if path == "/api/occupysaas/serenehr/pto":
+        if m == "GET":
+            return _call("list_serenehr_pto", {
+                "org": q1("org", "acme") or "acme",
+                "status": q1("status"),
+                "employee_id": q1("employee_id"),
+            })
+        if m == "POST":
+            return _call("create_serenehr_pto", {
+                "org": str(body.get("org") or "acme"),
+                "employee_id": str(body.get("employee_id") or ""),
+                "start_date": str(body.get("start_date") or ""),
+                "end_date": str(body.get("end_date") or ""),
+                "reason": str(body.get("reason") or ""),
+                "status": str(body.get("status") or "pending"),
+            })
+        if m == "PATCH":
+            return _call("update_serenehr_pto", {
+                "org": str(body.get("org") or "acme"),
+                "pto_id": str(body.get("pto_id") or body.get("id") or ""),
+                "status": str(body.get("status") or ""),
+                "approved_by": str(body.get("approved_by") or "operator"),
+            })
+    if path.startswith("/api/occupysaas/serenehr/pto/") and m == "PATCH":
+        pto_id = path[len("/api/occupysaas/serenehr/pto/"):].strip("/")
+        if not _SAFE_ID_RE.fullmatch(pto_id) or "/" in pto_id:
+            return 400, {"ok": False, "error": "invalid_pto_id"}
+        return _call("update_serenehr_pto", {
+            "org": str(body.get("org") or "acme"),
+            "pto_id": pto_id,
+            "status": str(body.get("status") or ""),
+            "approved_by": str(body.get("approved_by") or "operator"),
+        })
+    if path == "/api/occupysaas/serenehr/onboarding" and m == "GET":
+        return _call("list_serenehr_onboarding", {
+            "org": q1("org", "acme") or "acme",
+            "employee_id": q1("employee_id"),
+        })
+
+    # Whisperwell (Zulip /api/v1/* Team & Agent Messaging Rooms)
+    if path == "/api/occupysaas/whisperwell/streams":
+        if m == "GET":
+            return _call("list_whisperwell_streams", {"org": q1("org", "acme") or "acme"})
+        if m == "POST":
+            return _call("create_whisperwell_stream", {
+                "org": str(body.get("org") or "acme"),
+                "name": str(body.get("name") or ""),
+                "description": str(body.get("description") or ""),
+                "is_private": bool(body.get("is_private", False)),
+            })
+    if path == "/api/occupysaas/whisperwell/messages":
+        if m == "GET":
+            lim, err_lim = _safe_int_param(q1("limit"), 50, min_val=1, max_val=200, field="limit")
+            if err_lim is not None:
+                return err_lim
+            return _call("list_whisperwell_messages", {
+                "org": q1("org", "acme") or "acme",
+                "stream": q1("stream"),
+                "limit": lim,
+            })
+        if m == "POST":
+            return _call("post_whisperwell_message", {
+                "org": str(body.get("org") or "acme"),
+                "stream": str(body.get("stream") or ""),
+                "topic": str(body.get("topic") or "general"),
+                "sender": str(body.get("sender") or "operator"),
+                "content": str(body.get("content") or ""),
+            })
+
+    # Greetwell (Intercom / Fin Drop-In Support & $0.00/Resolution Local AI)
+    if path == "/api/occupysaas/greetwell/conversations":
+        if m == "GET":
+            return _call("list_greetwell_conversations", {
+                "org": q1("org", "acme") or "acme",
+                "status": q1("status"),
+                "channel": q1("channel"),
+            })
+        if m == "POST":
+            return _call("create_greetwell_conversation", {
+                "org": str(body.get("org") or "acme"),
+                "customer_name": str(body.get("customer_name") or ""),
+                "customer_email": str(body.get("customer_email") or ""),
+                "subject": str(body.get("subject") or ""),
+                "channel": str(body.get("channel") or "widget"),
+                "priority": str(body.get("priority") or "normal"),
+                "message": str(body.get("message") or ""),
+            })
+    if path == "/api/occupysaas/greetwell/conversations/reply" and m == "POST":
+        return _call("reply_greetwell_conversation", {
+            "org": str(body.get("org") or "acme"),
+            "conversation_id": str(body.get("conversation_id") or body.get("id") or ""),
+            "sender": str(body.get("sender") or "operator"),
+            "body": str(body.get("body") or body.get("message") or ""),
+            "ai_resolved": bool(body.get("ai_resolved", False)),
+            "escalate_gidora": bool(body.get("escalate_gidora", False)),
+        })
+
+    # DataWell (Datadog-Compatible SLO Monitors, Metrics & Chronicle .anb Receipts)
+    if path == "/api/occupysaas/datawell/monitors":
+        if m == "GET":
+            return _call("list_datawell_monitors", {
+                "org": q1("org", "acme") or "acme",
+                "target_head": q1("target_head"),
+            })
+        if m == "POST":
+            return _call("create_datawell_monitor", {
+                "org": str(body.get("org") or "acme"),
+                "name": str(body.get("name") or ""),
+                "query": str(body.get("query") or ""),
+                "threshold": body.get("threshold", 95.0),
+                "severity": str(body.get("severity") or "warning"),
+                "target_head": str(body.get("target_head") or "all"),
+            })
+    if path == "/api/occupysaas/datawell/events":
+        if m == "GET":
+            lim, err_lim = _safe_int_param(q1("limit"), 50, min_val=1, max_val=200, field="limit")
+            if err_lim is not None:
+                return err_lim
+            return _call("list_datawell_events", {
+                "org": q1("org", "acme") or "acme",
+                "source_head": q1("source_head"),
+                "severity": q1("severity"),
+                "limit": lim,
+            })
+        if m == "POST":
+            return _call("ingest_datawell_event", {
+                "org": str(body.get("org") or "acme"),
+                "source_head": str(body.get("source_head") or "all"),
+                "metric_or_event": str(body.get("metric_or_event") or ""),
+                "value": body.get("value", ""),
+                "severity": str(body.get("severity") or "info"),
+                "receipt_id": str(body.get("receipt_id") or ""),
+            })
 
     return None
 
@@ -7245,11 +7637,17 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
     up_base = f"http://127.0.0.1:{upstream.server_address[1]}"
     prev_nexus = NEXUS_BASE_URL
     prev_env = os.environ.get("AWNIX_PLATFORM_LIB_DIR")
+    prev_hydra_db = os.environ.get("AWNIX_HYDRA_A2A_DB")
+    prev_suite_home = os.environ.get("AWNIX_SUITE_HOME")
+    prev_no_llm = os.environ.get("AWNIX_HYDRA_DISABLE_LLM_PROBE")
     td = tempfile.mkdtemp(prefix="awnix-uprize-platform-")
     Path(td, f"{EXTENSIONS_MODULE}.py").write_text(_FAKE_EXTENSIONS_MODULE, encoding="utf-8")
     Path(td, f"{ENTERPRISE_MODULE}.py").write_text(_FAKE_ENTERPRISE_MODULE, encoding="utf-8")
     Path(td, f"{BACKENDS_MODULE}.py").write_text(_FAKE_BACKENDS_MODULE, encoding="utf-8")
     os.environ["AWNIX_PLATFORM_LIB_DIR"] = td
+    os.environ["AWNIX_HYDRA_A2A_DB"] = str(Path(td, "hydra-a2a-selftest.db"))
+    os.environ["AWNIX_SUITE_HOME"] = td
+    os.environ["AWNIX_HYDRA_DISABLE_LLM_PROBE"] = "1"
     NEXUS_BASE_URL = up_base
     srv = UprizeLocalWebServer(web_dir=None, port=0)
     base = srv.start()
@@ -7453,20 +7851,25 @@ def _self_test_platform_bridge() -> Dict[str, Any]:
             os.environ.pop("AWNIX_PLATFORM_LIB_DIR", None)
         else:
             os.environ["AWNIX_PLATFORM_LIB_DIR"] = prev_env
+        if prev_hydra_db is None:
+            os.environ.pop("AWNIX_HYDRA_A2A_DB", None)
+        else:
+            os.environ["AWNIX_HYDRA_A2A_DB"] = prev_hydra_db
+        if prev_suite_home is None:
+            os.environ.pop("AWNIX_SUITE_HOME", None)
+        else:
+            os.environ["AWNIX_SUITE_HOME"] = prev_suite_home
+        if prev_no_llm is None:
+            os.environ.pop("AWNIX_HYDRA_DISABLE_LLM_PROBE", None)
+        else:
+            os.environ["AWNIX_HYDRA_DISABLE_LLM_PROBE"] = prev_no_llm
         with _PLATFORM_MOD_LOCK:
             _PLATFORM_MOD_CACHE.pop(EXTENSIONS_MODULE, None)
             _PLATFORM_MOD_CACHE.pop(ENTERPRISE_MODULE, None)
             _PLATFORM_MOD_CACHE.pop(BACKENDS_MODULE, None)
+            _PLATFORM_MOD_CACHE.pop(HYDRA_A2A_MODULE, None)
         zeroauthy_logout()
-        for fname in (f"{EXTENSIONS_MODULE}.py", f"{ENTERPRISE_MODULE}.py"):
-            try:
-                Path(td, fname).unlink()
-            except OSError:
-                pass
-        try:
-            Path(td).rmdir()
-        except OSError:
-            pass
+        shutil.rmtree(td, ignore_errors=True)
 
 
 def focus_window_via_wm(addr: str) -> Dict[str, Any]:
