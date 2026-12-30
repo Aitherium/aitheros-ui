@@ -959,20 +959,115 @@ def _read_active_os_tier(home: Optional[Path] = None) -> str:
     return "uprizeos"
 
 
-def _append_tier_query(url: str, tier: str) -> str:
-    """Attach ?tier=<aitheros|uprizeos> to loopback/web desktop URL unless already explicitly set."""
-    if not url or tier not in ("aitheros", "uprizeos"):
+_VALID_THEME_MODES = ("obsidian", "stone", "nordic", "forest", "contrast")
+
+
+def _normalize_theme_mode(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("stone", "light", "daylight", "paper", "warm-stone", "high-contrast-light"):
+        return "stone"
+    if s in ("nordic", "slate", "nordic-slate", "dusk"):
+        return "nordic"
+    if s in ("forest", "ember", "botanical", "forest-ember"):
+        return "forest"
+    if s in ("contrast", "high-contrast", "studio"):
+        return "contrast"
+    return "obsidian"
+
+
+def _read_active_color_scheme(home: Optional[Path] = None) -> str:
+    """Read active curated theme mode ('obsidian' | 'stone' | 'nordic' | 'forest' | 'contrast')."""
+    h = home or Path.home()
+    for p in (h / ".config" / "awnix" / "desktop.json", h / ".config" / "awnix" / "theme" / "darkglass-live.json"):
+        try:
+            if not p.is_file():
+                continue
+            raw = json.loads(p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if not isinstance(raw, dict):
+                continue
+            cs = str(raw.get("color_scheme") or raw.get("theme_mode") or "").strip().lower()
+            if cs:
+                return _normalize_theme_mode(cs)
+            th = raw.get("theme")
+            if isinstance(th, dict):
+                if th.get("theme_mode"):
+                    return _normalize_theme_mode(th.get("theme_mode"))
+                if "is_light" in th:
+                    return "stone" if bool(th.get("is_light")) else "obsidian"
+            if "is_light" in raw:
+                return "stone" if bool(raw.get("is_light")) else "obsidian"
+        except Exception:
+            continue
+    return "obsidian"
+
+
+def _append_tier_query(url: str, tier: str, appearance: Optional[str] = None) -> str:
+    """Attach ?tier=<aitheros|uprizeos>&appearance=<theme_mode> unless already explicitly set."""
+    if not url:
         return url
     try:
         parsed = urllib.parse.urlparse(url)
         q = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        if "tier" in q:
+        changed = False
+        if tier in ("aitheros", "uprizeos") and "tier" not in q:
+            q["tier"] = [tier]
+            changed = True
+        norm_a = _normalize_theme_mode(appearance) if appearance else ""
+        if norm_a in _VALID_THEME_MODES and "appearance" not in q:
+            q["appearance"] = [norm_a]
+            changed = True
+        if not changed:
             return url
-        q["tier"] = [tier]
         new_q = urllib.parse.urlencode(q, doseq=True)
         return urllib.parse.urlunparse(parsed._replace(query=new_q))
     except Exception:
         return url
+
+
+def _post_daemon_appearance_switch(scheme: str, *, timeout: float = 1.2) -> Optional[Dict[str, Any]]:
+    """Route curated theme switches directly through serialized aither-desktop daemon (:47936/appearance)."""
+    try:
+        import http.client as _hc
+        conn = _hc.HTTPConnection("127.0.0.1", 47936, timeout=timeout)
+        body = json.dumps({"scheme": scheme}).encode("utf-8")
+        conn.request("POST", "/appearance", body=body, headers={"Content-Type": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+        conn.close()
+        if 200 <= resp.status < 300:
+            doc = json.loads(raw.decode("utf-8", errors="ignore") or "{}")
+            if isinstance(doc, dict) and doc.get("ok"):
+                return doc
+    except Exception:
+        pass
+    return None
+
+
+def dispatch_appearance_switch(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+) -> Dict[str, Any]:
+    """Switch desktop curated theme palette via serialized aither-desktop daemon or CLI fallback."""
+    raw = str(body.get("scheme") or body.get("appearance") or body.get("color_scheme") or "toggle").strip().lower()
+    if raw not in ("obsidian", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle"):
+        return {"ok": False, "error": f"unsupported scheme: {raw}"}
+    norm = "toggle" if raw == "toggle" else _normalize_theme_mode(raw)
+    h = home or Path.home()
+    ad_bin = h / ".local" / "bin" / "aither-desktop"
+    if not ad_bin.is_file():
+        sib = Path(__file__).resolve().parent / "aither-desktop"
+        if sib.is_file():
+            ad_bin = sib
+    argv = [str(ad_bin), "color-scheme", norm]
+    if spawner is None and (home is None or h.resolve() == Path.home().resolve()):
+        res = _post_daemon_appearance_switch(norm)
+        if res is not None:
+            return res
+    spawn_fn = spawner if spawner is not None else _spawn_detached
+    ok = bool(spawn_fn(argv))
+    return {"ok": ok, "scheme": norm, "via": "cli", "argv": argv}
 
 
 def _post_daemon_stage_switch(stage: str, *, timeout: float = 1.2) -> bool:
@@ -1083,6 +1178,7 @@ def collect_os_snapshot() -> Dict[str, Any]:
         "fusion": _probe_port(8150),
     }
     active_tier = _read_active_os_tier()
+    color_scheme = _read_active_color_scheme()
     return {
         "workspaces": workspaces[:8],
         "windows": windows[:10],
@@ -1090,6 +1186,8 @@ def collect_os_snapshot() -> Dict[str, Any]:
         "activeApp": active_app,
         "uiShell": active_tier,
         "stage": active_tier,
+        "colorScheme": color_scheme,
+        "isLight": (color_scheme == "light"),
         "services": services,
         "drive": drive_st,
         "ts": round(time.time(), 2),
@@ -4917,7 +5015,7 @@ class UprizeLocalWebServer:
                     code, res = _win_handle(post_path)
                     self._send_json(res, code=code, cors_origin=cors)
                     return
-                if post_path in ("/api/drive", "/api/stage"):
+                if post_path in ("/api/drive", "/api/stage", "/api/appearance"):
                     if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
                         self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
                         return
@@ -4941,6 +5039,8 @@ class UprizeLocalWebServer:
                         return
                     if post_path == "/api/stage":
                         res = dispatch_stage_switch(body)
+                    elif post_path == "/api/appearance":
+                        res = dispatch_appearance_switch(body)
                     else:
                         res = dispatch_awdive_request(body)
                     self._send_json(res, code=200 if res.get("ok") else 400, cors_origin=cors)
@@ -6683,6 +6783,11 @@ if _GTK_AVAILABLE:
             elif cmd == "tier" and arg:
                 if self._backend is not None:
                     self._backend.dispatch_tier(arg)
+                GLib.idle_add(lambda: (self.win.set_visible(True) if self.win is not None else None, False)[1])
+            elif cmd == "hide":
+                GLib.idle_add(lambda: (self.win.set_visible(False) if self.win is not None else None, False)[1])
+            elif cmd == "show":
+                GLib.idle_add(lambda: (self.win.set_visible(True) if self.win is not None else None, False)[1])
             elif cmd == "reload":
                 self.reload_page()
 
@@ -7076,6 +7181,22 @@ if _WEBKIT_AVAILABLE:
             js = f"window.dispatchEvent(new CustomEvent('uprize:tier', {{ detail: {json.dumps({'tier': t})} }}));"
             self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
 
+        def _dispatch_appearance_js(self, scheme: str) -> None:
+            s = "light" if str(scheme or "").strip().lower() == "light" else "dark"
+            if self.webview is None:
+                return
+            rgba = Gdk.RGBA()
+            rgba.parse("#f5f8f6" if s == "light" else "#030508")
+            self.webview.set_background_color(rgba)
+            js = f"window.dispatchEvent(new CustomEvent('uprize:appearance', {{ detail: {json.dumps({'appearance': s})} }}));"
+            self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
+
+        def _dispatch_visibility_js(self, hidden: bool) -> None:
+            if self.webview is None:
+                return
+            js = f"window.dispatchEvent(new CustomEvent('uprize:visibility', {{ detail: {json.dumps({'hidden': bool(hidden)})} }}));"
+            self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
+
         def _handle_ctrl(self, raw: str) -> None:
             parts = raw.strip().split(None, 1)
             if not parts:
@@ -7085,7 +7206,29 @@ if _WEBKIT_AVAILABLE:
             if cmd == "scene" and arg:
                 GLib.idle_add(lambda: (self._dispatch_scene_js(arg), False)[1])
             elif cmd == "tier" and arg:
-                GLib.idle_add(lambda: (self._dispatch_tier_js(arg), False)[1])
+                def _do_tier(a: str = arg) -> bool:
+                    self._dispatch_tier_js(a)
+                    self._dispatch_visibility_js(False)
+                    if self.win is not None:
+                        self.win.set_visible(True)
+                    return False
+                GLib.idle_add(_do_tier)
+            elif cmd == "appearance" and arg:
+                GLib.idle_add(lambda a=arg: (self._dispatch_appearance_js(a), False)[1])
+            elif cmd == "hide":
+                def _do_hide() -> bool:
+                    self._dispatch_visibility_js(True)
+                    if self.win is not None:
+                        self.win.set_visible(False)
+                    return False
+                GLib.idle_add(_do_hide)
+            elif cmd == "show":
+                def _do_show() -> bool:
+                    self._dispatch_visibility_js(False)
+                    if self.win is not None:
+                        self.win.set_visible(True)
+                    return False
+                GLib.idle_add(_do_show)
             elif cmd == "reload":
                 GLib.idle_add(lambda: (self.reload_page(), False)[1])
 
@@ -8070,8 +8213,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             return _run_app_with_signals(app)
 
         active_tier = _read_active_os_tier()
+        active_appearance = _read_active_color_scheme()
         if active_tier in ("aitheros", "uprizeos") and target_url:
-            target_url = _append_tier_query(target_url, active_tier)
+            target_url = _append_tier_query(target_url, active_tier, appearance=active_appearance)
         args.url = target_url
         runtime_info["target_url"] = target_url
 

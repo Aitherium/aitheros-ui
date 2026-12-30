@@ -1377,6 +1377,53 @@ def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
         if dg_sec.startswith("#") and len(dg_sec) == 7 and dg_sec.lower() != "#e07a5f":
             palette["secondary"] = dg_sec
 
+    # Detect active curated 5-theme mode (obsidian | stone | nordic | forest | contrast)
+    raw_cs = str(desk_obj.get("color_scheme") or dg_obj.get("theme_mode") or "").strip().lower()
+    if raw_cs in ("stone", "light", "daylight", "paper", "warm-stone", "high-contrast-light"):
+        theme_mode = "stone"
+    elif raw_cs in ("nordic", "slate", "nordic-slate", "dusk"):
+        theme_mode = "nordic"
+    elif raw_cs in ("forest", "ember", "botanical", "forest-ember"):
+        theme_mode = "forest"
+    elif raw_cs in ("contrast", "high-contrast", "studio"):
+        theme_mode = "contrast"
+    elif raw_cs in ("dark", "night", "obsidian"):
+        theme_mode = "obsidian"
+    else:
+        desk_th = desk_obj.get("theme")
+        is_lt = bool((isinstance(desk_th, dict) and desk_th.get("is_light")) or dg_obj.get("is_light"))
+        theme_mode = "stone" if is_lt else "obsidian"
+    is_light = (theme_mode == "stone")
+
+    _HEARTH_CURATED_PALETTES = {
+        "stone": {
+            "fairies": {"bg_void": "#e4e0d8", "bg_mid": "#dad5cb", "bg_center": "#f3efe7", "primary": "#9a5510", "secondary": "#1d4ed8", "highlight": "#b45309", "card_bg": "rgba(243, 239, 231, 0.96)"},
+            "uprizeos": {"bg_void": "#e2dcd0", "bg_mid": "#d8d2c4", "bg_center": "#f5f0e7", "primary": "#0f6b4e", "secondary": "#0c4a6e", "highlight": "#047857", "card_bg": "rgba(245, 240, 231, 0.96)"},
+            "aitheros": {"bg_void": "#e2e0da", "bg_mid": "#d8d5cd", "bg_center": "#f4f2ec", "primary": "#1d4ed8", "secondary": "#6d28d9", "highlight": "#0369a1", "card_bg": "rgba(244, 242, 236, 0.96)"},
+            "hearth": {"bg_void": "#e6ded1", "bg_mid": "#ddd3c3", "bg_center": "#f4eee4", "primary": "#b84a1e", "secondary": "#9a5510", "highlight": "#c2410c", "card_bg": "rgba(244, 238, 228, 0.96)"},
+        },
+        "nordic": {
+            "fairies": {"bg_void": "#1f2438", "bg_mid": "#282f48", "bg_center": "#323b59", "primary": "#f3bd59", "secondary": "#6bc4ff", "highlight": "#ffd479", "card_bg": "rgba(40, 47, 72, 0.92)"},
+            "uprizeos": {"bg_void": "#1d2a2d", "bg_mid": "#25363a", "bg_center": "#2e4247", "primary": "#38d9a9", "secondary": "#6bc4ff", "highlight": "#6ee7b7", "card_bg": "rgba(37, 54, 58, 0.92)"},
+            "aitheros": {"bg_void": "#1f2836", "bg_mid": "#273245", "bg_center": "#303d54", "primary": "#6bc4ff", "secondary": "#a78bfa", "highlight": "#93c5fd", "card_bg": "rgba(39, 50, 69, 0.92)"},
+            "hearth": {"bg_void": "#232530", "bg_mid": "#2b2e3b", "bg_center": "#353949", "primary": "#f09a59", "secondary": "#e07a5f", "highlight": "#ffcf5c", "card_bg": "rgba(43, 46, 59, 0.92)"},
+        },
+        "forest": {
+            "fairies": {"bg_void": "#1a1118", "bg_mid": "#251822", "bg_center": "#32202e", "primary": "#f0b650", "secondary": "#6bc4ff", "highlight": "#ffd479", "card_bg": "rgba(37, 24, 34, 0.92)"},
+            "uprizeos": {"bg_void": "#101b16", "bg_mid": "#17261f", "bg_center": "#20342b", "primary": "#d8a648", "secondary": "#34d399", "highlight": "#f0c36d", "card_bg": "rgba(23, 38, 31, 0.92)"},
+            "aitheros": {"bg_void": "#111c1a", "bg_mid": "#182724", "bg_center": "#213430", "primary": "#52d6a8", "secondary": "#d8a648", "highlight": "#6ee7b7", "card_bg": "rgba(24, 39, 36, 0.92)"},
+            "hearth": {"bg_void": "#1b1411", "bg_mid": "#251c17", "bg_center": "#31251f", "primary": "#f49b56", "secondary": "#d8a648", "highlight": "#ffcf5c", "card_bg": "rgba(37, 28, 23, 0.92)"},
+        },
+        "contrast": {
+            "fairies": {"bg_void": "#050610", "bg_mid": "#0f1224", "bg_center": "#161b33", "primary": "#ffd24c", "secondary": "#38d6ff", "highlight": "#ffe082", "card_bg": "rgba(15, 18, 36, 0.98)"},
+            "uprizeos": {"bg_void": "#050b08", "bg_mid": "#0d1914", "bg_center": "#13241d", "primary": "#22f2a6", "secondary": "#38d6ff", "highlight": "#5ef8be", "card_bg": "rgba(13, 25, 20, 0.98)"},
+            "aitheros": {"bg_void": "#05070b", "bg_mid": "#0e131c", "bg_center": "#141b28", "primary": "#38d6ff", "secondary": "#c084fc", "highlight": "#7de3ff", "card_bg": "rgba(14, 19, 28, 0.98)"},
+            "hearth": {"bg_void": "#090807", "bg_mid": "#141210", "bg_center": "#1c1916", "primary": "#ff9e2c", "secondary": "#ffd24c", "highlight": "#ffd24c", "card_bg": "rgba(20, 18, 16, 0.98)"},
+        },
+    }
+    if theme_mode in _HEARTH_CURATED_PALETTES:
+        palette = dict(_HEARTH_CURATED_PALETTES[theme_mode].get(stage, _HEARTH_CURATED_PALETTES[theme_mode]["hearth"]))
+
     # Respect actual mmo_hotbar visibility for bottom clearance
     bottom_pad = int(base["bottom_pad"])
     mods = desk_obj.get("modules")
@@ -1389,6 +1436,8 @@ def load_active_shell_profile(home: Optional[Path] = None) -> Dict[str, Any]:
         "tier": base["tier"],
         "subtitle": base["subtitle"],
         "bottom_pad": bottom_pad,
+        "is_light": is_light,
+        "color_scheme": theme_mode,
         "palette": palette,
         "mtime": round(max(mtimes), 3) if mtimes else 0.0,
     }
@@ -1983,6 +2032,11 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         if target == "zen":
             return [str(lbin / "aither-desktop"), "set-layout", "zen"]
         return None
+    if act in ("theme.scheme", "appearance.set", "color-scheme"):
+        scheme = str(p.get("scheme") or p.get("appearance") or "toggle").strip().lower()
+        if scheme not in ("light", "dark", "toggle"):
+            scheme = "toggle"
+        return [str(lbin / "aither-desktop"), "color-scheme", scheme]
     if act == "overlay.toggle":
         return [str(lbin / "aither-desktop"), "overlay", "toggle"]
     if act == "overlay.web":
@@ -5093,6 +5147,45 @@ if _WEBKIT_AVAILABLE:
                 GLib.idle_add(lambda: (self._dispatch_js_cmd("replay-intro"), False)[1])
             elif cmd in ("open-extensions", "close-extensions", "open-brain", "close-brain", "brain-scope"):
                 GLib.idle_add(lambda c=cmd, a=arg: (self._dispatch_js_cmd(c, a), False)[1])
+            elif cmd == "hide":
+                def _do_hide() -> bool:
+                    self._warm_hidden = True
+                    if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                        self._dispatch_js_cmd("visibility", "", {"occluded": True})
+                    if self.win is not None:
+                        self.win.set_visible(False)
+                    return False
+                GLib.idle_add(_do_hide)
+            elif cmd == "show":
+                prof = load_active_shell_profile()
+                if arg in ("hearth", "fairies"):
+                    prof["stage"] = arg
+                def _do_show(p: Dict[str, Any] = prof) -> bool:
+                    self._warm_hidden = False
+                    if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                        rgba_bg = Gdk.RGBA()
+                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#040303")):
+                            self.webview.set_background_color(rgba_bg)
+                        self._dispatch_js_cmd("shell", str(p.get("stage") or "hearth"), {"shell_profile": p})
+                        self._dispatch_js_cmd("visibility", "", {"occluded": False})
+                    if self.win is not None:
+                        self.win.set_visible(True)
+                    return False
+                GLib.idle_add(_do_show)
+            elif cmd == "appearance":
+                prof = load_active_shell_profile()
+                norm_a = "stone" if arg in ("light", "stone", "daylight") else (arg if arg in ("obsidian", "nordic", "forest", "contrast") else ("obsidian" if arg == "dark" else ""))
+                if norm_a:
+                    prof["is_light"] = (norm_a == "stone")
+                    prof["color_scheme"] = norm_a
+                def _do_app(p: Dict[str, Any] = prof) -> bool:
+                    if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                        rgba_bg = Gdk.RGBA()
+                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#040303")):
+                            self.webview.set_background_color(rgba_bg)
+                        self._dispatch_js_cmd("shell", str(p.get("stage") or "hearth"), {"shell_profile": p})
+                    return False
+                GLib.idle_add(_do_app)
             elif cmd == "reload":
                 prof = load_active_shell_profile()
                 GLib.idle_add(lambda p=prof: (self._dispatch_js_cmd("reload", "", {"shell_profile": p}), False)[1])

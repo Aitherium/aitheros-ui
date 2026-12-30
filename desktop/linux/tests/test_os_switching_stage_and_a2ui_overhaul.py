@@ -103,12 +103,12 @@ def test_aitheros_and_uprizeos_share_spatial_surface_zero_restart_transition(
     monkeypatch.setattr(ad.subprocess, "run", lambda cmd, **_kw: (run_calls.append(list(cmd)) or mock.Mock(returncode=0)))
 
     ad._sync_desktop_surface_transition("aitheros", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
-    assert poked_uprize == ["tier aitheros"]
+    assert poked_uprize == ["appearance obsidian", "tier aitheros"]
     assert run_calls == [], f"Expected zero systemctl restarts on uprizeos->aitheros switch, got {run_calls}"
 
     poked_uprize.clear()
     ad._sync_desktop_surface_transition("uprizeos", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
-    assert poked_uprize == ["tier uprizeos"]
+    assert poked_uprize == ["appearance obsidian", "tier uprizeos"]
     assert run_calls == [], f"Expected zero systemctl restarts on aitheros->uprizeos switch, got {run_calls}"
 
 
@@ -181,3 +181,138 @@ def test_a2ui_host_rejects_audio_lora_hallucinations_and_parses_structured_json(
     assert any("Copy" in l for l in labels)
     assert any("Open Top Source" in l for l in labels)
     assert "Open Terminal" not in labels
+
+
+def test_contrasting_light_presets_for_all_four_os_editions_and_appearance_persistence() -> None:
+    """All 4 OS editions expose curated 5-theme contrasting presets (obsidian/stone/nordic/forest/contrast) and preserve color_scheme across OS switches."""
+    ad = _load("ad_light_presets_test", "aither-desktop")
+    for stage in ("hearth", "aitheros", "uprizeos", "fairies"):
+        for mode in ("stone", "nordic", "forest", "contrast"):
+            preset = f"{stage}-{mode}"
+            assert preset in ad.PRESETS, f"Missing curated preset {preset}"
+            assert ad._resolve_preset_for_stage(stage, {"color_scheme": mode}) == preset
+        # Legacy 'light' alias maps cleanly to editorial Warm Stone
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "light"}) == f"{stage}-stone"
+        assert ad.PRESETS[f"{stage}-stone"].get("is_light") is True
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "obsidian"}) != f"{stage}-stone"
+    assert ad._resolve_color_scheme({"color_scheme": "stone"}) == "stone"
+    assert ad._resolve_color_scheme({"color_scheme": "nordic"}) == "nordic"
+    assert ad._resolve_color_scheme({"color_scheme": "forest"}) == "forest"
+    assert ad._resolve_color_scheme({"color_scheme": "contrast"}) == "contrast"
+    assert ad._resolve_color_scheme({"color_scheme": "dark"}) == "obsidian"
+    assert ad._resolve_color_scheme({"theme": {"is_light": True}}) == "stone"
+
+
+def test_warm_standby_surface_transition_zero_cold_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Warm-standby transition flips Hearth <-> UprizeOS via hide/show sockets with ZERO systemctl stop/restart calls."""
+    ad = _load("ad_warm_standby_test", "aither-desktop")
+    active = {
+        "awnix-uprize-desktop.service": True,
+        "awnix-hearth-desktop.service": True,
+        "awnix-desktop-canvas.service": False,
+    }
+    poked_uprize: List[str] = []
+    poked_hearth: List[str] = []
+    run_calls: List[List[str]] = []
+
+    monkeypatch.setattr(ad.shutil, "which", lambda c: "/usr/bin/systemctl" if c == "systemctl" else None)
+    monkeypatch.setattr(ad, "_unit_active", lambda u: bool(active.get(u, False)))
+    monkeypatch.setattr(ad, "_poke_uprize_desktop", lambda cmd="reload": (poked_uprize.append(cmd) or "ok"))
+    monkeypatch.setattr(ad, "_poke_hearth_desktop", lambda cmd="reload": (poked_hearth.append(cmd) or "ok"))
+    monkeypatch.setattr(ad.subprocess, "run", lambda cmd, **_kw: (run_calls.append(list(cmd)) or mock.Mock(returncode=0)))
+
+    # Switch to HomeOS (hearth) in nordic theme -> shows hearth, hides uprize in warm standby (0 systemctl stops!)
+    ad._sync_desktop_surface_transition(
+        "hearth",
+        use_legacy_cairo=False,
+        has_hearth_bin=True,
+        has_uprize_bin=True,
+        color_scheme="nordic",
+        warm_standby=True,
+    )
+    assert "appearance nordic" in poked_hearth
+    assert "show hearth" in poked_hearth
+    assert "hide" in poked_uprize
+    assert run_calls == [], f"Warm standby should not kill services: {run_calls}"
+
+    # Switch back to UprizeOS -> shows uprizeos, hides hearth in warm standby (0 systemctl stops!)
+    poked_uprize.clear()
+    poked_hearth.clear()
+    ad._sync_desktop_surface_transition(
+        "uprizeos",
+        use_legacy_cairo=False,
+        has_hearth_bin=True,
+        has_uprize_bin=True,
+        color_scheme="nordic",
+        warm_standby=True,
+    )
+    assert "appearance nordic" in poked_uprize
+    assert "tier uprizeos" in poked_uprize
+    assert "hide" in poked_hearth
+    assert run_calls == [], f"Warm standby should not kill services: {run_calls}"
+
+
+def test_a2ui_daemon_timeout_never_spawns_duplicate_and_renders_rich_html_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout on live :9454 daemon returns pending (NOT None), offline fallback never leaks search wrapper, and HTML renders tables + Light Mode."""
+    a2 = _load("awnix_a2ui_wave2_test", "awnix-a2ui-host")
+
+    # 1. Socket read timeout on live daemon must return pending dict (not None -> prevents 15.014s duplicate spawn!)
+    def _raise_timeout(*_a: Any, **_kw: Any):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(a2.urllib.request, "urlopen", _raise_timeout)
+    res = a2._daemon_request("POST", "/spawn", {"prompt": "compare 5090 and 4090"}, timeout=1.0)
+    assert isinstance(res, dict) and res.get("ok") is True and res.get("pending") is True
+
+    # 2. Offline fallback must never leak internal 'Live local search results' prompt wrapper
+    offline_txt, backend = a2.query_local_ai_backend(
+        "Live local search results (ground your response in these facts):\n- Foo\n\nRequest: compare 5090 and 4090",
+        poster=lambda *_a, **_kw: None,
+        home=tmp_path,
+        raw_prompt="compare 5090 and 4090",
+        kind_hint="table",
+    )
+    assert backend == "offline-fallback"
+    assert "Live local search results" not in offline_txt
+    assert "compare 5090 and 4090" in offline_txt
+    assert "TABLE" in offline_txt
+
+    # 3. Rich table + verdict extraction + responsive HTML5 renderer (Light & Dark)
+    raw = json.dumps({
+        "title": "RTX 5090 vs RTX 4090",
+        "summary": "RTX 5090 wins raw compute and VRAM; RTX 4090 stays best value.",
+        "verdict": "Buy 5090 for 32 GB local AI; keep 4090 for gaming value.",
+        "metrics": [{"label": "VRAM", "value": "32 GB vs 24 GB"}],
+        "table": {
+            "columns": ["Spec", "RTX 5090", "RTX 4090", "Winner"],
+            "rows": [
+                ["VRAM", "32 GB GDDR7", "24 GB GDDR6X", "RTX 5090"],
+                ["TDP", "575 W", "450 W", "RTX 4090"],
+            ],
+        },
+        "sections": [{"heading": "Takeaways", "items": ["5090 has 1.79 TB/s bandwidth"]}],
+    })
+    tbl, verdict = a2._extract_rich_blocks(f"```json\n{raw}\n```")
+    assert tbl is not None and len(tbl["columns"]) == 4 and len(tbl["rows"]) == 2
+    assert "32 GB" in verdict
+
+    html = a2._build_a2ui_html({
+        "title": "▲ RTX 5090 vs RTX 4090",
+        "subtitle": "UprizeOS Dynamic AI Window · TABLE · spark:8124",
+        "kind": "table",
+        "accent": "#047857",
+        "is_light": True,
+        "summary": "RTX 5090 wins raw compute and VRAM.",
+        "verdict": verdict,
+        "table": tbl,
+        "metrics": [{"label": "VRAM", "value": "32 GB vs 24 GB"}],
+        "sources": [{"title": "TechPowerUp", "url": "https://www.techpowerup.com/gpu", "snippet": "Specs"}],
+        "sections": [{"heading": "Takeaways", "items": ["5090 has 1.79 TB/s bandwidth"]}],
+        "actions": [{"label": "↻ Refresh", "cmd": "a2ui:refresh"}],
+    })
+    assert 'data-appearance="light"' in html
+    assert "<table" in html and "RTX 5090" in html and "TechPowerUp" in html
+    assert "winner-pill" in html
+
