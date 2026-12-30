@@ -2083,6 +2083,8 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "opencopilot": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/copilot"), "opencopilot"],
             "forge-ide": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/copilot"), "forge-ide"],
             "mcp-portal": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/mcp"), "mcp-portal"],
+            "connect-workspace": [str(lbin / "awnix-open-app"), "https://www.openaw.org/w/openaw?connect=1", "connect-workspace"],
+            "connect": [str(lbin / "awnix-open-app"), "https://www.openaw.org/w/openaw?connect=1", "connect-workspace"],
             "router": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/models"), "aither-router"],
             "microsec": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/security"), "aither-microsec"],
             "build-app": [str(lbin / "awnix-open-app"), "https://www.openaw.org/build", "build-app"],
@@ -5299,6 +5301,7 @@ class HearthLocalWebServer:
                     "/api/packs-skills",
                     "/api/platform/software-factory",
                     "/api/theme",
+                    "/api/connect/status",
                 ):
                     bridge = _load_platform_bridge()
                     if bridge is None:
@@ -5795,6 +5798,10 @@ class HearthLocalWebServer:
                     "/api/packs-skills/action",
                     "/api/platform/dispatch",
                     "/api/theme",
+                    "/api/connect/harness",
+                    "/api/connect/mcp",
+                    "/api/connect/agent",
+                    "/api/connect/remove",
                 ) or path_clean.startswith("/api/mcp/decisions/"):
                     bridge = _load_platform_bridge()
                     if bridge is None:

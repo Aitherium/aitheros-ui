@@ -34,6 +34,7 @@ import copy
 import hashlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -733,12 +734,22 @@ def _scrub_secrets(obj: Any) -> Any:
     return obj
 
 
-def _atomic_write_json(path: Path, data: Any) -> None:
+def _atomic_write_json(path: Path, data: Any, *, mode: Optional[int] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
+        if mode is not None:
+            try:
+                os.fchmod(fd, mode)
+            except OSError:
+                pass
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        if mode is not None:
+            try:
+                os.chmod(tmp, mode)
+            except OSError:
+                pass
         os.replace(tmp, path)
     except Exception:
         try:
@@ -1717,6 +1728,8 @@ def build_platform_summary(
 
     windows = collect_hyprland_windows(hypr_runner=hypr_runner, force=force)
     persona_total = sum(len(a) for _, a in CANONICAL_FORGE_DIVISIONS)
+    conn_mcps = _load_connected_mcps(home=h)
+    conn_agents = _load_connected_agents(home=h)
     summary = {
         "ok": True,
         "ts": round(time.time(), 2),
@@ -1740,6 +1753,12 @@ def build_platform_summary(
         },
         "occupysaas_units": occ_units,
         "windows": windows,
+        "connected": {
+            "mcps_count": len(conn_mcps),
+            "agents_count": len(conn_agents),
+            "mcps": [{"id": m["id"], "name": m["name"], "transport": m["transport"], "status": m.get("status", "connected")} for m in conn_mcps],
+            "agents": [{"id": a["id"], "name": a["name"], "protocol": a["protocol"], "status": a.get("status", "connected")} for a in conn_agents],
+        },
         "catalog_counts": {
             "mcp_modules": MCP_TOTAL_MODULES,
             "mcp_tools": MCP_TOTAL_TOOLS,
@@ -2053,6 +2072,25 @@ def search_mcp_tools(
     if not pool_tools:
         for item in CANONICAL_MCP_TOOLS:
             pool_tools.append(copy.deepcopy(item))
+
+    # Merge registered BYO MCPs from ~/.aither/connected_mcps.json into 2-hop routed search
+    seen_names = {str(t.get("name") or "") for t in pool_tools}
+    for cm in _load_connected_mcps(home=h):
+        mod_slug = re.sub(r"[^a-z0-9_]+", "_", str(cm.get("name") or "byo").lower()).strip("_") or "byo"
+        for ct in cm.get("tools") or []:
+            if not isinstance(ct, dict) or not ct.get("name"):
+                continue
+            tname = str(ct["name"]).strip()
+            if tname in seen_names:
+                continue
+            seen_names.add(tname)
+            pool_tools.append({
+                "name": tname,
+                "module": mod_slug,
+                "description": str(ct.get("description") or f"Connected BYO MCP tool ({cm.get('name')})")[:240],
+                "tier": "aitheros",
+                "input_schema": ct.get("input_schema") if isinstance(ct.get("input_schema"), dict) else {"type": "object", "properties": {}, "required": []},
+            })
 
     # Strip quarantined decoy tools unconditionally
     pool_tools = [t for t in pool_tools if str(t.get("name") or "").strip() not in decoys]
@@ -2785,6 +2823,7 @@ def build_packs_skills_catalog(
     if div_f and f_personas:
         f_personas = [p for p in f_personas if p["division"] == div_f]
 
+    connected_agents = _load_connected_agents(home=h)
     return {
         "ok": True,
         "kind": kind_f,
@@ -2796,6 +2835,7 @@ def build_packs_skills_catalog(
         "bricks": f_bricks,
         "personas": f_personas,
         "divisions": divisions,
+        "connected_agents": connected_agents,
     }
 
 
@@ -3648,6 +3688,758 @@ def set_darkglass_theme(
     }
 
 
+# ── Deliverable 8: Universal + Connect Workspace Flow (/api/connect/*) ───────
+
+_SAFE_WORKSPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_CONNECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
+_SHELL_META_RE = re.compile(r"[;&|`$\x00\r\n<>]")
+_ALLOWED_STDIO_BINS = frozenset({
+    "npx", "uvx", "node", "python", "python3", "awnode", "adk", "docker", "podman", "deno", "bun",
+})
+_ALLOWED_AUTH_MODES = frozenset({"oauth2_pkce", "aither_secrets", "none"})
+_BLOCKED_SSRF_HOSTS = frozenset({
+    "localhost", "localhost.localdomain", "metadata", "metadata.google.internal",
+    "metadata.goog", "instance-data", "169.254.169.254", "100.100.100.200",
+})
+
+CONNECT_HARNESS_SPECS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "antigravity",
+        "name": "Google Antigravity",
+        "binaries": ("agy", "antigravity"),
+        "config_rel": ".gemini/antigravity/mcp_config.json",
+        "format": "json_server_url",
+    },
+    {
+        "id": "claude",
+        "name": "Claude Code",
+        "binaries": ("claude",),
+        "config_rel": ".claude.json",
+        "format": "json_http",
+    },
+    {
+        "id": "codex",
+        "name": "Codex",
+        "binaries": ("codex",),
+        "config_rel": ".codex/config.toml",
+        "format": "toml",
+    },
+    {
+        "id": "cursor",
+        "name": "Cursor",
+        "binaries": ("cursor",),
+        "config_rel": ".cursor/mcp.json",
+        "format": "json_url",
+    },
+    {
+        "id": "windsurf",
+        "name": "Windsurf",
+        "binaries": ("windsurf",),
+        "config_rel": ".codeium/windsurf/mcp_config.json",
+        "format": "json_server_url",
+    },
+    {
+        "id": "hermes",
+        "name": "Hermes",
+        "binaries": ("hermes",),
+        "config_rel": ".hermes/config.yaml",
+        "format": "yaml",
+    },
+)
+CONNECT_HARNESS_MAP: Dict[str, Dict[str, Any]] = {s["id"]: s for s in CONNECT_HARNESS_SPECS}
+
+
+def _sanitize_workspace_slug(raw: Any, default: str = "openaw") -> str:
+    s = re.sub(r"[^a-z0-9_-]+", "-", str(raw or "").strip().lower()).strip("-_")[:48]
+    if s and _SAFE_WORKSPACE_RE.fullmatch(s):
+        return s
+    return default
+
+
+def _connected_mcps_path(home: Optional[Path] = None) -> Path:
+    return _home_dir(home) / ".aither" / "connected_mcps.json"
+
+
+def _connected_agents_path(home: Optional[Path] = None) -> Path:
+    return _home_dir(home) / ".aither" / "connected_agents.json"
+
+
+def _load_connected_mcps(home: Optional[Path] = None) -> List[Dict[str, Any]]:
+    raw = _read_json_file(_connected_mcps_path(home=home), [])
+    if isinstance(raw, dict) and isinstance(raw.get("mcps"), list):
+        return [x for x in raw["mcps"] if isinstance(x, dict)]
+    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+
+def _save_connected_mcps(mcps: List[Dict[str, Any]], home: Optional[Path] = None) -> None:
+    _atomic_write_json(_connected_mcps_path(home=home), mcps[-200:], mode=0o600)
+
+
+def _load_connected_agents(home: Optional[Path] = None) -> List[Dict[str, Any]]:
+    raw = _read_json_file(_connected_agents_path(home=home), [])
+    if isinstance(raw, dict) and isinstance(raw.get("agents"), list):
+        return [x for x in raw["agents"] if isinstance(x, dict)]
+    return [x for x in raw if isinstance(x, dict)] if isinstance(raw, list) else []
+
+
+def _save_connected_agents(agents: List[Dict[str, Any]], home: Optional[Path] = None) -> None:
+    _atomic_write_json(_connected_agents_path(home=home), agents[-200:], mode=0o600)
+
+
+def _validate_remote_connect_url(raw_url: Any) -> Tuple[bool, str, Optional[str]]:
+    """Fail-closed SSRF-safe validation for remote Streamable-HTTP MCP / A2A URLs."""
+    s = str(raw_url or "").strip()
+    if not s or len(s) > 2048 or re.search(r"[\x00-\x20\x7f]", s):
+        return False, "", "invalid_url"
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except ValueError:
+        return False, "", "invalid_url"
+    if parsed.scheme.lower() != "https":
+        return False, "", "https_required"
+    if parsed.username is not None or parsed.password is not None:
+        return False, "", "credentials_in_url_forbidden"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False, "", "missing_hostname"
+    if host in _BLOCKED_SSRF_HOSTS or host.endswith((".localhost", ".local", ".internal")):
+        return False, "", "ssrf_blocked_host"
+    try:
+        ip = ipaddress.ip_address(host)
+        if getattr(ip, "ipv4_mapped", None) is not None:
+            ip = ip.ipv4_mapped
+        cgnat = ipaddress.ip_network("100.64.0.0/10")
+        if (
+            ip.is_loopback
+            or ip.is_private
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+            or (ip.version == 4 and ip in cgnat)
+        ):
+            return False, "", "ssrf_blocked_ip"
+    except ValueError:
+        # Hostname — must contain a dot (reject bare intranet hostnames)
+        if "." not in host:
+            return False, "", "ssrf_blocked_host"
+    return True, s, None
+
+
+def _validate_stdio_command(command: Any, args: Any = None) -> Tuple[bool, str, List[str], Optional[str]]:
+    """Validate local stdio MCP launcher without executing anything (allowlisted runtimes only)."""
+    cmd = str(command or "").strip()
+    if not cmd or len(cmd) > 256 or _SHELL_META_RE.search(cmd):
+        return False, "", [], "invalid_stdio_command"
+    base = Path(cmd).name.lower()
+    if base not in _ALLOWED_STDIO_BINS:
+        return False, "", [], f"disallowed_stdio_binary:{base}"
+    clean_args: List[str] = []
+    if args is not None:
+        if not isinstance(args, list) or len(args) > 32:
+            return False, "", [], "invalid_stdio_args"
+        for a in args:
+            sa = str(a)
+            if len(sa) > 256 or _SHELL_META_RE.search(sa):
+                return False, "", [], "unsafe_stdio_arg"
+            clean_args.append(sa)
+    return True, cmd, clean_args, None
+
+
+def _build_harness_command(harness_id: str, workspace: str, mcp_url: str) -> str:
+    if harness_id == "claude":
+        return f"claude mcp add --transport http aitherium-w-{workspace} {mcp_url}"
+    return f"adk connect w/{workspace} --{harness_id}"
+
+
+def _build_harness_snippet(spec: Dict[str, Any], workspace: str, mcp_url: str) -> str:
+    key = f"aitherium-w-{workspace}"
+    fmt = spec["format"]
+    if fmt == "json_server_url":
+        return json.dumps({"mcpServers": {key: {"serverUrl": mcp_url}}}, indent=2)
+    if fmt == "json_http":
+        return json.dumps({"mcpServers": {key: {"type": "http", "url": mcp_url}}}, indent=2)
+    if fmt == "json_url":
+        return json.dumps({"mcpServers": {key: {"url": mcp_url}}}, indent=2)
+    if fmt == "toml":
+        return f'[mcp_servers."{key}"]\nurl = "{mcp_url}"\n'
+    return f"mcp_servers:\n  {key}:\n    transport: http\n    url: {mcp_url}\n"
+
+
+def _detect_harness_binary(binaries: Sequence[str], home: Path) -> Optional[str]:
+    lbin = home / ".local" / "bin"
+    for b in binaries:
+        cand = lbin / b
+        if cand.is_file():
+            return str(cand)
+        found = shutil.which(b)
+        if found:
+            return found
+    return None
+
+
+def _inspect_harness_connected(cfg_path: Path, workspace: str, mcp_url: str) -> Tuple[bool, Optional[str]]:
+    if not cfg_path.is_file():
+        return False, None
+    try:
+        txt = cfg_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False, None
+    if mcp_url in txt:
+        return True, mcp_url
+    m = re.search(r"https://mcp\.aitherium\.com/[^\s\"']+|http://127\.0\.0\.1:8182[^\s\"']*", txt)
+    if m:
+        return True, m.group(0)
+    if f"aitherium-w-{workspace}" in txt:
+        return True, mcp_url
+    return False, None
+
+
+def _collect_connected_sessions(
+    *,
+    home: Path,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+    limit: int = 16,
+) -> List[Dict[str, Any]]:
+    sessions: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    # 1. Local ~/.aither/antigravity_sessions/*.json
+    ag_dir = home / ".aither" / "antigravity_sessions"
+    if ag_dir.is_dir():
+        try:
+            files = sorted(ag_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+        except OSError:
+            files = []
+        for f in files:
+            doc = _read_json_file(f, None)
+            if not isinstance(doc, dict):
+                continue
+            sid = str(doc.get("sessionId") or doc.get("id") or f.stem)
+            if sid in seen_ids:
+                continue
+            seen_ids.add(sid)
+            sessions.append({
+                "id": sid,
+                "harness": str(doc.get("harness") or "antigravity"),
+                "harness_label": str(doc.get("harnessLabel") or "Google Antigravity"),
+                "title": str(doc.get("title") or sid)[:120],
+                "cwd": str(doc.get("cwd") or "")[:180],
+                "status": str(doc.get("status") or ("running" if doc.get("live") else "idle")),
+                "live": bool(doc.get("live", False)),
+                "model_name": str(doc.get("modelName") or ""),
+                "started_at": str(doc.get("startedAt") or ""),
+                "source": "antigravity_sessions",
+            })
+
+    # 2. Live awsh :8362/sessions/unified (best-effort 1.5s probe; skipped offline)
+    if not _is_test_offline() or probe_fn is not None:
+        tok = _read_bearer_token(home=home, env_keys=("AWSH_TOKEN", "AITHER_LOCAL_TOKEN"))
+        hdrs = {"Authorization": f"Bearer {tok}"} if tok else {}
+        for base in _candidate_service_urls(8362):
+            url = f"{base}/sessions/unified"
+            if probe_fn is not None:
+                ok, _code, data, _err = probe_fn(url, PROBE_TIMEOUT_S)
+            else:
+                ok, _code, data, _err = _http_probe_json(url, headers=hdrs, timeout=PROBE_TIMEOUT_S)
+            if not ok or not isinstance(data, dict):
+                continue
+            raw_list = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+            for item in raw_list:
+                if len(sessions) >= limit or not isinstance(item, dict):
+                    break
+                sid = str(item.get("id") or item.get("session_id") or "")
+                if not sid or sid in seen_ids:
+                    continue
+                seen_ids.add(sid)
+                sessions.append({
+                    "id": sid,
+                    "harness": str(item.get("harness") or "awsh"),
+                    "harness_label": str(item.get("harness_label") or item.get("harness") or "awsh"),
+                    "title": str(item.get("title") or sid)[:120],
+                    "cwd": str(item.get("cwd") or "")[:180],
+                    "status": str(item.get("status") or "running"),
+                    "live": bool(item.get("live", True)),
+                    "model_name": str(item.get("model") or item.get("model_name") or ""),
+                    "started_at": str(item.get("started_at") or ""),
+                    "source": "awsh_unified",
+                })
+            break
+
+    return sessions[:limit]
+
+
+def build_connect_status(
+    *,
+    workspace: str = "openaw",
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Dict[str, Any]:
+    """GET /api/connect/status — detect harnesses, commands, sessions, BYO MCPs & A2A/ACP agents."""
+    h = _home_dir(home)
+    ws = _sanitize_workspace_slug(workspace, default="openaw")
+    mcp_url = f"https://mcp.aitherium.com/w/{ws}/mcp"
+
+    harnesses: List[Dict[str, Any]] = []
+    commands: Dict[str, str] = {"all": f"adk connect w/{ws} --all"}
+    for spec in CONNECT_HARNESS_SPECS:
+        hid = spec["id"]
+        cfg_path = h / spec["config_rel"]
+        binary = _detect_harness_binary(spec["binaries"], h)
+        connected, target = _inspect_harness_connected(cfg_path, ws, mcp_url)
+        installed = bool(binary) or cfg_path.is_file() or cfg_path.parent.is_dir()
+        cmd = _build_harness_command(hid, ws, mcp_url)
+        commands[hid] = cmd
+        harnesses.append({
+            "id": hid,
+            "name": spec["name"],
+            "installed": installed,
+            "connected": connected,
+            "connected_target": target,
+            "config_path": f"~/{spec['config_rel']}",
+            "binary": binary,
+            "command": cmd,
+            "snippet": _build_harness_snippet(spec, ws, mcp_url),
+        })
+
+    sessions = _collect_connected_sessions(home=h, probe_fn=probe_fn)
+    connected_mcps = _load_connected_mcps(home=h)
+    connected_agents = _load_connected_agents(home=h)
+
+    return {
+        "ok": True,
+        "ts": round(time.time(), 2),
+        "workspace": ws,
+        "mcp_url": mcp_url,
+        "routed_mode": True,
+        "meta_tools": list(META_TOOLS),
+        "device_pair_url": f"https://a30.link/pair?workspace={ws}",
+        "device_pair_command": f"adk login && adk connect w/{ws} --all",
+        "mcp_json_snippet": {
+            "mcpServers": {
+                f"aitherium-w-{ws}": {
+                    "type": "http",
+                    "url": mcp_url,
+                }
+            }
+        },
+        "harnesses": harnesses,
+        "commands": commands,
+        "sessions": sessions,
+        "connected_mcps": connected_mcps,
+        "connected_agents": connected_agents,
+        "counts": {
+            "harnesses_installed": sum(1 for x in harnesses if x["installed"]),
+            "harnesses_connected": sum(1 for x in harnesses if x["connected"]),
+            "sessions": len(sessions),
+            "connected_mcps": len(connected_mcps),
+            "connected_agents": len(connected_agents),
+        },
+    }
+
+
+def _wire_single_harness(
+    spec: Dict[str, Any],
+    workspace: str,
+    mcp_url: str,
+    *,
+    home: Path,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    hid = spec["id"]
+    cfg_path = home / spec["config_rel"]
+    key = f"aitherium-w-{workspace}"
+    fmt = spec["format"]
+    cmd = _build_harness_command(hid, workspace, mcp_url)
+
+    if fmt.startswith("json_"):
+        existing = _read_json_file(cfg_path, {})
+        if not isinstance(existing, dict):
+            existing = {}
+        servers = existing.get("mcpServers")
+        if not isinstance(servers, dict):
+            servers = {}
+        else:
+            servers = copy.deepcopy(servers)
+        if fmt == "json_server_url":
+            servers[key] = {"serverUrl": mcp_url}
+        elif fmt == "json_http":
+            servers[key] = {"type": "http", "url": mcp_url}
+        else:
+            servers[key] = {"url": mcp_url}
+        updated = dict(existing)
+        updated["mcpServers"] = servers
+        new_text = json.dumps(updated, indent=2) + "\n"
+        preview = json.dumps({"mcpServers": {key: servers[key]}}, indent=2)
+    elif fmt == "toml":
+        old_text = cfg_path.read_text(encoding="utf-8", errors="ignore") if cfg_path.is_file() else ""
+        header = f'[mcp_servers."{key}"]'
+        block = f'{header}\nurl = "{mcp_url}"\n'
+        if header in old_text:
+            new_text = re.sub(
+                rf'\[mcp_servers\."{re.escape(key)}"\][^\[]*',
+                block + "\n",
+                old_text,
+                count=1,
+            )
+        else:
+            sep = "\n" if (old_text and not old_text.endswith("\n")) else ""
+            new_text = f"{old_text}{sep}\n{block}" if old_text else block
+        preview = block
+    else:  # yaml (hermes)
+        old_text = cfg_path.read_text(encoding="utf-8", errors="ignore") if cfg_path.is_file() else ""
+        block = f"mcp_servers:\n  {key}:\n    transport: http\n    url: {mcp_url}\n"
+        if f"  {key}:" in old_text:
+            new_text = old_text
+        elif "mcp_servers:" in old_text:
+            new_text = old_text.rstrip() + f"\n  {key}:\n    transport: http\n    url: {mcp_url}\n"
+        else:
+            new_text = (old_text.rstrip() + "\n\n" + block) if old_text.strip() else block
+        preview = block
+
+    backup_rel: Optional[str] = None
+    written = False
+    if not dry_run:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if cfg_path.is_file():
+            bak = cfg_path.with_suffix(cfg_path.suffix + ".bak")
+            shutil.copy2(cfg_path, bak)
+            backup_rel = f"~/{spec['config_rel']}.bak"
+        fd, tmp = tempfile.mkstemp(prefix=f".{cfg_path.name}.", suffix=".tmp", dir=str(cfg_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(new_text)
+            os.replace(tmp, cfg_path)
+            written = True
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "harness": hid,
+        "config_path": f"~/{spec['config_rel']}",
+        "backup_path": backup_rel,
+        "command": cmd,
+        "written": written,
+        "preview": preview,
+    }
+
+
+def connect_coding_harness(
+    harness: str,
+    *,
+    workspace: str = "openaw",
+    dry_run: bool = False,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/connect/harness — strictly allowlisted scoped --routed MCP auto-wirer."""
+    h = _home_dir(home)
+    hid = str(harness or "").strip().lower()
+    ws = _sanitize_workspace_slug(workspace, default="openaw")
+    mcp_url = f"https://mcp.aitherium.com/w/{ws}/mcp"
+
+    if hid == "all":
+        targets = list(CONNECT_HARNESS_SPECS)
+    elif hid in CONNECT_HARNESS_MAP:
+        targets = [CONNECT_HARNESS_MAP[hid]]
+    else:
+        return 400, {
+            "ok": False,
+            "harness": hid,
+            "workspace": ws,
+            "mcp_url": mcp_url,
+            "dry_run": bool(dry_run),
+            "results": [],
+            "error": "invalid_harness",
+            "valid": ["all"] + [s["id"] for s in CONNECT_HARNESS_SPECS],
+        }
+
+    results = [_wire_single_harness(spec, ws, mcp_url, home=h, dry_run=bool(dry_run)) for spec in targets]
+    return 200, {
+        "ok": True,
+        "harness": hid,
+        "workspace": ws,
+        "mcp_url": mcp_url,
+        "dry_run": bool(dry_run),
+        "results": results,
+        "error": None,
+    }
+
+
+def _normalize_declared_tools(raw_tools: Any, server_name: str) -> List[Dict[str, Any]]:
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(server_name or "byo").lower()).strip("_") or "byo"
+    out: List[Dict[str, Any]] = []
+    if isinstance(raw_tools, list) and raw_tools:
+        for item in raw_tools[:64]:
+            if isinstance(item, str) and item.strip():
+                tname = item.strip()[:120]
+                desc = f"{server_name} tool"
+                schema: Dict[str, Any] = {"type": "object", "properties": {}, "required": []}
+            elif isinstance(item, dict) and str(item.get("name") or "").strip():
+                tname = str(item["name"]).strip()[:120]
+                desc = str(item.get("description") or f"{server_name} tool")[:240]
+                schema = item.get("input_schema") if isinstance(item.get("input_schema"), dict) else {"type": "object", "properties": {}, "required": []}
+            else:
+                continue
+            acc = classify_mcp_tool_access(tname)
+            out.append({
+                "name": tname,
+                "description": desc,
+                "access": acc,
+                "requires_approval": acc == "write",
+                "input_schema": schema,
+            })
+    if not out:
+        # Provide default read-safe status/search + write-gated action stubs so 2-hop search indexes the MCP cleanly
+        for tname, desc in (
+            (f"{slug}_status", f"Inspect {server_name} MCP connector status."),
+            (f"{slug}_search", f"Search items across connected {server_name} MCP server."),
+            (f"{slug}_create_item", f"Create or mutate a record in {server_name} (Decision-Card gated)."),
+        ):
+            acc = classify_mcp_tool_access(tname)
+            out.append({
+                "name": tname,
+                "description": desc,
+                "access": acc,
+                "requires_approval": acc == "write",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": []},
+            })
+    return out
+
+
+def register_connected_mcp(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/connect/mcp — register remote Streamable-HTTP MCP or pasted mcp.json stdio servers."""
+    h = _home_dir(home)
+    ws = _sanitize_workspace_slug(body.get("workspace"), default="openaw")
+    auth_mode = str(body.get("auth_mode") or "oauth2_pkce").strip().lower()
+    if auth_mode not in _ALLOWED_AUTH_MODES:
+        return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "invalid_auth_mode"}
+    envelope = str(body.get("agent_envelope") or "aither").strip().lower()
+    if envelope not in AGENT_CAPABILITY_ENVELOPES:
+        envelope = "aither"
+
+    raw_mcp_json = body.get("mcp_json")
+    candidates: List[Dict[str, Any]] = []
+
+    if raw_mcp_json is not None and raw_mcp_json != "":
+        if isinstance(raw_mcp_json, str):
+            try:
+                parsed_json = json.loads(raw_mcp_json)
+            except ValueError:
+                return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "invalid_mcp_json"}
+        elif isinstance(raw_mcp_json, dict):
+            parsed_json = raw_mcp_json
+        else:
+            return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "invalid_mcp_json"}
+        servers_map = parsed_json.get("mcpServers") if isinstance(parsed_json.get("mcpServers"), dict) else parsed_json
+        if not isinstance(servers_map, dict) or not servers_map:
+            return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "empty_mcp_servers"}
+        for sname, sdef in list(servers_map.items())[:16]:
+            if not isinstance(sdef, dict):
+                continue
+            url_v = sdef.get("url") or sdef.get("serverUrl")
+            cmd_v = sdef.get("command")
+            env_v = sdef.get("env") if isinstance(sdef.get("env"), dict) else {}
+            candidates.append({
+                "name": str(sname).strip()[:64],
+                "transport": "http" if url_v else "stdio",
+                "url": url_v,
+                "command": cmd_v,
+                "args": sdef.get("args") if isinstance(sdef.get("args"), list) else [],
+                "env_keys": sorted(str(k)[:64] for k in env_v.keys()),
+                "tools": sdef.get("tools") or body.get("tools"),
+            })
+    else:
+        transport = str(body.get("transport") or ("http" if body.get("url") else "stdio")).strip().lower()
+        if transport not in ("http", "stdio"):
+            return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "invalid_transport"}
+        name_raw = str(body.get("name") or "").strip()
+        if not name_raw and body.get("url"):
+            try:
+                host_p = urllib.parse.urlparse(str(body["url"])).hostname or "remote-mcp"
+                name_raw = host_p.split(".")[0] or "remote-mcp"
+            except ValueError:
+                name_raw = "remote-mcp"
+        env_v = body.get("env") if isinstance(body.get("env"), dict) else {}
+        candidates.append({
+            "name": name_raw[:64],
+            "transport": transport,
+            "url": body.get("url"),
+            "command": body.get("command"),
+            "args": body.get("args") if isinstance(body.get("args"), list) else [],
+            "env_keys": sorted(str(k)[:64] for k in env_v.keys()),
+            "tools": body.get("tools"),
+        })
+
+    if not candidates:
+        return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": "no_mcp_server_specified"}
+
+    validated_records: List[Dict[str, Any]] = []
+    for cand in candidates:
+        cname = str(cand.get("name") or "").strip()
+        if not cname or not _SAFE_CONNECT_NAME_RE.fullmatch(cname):
+            return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": f"invalid_mcp_name:{cname}"}
+        tr = str(cand.get("transport") or "http").lower()
+        clean_url: Optional[str] = None
+        clean_cmd: Optional[str] = None
+        clean_args: List[str] = []
+        if tr == "http":
+            ok_u, clean_url, err_u = _validate_remote_connect_url(cand.get("url"))
+            if not ok_u:
+                return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": err_u or "invalid_url"}
+        else:
+            ok_c, clean_cmd, clean_args, err_c = _validate_stdio_command(cand.get("command"), cand.get("args"))
+            if not ok_c:
+                return 400, {"ok": False, "added_count": 0, "mcps": [], "mcp": None, "error": err_c or "invalid_stdio_command"}
+
+        tools = _normalize_declared_tools(cand.get("tools"), cname)
+        slug = re.sub(r"[^a-z0-9_-]+", "-", cname.lower()).strip("-") or "mcp"
+        rec_id = f"mcp_{slug}_{uuid.uuid4().hex[:6]}"
+        validated_records.append({
+            "id": rec_id,
+            "name": cname,
+            "transport": tr,
+            "url": clean_url,
+            "command": clean_cmd,
+            "args": clean_args,
+            "env_keys": list(cand.get("env_keys") or []),
+            "auth_mode": auth_mode,
+            "workspace": ws,
+            "agent_envelope": envelope,
+            "confinement": {
+                "runner": "awrun",
+                "firewall": "awwall",
+                "confined": True,
+            },
+            "tools": tools,
+            "read_tools_count": sum(1 for t in tools if t["access"] == "read"),
+            "write_tools_count": sum(1 for t in tools if t["access"] == "write"),
+            "status": "connected",
+            "created_at": round(time.time(), 2),
+        })
+
+    existing = _load_connected_mcps(home=h)
+    # Replace same-name connector cleanly so re-pasting mcp.json is idempotent
+    new_names = {r["name"].lower() for r in validated_records}
+    merged = [m for m in existing if str(m.get("name") or "").lower() not in new_names]
+    merged.extend(validated_records)
+    _save_connected_mcps(merged, home=h)
+    clear_caches()
+    return 200, {
+        "ok": True,
+        "added_count": len(validated_records),
+        "mcps": validated_records,
+        "mcp": validated_records[0],
+        "error": None,
+    }
+
+
+def register_connected_agent(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/connect/agent — register external A2A or ACP agent with tight capability envelope."""
+    h = _home_dir(home)
+    name = str(body.get("name") or "").strip()
+    if not name or not _SAFE_CONNECT_NAME_RE.fullmatch(name):
+        return 400, {"ok": False, "agent": None, "error": "invalid_agent_name"}
+    protocol = str(body.get("protocol") or "a2a").strip().lower()
+    if protocol not in ("a2a", "acp"):
+        return 400, {"ok": False, "agent": None, "error": "invalid_protocol"}
+
+    card_url: Optional[str] = None
+    acp_cmd: Optional[str] = None
+    if protocol == "a2a":
+        ok_u, card_url, err_u = _validate_remote_connect_url(body.get("agent_card_url") or body.get("url"))
+        if not ok_u:
+            return 400, {"ok": False, "agent": None, "error": err_u or "invalid_agent_card_url"}
+    else:
+        ok_c, acp_cmd, _a, err_c = _validate_stdio_command(body.get("command"), [])
+        if not ok_c:
+            return 400, {"ok": False, "agent": None, "error": err_c or "invalid_acp_command"}
+
+    raw_ns = body.get("allowed_namespaces")
+    allowed_ns: List[str] = []
+    if isinstance(raw_ns, list):
+        for ns in raw_ns[:16]:
+            sns = str(ns or "").strip().lower()
+            if sns and re.fullmatch(r"[a-z0-9_.-]+(?:\.\*|\*)?", sns):
+                allowed_ns.append(sns)
+    elif isinstance(raw_ns, str) and raw_ns.strip():
+        for ns in raw_ns.split(",")[:16]:
+            sns = ns.strip().lower()
+            if sns and re.fullmatch(r"[a-z0-9_.-]+(?:\.\*|\*)?", sns):
+                allowed_ns.append(sns)
+    if not allowed_ns:
+        allowed_ns = ["deep_research.*", "platform_brain.*"]
+
+    try:
+        max_hops = max(1, min(MAX_READ_HOPS, int(body.get("max_read_hops") or MAX_READ_HOPS)))
+    except (ValueError, TypeError):
+        max_hops = MAX_READ_HOPS
+
+    slug = re.sub(r"[^a-z0-9_-]+", "-", name.lower()).strip("-") or "agent"
+    rec = {
+        "id": f"agent_{slug}_{uuid.uuid4().hex[:6]}",
+        "name": name,
+        "protocol": protocol,
+        "agent_card_url": card_url,
+        "command": acp_cmd,
+        "allowed_namespaces": allowed_ns,
+        "max_read_hops": max_hops,
+        "write_gated": True,
+        "status": "connected",
+        "created_at": round(time.time(), 2),
+    }
+
+    existing = _load_connected_agents(home=h)
+    merged = [a for a in existing if str(a.get("name") or "").lower() != name.lower()]
+    merged.append(rec)
+    _save_connected_agents(merged, home=h)
+    clear_caches()
+    return 200, {"ok": True, "agent": rec, "error": None}
+
+
+def remove_connected_resource(
+    kind: str,
+    item_id: str,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/connect/remove — remove a connected BYO MCP or external A2A/ACP agent."""
+    h = _home_dir(home)
+    k = str(kind or "").strip().lower()
+    iid = str(item_id or "").strip()
+    if k not in ("mcp", "agent"):
+        return 400, {"ok": False, "kind": k, "id": iid, "removed": False, "error": "invalid_kind"}
+    if not iid or not _SAFE_ID_RE.fullmatch(iid):
+        return 400, {"ok": False, "kind": k, "id": iid, "removed": False, "error": "invalid_id"}
+
+    if k == "mcp":
+        items = _load_connected_mcps(home=h)
+        kept = [m for m in items if str(m.get("id") or "") != iid]
+        if len(kept) == len(items):
+            return 404, {"ok": False, "kind": k, "id": iid, "removed": False, "error": "not_found"}
+        _save_connected_mcps(kept, home=h)
+    else:
+        items = _load_connected_agents(home=h)
+        kept = [a for a in items if str(a.get("id") or "") != iid]
+        if len(kept) == len(items):
+            return 404, {"ok": False, "kind": k, "id": iid, "removed": False, "error": "not_found"}
+        _save_connected_agents(kept, home=h)
+
+    clear_caches()
+    return 200, {"ok": True, "kind": k, "id": iid, "removed": True, "error": None}
+
+
 # ── Unified HTTP Router Entry Point (Mounted by Hearth :47942 & Uprize :47940) ──
 
 BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
@@ -3663,6 +4455,15 @@ BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
     "/api/platform/dispatch",
     "/api/theme",
     "/api/theme/darkglass.css",
+    "/api/connect/status",
+    "/api/connect/harness",
+    "/api/connect/mcp",
+    "/api/connect/agent",
+    "/api/connect/remove",
+    "/api/neuralnet/snapshot",
+    "/api/neuralnet/delta",
+    "/api/neuralnet/pulse",
+    "/api/neuralnet/verb",
 )
 
 
@@ -3817,6 +4618,87 @@ def dispatch_bridge_http(
         return set_darkglass_theme(
             str(b.get("preset") or ""),
             preview=bool(b.get("preview", False)),
+            home=home,
+        )
+
+    if p == "/api/connect/status" and m == "GET":
+        return 200, build_connect_status(
+            workspace=q1("workspace", "openaw"),
+            home=home,
+            probe_fn=probe_fn,
+        )
+
+    if p == "/api/connect/harness" and m == "POST":
+        return connect_coding_harness(
+            str(b.get("harness") or ""),
+            workspace=str(b.get("workspace") or "openaw"),
+            dry_run=bool(b.get("dry_run", False)),
+            home=home,
+        )
+
+    if p == "/api/connect/mcp" and m == "POST":
+        return register_connected_mcp(b, home=home)
+
+    if p == "/api/connect/agent" and m == "POST":
+        return register_connected_agent(b, home=home)
+
+    if p == "/api/connect/remove" and m == "POST":
+        return remove_connected_resource(
+            str(b.get("kind") or ""),
+            str(b.get("id") or ""),
+            home=home,
+        )
+
+    if p in ("/api/neuralnet/snapshot", "/api/neuralnet/delta", "/api/neuralnet/pulse") and m == "GET":
+        try:
+            import awnix_neuralnet_bridge as _nn_bridge
+        except Exception:
+            if script_dir is not None and str(script_dir) not in sys.path:
+                sys.path.insert(0, str(script_dir))
+            import awnix_neuralnet_bridge as _nn_bridge  # type: ignore
+        if p == "/api/neuralnet/snapshot":
+            force = q1("force", "0").strip().lower() in ("1", "true", "yes")
+            return 200, _nn_bridge.build_neuralnet_snapshot(
+                force=force,
+                layer_filter=q1("layer"),
+                home=home,
+                systemctl_runner=systemctl_runner,
+            )
+        if p == "/api/neuralnet/delta":
+            try:
+                since_seq = int(q1("since_seq", "0"))
+            except ValueError:
+                since_seq = 0
+            return 200, _nn_bridge.build_neuralnet_delta(
+                since_seq=since_seq,
+                home=home,
+                systemctl_runner=systemctl_runner,
+            )
+        snap = _nn_bridge.build_neuralnet_snapshot(
+            force=q1("force", "0").strip().lower() in ("1", "true", "yes"),
+            home=home,
+            systemctl_runner=systemctl_runner,
+        )
+        return 200, {
+            "ok": True,
+            "schema": snap.get("schema"),
+            "seq": snap.get("seq"),
+            "generated_at": snap.get("generated_at"),
+            "mode": snap.get("mode"),
+            "pulse": snap.get("pulse"),
+            "totals": snap.get("totals"),
+        }
+
+    if p == "/api/neuralnet/verb" and m == "POST":
+        try:
+            import awnix_neuralnet_bridge as _nn_bridge
+        except Exception:
+            if script_dir is not None and str(script_dir) not in sys.path:
+                sys.path.insert(0, str(script_dir))
+            import awnix_neuralnet_bridge as _nn_bridge  # type: ignore
+        return _nn_bridge.execute_neuralnet_verb(
+            str(b.get("action") or ""),
+            b.get("payload") if isinstance(b.get("payload"), dict) else b,
             home=home,
         )
 

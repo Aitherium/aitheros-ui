@@ -1055,3 +1055,49 @@ def test_round2_darkglass_typography_live_theme_and_devibecoded_windows() -> Non
     for banned_emoji in ("🐧", "🛡", "📄", "📥", "🎵", "⚡", "🧭", "🎨", "📖", "🎮", "🌐"):
         assert banned_emoji not in wm_section, f"Cartoon emoji {banned_emoji!r} still inside floating OS windows"
 
+    # 5. Tier 2 AitherOS OS purity: ZERO 6-card webpage grid in center canvas; sleek monochrome SVG Glass App Dock at bottom + top bar
+    assert 'class="op-grid"' not in idx and 'class="op-card"' not in idx, "Webpage 6-card grid must NOT exist in Tier 2 AitherOS"
+    assert 'id="aitheros-pillars"' not in idx
+    assert 'id="aitheros-glass-dock"' in idx and 'id="aitheros-dock-windows"' in idx
+    assert 'id="btn-aitheros-dock-spotlight"' in idx and "btnAitherosDockSpotlight" in hjs
+    aither_dock_slice = idx.split('id="aitheros-glass-dock"', 1)[1].split("</nav>", 1)[0]
+    for dev_app in ("opencopilot", "terminal", "mcp-portal", "router", "microsec", "build-app"):
+        assert f'data-op-app="{dev_app}"' in aither_dock_slice, f"Missing {dev_app} launcher on AitherOS Glass Dock"
+    assert aither_dock_slice.count('class="dock-svg"') >= 9
+    assert aither_dock_slice.count('class="dock-running-dot"') >= 8
+    assert 'body[data-shell="aitheros"] .aitheros-glass-dock[data-tier-scope="aitheros-only"]' in hcss
+    assert "aitherosGlassDock" in hjs and "aitherosDockWindows" in hjs
+
+    # 6. Universal + Connect Workspace OS Window (Coding Agents · Remote MCP · Local mcp.json · External A2A/ACP)
+    assert 'data-op-app="connect-workspace"' in idx and "+ Connect" in idx
+    for ep in (
+        "/api/connect/status",
+        "/api/connect/harness",
+        "/api/connect/mcp",
+        "/api/connect/agent",
+        "/api/connect/remove",
+    ):
+        assert ep in hjs, f"Missing Universal + Connect endpoint {ep} in hearth.js"
+    for marker in (
+        '"connect-workspace"',
+        "Google Antigravity",
+        "Claude Code",
+        "Codex CLI",
+        "Cursor",
+        "Windsurf",
+        "Hermes Agent",
+        "a30.link/pair",
+        "parseMcpJsonSnippet",
+        "isSafeHttpsConnectUrl",
+        "awrun",
+        "awwall",
+        "/.well-known/agent.json",
+    ):
+        assert marker in hjs, f"Missing Universal + Connect marker {marker!r} in hearth.js"
+    # Visual QA invariants (#55): .win-tabs & .dg-telemetry-strip never flex-shrink to 0px; idle desktop privacy caption never clips
+    win_tabs_block = hcss.split("/* 2. Underline Segmented Tabs", 1)[1].split("}", 1)[0]
+    assert "flex-shrink: 0;" in win_tabs_block
+    assert 'body:not(.is-embedded)[data-shell="aitheros"] .privacy-caption' in hcss
+
+
+

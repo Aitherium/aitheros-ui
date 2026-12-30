@@ -1297,11 +1297,17 @@ def test_uprize_local_server_exposes_platform_bridge_routes(monkeypatch: pytest.
             "api/mcp/tools?limit=6",
             "api/packs-skills?kind=all",
             "api/platform/software-factory",
+            "api/theme",
+            "api/connect/status?workspace=openaw",
         ):
             with urllib.request.urlopen(f"{base}{route}", timeout=4.0) as r:
                 assert r.status == 200
                 doc = json.loads(r.read().decode("utf-8"))
                 assert doc.get("ok") is True
+        with urllib.request.urlopen(f"{base}api/theme/darkglass.css", timeout=4.0) as r_css:
+            assert r_css.status == 200
+            assert "text/css" in (r_css.headers.get("Content-Type") or "")
+            assert "--dg-bg-deep:" in r_css.read().decode("utf-8")
     finally:
         srv.stop()
 

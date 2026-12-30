@@ -1321,6 +1321,16 @@ def test_homeos_macos_menubar_floating_glass_dock_control_center_and_spotlight()
     assert ".homeos-glass-dock" in css and "body.is-embedded .homeos-glass-dock" in css
     assert "handleHomeOsDockClick" in js and "syncHomeOsDockIndicators" in js
 
+    # 2b. Tier 2 AitherOS pure Obsidian + Electric Blue OS Desktop (zero 6-card webpage grid) + Monochrome SVG Glass App Dock
+    assert 'class="op-grid"' not in idx and 'class="op-card"' not in idx
+    assert 'id="aitheros-glass-dock"' in idx and 'id="aitheros-dock-windows"' in idx
+    aither_dock = idx.split('id="aitheros-glass-dock"', 1)[1].split("</nav>", 1)[0]
+    for dev_app in ("opencopilot", "terminal", "mcp-portal", "router", "microsec", "build-app"):
+        assert f'data-op-app="{dev_app}"' in aither_dock
+    assert aither_dock.count('class="dock-svg"') >= 9
+    for emoji in ("📁", "🌐", "📧", "📅", "🎵", "🎨", "🏠", "⚙️", "💬", "🖼", "⚡", "🛡", "🐧"):
+        assert emoji not in aither_dock, f"Cartoon emoji {emoji!r} found inside AitherOS glass dock"
+
     # 3. Pop!_OS Cosmic / macOS Spotlight Launcher (Ctrl/Cmd+K)
     for eid in ('id="spotlight-overlay"', 'id="spotlight-input"', 'id="spotlight-results"', 'id="btn-spotlight-close"'):
         assert eid in idx, f"Missing Spotlight element {eid}"

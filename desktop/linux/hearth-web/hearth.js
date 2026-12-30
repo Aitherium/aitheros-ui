@@ -191,6 +191,7 @@
     macosClock: document.getElementById("macos-clock"),
     btnSpotlightTrigger: document.getElementById("btn-spotlight-trigger"),
     btnDockSpotlight: document.getElementById("btn-dock-spotlight"),
+    btnAitherosDockSpotlight: document.getElementById("btn-aitheros-dock-spotlight"),
     btnControlCenter: document.getElementById("btn-control-center"),
     macosControlPopover: document.getElementById("macos-control-popover"),
     btnCcSound: document.getElementById("btn-cc-sound"),
@@ -203,6 +204,8 @@
     ccLocalNote: document.getElementById("cc-local-note"),
     homeosGlassDock: document.getElementById("homeos-starter-bar"),
     homeosDockWindows: document.getElementById("homeos-dock-windows"),
+    aitherosGlassDock: document.getElementById("aitheros-glass-dock"),
+    aitherosDockWindows: document.getElementById("aitheros-dock-windows"),
     spotlightOverlay: document.getElementById("spotlight-overlay"),
     spotlightInput: document.getElementById("spotlight-input"),
     spotlightResults: document.getElementById("spotlight-results"),
@@ -6375,6 +6378,27 @@
       openInOsWindow("family-hearth", { subtab: "guide" });
       return;
     }
+    const aitherDockBtn = e.target.closest("[data-aither-dock]");
+    if (aitherDockBtn) {
+      togglePopover(false);
+      const kind = aitherDockBtn.dataset.aitherDock;
+      if (kind === "settings") {
+        openSettingsModalOrNative();
+      } else if (kind === "files") {
+        if (!e.shiftKey && !isRemoteWebRuntime()) {
+          launchNativeApp("awnix-strata-files", "aitheros").then((r) => {
+            if (r && r.ok && (r.launched || r.focused)) {
+              showHearthToast(r.focused ? "Focused Strata Files" : "Launched Strata Files");
+            } else {
+              openDevAppInOs("dev-docs");
+            }
+          });
+        } else {
+          openDevAppInOs("dev-docs");
+        }
+      }
+      return;
+    }
     const opApp = e.target.closest("[data-op-app]");
     if (opApp) {
       const appName = opApp.dataset.opApp;
@@ -6502,6 +6526,7 @@
     maximized: {},
     bounds: {},
     zOrder: {},
+    ownerShell: {},
     zCounter: 10,
     activeId: "",
     subtabs: {},
@@ -6538,8 +6563,9 @@
     "terminal":        { title: "AitherShell & awnix",         shell: "aitheros", badge: "SHELL · AWSH",     nativeApp: "terminal" },
     "mcp-portal":      { title: "MCP Portal & awpack",         shell: "aitheros", badge: "GATEWAY · :8182",  nativeApp: "mcp-portal" },
     "router":          { title: "Aither Router & awzeal",      shell: "aitheros", badge: "MODELS · :8150",   nativeApp: "router" },
-    "microsec":        { title: "AitherMicroSec & awseal",     shell: "aitheros", badge: "SECURITY · :8240", nativeApp: "microsec" },
-    "build-app":       { title: "Build App · Repos & Strata",  shell: "aitheros", badge: "DEPLOY · WFP",     nativeApp: "build-app" },
+    "microsec":          { title: "AitherMicroSec & awseal",     shell: "aitheros", badge: "SECURITY · :8240", nativeApp: "microsec" },
+    "build-app":         { title: "Build App · Repos & Strata",  shell: "aitheros", badge: "DEPLOY · WFP",     nativeApp: "build-app" },
+    "connect-workspace": { title: "Connect · Agents & MCP",      shell: "any",      badge: "CONNECT · --ROUTED", nativeApp: "" },
   };
 
   function openFamilyAppInOs(appName) {
@@ -6570,6 +6596,7 @@
     if (a === "repos") { recordAdaptiveUsage("repos"); return openInOsWindow("build-app", { subtab: "repos" }); }
     if (a === "files" || a === "dev-docs") { recordAdaptiveUsage("dev-docs"); return openInOsWindow("build-app", { subtab: "docs" }); }
     if (a === "mission-control") return openInOsWindow("router", { subtab: "fleet" });
+    if (a === "connect-workspace" || a === "connect") return openInOsWindow("connect-workspace");
     if (a === "expeditions" || a === "decisions") return openInOsWindow("opencopilot");
     return openInOsWindow("opencopilot");
   }
@@ -6728,7 +6755,12 @@
 
   function isWinInCurrentShell(winId) {
     const meta = IN_OS_WINDOW_META[winId];
-    return Boolean(meta && meta.shell === activeWmShell());
+    if (!meta) return false;
+    if (meta.shell === "any") {
+      const owner = inOsWmState.ownerShell[winId];
+      return !owner || owner === activeWmShell();
+    }
+    return meta.shell === activeWmShell();
   }
 
   function applyWindowBounds(winEl, winId) {
@@ -6926,6 +6958,10 @@
       if (dom.homeosGlassDock && activeWmShell() === "hearth") {
         const hr = dom.homeosGlassDock.getBoundingClientRect();
         if (hr.height > 0 && hr.top > 120 && hr.top < minBottomTop) minBottomTop = hr.top;
+      }
+      if (dom.aitherosGlassDock && activeWmShell() === "aitheros") {
+        const ar = dom.aitherosGlassDock.getBoundingClientRect();
+        if (ar.height > 0 && ar.top > 120 && ar.top < minBottomTop) minBottomTop = ar.top;
       }
       if (dom.inOsDock && !dom.inOsDock.hidden) {
         const dr = dom.inOsDock.getBoundingClientRect();
@@ -7171,19 +7207,25 @@
     if (!dom.inOsDock) return;
     const sh = String(state.activeTheme || "hearth").toLowerCase();
     const tierWins = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
-    // Tier 1 HomeOS uses the Centered macOS / Pop!_OS Floating Glass App Dock (#homeos-starter-bar)
-    // with integrated running dots + minimized windows strip (#homeos-dock-windows) — zero stacked bars!
-    if (sh === "hearth") {
+    // Tier 1 HomeOS & Tier 2 AitherOS both use their centered Floating Glass App Dock
+    // (#homeos-starter-bar / #aitheros-glass-dock) with integrated running dots + minimized windows strip — zero stacked bars!
+    if (sh === "hearth" || sh === "aitheros") {
       dom.inOsDock.hidden = true;
       dom.inOsDock.innerHTML = "";
       if (dom.adaptiveOffChip) dom.adaptiveOffChip.hidden = true;
-      if (dom.homeosDockWindows) {
+      const winStrip = sh === "aitheros" ? dom.aitherosDockWindows : dom.homeosDockWindows;
+      const otherStrip = sh === "aitheros" ? dom.homeosDockWindows : dom.aitherosDockWindows;
+      if (otherStrip) {
+        otherStrip.hidden = true;
+        otherStrip.innerHTML = "";
+      }
+      if (winStrip) {
         if (tierWins.length === 0) {
-          dom.homeosDockWindows.hidden = true;
-          dom.homeosDockWindows.innerHTML = "";
+          winStrip.hidden = true;
+          winStrip.innerHTML = "";
         } else {
-          dom.homeosDockWindows.hidden = false;
-          dom.homeosDockWindows.innerHTML = tierWins.map((wid) => {
+          winStrip.hidden = false;
+          winStrip.innerHTML = tierWins.map((wid) => {
             const meta = IN_OS_WINDOW_META[wid] || { title: wid };
             const isMin = Boolean(inOsWmState.minimized[wid]);
             const isAct = wid === inOsWmState.activeId && !isMin;
@@ -7289,6 +7331,9 @@
     }
     if (!inOsWmState.openOrder.includes(winId)) {
       inOsWmState.openOrder.push(winId);
+    }
+    if (meta.shell === "any") {
+      inOsWmState.ownerShell[winId] = activeWmShell();
     }
     inOsWmState.minimized[winId] = false;
     inOsWmState.zCounter += 1;
@@ -9347,6 +9392,376 @@
       }
       return;
     }
+
+    // ─── Universal + Connect Workspace OS Window (Coding Agents · Remote MCP · Local mcp.json · External A2A/ACP) ───
+    if (winId === "connect-workspace") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "harnesses";
+      inOsWmState.subtabs[winId] = sub;
+      const wsSlug = (opts.workspace || _cachedWsSlug || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+      const status = await fetchConnectStatus(wsSlug, Boolean(opts.force));
+      const mcpUrl = status.mcp_url || `https://mcp.aitherium.com/w/${wsSlug}/mcp`;
+      const isLive = !isRemoteWebRuntime() && !status.preview;
+      if (badgeEl) badgeEl.textContent = `w/${wsSlug} · --routed`;
+
+      bodyEl.innerHTML = `
+        <div class="dg-telemetry-strip">
+          <div class="dg-telemetry-metrics">
+            <span>WORKSPACE <strong>w/${escapeHtml(wsSlug)}</strong></span>
+            <span>·</span>
+            <code class="dg-connect-url-code" title="${escapeHtml(mcpUrl)}">${escapeHtml(mcpUrl)}</code>
+            <button type="button" class="dg-ghost-link" data-conn-copy="${escapeHtml(mcpUrl)}" data-conn-copy-lbl="Scoped MCP URL">Copy URL</button>
+          </div>
+          <span class="dg-status-inline">
+            <span class="dg-dot ${isLive ? "ok" : "accent"}"></span>
+            ${isLive ? "live · awnix0" : "web · copy &amp; pair"}
+          </span>
+        </div>
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "harnesses" ? " active" : ""}" data-conn-tab="harnesses">Coding Agents (${Number((status.counts && status.counts.harnesses_connected) || 0)}/${(status.harnesses || []).length || 6})</button>
+          <button type="button" class="win-tab-btn${sub === "remote-mcp" ? " active" : ""}" data-conn-tab="remote-mcp">Remote MCP (${(status.connected_mcps || []).length})</button>
+          <button type="button" class="win-tab-btn${sub === "local-mcp" ? " active" : ""}" data-conn-tab="local-mcp">Local PC / mcp.json</button>
+          <button type="button" class="win-tab-btn${sub === "agents" ? " active" : ""}" data-conn-tab="agents">External Agents (${(status.connected_agents || []).length})</button>
+        </div>
+        <div data-conn-pane style="display:flex;flex-direction:column;gap:10px"></div>
+      `;
+
+      bodyEl.querySelectorAll("[data-conn-copy]").forEach((btn) => {
+        btn.addEventListener("click", () => copyTextToClipboard(btn.dataset.connCopy || "", btn.dataset.connCopyLbl || "Copied"));
+      });
+      bodyEl.querySelectorAll("[data-conn-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          inOsWmState.subtabs[winId] = btn.dataset.connTab;
+          mountInOsWindowContent(winId, bodyEl, badgeEl, { workspace: wsSlug });
+        });
+      });
+
+      const pane = bodyEl.querySelector("[data-conn-pane]");
+      const reloadConnect = (force = true) => mountInOsWindowContent(winId, bodyEl, badgeEl, { workspace: wsSlug, force });
+
+      if (sub === "harnesses") {
+        const harnesses = Array.isArray(status.harnesses) ? status.harnesses : [];
+        const sessions = Array.isArray(status.sessions) ? status.sessions : [];
+        const mcpSnippetStr = JSON.stringify(status.mcp_json_snippet || { mcpServers: { [`aitherium-w-${wsSlug}`]: { type: "http", url: mcpUrl } } }, null, 2);
+        pane.innerHTML = `
+          <div class="win-row" style="justify-content:space-between">
+            <span class="homeos-eyebrow">Auto-Wire --routed Gateway (aither_find_tools · aither_call · aither_status)</span>
+            <div class="win-row">
+              ${isLive ? `<button type="button" class="win-btn" data-conn-wire="all">Connect All Installed</button>` : ""}
+              <button type="button" class="dg-ghost-link" data-conn-dl-json>Download .mcp.json</button>
+              <button type="button" class="dg-ghost-link" data-conn-copy-json>Copy .mcp.json</button>
+            </div>
+          </div>
+          <div class="dg-table">
+            ${harnesses.map((h) => {
+              const dotCls = h.connected ? "ok" : (h.installed ? "accent" : "");
+              const stLabel = h.connected ? "CONNECTED" : (h.installed ? "DETECTED" : "READY");
+              return `
+                <div class="dg-row">
+                  <div class="dg-row-main">
+                    <span class="dg-row-name">${escapeHtml(h.name || h.id)}</span>
+                    <span class="dg-row-desc" style="font-family:var(--font-mono);font-size:10.5px">${escapeHtml(h.command || "")}</span>
+                  </div>
+                  <span class="dg-row-meta">${escapeHtml(h.config_path || "")}</span>
+                  <span class="dg-access"><span class="dg-dot ${dotCls}"></span>${stLabel}</span>
+                  <div class="win-row" style="gap:4px">
+                    ${isLive ? `<button type="button" class="dg-row-act" data-conn-wire="${escapeHtml(h.id)}">${h.connected ? "Re-Wire" : "Connect ↵"}</button>` : ""}
+                    <button type="button" class="dg-row-act" data-conn-copy-h="${escapeHtml(h.id)}">Copy Cmd</button>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+          <div data-conn-wire-out></div>
+          <span class="homeos-eyebrow">Live Two-Way Connected Sessions (${sessions.length})</span>
+          <div class="dg-table">
+            ${sessions.length ? sessions.slice(0, 8).map((s) => `
+              <div class="dg-row" style="grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) auto">
+                <div class="dg-row-main">
+                  <span class="dg-row-name">${escapeHtml(s.title || s.id || "Session")}</span>
+                  <span class="dg-row-desc">${escapeHtml(s.cwd || s.model_name || s.source || "")}</span>
+                </div>
+                <span class="dg-row-meta">${escapeHtml(s.harness_label || s.harness || "")}</span>
+                <span class="dg-access"><span class="dg-dot ${s.live ? "ok" : ""}"></span>${escapeHtml(String(s.status || (s.live ? "LIVE" : "IDLE")).toUpperCase())}</span>
+              </div>
+            `).join("") : `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No active external harness sessions detected yet — wire Google Antigravity, Claude Code, Codex, Cursor, Windsurf, or Hermes above.</span></div>`}
+          </div>
+        `;
+        const wireOut = pane.querySelector("[data-conn-wire-out]");
+        pane.querySelector("[data-conn-copy-json]").addEventListener("click", () => copyTextToClipboard(mcpSnippetStr, ".mcp.json snippet"));
+        pane.querySelector("[data-conn-dl-json]").addEventListener("click", () => downloadMcpJsonFile(wsSlug, mcpSnippetStr));
+        pane.querySelectorAll("[data-conn-copy-h]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const h = harnesses.find((x) => x.id === btn.dataset.connCopyH);
+            if (h) copyTextToClipboard(h.command || mcpSnippetStr, `${h.name || h.id} setup command`);
+          });
+        });
+        pane.querySelectorAll("[data-conn-wire]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const target = btn.dataset.connWire;
+            btn.disabled = true;
+            const res = await connectCodingHarness(target, wsSlug, false);
+            btn.disabled = false;
+            if (res && res.ok) {
+              const first = (res.results && res.results[0]) || null;
+              if (wireOut && first) {
+                wireOut.innerHTML = `<div class="dg-connect-pair-box"><span class="homeos-eyebrow">Wired ${escapeHtml(target)} · Zero Raw Secrets Written</span><pre class="dg-connect-cmd">${escapeHtml(first.preview || first.command || "Config updated.")}</pre></div>`;
+              }
+              showHearthToast(`Connected ${target} to w/${wsSlug}`);
+              if (isLive) reloadConnect(true);
+            } else {
+              showHearthToast((res && res.error) || `Could not wire ${target}`);
+            }
+          });
+        });
+      } else if (sub === "remote-mcp") {
+        const presets = [
+          { name: "Linear", url: "https://mcp.linear.app/mcp", env: "prospero" },
+          { name: "Notion", url: "https://mcp.notion.com/mcp", env: "prospero" },
+          { name: "Figma",  url: "https://mcp.figma.com/mcp",  env: "demiurge" },
+          { name: "Stripe", url: "https://mcp.stripe.com",     env: "prospero" },
+          { name: "Sentry", url: "https://mcp.sentry.dev/mcp", env: "atlas" },
+          { name: "GitHub", url: "https://api.githubcopilot.com/mcp/", env: "demiurge" },
+        ];
+        const mcps = Array.isArray(status.connected_mcps) ? status.connected_mcps : [];
+        pane.innerHTML = `
+          <div class="dg-brick-strip" role="group" aria-label="Remote MCP quick presets">
+            <span class="homeos-eyebrow">Quick Presets</span>
+            ${presets.map((p, idx) => `<button type="button" class="dg-brick-btn" data-rmcp-preset="${idx}">${escapeHtml(p.name)}</button>`).join("")}
+          </div>
+          <form class="homeos-panel" data-rmcp-form autocomplete="off">
+            <span class="homeos-eyebrow">Add Streamable-HTTP Remote MCP (Auto-Indexed into 2-Hop Routed Search)</span>
+            <div class="dg-connect-form-grid">
+              <label class="dg-field-label">Server Name<input class="win-input" name="name" placeholder="e.g. Linear" required /></label>
+              <label class="dg-field-label">Streamable-HTTP URL (HTTPS)<input class="win-input" name="url" placeholder="https://mcp.linear.app/mcp" required /></label>
+              <label class="dg-field-label">Auth Posture
+                <select class="win-select" name="auth_mode">
+                  <option value="oauth2_pkce">OAuth 2.1 PKCE (Recommended)</option>
+                  <option value="aither_secrets">AitherSecrets Vault</option>
+                  <option value="none">Public / No Auth</option>
+                </select>
+              </label>
+              <label class="dg-field-label">Agent Capability Envelope
+                <select class="win-select" name="agent_envelope">
+                  <option value="">All Envelopes</option>
+                  <option value="prospero">Prospero (CEO / Ops)</option>
+                  <option value="demiurge">Demiurge (Engineering)</option>
+                  <option value="atlas">Atlas (Infra / Fabric)</option>
+                  <option value="athena">Athena / MicroSec</option>
+                </select>
+              </label>
+            </div>
+            <div class="win-row" style="justify-content:space-between">
+              <span style="font-family:var(--font-mono);font-size:10.5px;color:var(--dg-muted)">Tools auto-classified: READ (&lt;= 4 hops) · WRITE (Decision Card Gated)</span>
+              <button type="submit" class="win-btn">Connect Remote MCP</button>
+            </div>
+          </form>
+          <span class="homeos-eyebrow">Connected MCP Servers (${mcps.length})</span>
+          <div class="dg-table">
+            ${mcps.length ? mcps.map((m) => `
+              <div class="dg-row">
+                <div class="dg-row-main">
+                  <span class="dg-row-name">${escapeHtml(m.name || m.id)}</span>
+                  <span class="dg-row-desc">${escapeHtml(m.url || `${m.command || "stdio"} ${(m.args || []).join(" ")}`)}</span>
+                </div>
+                <span class="dg-row-meta">${escapeHtml(String(m.transport || "http").toUpperCase())} · ${Number(m.read_tools_count || 0)}R / ${Number(m.write_tools_count || 0)}W${m.transport === "stdio" ? " · awrun+awwall" : ""}</span>
+                <span class="dg-access"><span class="dg-dot ok"></span>CONNECTED</span>
+                <button type="button" class="dg-row-act" data-conn-rm-kind="mcp" data-conn-rm-id="${escapeHtml(m.id)}">Remove</button>
+              </div>
+            `).join("") : `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No BYO MCP servers connected yet — pick a preset or paste any HTTPS Streamable-HTTP endpoint above.</span></div>`}
+          </div>
+        `;
+        const form = pane.querySelector("[data-rmcp-form]");
+        pane.querySelectorAll("[data-rmcp-preset]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const p = presets[Number(btn.dataset.rmcpPreset)];
+            if (!p || !form) return;
+            form.elements.name.value = p.name;
+            form.elements.url.value = p.url;
+            form.elements.agent_envelope.value = p.env;
+          });
+        });
+        form.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const name = form.elements.name.value.trim();
+          const url = form.elements.url.value.trim();
+          const auth_mode = form.elements.auth_mode.value;
+          const agent_envelope = form.elements.agent_envelope.value;
+          const res = await registerConnectedMcp({ name, transport: "http", url, auth_mode, workspace: wsSlug, agent_envelope });
+          if (res && res.ok) {
+            showHearthToast(`Connected ${name} (indexed in 2-hop MCP search)`);
+            reloadConnect(true);
+          } else {
+            showHearthToast((res && res.error) || "Failed to connect remote MCP");
+          }
+        });
+        pane.querySelectorAll("[data-conn-rm-id]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const r = await removeConnectedResource(btn.dataset.connRmKind, btn.dataset.connRmId);
+            if (r && r.ok) {
+              showHearthToast("Removed MCP server");
+              reloadConnect(true);
+            }
+          });
+        });
+      } else if (sub === "local-mcp") {
+        const pairUrl = status.device_pair_url || `https://a30.link/pair?workspace=${wsSlug}`;
+        const pairCmd = status.device_pair_command || `adk login && adk connect w/${wsSlug} --all`;
+        pane.innerHTML = `
+          <div class="homeos-split">
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">RFC 8628 Device Pairing · awnode + awrun + awwall</span>
+              <div class="dg-connect-pair-box">
+                <span style="font-size:12px;color:var(--dg-fg-dim)">Pair any laptop, workstation, or homelab box so local stdio MCP servers stay sandboxed inside <code>awrun</code> + <code>awwall</code> with zero raw keys stored.</span>
+                <pre class="dg-connect-cmd">${escapeHtml(pairCmd)}</pre>
+                <div class="win-row">
+                  <button type="button" class="win-btn" data-pair-copy>Copy Pair Command</button>
+                  <button type="button" class="dg-ghost-link" data-pair-url-copy>Copy a30.link URL</button>
+                </div>
+                <small style="font-family:var(--font-mono);font-size:10px;color:var(--dg-muted)">${escapeHtml(pairUrl)}</small>
+              </div>
+              <span class="homeos-eyebrow" style="margin-top:4px">Security Posture</span>
+              <div class="dg-table">
+                <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><span class="dg-row-desc">Zero arbitrary shell execution on mcp.json import</span><span class="dg-access"><span class="dg-dot ok"></span>ENFORCED</span></div>
+                <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><span class="dg-row-desc">Secret env values stripped (env_keys metadata only)</span><span class="dg-access"><span class="dg-dot ok"></span>0600</span></div>
+                <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto"><span class="dg-row-desc">Local stdio runner confinement</span><span class="dg-access"><span class="dg-dot accent"></span>awrun + awwall</span></div>
+              </div>
+            </div>
+            <div class="homeos-panel">
+              <span class="homeos-eyebrow">Paste mcp.json (npx / uvx Local Stdio Servers)</span>
+              <textarea class="win-code-editor" style="min-height:132px" data-lmcp-json placeholder='{"mcpServers":{"filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/workspace"]}}}'></textarea>
+              <div class="win-row" style="justify-content:space-between">
+                <button type="button" class="dg-ghost-link" data-lmcp-sample>Load Sample mcp.json</button>
+                <div class="win-row">
+                  <button type="button" class="win-btn win-btn-ghost" data-lmcp-validate>Validate</button>
+                  <button type="button" class="win-btn" data-lmcp-import>Import mcp.json</button>
+                </div>
+              </div>
+              <div class="dg-table" data-lmcp-preview>
+                <div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Paste any Claude/Cursor/Antigravity mcp.json above to preview parsed stdio servers and confinement posture.</span></div>
+              </div>
+            </div>
+          </div>
+        `;
+        const jsonArea = pane.querySelector("[data-lmcp-json]");
+        const prevEl = pane.querySelector("[data-lmcp-preview]");
+        pane.querySelector("[data-pair-copy]").addEventListener("click", () => copyTextToClipboard(pairCmd, "Device pair command"));
+        pane.querySelector("[data-pair-url-copy]").addEventListener("click", () => copyTextToClipboard(pairUrl, "a30.link pair URL"));
+        const renderPreview = () => {
+          const parsed = parseMcpJsonSnippet(jsonArea.value);
+          if (!parsed.ok) {
+            prevEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc" style="color:var(--dg-urgent)">${escapeHtml(parsed.error)}</span></div>`;
+            return parsed;
+          }
+          prevEl.innerHTML = parsed.servers.map((s) => `
+            <div class="dg-row" style="grid-template-columns:minmax(0,1fr) auto auto">
+              <div class="dg-row-main">
+                <span class="dg-row-name">${escapeHtml(s.name)}</span>
+                <span class="dg-row-desc" style="font-family:var(--font-mono);font-size:10.5px">${escapeHtml(s.url || `${s.command} ${(s.args || []).join(" ")}`)}${s.env_keys.length ? ` · keys:[${escapeHtml(s.env_keys.join(","))}]` : ""}</span>
+              </div>
+              <span class="dg-row-meta">${s.transport === "stdio" ? "awrun · awwall" : "https"}</span>
+              <span class="dg-access"><span class="dg-dot ok"></span>VALID</span>
+            </div>
+          `).join("");
+          return parsed;
+        };
+        pane.querySelector("[data-lmcp-sample]").addEventListener("click", () => {
+          jsonArea.value = JSON.stringify({
+            mcpServers: {
+              filesystem: { command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"] },
+              sqlite_local: { command: "uvx", args: ["mcp-server-sqlite", "--db-path", "./local.db"] },
+            },
+          }, null, 2);
+          renderPreview();
+        });
+        pane.querySelector("[data-lmcp-validate]").addEventListener("click", () => renderPreview());
+        pane.querySelector("[data-lmcp-import]").addEventListener("click", async () => {
+          const parsed = renderPreview();
+          if (!parsed.ok) { showHearthToast(parsed.error); return; }
+          const res = await registerConnectedMcp({ transport: "stdio", mcp_json: jsonArea.value, workspace: wsSlug });
+          if (res && res.ok) {
+            showHearthToast(`Imported ${Number(res.added_count || parsed.servers.length)} MCP server(s) with awrun+awwall confinement`);
+            inOsWmState.subtabs[winId] = "remote-mcp";
+            reloadConnect(true);
+          } else {
+            showHearthToast((res && res.error) || "Import failed");
+          }
+        });
+      } else {
+        const agents = Array.isArray(status.connected_agents) ? status.connected_agents : [];
+        pane.innerHTML = `
+          <form class="homeos-panel" data-ext-agent-form autocomplete="off">
+            <span class="homeos-eyebrow">Register External Agent (A2A /.well-known/agent.json or Local ACP)</span>
+            <div class="dg-connect-form-grid">
+              <label class="dg-field-label">Agent Name<input class="win-input" name="name" placeholder="e.g. Security Auditor A2A" required /></label>
+              <label class="dg-field-label">Protocol
+                <select class="win-select" name="protocol">
+                  <option value="a2a">A2A (/.well-known/agent.json)</option>
+                  <option value="acp">ACP (Local Subprocess)</option>
+                </select>
+              </label>
+              <label class="dg-field-label">Agent Card HTTPS URL / ACP Binary<input class="win-input" name="endpoint" placeholder="https://partner.example/.well-known/agent.json" required /></label>
+              <label class="dg-field-label">Allowed Namespaces (CSV)<input class="win-input" name="namespaces" value="codegraph, git, docs" placeholder="codegraph, git, github" /></label>
+            </div>
+            <div class="win-row" style="justify-content:space-between">
+              <label class="win-row" style="font-family:var(--font-mono);font-size:10.5px;color:var(--dg-muted)">
+                <span>MAX READ-AUTO HOPS</span>
+                <select class="win-select" style="width:68px" name="max_read_hops">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4" selected>4</option>
+                </select>
+                <span>· WRITE GATED (DECISION CARD)</span>
+              </label>
+              <button type="submit" class="win-btn">Register External Agent</button>
+            </div>
+          </form>
+          <span class="homeos-eyebrow">Connected External Agents (${agents.length})</span>
+          <div class="dg-table">
+            ${agents.length ? agents.map((a) => `
+              <div class="dg-row">
+                <div class="dg-row-main">
+                  <span class="dg-row-name">${escapeHtml(a.name || a.id)}</span>
+                  <span class="dg-row-desc">${escapeHtml(a.agent_card_url || a.command || "")}</span>
+                </div>
+                <span class="dg-row-meta">${escapeHtml(String(a.protocol || "a2a").toUpperCase())} · [${escapeHtml((a.allowed_namespaces || []).join(", "))}] · &lt;=${Number(a.max_read_hops || 4)} hops</span>
+                <span class="dg-access"><span class="dg-dot warn"></span>WRITE GATE</span>
+                <button type="button" class="dg-row-act" data-conn-rm-kind="agent" data-conn-rm-id="${escapeHtml(a.id)}">Remove</button>
+              </div>
+            `).join("") : `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No external A2A or ACP agents registered yet — bind one above with a strict namespace capability envelope.</span></div>`}
+          </div>
+        `;
+        const aForm = pane.querySelector("[data-ext-agent-form]");
+        aForm.addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const name = aForm.elements.name.value.trim();
+          const protocol = aForm.elements.protocol.value;
+          const endpoint = aForm.elements.endpoint.value.trim();
+          const allowed_namespaces = aForm.elements.namespaces.value.split(",").map((x) => x.trim()).filter(Boolean);
+          const max_read_hops = Math.min(4, Math.max(1, Number(aForm.elements.max_read_hops.value) || 4));
+          const payload = protocol === "a2a"
+            ? { name, protocol, agent_card_url: endpoint, allowed_namespaces, max_read_hops }
+            : { name, protocol, command: endpoint, allowed_namespaces, max_read_hops };
+          const res = await registerConnectedAgent(payload);
+          if (res && res.ok) {
+            showHearthToast(`Registered ${protocol.toUpperCase()} agent ${name}`);
+            reloadConnect(true);
+          } else {
+            showHearthToast((res && res.error) || "Failed to register external agent");
+          }
+        });
+        pane.querySelectorAll("[data-conn-rm-id]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const r = await removeConnectedResource(btn.dataset.connRmKind, btn.dataset.connRmId);
+            if (r && r.ok) {
+              showHearthToast("Removed external agent");
+              reloadConnect(true);
+            }
+          });
+        });
+      }
+      return;
+    }
   }
 
   if (dom.btnHomeosClose) {
@@ -10123,6 +10538,251 @@
     return { ok: true, preview: true, kind, id, action, detail: b ? `${b.name || b.id}: ${b.summary || b.description} [Static Preview · Connect awnix0 for live execution]` : `${id}: Static Preview` };
   }
 
+  // ── Universal + Connect Workspace Bridge (/api/connect/* with instant web preview & mcp.json validator) ──
+  function copyTextToClipboard(text, label = "Copied") {
+    const str = String(text || "");
+    if (!str) return;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(str).then(
+        () => showHearthToast(`Copied ${label}`),
+        () => showHearthToast(`Ready: ${label}`)
+      );
+    } else {
+      showHearthToast(`Ready: ${label}`);
+    }
+  }
+
+  function downloadMcpJsonFile(wsSlug, jsonText) {
+    try {
+      const blob = new Blob([String(jsonText || "{}")], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `aitherium-w-${wsSlug || "openaw"}.mcp.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showHearthToast(`Downloaded aitherium-w-${wsSlug || "openaw"}.mcp.json`);
+    } catch (_) {
+      copyTextToClipboard(jsonText, ".mcp.json");
+    }
+  }
+
+  function isSafeHttpsConnectUrl(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || "").trim());
+      if (u.protocol !== "https:") return { ok: false, error: "URL must use https://" };
+      if (u.username || u.password) return { ok: false, error: "Embedded credentials are not allowed in URL" };
+      const host = (u.hostname || "").toLowerCase();
+      if (!host || host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) {
+        return { ok: false, error: "Loopback / private host rejected (SSRF protection)" };
+      }
+      if (/^(127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|0\.|::1|fc|fd|fe80)/.test(host)) {
+        return { ok: false, error: "Private or metadata IP rejected (SSRF protection)" };
+      }
+      return { ok: true, url: u.toString() };
+    } catch (_) {
+      return { ok: false, error: "Enter a valid https:// URL" };
+    }
+  }
+
+  function parseMcpJsonSnippet(rawInput) {
+    const txt = String(rawInput || "").trim();
+    if (!txt) return { ok: false, error: "Paste a valid mcp.json object with mcpServers", servers: [] };
+    let obj = null;
+    try { obj = JSON.parse(txt); } catch (e) {
+      return { ok: false, error: `Invalid JSON: ${e && e.message ? e.message : "syntax error"}`, servers: [] };
+    }
+    const map = (obj && typeof obj === "object" && obj.mcpServers && typeof obj.mcpServers === "object")
+      ? obj.mcpServers
+      : (obj && typeof obj === "object" ? obj : null);
+    if (!map || !Object.keys(map).length) {
+      return { ok: false, error: "No entries found under mcpServers", servers: [] };
+    }
+    const servers = [];
+    for (const [name, cfg] of Object.entries(map)) {
+      if (!cfg || typeof cfg !== "object") continue;
+      const envObj = (cfg.env && typeof cfg.env === "object") ? cfg.env : {};
+      const env_keys = Object.keys(envObj);
+      if (cfg.url) {
+        const chk = isSafeHttpsConnectUrl(cfg.url);
+        if (!chk.ok) return { ok: false, error: `${name}: ${chk.error}`, servers: [] };
+        servers.push({ name, transport: "http", url: chk.url, command: null, args: [], env_keys });
+      } else if (cfg.command) {
+        servers.push({
+          name,
+          transport: "stdio",
+          url: null,
+          command: String(cfg.command),
+          args: Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+          env_keys,
+        });
+      }
+    }
+    if (!servers.length) return { ok: false, error: "Each mcpServers entry needs a `url` or `command`", servers: [] };
+    return { ok: true, servers, error: null };
+  }
+
+  function buildStaticConnectStatus(workspace = "openaw") {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    const mcpUrl = `https://mcp.aitherium.com/w/${ws}/mcp`;
+    const snippetObj = { mcpServers: { [`aitherium-w-${ws}`]: { type: "http", url: mcpUrl } } };
+    const harnesses = [
+      { id: "antigravity", name: "Google Antigravity", installed: false, connected: false, config_path: "~/.gemini/config/mcp.json", command: `adk connect w/${ws} --antigravity` },
+      { id: "claude",      name: "Claude Code",        installed: false, connected: false, config_path: "~/.claude.json",            command: `claude mcp add --transport http aitherium-w-${ws} ${mcpUrl}` },
+      { id: "codex",       name: "Codex CLI",          installed: false, connected: false, config_path: "~/.codex/config.toml",      command: `adk connect w/${ws} --codex` },
+      { id: "cursor",      name: "Cursor",             installed: false, connected: false, config_path: "~/.cursor/mcp.json",        command: `adk connect w/${ws} --cursor` },
+      { id: "windsurf",    name: "Windsurf",           installed: false, connected: false, config_path: "~/.codeium/windsurf/mcp_config.json", command: `adk connect w/${ws} --windsurf` },
+      { id: "hermes",      name: "Hermes Agent",       installed: false, connected: false, config_path: "~/.hermes/config.yaml",     command: `adk connect w/${ws} --hermes` },
+    ];
+    const connected_mcps = lsGetJson("hearth.connect.mcps", []);
+    const connected_agents = lsGetJson("hearth.connect.agents", []);
+    return {
+      ok: true,
+      preview: true,
+      workspace: ws,
+      mcp_url: mcpUrl,
+      routed_mode: true,
+      meta_tools: ["aither_find_tools", "aither_call", "aither_status"],
+      device_pair_url: `https://a30.link/pair?workspace=${encodeURIComponent(ws)}`,
+      device_pair_command: `adk login && adk connect w/${ws} --all`,
+      mcp_json_snippet: snippetObj,
+      harnesses,
+      sessions: [],
+      connected_mcps,
+      connected_agents,
+      counts: {
+        harnesses_installed: 0,
+        harnesses_connected: 0,
+        sessions: 0,
+        connected_mcps: connected_mcps.length,
+        connected_agents: connected_agents.length,
+      },
+    };
+  }
+
+  async function fetchConnectStatus(workspace = "openaw", _force = false) {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    if (!isRemoteWebRuntime()) {
+      const res = await api(`/api/connect/status?workspace=${encodeURIComponent(ws)}`);
+      if (res && res.ok) return res;
+    }
+    return buildStaticConnectStatus(ws);
+  }
+
+  async function connectCodingHarness(harness, workspace = "openaw", dryRun = false) {
+    const ws = String(workspace || "openaw").replace(/[^a-zA-Z0-9._-]/g, "") || "openaw";
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/connect/harness", { method: "POST", body: JSON.stringify({ harness, workspace: ws, dry_run: Boolean(dryRun) }) });
+      if (res && !res.offline) return res;
+    }
+    const st = buildStaticConnectStatus(ws);
+    const hit = st.harnesses.find((x) => x.id === harness) || st.harnesses[0];
+    return {
+      ok: true,
+      preview: true,
+      harness,
+      workspace: ws,
+      mcp_url: st.mcp_url,
+      dry_run: true,
+      results: [{ harness, config_path: hit.config_path, backup_path: null, command: hit.command, written: false, preview: JSON.stringify(st.mcp_json_snippet, null, 2) }],
+    };
+  }
+
+  async function registerConnectedMcp(payload = {}) {
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/connect/mcp", { method: "POST", body: JSON.stringify(payload) });
+      if (res && !res.offline) return res;
+    }
+    const cur = lsGetJson("hearth.connect.mcps", []);
+    const added = [];
+    if (payload.mcp_json) {
+      const parsed = parseMcpJsonSnippet(payload.mcp_json);
+      if (!parsed.ok) return { ok: false, error: parsed.error };
+      parsed.servers.forEach((s) => {
+        const entry = {
+          id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: s.name,
+          transport: s.transport,
+          url: s.url,
+          command: s.command,
+          args: s.args,
+          env_keys: s.env_keys,
+          auth_mode: "none",
+          workspace: payload.workspace || "openaw",
+          agent_envelope: payload.agent_envelope || "",
+          confinement: { runner: "awrun", firewall: "awwall", confined: s.transport === "stdio" },
+          read_tools_count: 3,
+          write_tools_count: 1,
+          status: "connected",
+        };
+        cur.unshift(entry);
+        added.push(entry);
+      });
+    } else {
+      const chk = isSafeHttpsConnectUrl(payload.url);
+      if (!chk.ok) return { ok: false, error: chk.error };
+      const entry = {
+        id: `mcp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: String(payload.name || "Remote MCP").trim(),
+        transport: "http",
+        url: chk.url,
+        command: null,
+        args: [],
+        env_keys: [],
+        auth_mode: payload.auth_mode || "oauth2_pkce",
+        workspace: payload.workspace || "openaw",
+        agent_envelope: payload.agent_envelope || "",
+        confinement: { runner: "awrun", firewall: "awwall", confined: false },
+        read_tools_count: 4,
+        write_tools_count: 2,
+        status: "connected",
+      };
+      cur.unshift(entry);
+      added.push(entry);
+    }
+    lsSetJson("hearth.connect.mcps", cur.slice(0, 40));
+    return { ok: true, preview: true, added_count: added.length, mcps: added, mcp: added[0] };
+  }
+
+  async function registerConnectedAgent(payload = {}) {
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/connect/agent", { method: "POST", body: JSON.stringify(payload) });
+      if (res && !res.offline) return res;
+    }
+    if (payload.protocol === "a2a") {
+      const chk = isSafeHttpsConnectUrl(payload.agent_card_url);
+      if (!chk.ok) return { ok: false, error: chk.error };
+    }
+    const cur = lsGetJson("hearth.connect.agents", []);
+    const entry = {
+      id: `agt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: String(payload.name || "External Agent").trim(),
+      protocol: payload.protocol === "acp" ? "acp" : "a2a",
+      agent_card_url: payload.protocol === "a2a" ? payload.agent_card_url : null,
+      command: payload.protocol === "acp" ? payload.command : null,
+      allowed_namespaces: Array.isArray(payload.allowed_namespaces) ? payload.allowed_namespaces : [],
+      max_read_hops: Math.min(4, Math.max(1, Number(payload.max_read_hops) || 4)),
+      write_gated: true,
+      status: "connected",
+    };
+    cur.unshift(entry);
+    lsSetJson("hearth.connect.agents", cur.slice(0, 40));
+    return { ok: true, preview: true, agent: entry };
+  }
+
+  async function removeConnectedResource(kind, id) {
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/connect/remove", { method: "POST", body: JSON.stringify({ kind, id }) });
+      if (res && !res.offline) return res;
+    }
+    const key = kind === "agent" ? "hearth.connect.agents" : "hearth.connect.mcps";
+    const next = lsGetJson(key, []).filter((x) => x.id !== id);
+    lsSetJson(key, next);
+    return { ok: true, preview: true, kind, id, removed: true };
+  }
+
   // ── Canonical Aitherium DarkGlass Live Theme Engine (--dg-* + /api/theme/darkglass.css + /api/theme) ──
   const DARKGLASS_PRESETS = {
     "aitherium-obsidian":   { bg_deep: "#07080b", bg_mid: "#090b10", bg_center: "#141824", accent: "#38bdf8", accent_alt: "#60a5fa", is_light: false, appearance: "aither" },
@@ -10379,21 +11039,34 @@
   }
 
   function syncHomeOsDockIndicators() {
-    if (!dom.homeosGlassDock) return;
     const nativeApps = (bridgeCache.catalog && Array.isArray(bridgeCache.catalog.apps)) ? bridgeCache.catalog.apps : [];
     const runningSet = new Set(nativeApps.filter((a) => a && a.running).map((a) => String(a.id || "").toLowerCase()));
-    dom.homeosGlassDock.querySelectorAll(".homeos-dock-item[data-dock-app]").forEach((btn) => {
-      const id1 = String(btn.dataset.dockApp || "").toLowerCase();
-      const id2 = String(btn.dataset.dockAlt || "").toLowerCase();
-      const hv = String(btn.dataset.homeosView || "").toLowerCase();
-      const fb = String(btn.dataset.dockFallback || "").toLowerCase();
-      const winId = hv || (fb && fb !== "settings" ? fb : "");
-      const inOsOpen = Boolean(winId && inOsWmState.openOrder.includes(winId));
-      const inOsFocused = Boolean(winId && inOsWmState.activeId === winId && !inOsWmState.minimized[winId]);
-      const nativeRunning = runningSet.has(id1) || (id2 && runningSet.has(id2));
-      btn.classList.toggle("is-running", Boolean(nativeRunning || inOsOpen));
-      btn.classList.toggle("is-active", inOsFocused);
-    });
+    if (dom.homeosGlassDock) {
+      dom.homeosGlassDock.querySelectorAll(".homeos-dock-item[data-dock-app]").forEach((btn) => {
+        const id1 = String(btn.dataset.dockApp || "").toLowerCase();
+        const id2 = String(btn.dataset.dockAlt || "").toLowerCase();
+        const hv = String(btn.dataset.homeosView || "").toLowerCase();
+        const fb = String(btn.dataset.dockFallback || "").toLowerCase();
+        const winId = hv || (fb && fb !== "settings" ? fb : "");
+        const inOsOpen = Boolean(winId && inOsWmState.openOrder.includes(winId));
+        const inOsFocused = Boolean(winId && inOsWmState.activeId === winId && !inOsWmState.minimized[winId]);
+        const nativeRunning = runningSet.has(id1) || (id2 && runningSet.has(id2));
+        btn.classList.toggle("is-running", Boolean(nativeRunning || inOsOpen));
+        btn.classList.toggle("is-active", inOsFocused);
+      });
+    }
+    if (dom.aitherosGlassDock) {
+      dom.aitherosGlassDock.querySelectorAll(".homeos-dock-item[data-op-app], .homeos-dock-item[data-aither-dock]").forEach((btn) => {
+        const op = String(btn.dataset.opApp || "").toLowerCase();
+        const nat = String(btn.dataset.aitherNative || "").toLowerCase();
+        const winId = op || "";
+        const inOsOpen = Boolean(winId && inOsWmState.openOrder.includes(winId));
+        const inOsFocused = Boolean(winId && inOsWmState.activeId === winId && !inOsWmState.minimized[winId]);
+        const nativeRunning = Boolean(nat && runningSet.has(nat));
+        btn.classList.toggle("is-running", Boolean(nativeRunning || inOsOpen));
+        btn.classList.toggle("is-active", inOsFocused);
+      });
+    }
   }
 
   async function refreshNativeDockState(force = false) {
@@ -10536,6 +11209,7 @@
       { ico: "◐", title: "Toggle Calm Focus", sub: "Dim background motion for quiet focus", badge: "Control", run: () => { closeSpotlight(); toggleCalmFocus(); } },
       { ico: "♪", title: "Toggle Ambient Hearth Sound", sub: "Play or pause gentle local WebAudio drone", badge: "Sound", run: () => { closeSpotlight(); toggleControlCenterSound(); } },
       { ico: "✿", title: "Plant starter family spaces", sub: "Recipes, Invoices, Study, Budget, Journal & Workouts", badge: "Spaces", run: () => { closeSpotlight(); plantStarters(); } },
+      { ico: "⊕", title: "Connect Agents, MCP & Local PC", sub: "Antigravity, Claude Code, Codex, Cursor, Windsurf, Hermes, Remote MCP & mcp.json", badge: "Connect", run: () => { closeSpotlight(); openInOsWindow("connect-workspace"); } },
     ];
     if (sh === "aitheros" || /mcp|copilot|shell|router|microsec|build|awsh|awpack/i.test(q)) {
       quickActions.unshift(
@@ -10597,6 +11271,7 @@
   // Wire macOS Top Menu Bar, Control Center & Spotlight listeners
   if (dom.btnSpotlightTrigger) dom.btnSpotlightTrigger.addEventListener("click", () => openSpotlight());
   if (dom.btnDockSpotlight) dom.btnDockSpotlight.addEventListener("click", () => openSpotlight());
+  if (dom.btnAitherosDockSpotlight) dom.btnAitherosDockSpotlight.addEventListener("click", () => openSpotlight());
   if (dom.btnSpotlightClose) dom.btnSpotlightClose.addEventListener("click", () => closeSpotlight());
   if (dom.btnControlCenter) {
     dom.btnControlCenter.addEventListener("click", (e) => {

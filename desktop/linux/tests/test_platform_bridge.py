@@ -568,6 +568,11 @@ def test_tier_profiles_obsidian_amber_scrub_defaults_and_file_hygiene():
         "/api/platform/dispatch",
         "/api/theme",
         "/api/theme/darkglass.css",
+        "/api/connect/status",
+        "/api/connect/harness",
+        "/api/connect/mcp",
+        "/api/connect/agent",
+        "/api/connect/remove",
     ):
         assert literal in hearth_src, f"Missing literal route {literal} in awnix-hearth-desktop"
 
@@ -655,4 +660,221 @@ def test_darkglass_theme_bridge_and_woff2_fonts_on_both_daemons(tmp_path: Path, 
         assert c_up == 200 and r_up["ok"] is True and r_up["preset"] == "emerald-noir"
     finally:
         usrv.stop()
+
+
+# ── 9. Universal + Connect Workspace Flow (/api/connect/*) ───────────────────
+
+
+def test_connect_workspace_status_harness_mcp_agent_remove_and_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_connect_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    # Seed an existing Antigravity config and a local Antigravity session
+    ag_cfg = tmp_path / ".gemini" / "antigravity" / "mcp_config.json"
+    ag_cfg.parent.mkdir(parents=True)
+    ag_cfg.write_text(json.dumps({"mcpServers": {"existing": {"url": "https://example.org/mcp"}}}), encoding="utf-8")
+
+    ag_sess_dir = tmp_path / ".aither" / "antigravity_sessions"
+    ag_sess_dir.mkdir(parents=True)
+    (ag_sess_dir / "sess-1.json").write_text(
+        json.dumps({
+            "sessionId": "sess-1",
+            "harness": "antigravity",
+            "harnessLabel": "Google Antigravity",
+            "title": "Workspace Connect Build",
+            "cwd": "/tmp/demo",
+            "status": "running",
+            "live": True,
+            "modelName": "aitherzeal-35b",
+            "lastPrompt": "PRIVATE_PROMPT_SHOULD_NOT_BE_EXPOSED",
+            "startedAt": "2026-12-30T14:00:00Z",
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. GET /api/connect/status
+    st = br.build_connect_status(workspace="My Team!", home=tmp_path)
+    assert st["ok"] is True
+    assert st["workspace"] == "my-team"
+    assert st["mcp_url"] == "https://mcp.aitherium.com/w/my-team/mcp"
+    assert st["routed_mode"] is True
+    assert st["meta_tools"] == ["aither_find_tools", "aither_call", "aither_status"]
+    assert st["device_pair_url"] == "https://a30.link/pair?workspace=my-team"
+    assert len(st["harnesses"]) == 6
+    assert {h["id"] for h in st["harnesses"]} == {"antigravity", "claude", "codex", "cursor", "windsurf", "hermes"}
+    assert "claude mcp add --transport http aitherium-w-my-team" in st["commands"]["claude"]
+    assert len(st["sessions"]) == 1 and st["sessions"][0]["id"] == "sess-1"
+    assert "PRIVATE_PROMPT_SHOULD_NOT_BE_EXPOSED" not in json.dumps(st)
+
+    # 2. POST /api/connect/harness — allowlist, dry_run preview, atomic backup write
+    c_bad, r_bad = br.connect_coding_harness("evil-shell", workspace="openaw", home=tmp_path)
+    assert c_bad == 400 and r_bad["ok"] is False
+
+    c_dry, r_dry = br.connect_coding_harness("antigravity", workspace="openaw", dry_run=True, home=tmp_path)
+    assert c_dry == 200 and r_dry["ok"] is True and r_dry["dry_run"] is True
+    assert r_dry["results"][0]["written"] is False
+    assert "https://mcp.aitherium.com/w/openaw/mcp" in r_dry["results"][0]["preview"]
+    assert "aitherium-w-openaw" not in ag_cfg.read_text(encoding="utf-8")
+
+    c_wr, r_wr = br.connect_coding_harness("antigravity", workspace="openaw", dry_run=False, home=tmp_path)
+    assert c_wr == 200 and r_wr["ok"] is True and r_wr["results"][0]["written"] is True
+    assert r_wr["results"][0]["backup_path"] == "~/.gemini/antigravity/mcp_config.json.bak"
+    assert ag_cfg.with_suffix(".json.bak").is_file()
+    written_cfg = json.loads(ag_cfg.read_text(encoding="utf-8"))
+    assert written_cfg["mcpServers"]["existing"]["url"] == "https://example.org/mcp"
+    assert written_cfg["mcpServers"]["aitherium-w-openaw"]["serverUrl"] == "https://mcp.aitherium.com/w/openaw/mcp"
+
+    # Also test TOML (codex) and YAML (hermes) auto-wirers
+    c_cx, r_cx = br.connect_coding_harness("codex", workspace="openaw", dry_run=False, home=tmp_path)
+    assert c_cx == 200 and r_cx["results"][0]["written"] is True
+    assert 'url = "https://mcp.aitherium.com/w/openaw/mcp"' in (tmp_path / ".codex" / "config.toml").read_text(encoding="utf-8")
+
+    c_hm, r_hm = br.connect_coding_harness("hermes", workspace="openaw", dry_run=False, home=tmp_path)
+    assert c_hm == 200 and r_hm["results"][0]["written"] is True
+    assert "https://mcp.aitherium.com/w/openaw/mcp" in (tmp_path / ".hermes" / "config.yaml").read_text(encoding="utf-8")
+
+    st_after = br.build_connect_status(workspace="openaw", home=tmp_path)
+    ag_row = next(x for x in st_after["harnesses"] if x["id"] == "antigravity")
+    assert ag_row["connected"] is True
+
+    # 3. POST /api/connect/mcp — SSRF fail-closed & arbitrary shell rejection
+    for bad_url in (
+        "http://mcp.linear.app/mcp",
+        "https://127.0.0.1:8182/mcp",
+        "https://localhost/mcp",
+        "https://169.254.169.254/latest/meta-data",
+        "https://10.0.0.5/mcp",
+        "https://192.168.1.19/mcp",
+        "https://100.64.0.2/mcp",
+        "https://metadata.google.internal/mcp",
+        "https://user:secret@mcp.example.com/mcp",
+        "file:///etc/passwd",
+    ):
+        cb, rb = br.register_connected_mcp({"name": "bad", "transport": "http", "url": bad_url}, home=tmp_path)
+        assert cb == 400 and rb["ok"] is False, f"Expected SSRF block for {bad_url}, got {cb} {rb}"
+
+    for bad_stdio in (
+        {"name": "sh", "transport": "stdio", "command": "bash", "args": ["-c", "id"]},
+        {"name": "inj", "transport": "stdio", "command": "npx", "args": ["-y", "pkg; rm -rf /"]},
+    ):
+        cb, rb = br.register_connected_mcp(bad_stdio, home=tmp_path)
+        assert cb == 400 and rb["ok"] is False
+
+    # Valid remote Streamable-HTTP MCP -> classified & merged into GET /api/mcp/tools
+    c_m1, r_m1 = br.register_connected_mcp(
+        {
+            "name": "linear",
+            "transport": "http",
+            "url": "https://mcp.linear.app/mcp",
+            "auth_mode": "oauth2_pkce",
+            "workspace": "openaw",
+            "agent_envelope": "demiurge",
+            "tools": [
+                {"name": "linear_list_issues", "description": "List Linear issues"},
+                {"name": "linear_create_issue", "description": "Create Linear issue"},
+            ],
+        },
+        home=tmp_path,
+    )
+    assert c_m1 == 200 and r_m1["ok"] is True and r_m1["added_count"] == 1
+    mcp_rec = r_m1["mcp"]
+    assert mcp_rec["read_tools_count"] == 1 and mcp_rec["write_tools_count"] == 1
+    assert mcp_rec["confinement"] == {"runner": "awrun", "firewall": "awwall", "confined": True}
+    assert (tmp_path / ".aither" / "connected_mcps.json").stat().st_mode & 0o777 == 0o600
+
+    # Immediately searchable in 2-hop routed GET /api/mcp/tools!
+    found_lin = br.search_mcp_tools(query="linear", limit=6, home=tmp_path)
+    assert any(t["name"] == "linear_list_issues" and t["access"] == "read" for t in found_lin["tools"])
+    assert any(t["name"] == "linear_create_issue" and t["access"] == "write" and t["requires_approval"] is True for t in found_lin["tools"])
+
+    # Valid pasted mcp.json stdio server -> strips secret env values (keys-only!), zero shell exec
+    c_m2, r_m2 = br.register_connected_mcp(
+        {
+            "mcp_json": json.dumps({
+                "mcpServers": {
+                    "github-local": {
+                        "command": "npx",
+                        "args": ["-y", "@modelcontextprotocol/server-github"],
+                        "env": {"GITHUB_TOKEN": "ghp_SUPERSECRETVALUE12345"},
+                    }
+                }
+            }),
+            "workspace": "openaw",
+        },
+        home=tmp_path,
+    )
+    assert c_m2 == 200 and r_m2["ok"] is True and r_m2["mcp"]["transport"] == "stdio"
+    assert r_m2["mcp"]["env_keys"] == ["GITHUB_TOKEN"]
+    assert "ghp_SUPERSECRETVALUE12345" not in json.dumps(r_m2)
+    assert "ghp_SUPERSECRETVALUE12345" not in (tmp_path / ".aither" / "connected_mcps.json").read_text(encoding="utf-8")
+
+    # 4. POST /api/connect/agent — SSRF safe, tight envelope, surfaced in packs-skills & summary
+    c_ab, _ = br.register_connected_agent({"name": "bad", "protocol": "a2a", "agent_card_url": "https://127.0.0.1/.well-known/agent.json"}, home=tmp_path)
+    assert c_ab == 400
+
+    c_ag, r_ag = br.register_connected_agent(
+        {
+            "name": "partner-researcher",
+            "protocol": "a2a",
+            "agent_card_url": "https://agents.example.org/.well-known/agent.json",
+            "allowed_namespaces": ["deep_research.*", "platform_brain.*"],
+            "max_read_hops": 99,  # must clamp to 4!
+        },
+        home=tmp_path,
+    )
+    assert c_ag == 200 and r_ag["ok"] is True
+    assert r_ag["agent"]["max_read_hops"] == 4 and r_ag["agent"]["write_gated"] is True
+    assert (tmp_path / ".aither" / "connected_agents.json").stat().st_mode & 0o777 == 0o600
+
+    ps = br.build_packs_skills_catalog(kind="all", home=tmp_path)
+    assert any(a["id"] == r_ag["agent"]["id"] for a in ps["connected_agents"])
+    summ = br.build_platform_summary(force=True, home=tmp_path)
+    assert summ["connected"]["mcps_count"] == 2 and summ["connected"]["agents_count"] == 1
+
+    # 5. POST /api/connect/remove
+    c_rm1, r_rm1 = br.remove_connected_resource("mcp", mcp_rec["id"], home=tmp_path)
+    assert c_rm1 == 200 and r_rm1["removed"] is True
+    c_rm_dup, _ = br.remove_connected_resource("mcp", mcp_rec["id"], home=tmp_path)
+    assert c_rm_dup == 404
+    c_rm2, r_rm2 = br.remove_connected_resource("agent", r_ag["agent"]["id"], home=tmp_path)
+    assert c_rm2 == 200 and r_rm2["removed"] is True
+
+    # 6. Live loopback HTTP test on BOTH Hearth (:47942) and Uprize (:47940)
+    hd = _load("awnix_hearth_connect_http_test", "awnix-hearth-desktop")
+    ud = _load("awnix_uprize_connect_http_test", "awnix-uprize-desktop")
+
+    hsrv = hd.HearthLocalWebServer(
+        web_dir=None,
+        port=0,
+        home=tmp_path,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+    )
+    hbase = hsrv.start()
+    try:
+        c_gs, r_gs = _http_json(f"{hbase}api/connect/status?workspace=openaw")
+        assert c_gs == 200 and r_gs["ok"] is True and r_gs["workspace"] == "openaw"
+
+        c_hd, r_hd = _http_json(f"{hbase}api/connect/harness", method="POST", body={"harness": "claude", "workspace": "openaw", "dry_run": True})
+        assert c_hd == 200 and r_hd["ok"] is True and r_hd["dry_run"] is True
+
+        c_ssrf, r_ssrf = _http_json(f"{hbase}api/connect/mcp", method="POST", body={"name": "meta", "transport": "http", "url": "https://169.254.169.254/mcp"})
+        assert c_ssrf == 400 and r_ssrf["ok"] is False
+    finally:
+        hsrv.stop()
+
+    usrv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    ubase = usrv.start()
+    try:
+        c_us, r_us = _http_json(f"{ubase}api/connect/status?workspace=openaw")
+        assert c_us == 200 and r_us["ok"] is True and len(r_us["harnesses"]) == 6
+
+        c_uh, r_uh = _http_json(f"{ubase}api/connect/harness", method="POST", body={"harness": "antigravity", "workspace": "openaw", "dry_run": True})
+        assert c_uh == 200 and r_uh["ok"] is True and r_uh["dry_run"] is True
+    finally:
+        usrv.stop()
+
 

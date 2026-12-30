@@ -298,6 +298,7 @@ body[data-shell="fairies"] [data-tier-scope="fairies-only"] {
 
 body[data-shell="hearth"] .home-verbs-bar[data-tier-scope="hearth-only"],
 body[data-shell="hearth"] .homeos-glass-dock[data-tier-scope="hearth-only"],
+body[data-shell="aitheros"] .aitheros-glass-dock[data-tier-scope="aitheros-only"],
 body[data-shell="hearth"] .tier-quick-bar[data-tier-scope="hearth-only"],
 body[data-shell="aitheros"] .tier-quick-bar[data-tier-scope="aitheros-only"] {
   display: flex !important;
@@ -460,20 +461,9 @@ body[data-shell="hearth"] [data-act="share-brain"] {
   border-color: rgba(156, 194, 254, 0.72);
 }
 
-/* AitherOS Tier 2 Sovereign AI Operator Landing Grid */
-.aitheros-operator-hud {
-  position: absolute;
-  inset: 146px 28px 104px 28px;
-  align-items: center;
-  justify-content: center;
-  pointer-events: none;
-  z-index: 10;
-}
-
-body[data-shell="aitheros"][data-scene="seed"]:not([data-aitheros-spaces="1"]) .aitheros-operator-hud {
-  display: flex !important;
-}
-
+/* Tier 2 AitherOS is a pure Obsidian + Electric Blue OS desktop (0 webpage cards in center canvas) */
+.aitheros-operator-hud,
+body[data-shell="aitheros"] .aitheros-operator-hud,
 body[data-shell="aitheros"]:not([data-scene="seed"]) .aitheros-operator-hud,
 body[data-shell="aitheros"][data-aitheros-spaces="1"] .aitheros-operator-hud {
   display: none !important;
@@ -5631,19 +5621,28 @@ body.is-embedded[data-shell="aitheros"] #aitheros-operator-bar {
   justify-content: safe center;
   overflow-x: auto;
   scrollbar-width: none;
+  margin-top: 2px;
+  padding: 3px 8px;
+  gap: 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--dg-bg-deep, #07080b) 82%, transparent);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(18px);
+}
+body.is-embedded[data-shell="aitheros"] #aitheros-operator-bar .tier-quick-chip {
+  background: transparent !important;
+  border-color: transparent !important;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--dg-fg-dim, #cbd5e1);
+}
+body.is-embedded[data-shell="aitheros"] #aitheros-operator-bar .tier-quick-chip:hover {
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 14%, transparent) !important;
+  color: var(--dg-fg, #f1f5f9);
 }
 
 body.is-embedded .aitheros-operator-hud {
-  position: relative;
-  inset: auto;
-  width: 100%;
-  max-width: 668px;
-  margin: 4px auto;
-  padding: 4px 0;
-  overflow-y: auto;
-  max-height: calc(100dvh - 280px);
-  align-items: flex-start;
-  box-sizing: border-box;
+  display: none !important;
 }
 
 body.is-embedded .op-grid {
@@ -6389,16 +6388,73 @@ body[data-shell="aitheros"][data-in-os-win="1"] .hearth-footer-row {
   display: none !important;
 }
 
-/* Put HomeOS glass dock right at bottom edge with clean spacing beneath prompt row */
-body[data-shell="hearth"] .hearth-footer {
+/* Put HomeOS & AitherOS glass dock right at bottom edge with clean spacing beneath prompt row */
+body[data-shell="hearth"] .hearth-footer,
+body[data-shell="aitheros"] .hearth-footer {
   gap: 10px;
 }
-body[data-shell="hearth"] .hearth-footer .in-os-dock-wrap {
+body[data-shell="hearth"] .hearth-footer .in-os-dock-wrap,
+body[data-shell="aitheros"] .hearth-footer .in-os-dock-wrap {
   order: 2;
   z-index: 20;
 }
-body[data-shell="hearth"] .hearth-footer .hearth-footer-row {
+body[data-shell="hearth"] .hearth-footer .hearth-footer-row,
+body[data-shell="aitheros"] .hearth-footer .hearth-footer-row {
   order: 1;
+}
+
+/* Tier 2 AitherOS Glass Dock uses --dg-accent Electric Blue tint (zero Amber bleed) */
+body[data-shell="aitheros"] .aitheros-glass-dock {
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 24%, rgba(255, 255, 255, 0.10));
+}
+body[data-shell="aitheros"] .aitheros-glass-dock .homeos-dock-item:hover {
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 15%, rgba(255, 255, 255, 0.05));
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 48%, rgba(255, 255, 255, 0.14));
+  color: var(--dg-fg, #f1f5f9);
+}
+body[data-shell="aitheros"] .aitheros-glass-dock .homeos-dock-item.is-active {
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 16%, rgba(255, 255, 255, 0.05));
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 44%, rgba(255, 255, 255, 0.12));
+  color: var(--dg-fg, #f1f5f9);
+}
+body[data-shell="aitheros"] .aitheros-glass-dock .dock-running-dot {
+  background: var(--dg-accent, #38bdf8);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--dg-accent, #38bdf8) 72%, transparent);
+}
+body[data-shell="aitheros"] .aitheros-glass-dock .dock-tooltip {
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 34%, rgba(255, 255, 255, 0.12));
+}
+body:not(.is-embedded) .macos-menubar #aitheros-operator-bar .tier-quick-chip {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--dg-fg-dim, #cbd5e1);
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 7px;
+}
+body:not(.is-embedded) .macos-menubar #aitheros-operator-bar .tier-quick-chip:hover {
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 14%, transparent) !important;
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 32%, transparent) !important;
+  color: var(--dg-fg, #f1f5f9);
+  transform: none;
+}
+body:not(.is-embedded) .macos-menubar #aitheros-operator-bar .tier-quick-connect,
+body.is-embedded[data-shell="aitheros"] #aitheros-operator-bar .tier-quick-connect {
+  border: 1px solid color-mix(in srgb, var(--dg-accent, #38bdf8) 38%, rgba(255, 255, 255, 0.14)) !important;
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 10%, transparent) !important;
+  color: var(--dg-accent, #38bdf8) !important;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  border-radius: 7px;
+  margin-left: 2px;
+}
+body:not(.is-embedded) .macos-menubar #aitheros-operator-bar .tier-quick-connect:hover,
+body.is-embedded[data-shell="aitheros"] #aitheros-operator-bar .tier-quick-connect:hover {
+  background: color-mix(in srgb, var(--dg-accent, #38bdf8) 18%, transparent) !important;
+  border-color: color-mix(in srgb, var(--dg-accent, #38bdf8) 60%, rgba(255, 255, 255, 0.22)) !important;
+  color: var(--dg-fg, #f1f5f9) !important;
 }
 
 /* Calm Focus mode reduces ambient canvas contrast subtly */
@@ -7061,6 +7117,8 @@ body[data-shell="hearth"] .in-os-win-resize {
   align-items: center;
   gap: 2px;
   flex-wrap: nowrap;
+  flex-shrink: 0;
+  min-height: 33px;
   overflow-x: auto;
   scrollbar-width: none;
   border-bottom: 1px solid rgba(255, 255, 255, 0.07);
@@ -7179,6 +7237,7 @@ body[data-shell="hearth"] .win-code-editor {
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 7px 10px;
   border-top: 1px solid rgba(255, 255, 255, 0.06);
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
@@ -7259,6 +7318,7 @@ body[data-shell="hearth"] .win-code-editor {
   align-items: center;
   gap: 2px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.06);
 }
 
@@ -7292,6 +7352,7 @@ body[data-shell="hearth"] .win-code-editor {
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
 }
 
 .dg-row {
@@ -7454,6 +7515,7 @@ body[data-shell="hearth"] .win-code-editor {
 .dg-silicon-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
+  flex-shrink: 0;
   border: 1px solid rgba(255, 255, 255, 0.07);
   border-radius: 10px;
   background: color-mix(in srgb, var(--dg-bg-deep, #07080b) 55%, transparent);
@@ -7501,6 +7563,7 @@ body[data-shell="hearth"] .win-code-editor {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 
 .dg-brick-btn {
@@ -7864,5 +7927,94 @@ body[data-appearance="daylight"] .dg-row-name {
 :root[data-darkglass-theme="daylight"] .macos-control-popover {
   background: rgba(255, 253, 248, 0.94) !important;
   border-color: rgba(29, 26, 20, 0.14) !important;
+  color: #1A1814 !important;
+}
+
+/* Prevent vertical-sliver clipping of .privacy-caption at 1440px idle desktop */
+body:not(.is-embedded)[data-shell="aitheros"] .privacy-caption,
+body:not(.is-embedded)[data-shell="hearth"] .privacy-caption {
+  display: none !important;
+}
+body:not(.is-embedded)[data-shell="aitheros"] .hearth-footer-row,
+body:not(.is-embedded)[data-shell="hearth"] .hearth-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.privacy-caption {
+  white-space: nowrap;
+}
+
+/* Universal + Connect Workspace DarkGlass Primitives */
+.dg-connect-url-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--dg-fg, #f1f5f9);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  padding: 2px 7px;
+  max-width: 310px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dg-connect-pair-box {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 2px solid var(--dg-accent, #38bdf8);
+  background: color-mix(in srgb, var(--dg-bg-deep, #07080b) 66%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dg-connect-cmd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dg-fg-dim, #cbd5e1);
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 6px;
+  padding: 7px 9px;
+  overflow-x: auto;
+  white-space: pre;
+  margin: 0;
+}
+
+.dg-connect-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@container in-os-win (max-width: 660px) {
+  .dg-connect-form-grid { grid-template-columns: 1fr; }
+}
+
+.dg-field-label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--dg-muted, #64748b);
+}
+
+:root[data-darkglass-theme="daylight"] .dg-connect-url-code,
+:root[data-darkglass-theme="daylight"] .dg-connect-pair-box,
+:root[data-darkglass-theme="daylight"] .dg-connect-cmd,
+body[data-appearance="daylight"] .dg-connect-url-code,
+body[data-appearance="daylight"] .dg-connect-pair-box,
+body[data-appearance="daylight"] .dg-connect-cmd {
+  background: #F5F2EB !important;
+  border-color: rgba(29, 26, 20, 0.13) !important;
   color: #1A1814 !important;
 }
