@@ -605,14 +605,18 @@ def sync_boot_surfaces(
 
     has_hearth_bin = (h / ".local" / "bin" / "awnix-hearth-desktop").exists()
     has_uprize_bin = (h / ".local" / "bin" / "awnix-uprize-desktop").exists()
-    use_spatial_desktop = (is_uprize or (not is_hearth and not is_fairies)) and has_uprize_bin
-    use_living_seed = is_hearth or is_fairies or ((not use_spatial_desktop) and (not is_uprize) and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
+    use_spatial_desktop = (is_uprize or is_fairies) and has_uprize_bin
+    use_living_seed = (
+        is_hearth
+        or ((not is_uprize) and (not is_fairies) and not bool(state.get("legacy_cairo_canvas", False)))
+        or (is_fairies and not has_uprize_bin)
+    ) and has_hearth_bin
 
     has_systemctl = bool(shutil.which("systemctl"))
     hearth_stops_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
     if has_systemctl:
         stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service", "awnix-os-overlay.service"]
-        if is_hearth or is_fairies:
+        if is_hearth:
             if hearth_stops_stage:
                 stage_bin = h / ".local" / "bin" / "awnix-stage"
                 if stage_bin.is_file():
@@ -639,6 +643,17 @@ def sync_boot_surfaces(
                 stop_units.append("awnix-stage.service")
             if is_zen:
                 stop_units.append("awnix-hearth-desktop.service")
+        elif is_fairies:
+            # Stage 4 (FAIRIES Spatial OS): 1M particles + Planet Earth + Spatial Rings via awnix-uprize-desktop
+            stop_units.extend([
+                "awnix-mmo-hotbar.service",
+                "awnix-right-handle.service",
+                "awnix-desktop-canvas.service",
+            ])
+            if use_spatial_desktop:
+                stop_units.append("awnix-hearth-desktop.service")
+            else:
+                stop_units.append("awnix-uprize-desktop.service")
         elif is_zen:
             # Zen Mode hides heavy sidebars/canvas (and default-off hotbar), NEVER Stage Manager or opted-in Action Bar.
             zen_wants_hotbar_svc = (
@@ -655,7 +670,7 @@ def sync_boot_surfaces(
             if not zen_wants_hotbar_svc:
                 stop_units.append("awnix-mmo-hotbar.service")
         elif is_uprize:
-            # UprizeOS Spatial owns its own dock — NEVER spawn AitherOS MMO hotbar or rails
+            # UprizeOS Business & Enterprise owns its own dock — NEVER spawn AitherOS MMO hotbar or rails
             stop_units.extend([
                 "awnix-mmo-hotbar.service",
                 "awnix-right-handle.service",
@@ -663,11 +678,9 @@ def sync_boot_surfaces(
                 "awnix-hearth-desktop.service",
             ])
         else:
-            # Stage 2 (AitherOS Hybrid): Spatial UI + Living 1M Particles via awnix-uprize-desktop
-            # (falls back to awnix-hearth-desktop only if awnix-uprize-desktop is absent).
-            if use_spatial_desktop:
-                stop_units.extend(["awnix-desktop-canvas.service", "awnix-hearth-desktop.service"])
-            elif use_living_seed:
+            # Stage 2 (AitherOS Dev & Platform OS): clean fast Obsidian + Electric Blue via awnix-hearth-desktop
+            # (NO 1M particles / Planet Earth; falls back to awnix-desktop-canvas if hearth binary absent).
+            if use_living_seed:
                 stop_units.extend(["awnix-uprize-desktop.service", "awnix-desktop-canvas.service"])
             else:
                 stop_units.extend(["awnix-uprize-desktop.service", "awnix-hearth-desktop.service"])

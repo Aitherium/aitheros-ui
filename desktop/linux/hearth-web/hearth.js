@@ -551,20 +551,19 @@
           highlight: "#ffd479",
         },
       });
-      setTemporaryHeadline("Igniting Tier 4 FAIRIES · HPC Cluster OS…", 2600);
+      setTemporaryHeadline("Igniting ✦ FAIRIES (Spatial OS · 1M Particles · Planet Earth · GPU Cluster)…", 2600);
     } else if (t === "aitheros") {
-      // AitherOS runs on awnix-uprize-desktop (Spatial UI + Living 1M Particles).
-      // Do NOT morph Hearth's own DOM into a fake AitherOS surface while switching.
+      // AitherOS is the clean fast Dev & Platform OS (Obsidian + Electric Blue, no particles / Earth).
       spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
       spawnShockwave(origin.x, origin.y, 170, STAGE_THEMES.aitheros.sec);
-      setTemporaryHeadline("Switching to ◈ AitherOS (Spatial UI + Living Particles)…", 2200);
+      setTemporaryHeadline("Switching to ◈ AitherOS (Dev & Platform OS · Electric Blue)…", 2200);
     } else if (t === "uprizeos") {
-      // UprizeOS runs on awnix-uprize-desktop (Spatial UI minus particles + Hydra Desk).
-      // Do NOT morph Hearth's own DOM into a fake "UprizeOS Spatial Fabric" ghost surface.
+      // UprizeOS runs on awnix-uprize-desktop (Business & Enterprise · 10-Headed Hydra · Autonomous Ops, no particles/Earth).
+      // Do NOT morph Hearth's own DOM into a fake ghost surface.
       spawnSupernova(origin.x, origin.y);
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.uprizeos.pri);
       spawnShockwave(origin.x, origin.y, 240, [110, 168, 254]);
-      setTemporaryHeadline("Switching to ▲ UprizeOS (Spatial Business OS · Hydra Desk)…", 2200);
+      setTemporaryHeadline("Switching to ▲ UprizeOS (Business & Enterprise · Hydra Desk)…", 2200);
     } else if (t === "hearth") {
       spawnShockwave(origin.x, origin.y, 220, STAGE_THEMES.hearth.hi);
       spawnShockwave(origin.x, origin.y, 140, STAGE_THEMES.hearth.pri);
@@ -618,27 +617,27 @@
     const isUprize = mode === "uprizeos";
     const isFairies = mode === "fairies";
     let title = isFairies
-      ? "FAIRIES · Server & Supercomputer Cluster OS."
+      ? "FAIRIES · Spatial OS & Supercomputer Cluster."
       : (isUprize
-        ? "UprizeOS. Spatial 3D Workspace."
+        ? "UprizeOS · Business & Enterprise."
         : (isPro
-          ? "AitherOS · Sovereign AI Operator Workstation."
+          ? "AitherOS · Dev & Platform OS."
         : "Your home canvas. Calm, private, and ready to help."));
     let sub = isFairies
-      ? "Tier 4 Dual-Plane · Server Control Plane (UprizeOS/AitherIdentity) + HPC Compute Plane (awzeal-3fs KV · MoLoRA)"
+      ? "THE Spatial OS · 1M WebGL2 Particles · Planet Earth · Spatial Rings · awzeal-3fs KV · a30.sh"
       : (isUprize
-        ? "Pure Business Spatial OS · 10-Headed Hydra · Proton Privacy · XR HUD"
+        ? "10-Headed OccupySaaS Hydra · Autonomous Ops · 4 Sovereign Roles · Proton Privacy"
         : (isPro
-          ? "DarkGlass multi-agent command · AitherShell, awcopilot, Mission Control & companion fairies"
+          ? "Obsidian + Electric Blue (#38BDF8) · Clean fast Dev & Platform OS · AitherShell & awcopilot"
         : "100% on this PC · Plain English · Zero jargon"));
 
     if (state.headlineOverride) {
       title = state.headlineOverride;
     } else if (sc === "mesh") {
       title = isFairies
-        ? "FAIRIES Cluster Fabric · Bare Metal to Supernodes."
+        ? "FAIRIES Spatial Cluster · Bare Metal to Supernodes."
         : (isUprize
-          ? "UprizeOS Spatial Fabric · Enterprise Mesh & Nodes."
+          ? "UprizeOS Business Fabric · Enterprise Mesh & Nodes."
           : "The Aither family. From your PC to the mesh.");
       sub = isFairies
         ? "4× RTX PRO 6000 NVLink (384 GiB) · 2× H100 (68.9 tok/s) · DGX Spark (1.04M ctx) · awzeal-3fs KV"

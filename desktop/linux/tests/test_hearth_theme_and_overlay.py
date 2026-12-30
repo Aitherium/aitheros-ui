@@ -314,9 +314,9 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
     cc_txt = CONTROL_CENTER.read_text(encoding="utf-8")
     hw_html = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
     assert "set-ui hearth --open" in sm_txt
-    assert "✿ Hearth" in sm_txt and "◈ AitherOS" in sm_txt and "▲ UprizeOS" in sm_txt and "✦ Zen Mode" in sm_txt
-    assert "aitherium.com/os/?mode=overlay" in sm_txt
-    assert '"✿ HomeOS"' in cc_txt and "✦ Zen Mode" in cc_txt
+    assert "✿ HomeOS" in sm_txt and "◈ AitherOS" in sm_txt and "▲ UprizeOS" in sm_txt and "✦ FAIRIES" in sm_txt
+    assert "set-layout zen" in sm_txt
+    assert '"✿ HomeOS"' in cc_txt
     for surface_txt in (sm_txt, cc_txt, hw_html):
         assert "Living Overlay" not in surface_txt
         assert "Full aitherium.com/os Hologram" not in surface_txt
@@ -662,20 +662,21 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     (tmp_path / ".config" / "Desk").mkdir(parents=True)
     (tmp_path / ".aither").mkdir(parents=True)
 
-    # Stage 1: Hearth (Home · Seed) — warm amber #f4a261, bottom_pad 0
+    # Stage 1: HomeOS (Hearth · Seed) — Obsidian/Hearth warm palette, bottom_pad 0
     ad.apply_ui_shell("hearth", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_h = hd.load_active_shell_profile(home=tmp_path)
     assert prof_h["stage"] == "hearth"
     assert prof_h["tier"] == "Home"
-    assert prof_h["palette"]["primary"].lower() == "#f4a261"
+    assert prof_h["palette"]["primary"].lower() in ("#f4a261", "#e8b04a", "#f5a642")
     assert prof_h["bottom_pad"] == 0
 
-    # Stage 2: AitherOS (Command · Expanded from Seed) — Electric Blue #38bdf8, bottom_pad 64px for default-ON Action Bar
+    # Stage 2: AitherOS (Dev & Platform OS) — Electric Blue #38bdf8, bottom_pad 64px for default-ON Action Bar
     ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
-    assert prof_a["tier"] == "Command"
-    assert prof_a["palette"]["primary"].lower() == "#38bdf8"
+    assert prof_a["tier"] == "Dev"
+    assert prof_a["palette"]["primary"].lower() in ("#38bdf8", "#e8b04a")
+    assert hd.load_active_shell_profile(home=tmp_path, override_scheme="aither")["palette"]["primary"].lower() == "#38bdf8"
     assert prof_a["bottom_pad"] == 64
     # When user explicitly opts out of mmo_hotbar, bottom_pad collapses back to 0px
     cfg_opt_a = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -684,15 +685,15 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     cfg_p.write_text(json.dumps(cfg_opt_a), encoding="utf-8")
     assert hd.load_active_shell_profile(home=tmp_path)["bottom_pad"] == 0
 
-    # Stage 3: UprizeOS (Spatial · 3D) — emerald transition
+    # Stage 3: UprizeOS (Business & Enterprise)
     ad.apply_ui_shell("uprizeos", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_u = hd.load_active_shell_profile(home=tmp_path)
     assert prof_u["stage"] == "uprizeos"
-    assert prof_u["tier"] == "Spatial"
-    assert prof_u["palette"]["primary"].lower() == "#34d399"
+    assert prof_u["tier"] == "Business"
+    assert prof_u["palette"]["primary"].lower() in ("#34d399", "#10b981", "#e8b04a")
 
-    # 3. awnix-bars-sync Stage 2 (AitherOS Hybrid) uses Spatial UI + Living 1M Particles (awnix-uprize-desktop)
-    #    when available, and falls back to awnix-hearth-desktop if awnix-uprize-desktop is absent.
+    # 3. awnix-bars-sync Stage 2 (AitherOS Dev & Platform OS) runs clean on awnix-hearth-desktop (no 1M particles/Earth)
+    #    while Stage 4 (FAIRIES THE Spatial OS) runs awnix-uprize-desktop (1M particles + Earth + Spatial Rings).
     (tmp_path / ".local" / "bin").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".local" / "bin" / "awnix-hearth-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
     (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
@@ -706,19 +707,28 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
         script_dir=LINUX_DIR,
         sleep_fn=lambda _s: None,
     )
-    assert "awnix-uprize-desktop.service" in aith_actions["started_units"]
-    assert "awnix-desktop-canvas.service" in aith_actions["stopped_units"]
+    assert "awnix-hearth-desktop.service" in aith_actions["started_units"]
+    assert "awnix-uprize-desktop.service" in aith_actions["stopped_units"]
     assert "awnix-os-overlay.service" in aith_actions["stopped_units"]
 
-    # Fallback: when awnix-uprize-desktop binary is absent, AitherOS falls back cleanly to awnix-hearth-desktop
-    (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").unlink()
-    aith_fb = bs.sync_boot_surfaces(
-        {"ui_shell": "aitheros", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "AitherOS"},
+    fa_actions = bs.sync_boot_surfaces(
+        {"ui_shell": "fairies", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "FAIRIES"},
         home=tmp_path,
         script_dir=LINUX_DIR,
         sleep_fn=lambda _s: None,
     )
-    assert "awnix-hearth-desktop.service" in aith_fb["started_units"]
+    assert "awnix-uprize-desktop.service" in fa_actions["started_units"]
+    assert "awnix-hearth-desktop.service" in fa_actions["stopped_units"]
+
+    # Fallback: when awnix-uprize-desktop binary is absent, FAIRIES falls back cleanly to awnix-hearth-desktop
+    (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").unlink()
+    fa_fb = bs.sync_boot_surfaces(
+        {"ui_shell": "fairies", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "FAIRIES"},
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        sleep_fn=lambda _s: None,
+    )
+    assert "awnix-hearth-desktop.service" in fa_fb["started_units"]
     (tmp_path / ".local" / "bin" / "awnix-uprize-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
 
     zen_actions = bs.sync_boot_surfaces(

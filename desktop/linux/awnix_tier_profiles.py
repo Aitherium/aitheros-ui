@@ -122,8 +122,8 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "level": "Tier 2 · Sovereign AI Operator Workstation",
         "target_user": "Developers, AI operators, builders, and sovereign power users",
         "domain": "DarkGlass multi-agent command cockpit, local-first coding, terminal, and companion fairies",
-        "tagline": "Personal + Work Hybrid · Living Spatial & Particles · awcopilot + awscope",
-        "description": "Personal + Work Hybrid · Living Spatial & Particles — sovereign DarkGlass workstation with 1M living particles, Spatial XR, Planet Earth, awscope personal-to-work bridge, awcopilot right-rail, Action Bar, AitherShell, Mission Control, Strata Files, Expeditions, and companion fairies.",
+        "tagline": "Dev & Platform OS · Obsidian + Electric Blue · awcopilot + OpenAW",
+        "description": "Clean fast Dev & Platform OS — Obsidian + Electric Blue (#38BDF8) / Platinum workstation with awcopilot right-rail, Action Bar, AitherShell, Mission Control, Strata Files, Expeditions, OpenAW, and companion fairies.",
         "brand_defaults": {
             "brand": "AitherOS",
             "slug": "aitherium",
@@ -204,8 +204,8 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "form_factors": ["server-core", "desktop-experience"],
         "target_user": "Businesses, organizations, IT admins, revenue/ops teams, and sovereign server operators",
         "domain": "Business & Organization Server OS (Server Core headless :9443 + Desktop Experience :47940 with Server Manager): pure Apache-2.0 ZeroAuthy Domain Controller, full 6-app OccupySaaS Business Suite, split-horizon Caddy Ingress & internal CA, 1-Code Workstation Domain Join & awsettings GPO, Backends, Proton Suite, A2UI & Spatial XR",
-        "tagline": "Pure Business & Work OS · Server Core + 10-Headed Hydra Desk · ZeroAuthy DC · Caddy Ingress",
-        "description": "Pure Business & Work OS · Server + 10-Headed Hydra Desk — zero personal clutter, calm matte Obsidian default, available as headless Server Core (:9443 + CLI) and Desktop Experience (:47940) with Unified Server Manager, pure Apache-2.0 ZeroAuthy Domain Controller, full 10-Headed Occupy Hydra Suite (ZeroAuthy, SalesCompel, Gidora, SignXLine, Sophidora, Servidora, SereneHR, Whisperwell, Greetwell, DataWell), split-horizon Caddy Ingress, and 1-Code Workstation Domain Join with awsettings GPO.",
+        "tagline": "Business & Enterprise · 10-Headed OccupySaaS Hydra · Autonomous Ops · 4 Sovereign Roles",
+        "description": "Business & Enterprise — 10-Headed OccupySaaS Hydra + Autonomous Ops + 4 Sovereign Roles (ZeroAuthy DC, Caddy Ingress, Unified Server Manager; no 1M particles or Planet Earth).",
         "brand_defaults": {
             "brand": "UprizeOS",
             "slug": "uprize",
@@ -320,8 +320,8 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "level": "Tier 4 · AI Supercomputer & Multi-Node GPU Cluster OS",
         "target_user": "AI infrastructure/HPC engineers, bare-metal GPU rack operators, and multi-node cluster administrators",
         "domain": "AI Supercomputer & Multi-Node GPU Cluster OS: bare-metal awboot PXE/bootc provisioning, awzeal-3fs distributed KV fabric, MoLoRA continual training, Swarm100K microagent swarms, and multi-server cluster orchestration with optional OIDC/SCIM & compute uplink from UprizeOS servers",
-        "tagline": "Tier 4 · FAIRIES AI Supercomputer & Multi-Node GPU Cluster OS (awboot PXE · 3FS KV · MoLoRA · Swarm100K)",
-        "description": "FAIRIES (Frontier Artificial Intelligence Research in Ethical Sciences) is the Tier 4 AI Supercomputer & Multi-Node GPU Cluster OS uniting multi-server cluster orchestration with bare-metal HPC compute (awboot PXE/bootc, awzeal-3fs KV, MoLoRA, Swarm100K).",
+        "tagline": "Tier 4 · FAIRIES THE Spatial OS & AI Supercomputer Cluster (1M Particles · Planet Earth · Spatial Rings · a30.sh)",
+        "description": "FAIRIES (a30.sh / fairies.space) is THE Spatial OS — owns 1M WebGL2 particles, Planet Earth, Spatial Rings, and AI Supercomputer & Multi-Node GPU Cluster OS (awboot PXE/bootc, awzeal-3fs KV, MoLoRA, Swarm100K).",
         "planes": {
             "control_plane": {
                 "label": "Multi-Server Cluster Control Plane",
@@ -363,6 +363,10 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "default_services": ["awnix-hearth-desktop.service"],
         "hidden_surfaces": ["family_seed_starters", "family_popover_items", "aitheros_mmo_hotbar", "aitheros_side_rails"],
         "capabilities": [
+            "spatial_3d",
+            "webgl2_particles",
+            "planet_earth",
+            "spatial_rings",
             "ai_supercomputer",
             "multi_node_gpu_cluster",
             "awboot_pxe",

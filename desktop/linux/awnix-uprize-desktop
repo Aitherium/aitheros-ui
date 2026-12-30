@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
-awnix-uprize-desktop — True LayerShell.BOTTOM UprizeOS Spatial Desktop Surface.
+awnix-uprize-desktop — True LayerShell.BOTTOM UprizeOS & FAIRIES Spatial Desktop Surface.
 
-Renders the live UprizeOS Spatial Desktop directly on Hyprland's LayerShell.BOTTOM
-layer behind ALL tiled and floating windows across EVERY workspace:
-  1. WebKitGTK 6.0 mode (when WebKit 6.0 is installed & online): GPU-accelerated
-     UprizeOS Spatial Desktop (BeadSpace particle galaxy, 3D Planet Earth Globe,
-     Rolodex) enhanced with an origin-allowlisted bi-directional `window.uprizeNative`
-     bridge so clicks launch/focus REAL native Hyprland windows and local services.
-  2. Native GTK4+Cairo Spatial Launchpad mode (automatic zero-dependency fallback
-     when WebKit 6.0 is not yet installed or when offline, or via --native-fallback):
-     animated emerald orbital BeadSpace/Globe backdrop, live local agent constellation
-     (:8150/:8126/:8362/:9452/:9454/:10001), center Dynamic AI Window spawner prompt,
-     3-ring native app launcher, and live Hyprland workspace/window switcher.
+Renders the live FAIRIES Spatial OS (?tier=fairies: 1M WebGL2 particles, Planet Earth,
+Spatial Rings, GPU Cluster OS) and UprizeOS Business & Enterprise (?tier=uprizeos:
+10-Headed OccupySaaS Hydra, Autonomous Ops, 4 Sovereign Roles) directly on Hyprland's
+LayerShell.BOTTOM layer behind ALL tiled and floating windows across EVERY workspace:
+  1. WebKitGTK 6.0 mode (when WebKit 6.0 is installed & online) enhanced with an
+     origin-allowlisted bi-directional `window.uprizeNative` bridge so clicks
+     launch/focus REAL native Hyprland windows and local services.
+  2. Native GTK4+Cairo mode (automatic zero-dependency fallback when WebKit 6.0
+     is not yet installed or when offline, or via --native-fallback).
 
 Exposes a Unix control socket ($XDG_RUNTIME_DIR/awnix-uprize-desktop.sock) supporting:
   - scene <beadspace|globe|rolodex|workspaces>
@@ -1016,14 +1014,14 @@ def _read_active_color_scheme(home: Optional[Path] = None) -> str:
 
 
 def _append_tier_query(url: str, tier: str, appearance: Optional[str] = None) -> str:
-    """Attach ?tier=<aitheros|uprizeos>&appearance=<theme_mode> unless already explicitly set."""
+    """Attach ?tier=<aitheros|uprizeos|fairies>&appearance=<theme_mode> unless already explicitly set."""
     if not url:
         return url
     try:
         parsed = urllib.parse.urlparse(url)
         q = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
         changed = False
-        if tier in ("aitheros", "uprizeos") and "tier" not in q:
+        if tier in ("aitheros", "uprizeos", "fairies") and "tier" not in q:
             q["tier"] = [tier]
             changed = True
         norm_a = _normalize_theme_mode(appearance) if appearance else ""
@@ -6195,7 +6193,7 @@ class _ChromiumWebGLBackend:
 
     def dispatch_tier(self, tier: str) -> None:
         t = str(tier or "").strip().lower()
-        if t not in ("aitheros", "uprizeos"):
+        if t not in ("aitheros", "uprizeos", "fairies"):
             return
         js = f"window.dispatchEvent(new CustomEvent('uprize:tier', {{ detail: {json.dumps({'tier': t})} }}));"
         self._cdp_send("Runtime.evaluate", {"expression": js}, wait=False)
@@ -6606,7 +6604,9 @@ if _GTK_AVAILABLE:
 
             top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             brand_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            bl = Gtk.Label(label="▲ UPRIZEOS · SPATIAL DESKTOP", xalign=0.0)
+            active_t = _read_active_os_tier()
+            bl_text = "✦ FAIRIES · SPATIAL OS" if active_t == "fairies" else "▲ UPRIZEOS · BUSINESS & ENTERPRISE"
+            bl = Gtk.Label(label=bl_text, xalign=0.0)
             bl.add_css_class("up-brand")
             sl = Gtk.Label(label="Native Wayland LayerShell · Alt+Space Concentric Rings · Super+Shift+G Dynamic AI Window", xalign=0.0)
             sl.add_css_class("up-sub")
@@ -7320,7 +7320,7 @@ if _WEBKIT_AVAILABLE:
 
         def _dispatch_tier_js(self, tier: str) -> None:
             t = str(tier or "").strip().lower()
-            if self.webview is None or t not in ("aitheros", "uprizeos"):
+            if self.webview is None or t not in ("aitheros", "uprizeos", "fairies"):
                 return
             js = f"window.dispatchEvent(new CustomEvent('uprize:tier', {{ detail: {json.dumps({'tier': t})} }}));"
             self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
@@ -8371,7 +8371,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         active_tier = _read_active_os_tier()
         active_appearance = _read_active_color_scheme()
-        if active_tier in ("aitheros", "uprizeos") and target_url:
+        if active_tier in ("aitheros", "uprizeos", "fairies") and target_url:
             target_url = _append_tier_query(target_url, active_tier, appearance=active_appearance)
         args.url = target_url
         runtime_info["target_url"] = target_url

@@ -88,29 +88,38 @@ def test_waybar_active_config_ignores_unused_custom_menu_changes(tmp_path: Path,
         assert ["pkill", "-RTMIN+11", "-x", "waybar"] in calls
 
 
-def test_aitheros_and_uprizeos_share_spatial_surface_zero_restart_transition(
+def test_fairies_and_uprizeos_share_spatial_surface_zero_restart_transition(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Switching between AitherOS (Spatial + 1M particles) and UprizeOS (Spatial minus particles) pokes socket with ZERO cold restart."""
+    """FAIRIES owns the 1M-particle/Earth Spatial OS (?tier=fairies) and shares awnix-uprize-desktop with UprizeOS (?tier=uprizeos); AitherOS runs clean Dev & Platform OS on awnix-hearth-desktop (no 1M particles / Earth)."""
     ad = _load("ad_spatial_transition_test", "aither-desktop")
 
-    active_units = {"awnix-uprize-desktop.service": True, "awnix-hearth-desktop.service": False, "awnix-desktop-canvas.service": False}
+    active_units = {"awnix-uprize-desktop.service": True, "awnix-hearth-desktop.service": True, "awnix-desktop-canvas.service": False}
     poked_uprize: List[str] = []
+    poked_hearth: List[str] = []
     run_calls: List[List[str]] = []
 
     monkeypatch.setattr(ad.shutil, "which", lambda c: "/usr/bin/systemctl" if c == "systemctl" else None)
     monkeypatch.setattr(ad, "_unit_active", lambda u: bool(active_units.get(u, False)))
     monkeypatch.setattr(ad, "_poke_uprize_desktop", lambda cmd="reload": (poked_uprize.append(cmd) or "ok"))
+    monkeypatch.setattr(ad, "_poke_hearth_desktop", lambda cmd="reload": (poked_hearth.append(cmd) or "ok"))
     monkeypatch.setattr(ad.subprocess, "run", lambda cmd, **_kw: (run_calls.append(list(cmd)) or mock.Mock(returncode=0)))
 
-    ad._sync_desktop_surface_transition("aitheros", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
-    assert poked_uprize == ["appearance obsidian", "tier aitheros"]
-    assert run_calls == [], f"Expected zero systemctl restarts on uprizeos->aitheros switch, got {run_calls}"
+    ad._sync_desktop_surface_transition("fairies", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
+    assert poked_uprize == ["appearance obsidian", "tier fairies"]
+    assert [c for c in run_calls if "stop" not in c] == []
 
     poked_uprize.clear()
+    run_calls.clear()
     ad._sync_desktop_surface_transition("uprizeos", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
     assert poked_uprize == ["appearance obsidian", "tier uprizeos"]
-    assert run_calls == [], f"Expected zero systemctl restarts on aitheros->uprizeos switch, got {run_calls}"
+    assert [c for c in run_calls if "stop" not in c] == []
+
+    poked_uprize.clear()
+    poked_hearth.clear()
+    ad._sync_desktop_surface_transition("aitheros", use_legacy_cairo=False, has_hearth_bin=True, has_uprize_bin=True)
+    assert poked_uprize == []
+    assert poked_hearth == ["appearance obsidian", "show aitheros"]
 
 
 def test_uprize_desktop_reads_active_tier_and_appends_query(tmp_path: Path) -> None:
@@ -651,3 +660,38 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         assert not banned_re.search(txt), f"Banned cyan/teal hex in {rel}"
     fv = (repo_root / "desktop/linux/awnix-fairy-voice").read_text(encoding="utf-8")
     assert "0.0, 0.90, 1.0" not in fv and "0.0, 0.92, 1.0" not in fv and "0.0, 0.86, 1.0" not in fv
+
+
+def test_four_tier_split_fairies_owns_spatial_os_not_aitheros() -> None:
+    """Verify 4-tier architectural split: HomeOS (warm Hearth flame), AitherOS (Dev & Platform, NO 1M particles/Earth), UprizeOS (Business Hydra, NO particles/Earth), FAIRIES (THE Spatial OS: 1M WebGL2 particles + Planet Earth + Spatial Rings + GPU Cluster OS)."""
+    linux_dir = Path(__file__).resolve().parent.parent
+    repo_root = linux_dir.parent.parent
+    ad = _load("ad_four_tier_split_test", "aither-desktop")
+
+    aith_desc = (ad.PROGRESSION_STAGES["aitheros"]["tagline"] + " " + ad.PROGRESSION_STAGES["aitheros"]["description"]).lower()
+    assert "1m" not in aith_desc and "planet earth" not in aith_desc and "spatial ui" not in aith_desc
+
+    up_desc = (ad.PROGRESSION_STAGES["uprizeos"]["tagline"] + " " + ad.PROGRESSION_STAGES["uprizeos"]["description"]).lower()
+    assert "10-headed" in up_desc and "autonomous ops" in up_desc
+
+    fa = ad.PROGRESSION_STAGES["fairies"]
+    fa_desc = (fa["tagline"] + " " + fa["description"]).lower()
+    assert "spatial os" in fa_desc and "1m" in fa_desc and "planet earth" in fa_desc and "spatial rings" in fa_desc and "a30.sh" in fa_desc
+    assert {"spatial_3d", "webgl2_particles", "planet_earth", "spatial_rings"}.issubset(set(fa["capabilities"]))
+
+    up_src = (linux_dir / "awnix-uprize-desktop").read_text(encoding="utf-8")
+    assert '"fairies"' in up_src
+    sm_src = (linux_dir / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "Living 1M Particles" not in sm_src
+    assert "THE Spatial OS" in sm_src
+    hjs = (linux_dir / "hearth-web" / "hearth.js").read_text(encoding="utf-8")
+    assert "Spatial UI + Living 1M Particles" not in hjs
+    assert "THE Spatial OS" in hjs
+    idx = (linux_dir / "hearth-web" / "index.html").read_text(encoding="utf-8")
+    assert "Living 1M Particles" not in idx.split('data-stage="fairies"')[0].split('data-stage="aitheros"')[1]
+
+    tp = json.loads((repo_root / "packages" / "shell-contract" / "tier-profiles.json").read_text(encoding="utf-8"))
+    assert "1m living particles" not in tp["tiers"]["aitheros"]["description"].lower()
+    assert "planet earth" not in tp["tiers"]["aitheros"]["description"].lower()
+    assert "planet earth" in tp["tiers"]["fairies"]["description"].lower()
+    assert "1m webgl2 particles" in tp["tiers"]["fairies"]["description"].lower()
