@@ -6902,6 +6902,69 @@
     });
   }
 
+  // AitherOS-only Activity Verb Bar (Shop | Create | Research | News | Watch | Listen | Read | Fix | Locate | Social | Finance)
+  const ACTIVITY_VERB_META = {
+    shop:     { mode: "search",   prompt: "Compare top options, deals, and buying guides for ", placeholder: "What would you like to shop for or compare?" },
+    create:   { mode: "grow",     prompt: "", placeholder: "What would you like to create or build in AitherOS?" },
+    research: { mode: "research", prompt: "", placeholder: "Topic to deeply research with citations…" },
+    news:     { mode: "search",   prompt: "Today's top technology, AI, and world news briefing", placeholder: "Search news or press Enter for today's briefing…" },
+    watch:    { mode: "search",   prompt: "Trending technical talks, demos, and video guides to watch", placeholder: "Find talks, streams, or videos to watch…" },
+    listen:   { mode: "search",   prompt: "Top engineering podcasts, audio briefings, and focus playlists", placeholder: "Find podcasts, music, or audio to listen to…" },
+    read:     { mode: "search",   prompt: "Essential long-form articles, papers, and documentation to read today", placeholder: "Search papers, docs, or articles to read…" },
+    fix:      { mode: "grow",     prompt: "Diagnose and fix ", placeholder: "Describe the issue or error to diagnose & fix…" },
+    locate:   { mode: "search",   prompt: "Find files, tools, places, or services: ", placeholder: "Locate a file, app, node, or place…" },
+    social:   { mode: "search",   prompt: "OpenAW feed highlights and community discussions", placeholder: "Search social feed & spaces or ask OpenAW…" },
+    finance:  { mode: "search",   prompt: "Market summary, treasury yields, and fintech briefing", placeholder: "Ask about markets, budgets, or financial metrics…" },
+  };
+  document.querySelectorAll(".activity-verb-btn[data-activity-verb]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const verb = String(btn.dataset.activityVerb || "").toLowerCase();
+      document.querySelectorAll(".activity-verb-btn[data-activity-verb]").forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      const spec = ACTIVITY_VERB_META[verb];
+      if (!spec) return;
+      const existing = dom.promptInput ? dom.promptInput.value.trim() : "";
+      if (verb === "create") {
+        setComposerMode("grow");
+        if (dom.promptInput) {
+          dom.promptInput.placeholder = spec.placeholder;
+          dom.promptInput.focus();
+        }
+        return;
+      }
+      if (verb === "research") {
+        await openBrainDrawer("research");
+        if (existing) {
+          if (dom.brainSearchInput) dom.brainSearchInput.value = existing;
+          startDeepResearch(existing);
+        } else if (dom.brainSearchInput) {
+          dom.brainSearchInput.placeholder = spec.placeholder;
+          dom.brainSearchInput.focus();
+        }
+        return;
+      }
+      if (verb === "fix" && !existing) {
+        setComposerMode("grow");
+        if (dom.promptInput) {
+          dom.promptInput.placeholder = spec.placeholder;
+          dom.promptInput.focus();
+        }
+        return;
+      }
+      const query = existing ? `${spec.prompt}${existing}`.trim() : spec.prompt;
+      if (spec.mode === "grow") {
+        await growFromPrompt(query);
+      } else {
+        await openBrainDrawer("search");
+        if (dom.brainSearchInput) dom.brainSearchInput.value = query;
+        await runWebSearch(query, false);
+      }
+    });
+  });
+
   // Parent <-> Embedded Iframe Bridge (openaw:tier & openaw:ai_result)
   window.addEventListener("message", (ev) => {
     const origin = String((ev && ev.origin) || "");

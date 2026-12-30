@@ -730,3 +730,11 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     # 4. Embedded CSS prevents ~700px prompt clipping or horizontal overflow
     assert "body.is-embedded .prompt-pill" in hcss
     assert "body.is-embedded .aitheros-operator-hud" in hcss
+
+    # 5. AitherOS-only activity verb bar (hidden in HomeOS & FAIRIES, zero grey scrollbar)
+    assert 'id="aitheros-activity-bar"' in idx and 'data-tier-scope="aitheros-only"' in idx
+    for verb in ("shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"):
+        assert f'data-activity-verb="{verb}"' in idx
+    assert 'body[data-shell="aitheros"] .activity-verb-bar[data-tier-scope="aitheros-only"]' in hcss
+    assert "scrollbar-width: none" in hcss and ".activity-verb-bar::-webkit-scrollbar" in hcss
+    assert "ACTIVITY_VERB_META" in hjs
