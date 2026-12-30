@@ -43,7 +43,7 @@ describe('calculateFullBodyFraming', () => {
       new THREE.Vector3(0.4, 2, 0.2),
     );
     const normal = calculateFullBodyFraming(box, 20, 430 / 680);
-    const zoomed = calculateFullBodyFraming(box, 20, 430 / 680, 1.12, 1.5);
+    const zoomed = calculateFullBodyFraming(box, 20, 430 / 680, 1.22, 1.5);
 
     expect((normal.distance - 0.2) / (zoomed.distance - 0.2)).toBeCloseTo(
       1.5,

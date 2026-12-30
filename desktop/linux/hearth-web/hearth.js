@@ -374,13 +374,41 @@
     const sec = hexToRgbTuple(hexSec, base.sec);
     const hi = hexToRgbTuple(hexHi, base.hi);
 
-    const nextSig = `${rawStage}:${bottomPad}:${hexPri}:${hexSec}`;
+    const rawMode = String(profile.color_scheme || "").trim().toLowerCase();
+    const themeMode = (rawMode === "light" || rawMode === "stone" || rawMode === "daylight") ? "stone"
+      : (["obsidian", "nordic", "forest", "contrast"].includes(rawMode) ? rawMode : (profile.is_light ? "stone" : "obsidian"));
+    const isLight = (themeMode === "stone");
+    const nextSig = `${rawStage}:${bottomPad}:${themeMode}:${hexPri}:${hexSec}`;
     state.shellProfile = profile;
     state.activeTheme = rawStage;
+    state.isLight = isLight;
+    state.themeMode = themeMode;
 
     const shellAttr = ["aitheros", "uprizeos", "fairies"].includes(rawStage) ? rawStage : "hearth";
     dom.body.dataset.shell = shellAttr;
+    dom.body.dataset.appearance = themeMode;
+    document.documentElement.dataset.appearance = themeMode;
     document.documentElement.style.setProperty("--shell-bottom-pad", `${bottomPad}px`);
+    const THEME_META = {
+      obsidian: { label: "Obsidian", bg: "#0e1718", ring: "#f4a261" },
+      stone: { label: "Stone", bg: "#e6ded1", ring: "#b84a1e" },
+      nordic: { label: "Nordic", bg: "#283447", ring: "#6bc4ff" },
+      forest: { label: "Forest", bg: "#172720", ring: "#d8a648" },
+      contrast: { label: "Contrast", bg: "#06080d", ring: "#ffffff" },
+    };
+    const tMeta = THEME_META[themeMode] || THEME_META.obsidian;
+    const appLbl = document.getElementById("appearance-label");
+    const appDot = document.getElementById("appearance-dot");
+    if (appLbl) appLbl.textContent = tMeta.label;
+    if (appDot) {
+      appDot.style.background = tMeta.bg;
+      appDot.style.borderColor = tMeta.ring;
+    }
+    document.querySelectorAll(".theme-opt-btn[data-theme-mode]").forEach((opt) => {
+      const sel = opt.dataset.themeMode === themeMode;
+      opt.classList.toggle("active", sel);
+      opt.setAttribute("aria-checked", String(sel));
+    });
 
     const isFairiesShell = rawStage === "fairies";
     if (dom.hpcTierBar) {
@@ -408,15 +436,17 @@
     anim.bottomPad = bottomPad;
     anim.theme = {
       ...base,
-      bgCenter: pal.bg_center || base.bgCenter,
-      bgMid: pal.bg_mid || base.bgMid,
-      bgVoid: pal.bg_void || base.bgVoid,
+      bgCenter: pal.bg_center || (isLight ? "#ffffff" : base.bgCenter),
+      bgMid: pal.bg_mid || (isLight ? "#f5efe6" : base.bgMid),
+      bgOuter: pal.bg_void || (isLight ? "#fbf7f2" : base.bgOuter),
+      bgVoid: pal.bg_void || (isLight ? "#fbf7f2" : base.bgVoid),
       pri,
       sec,
       hi,
       hexPri,
       hexSec,
       hexHi,
+      isLight,
       bottomPad,
     };
 
@@ -5494,11 +5524,40 @@
 
   if (dom.stageToggle) {
     dom.stageToggle.addEventListener("click", (e) => {
+      const themeOpt = e.target.closest(".theme-opt-btn[data-theme-mode]");
+      if (themeOpt) {
+        const nextScheme = themeOpt.dataset.themeMode || "obsidian";
+        const pop = document.getElementById("theme-picker-pop");
+        if (pop) pop.hidden = true;
+        const btnA = document.getElementById("btn-appearance");
+        if (btnA) btnA.setAttribute("aria-expanded", "false");
+        applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "stone" });
+        invokeNativeAction("theme.scheme", { scheme: nextScheme });
+        return;
+      }
+      const appToggle = e.target.closest("#btn-appearance");
+      if (appToggle) {
+        e.stopPropagation();
+        const pop = document.getElementById("theme-picker-pop");
+        if (pop) {
+          pop.hidden = !pop.hidden;
+          appToggle.setAttribute("aria-expanded", String(!pop.hidden));
+        }
+        return;
+      }
       const btn = e.target.closest("[data-stage]");
       if (!btn) return;
       switchWorkspaceMode(btn.dataset.stage);
     });
   }
+  document.addEventListener("click", (e) => {
+    const pop = document.getElementById("theme-picker-pop");
+    if (pop && !pop.hidden && !e.target.closest(".theme-picker-anchor")) {
+      pop.hidden = true;
+      const btnA = document.getElementById("btn-appearance");
+      if (btnA) btnA.setAttribute("aria-expanded", "false");
+    }
+  });
 
   dom.localPopover.addEventListener("click", (e) => {
     const item = e.target.closest("[data-cmd]");

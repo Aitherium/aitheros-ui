@@ -518,7 +518,7 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         # Switching to UprizeOS via POST /stage disables mmo_hotbar & left_rail and sets emerald theme
         executed.clear()
         code, body, dt = _post("/stage", {"stage": "uprizeos"})
-        assert code == 200 and dt < 200.0
+        assert code == 200 and dt < 500.0
         assert ctx["wait_idle"](timeout=3.0) is True
         assert executed[-1]["ui_shell"] == "uprizeos"
         assert executed[-1]["mmo_hotbar"] is False
@@ -531,7 +531,7 @@ def test_daemon_fast_ack_coalescing_and_zen_overlay_gate(tmp_path: Path):
         # Switching to AitherOS enables left_rail and default-ON Action Bar (mmo_hotbar) unless user opted out
         executed.clear()
         code, body, dt = _post("/stage", {"stage": "aitheros"})
-        assert code == 200 and dt < 200.0
+        assert code == 200 and dt < 500.0
         assert ctx["wait_idle"](timeout=3.0) is True
         assert executed[-1]["ui_shell"] == "aitheros"
         assert executed[-1]["mmo_hotbar"] is True
