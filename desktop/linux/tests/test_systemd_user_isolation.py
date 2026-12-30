@@ -233,3 +233,17 @@ def test_awnix_doctor_detects_unguarded_global_user_units(tmp_path: Path):
     good = doc.check_global_systemd_root_isolation(usr_lib_user_dir=usr_lib, etc_user_dir=etc_dir)
     assert good["status"] == "pass"
     assert good["unguarded_units"] == []
+
+
+def test_wayland_gui_user_units_guard_headless_crash_loops():
+    """Headless nodes (e.g. DGX Spark) must exit 77 once instead of infinite restart loops."""
+    for unit_name in (
+        "awnix-waybar-top.service",
+        "awnix-hearth-desktop.service",
+        "awnix-stage.service",
+        "awnix-gestures.service",
+    ):
+        text = (LINUX_DIR / unit_name).read_text(encoding="utf-8")
+        assert "RestartPreventExitStatus=77" in text, f"{unit_name} missing RestartPreventExitStatus=77"
+        assert "exit 77" in text, f"{unit_name} missing headless Wayland exit 77 guard"
+
