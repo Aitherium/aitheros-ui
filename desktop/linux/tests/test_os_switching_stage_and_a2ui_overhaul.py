@@ -695,3 +695,38 @@ def test_four_tier_split_fairies_owns_spatial_os_not_aitheros() -> None:
     assert "planet earth" not in tp["tiers"]["aitheros"]["description"].lower()
     assert "planet earth" in tp["tiers"]["fairies"]["description"].lower()
     assert "1m webgl2 particles" in tp["tiers"]["fairies"]["description"].lower()
+
+
+def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
+    """Verify hearth-web supports /hearth/ relative paths, ?shell=hearth|aitheros&embed=1 init, responsive ~700px embed CSS, and OpenAW parent postMessage + CORS bridge."""
+    linux_dir = Path(__file__).resolve().parent.parent
+    hw_dir = linux_dir / "hearth-web"
+    idx = (hw_dir / "index.html").read_text(encoding="utf-8")
+    hpc = (hw_dir / "hpc.html").read_text(encoding="utf-8")
+    hjs = (hw_dir / "hearth.js").read_text(encoding="utf-8")
+    hcss = (hw_dir / "hearth.css").read_text(encoding="utf-8")
+
+    # 1. Relative bundle paths (never root-relative /hearth.css or /hearth.js that break under /hearth/)
+    assert 'href="./hearth.css"' in idx and 'href="/hearth.css"' not in idx
+    assert 'src="./hearth.js"' in idx and 'src="/hearth.js"' not in idx
+    assert 'href="./hpc"' in idx
+    assert 'href="./hpc.css"' in hpc and 'src="./hpc.js"' in hpc
+
+    # 2. URL query init (?shell=hearth|aitheros&embed=1) + parent postMessage + OpenAW CORS fallback
+    assert "URLSearchParams(window.location.search" in hjs
+    assert 'classList.add("is-embedded")' in hjs
+    assert 'openaw:ai_generate' in hjs
+    assert 'openaw:ai_result' in hjs
+    assert 'openaw:tier' in hjs
+    assert 'uprize:tier_changed' in hjs
+    assert "https://www.openaw.org" in hjs and "api/search" in hjs and "api/ask" in hjs
+
+    # 3. Origin validation, grounded Space items, and non-leaking theme mode in show()
+    assert "openaw\\.org|aitherium\\.com" in hjs
+    assert "if (!trustedOrigin) return;" in hjs
+    assert "items," in hjs and "results: aiRes.results || []" in hjs
+    assert 't !== "hearth" && state.themeMode === "hearth"' in hjs
+
+    # 4. Embedded CSS prevents ~700px prompt clipping or horizontal overflow
+    assert "body.is-embedded .prompt-pill" in hcss
+    assert "body.is-embedded .aitheros-operator-hud" in hcss

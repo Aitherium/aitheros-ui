@@ -133,7 +133,29 @@
     quotaData: null,
     edgeStatus: null,
     lastEdgeTriage: null,
+    urlShellPin: "",
+    localServerOffline: false,
   };
+
+  const URL_PARAMS = new URLSearchParams(window.location.search || "");
+  function normalizeShellParam(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "home" || s === "homeos" || s === "hearth") return "hearth";
+    if (s === "dev" || s === "aither" || s === "aitheros") return "aitheros";
+    if (s === "uprize" || s === "uprizeos" || s === "business") return "uprizeos";
+    if (s === "fairies" || s === "hpc" || s === "spatial") return "fairies";
+    return "";
+  }
+  const INITIAL_SHELL = normalizeShellParam(URL_PARAMS.get("shell") || URL_PARAMS.get("tier"));
+  const INITIAL_THEME = String(URL_PARAMS.get("theme") || URL_PARAMS.get("appearance") || "").trim().toLowerCase();
+  const IS_EMBEDDED = (() => {
+    const emb = String(URL_PARAMS.get("embed") || "").trim().toLowerCase();
+    if (emb === "1" || emb === "true") return true;
+    try { return window.self !== window.top; } catch (_) { return true; }
+  })();
+  const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(window.location.hostname || "");
+  const OPENAW_WEB_ORIGIN = "https://www.openaw.org";
+  const _pendingParentAi = new Map();
 
   const COMPOSER_MODES = {
     grow: {
@@ -306,17 +328,147 @@
       .replace(/"/g, "&quot;");
   }
 
-  async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-      ...opts,
-    });
-    const data = await res.json().catch(() => ({ ok: false }));
-    if (!res.ok && data.ok !== false) {
-      return { ok: false, status: res.status, ...data };
+  function isRemoteWebRuntime() {
+    return !IS_LOCALHOST || Boolean(state.localServerOffline);
+  }
+
+  function loadWebCardsFromStorage(shellName) {
+    try {
+      const k = `hearth.webCards.${String(shellName || state.activeTheme || "hearth").toLowerCase()}`;
+      const raw = window.localStorage && window.localStorage.getItem(k);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === "object") ? parsed : null;
+    } catch (_) {
+      return null;
     }
-    return data;
+  }
+
+  function saveWebCardsToStorage() {
+    try {
+      const k = `hearth.webCards.${String(state.activeTheme || "hearth").toLowerCase()}`;
+      if (window.localStorage) {
+        window.localStorage.setItem(k, JSON.stringify({
+          cards: state.cards || [],
+          spaces: state.spaces || {},
+          scene: state.scene || "seed",
+        }));
+      }
+    } catch (_) {}
+  }
+
+  function emitTierChangedToParent(stageName) {
+    if (window.parent && window.parent !== window.self) {
+      try {
+        const s = String(stageName || "hearth").toLowerCase();
+        const emitted = s === "hearth" ? "homeos" : s;
+        window.parent.postMessage({ type: "uprize:tier_changed", tier: emitted }, "*");
+      } catch (_) {}
+    }
+  }
+
+  function requestParentAi(promptText, opts = {}) {
+    if (!window.parent || window.parent === window.self) {
+      return Promise.resolve({ ok: false, reason: "no-parent" });
+    }
+    const requestId = `hearth-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const timeoutMs = Number(opts.timeoutMs) || 14000;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        _pendingParentAi.delete(requestId);
+        resolve({ ok: false, reason: "timeout" });
+      }, timeoutMs);
+      _pendingParentAi.set(requestId, (msg) => {
+        clearTimeout(timer);
+        _pendingParentAi.delete(requestId);
+        resolve(msg || { ok: false });
+      });
+      try {
+        window.parent.postMessage({
+          type: "openaw:ai_generate",
+          requestId,
+          prompt: String(promptText || ""),
+          needWebSearch: opts.needWebSearch !== false,
+          mode: String(opts.mode || "grow"),
+          shell: String(state.activeTheme || "hearth"),
+        }, "*");
+      } catch (_) {
+        clearTimeout(timer);
+        _pendingParentAi.delete(requestId);
+        resolve({ ok: false, reason: "postMessage-error" });
+      }
+    });
+  }
+
+  async function queryOpenAwWebCors(promptText, opts = {}) {
+    const q = String(promptText || "").trim();
+    const searchUrl = `${OPENAW_WEB_ORIGIN}/` + "api/search";
+    const askUrl = `${OPENAW_WEB_ORIGIN}/` + "api/ask";
+    const [searchRes, askRes] = await Promise.all([
+      fetch(searchUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ query: q, q, limit: 6 }),
+      }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(askUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ query: q, prompt: q, message: q, needWebSearch: opts.needWebSearch !== false }),
+      }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]);
+    const answer = String(
+      (askRes && (askRes.answer || askRes.reply || askRes.text || askRes.content || askRes.summary))
+      || (searchRes && (searchRes.answer || searchRes.summary))
+      || ""
+    ).trim();
+    const results = Array.isArray(searchRes && searchRes.results)
+      ? searchRes.results
+      : (Array.isArray(askRes && askRes.results) ? askRes.results : []);
+    if (answer || results.length) {
+      return { ok: true, source: "openaw.org", engine: "openaw.org", answer, results };
+    }
+    return { ok: false, source: "offline", error: "OpenAW web search unavailable right now." };
+  }
+
+  async function askRemoteOrParentAi(promptText, opts = {}) {
+    const parentRes = await requestParentAi(promptText, opts);
+    if (parentRes && parentRes.ok !== false) {
+      const pAns = String(parentRes.answer || parentRes.reply || parentRes.text || parentRes.content || "").trim();
+      const pRes = Array.isArray(parentRes.results) ? parentRes.results : [];
+      if (pAns || pRes.length) {
+        return {
+          ok: true,
+          source: "openaw-parent",
+          engine: parentRes.model || "OpenAW",
+          title: parentRes.title || "",
+          answer: pAns,
+          results: pRes,
+        };
+      }
+    }
+    return queryOpenAwWebCors(promptText, opts);
+  }
+
+  async function api(path, opts = {}) {
+    if (!IS_LOCALHOST && String(path || "").startsWith("/api/")) {
+      state.localServerOffline = true;
+      return { ok: false, offline: true, status: 0 };
+    }
+    try {
+      const res = await fetch(path, {
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({ ok: false }));
+      if (!res.ok && data.ok !== false) {
+        return { ok: false, status: res.status, ...data };
+      }
+      return data;
+    } catch (_err) {
+      state.localServerOffline = true;
+      return { ok: false, offline: true, status: 0 };
+    }
   }
 
   async function invokeNativeAction(action, payload = {}) {
@@ -325,16 +477,37 @@
         return Promise.resolve({ ok: true, launched: true });
       }
     }
+    if (isRemoteWebRuntime() || IS_EMBEDDED) {
+      if (action === "shell.switch" && payload && payload.target) {
+        emitTierChangedToParent(payload.target);
+        return Promise.resolve({ ok: true, launched: true, remote: true });
+      }
+      if (action === "theme.scheme") {
+        return Promise.resolve({ ok: true, remote: true });
+      }
+      if (action === "app.open" && payload && payload.app === "openaw-deployed" && payload.url) {
+        window.open(payload.url, "_blank", "noopener,noreferrer");
+        return Promise.resolve({ ok: true, launched: true });
+      }
+      if (window.parent && window.parent !== window.self) {
+        try {
+          window.parent.postMessage({ type: "openaw:action", action, payload }, "*");
+          return Promise.resolve({ ok: true, delegated: true });
+        } catch (_) {}
+      }
+    }
     return api("/api/action", {
       method: "POST",
       body: JSON.stringify({ action, payload }),
     }).then((res) => {
-      if (!res || res.ok === false || res.launched === false) {
+      if ((!res || res.ok === false || res.launched === false) && !res?.offline) {
         showHearthToast((res && res.error) || `Could not launch ${(payload && payload.app) || action}`);
       }
       return res;
     }).catch(() => {
-      showHearthToast(`Action unavailable: ${(payload && payload.app) || action}`);
+      if (!isRemoteWebRuntime()) {
+        showHearthToast(`Action unavailable: ${(payload && payload.app) || action}`);
+      }
       return { ok: false };
     });
   }
@@ -556,6 +729,9 @@
       // AitherOS is the clean fast Dev & Platform OS (Obsidian + Electric Blue, no particles / Earth).
       spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
       spawnShockwave(origin.x, origin.y, 170, STAGE_THEMES.aitheros.sec);
+      if (IS_EMBEDDED || isRemoteWebRuntime()) {
+        show("aitheros");
+      }
       setTemporaryHeadline("Switching to ◈ AitherOS (Dev & Platform OS · Electric Blue)…", 2200);
     } else if (t === "uprizeos") {
       // UprizeOS runs on awnix-uprize-desktop (Business & Enterprise · 10-Headed Hydra · Autonomous Ops, no particles/Earth).
@@ -585,7 +761,37 @@
       setTemporaryHeadline("Entering Zen Mode (OpenAW)…", 2200);
     }
 
+    emitTierChangedToParent(t);
     invokeNativeAction("shell.switch", { target: t });
+  }
+
+  function show(stageName, opts = {}) {
+    const t = normalizeShellParam(stageName) || "hearth";
+    state.urlShellPin = t;
+    const defaultScheme = t === "hearth" ? "hearth" : (t === "aitheros" ? "aither" : "obsidian");
+    const explicitScheme = String(opts.color_scheme || "").trim().toLowerCase();
+    const carriedMode = (t !== "hearth" && state.themeMode === "hearth")
+      ? ""
+      : String(state.themeMode || "").trim().toLowerCase();
+    const scheme = t === "hearth"
+      ? (explicitScheme || INITIAL_THEME || "hearth")
+      : (explicitScheme || INITIAL_THEME || carriedMode || defaultScheme);
+    applyShellProfile({
+      stage: t,
+      color_scheme: scheme,
+      is_light: scheme === "daylight",
+      bottom_pad: (IS_EMBEDDED || !IS_LOCALHOST) ? 0 : ((STAGE_THEMES[t] && STAGE_THEMES[t].bottomPad) ?? 0),
+      _useCuratedPalette: Boolean(opts.color_scheme || INITIAL_THEME || IS_EMBEDDED || !IS_LOCALHOST),
+    });
+    if (isRemoteWebRuntime()) {
+      const saved = loadWebCardsFromStorage(t);
+      if (saved && Array.isArray(saved.cards)) {
+        state.cards = saved.cards;
+        state.spaces = saved.spaces || {};
+        state.scene = saved.scene || (saved.cards.length ? "cards" : "seed");
+        renderScene([]);
+      }
+    }
   }
 
   function restorePrivacyCaption() {
@@ -2024,10 +2230,13 @@
     setTemporaryHeadline("Agents build what you ask for.", 2800);
 
     try {
-      const res = await api("/api/grow", {
-        method: "POST",
-        body: JSON.stringify({ prompt: clean, specialist: state.selectedSpecialist || "aithercore/auto" }),
-      });
+      let res = null;
+      if (!isRemoteWebRuntime()) {
+        res = await api("/api/grow", {
+          method: "POST",
+          body: JSON.stringify({ prompt: clean, specialist: state.selectedSpecialist || "aithercore/auto" }),
+        });
+      }
       if (res && res.ok && res.state) {
         state.cards = res.state.cards || [];
         state.scene = res.state.scene || "cards";
@@ -2038,12 +2247,69 @@
         dom.privacyCaption.textContent = `✿ Grew ${res.card?.title || "space"} · $0 local`;
         setTimeout(restorePrivacyCaption, 3800);
         setTimeout(refreshTelemetry, 500);
+      } else if (isRemoteWebRuntime() || (res && res.offline)) {
+        const aiRes = await askRemoteOrParentAi(clean, { mode: "grow", needWebSearch: true });
+        if (aiRes && aiRes.ok) {
+          const cid = `web-${Date.now()}`;
+          const cardTitle = aiRes.title || clean.slice(0, 48);
+          const snippet = String(aiRes.answer || "").trim()
+            || (aiRes.results && aiRes.results[0] ? String(aiRes.results[0].snippet || aiRes.results[0].title || "") : "")
+            || `Built for "${clean}"`;
+          const items = [];
+          if (aiRes.answer) {
+            items.push({
+              id: `${cid}-ans`,
+              text: String(aiRes.answer).trim().slice(0, 320),
+              tag: String(aiRes.engine || aiRes.source || "OPENAW").toUpperCase(),
+              done: false,
+            });
+          }
+          (Array.isArray(aiRes.results) ? aiRes.results : []).slice(0, 6).forEach((r, idx) => {
+            const line = [r.title || "", r.snippet || "", r.url || ""].filter(Boolean).join(" — ");
+            if (line) {
+              items.push({
+                id: `${cid}-r${idx}`,
+                text: line.slice(0, 320),
+                tag: String(r.provider || r.source || "WEB").toUpperCase(),
+                done: false,
+              });
+            }
+          });
+          if (!items.length) {
+            items.push({ id: `${cid}-i1`, text: snippet, tag: "OPENAW", done: false });
+          }
+          const newCard = {
+            id: cid,
+            title: cardTitle,
+            prompt: clean,
+            summary: snippet,
+            kind: "note",
+            created_at: Date.now() / 1000,
+          };
+          state.cards = [newCard, ...(state.cards || [])];
+          state.spaces[cid] = {
+            id: cid,
+            title: cardTitle,
+            body: snippet,
+            items,
+            results: aiRes.results || [],
+            source: aiRes.source || "openaw.org",
+          };
+          state.scene = "cards";
+          saveWebCardsToStorage();
+          renderScene([cid]);
+          dom.privacyCaption.textContent = `✦ Built ${cardTitle} · ${aiRes.source || "OpenAW"}`;
+          setTimeout(restorePrivacyCaption, 3800);
+        } else {
+          showHearthToast((aiRes && aiRes.error) || "OpenAW AI/Search unavailable");
+          restorePrivacyCaption();
+        }
       } else {
         showHearthToast((res && res.error) || "Could not create space");
         restorePrivacyCaption();
       }
     } catch (_err) {
-      showHearthToast("Could not reach local Hearth server");
+      showHearthToast("Could not reach Hearth AI");
       restorePrivacyCaption();
     } finally {
       state.busyGrowing = false;
@@ -2129,8 +2395,22 @@
   }
 
   async function hydrateFromServer(animateNew = false) {
+    if (!IS_LOCALHOST) {
+      const saved = loadWebCardsFromStorage(state.urlShellPin || state.activeTheme);
+      if (saved && Array.isArray(saved.cards)) {
+        state.cards = saved.cards;
+        state.spaces = saved.spaces || {};
+        state.scene = saved.scene || (saved.cards.length ? "cards" : "seed");
+      }
+      renderScene([]);
+      updateLocalBadge();
+      return;
+    }
     const res = await api("/api/state");
-    if (!res || !res.ok) return;
+    if (!res || !res.ok) {
+      updateLocalBadge();
+      return;
+    }
     const prevIds = new Set(state.cards.map((c) => c.id));
     state.cards = Array.isArray(res.cards) ? res.cards : [];
     state.scene = res.scene || (state.cards.length ? "cards" : "seed");
@@ -2139,7 +2419,9 @@
       state.telemetry = res.telemetry;
       if (res.telemetry.quota) state.quotaData = res.telemetry.quota;
     }
-    if (res.shell_profile) {
+    if (state.urlShellPin) {
+      show(state.urlShellPin);
+    } else if (res.shell_profile) {
       applyShellProfile(res.shell_profile);
     } else if (res.active_theme) {
       applyShellProfile({ stage: res.active_theme });
@@ -2154,13 +2436,14 @@
   }
 
   async function refreshTelemetry() {
+    if (isRemoteWebRuntime()) return;
     const res = await api("/api/telemetry");
     if (!res || !res.ok) return;
     state.telemetry = res.telemetry || res;
     if (state.telemetry && state.telemetry.quota) {
       state.quotaData = state.telemetry.quota;
     }
-    if (res.shell_profile) {
+    if (res.shell_profile && !state.urlShellPin) {
       applyShellProfile(res.shell_profile);
     }
     renderDevicesRail();
@@ -2444,6 +2727,11 @@
   }
 
   function updateLocalBadge() {
+    if (!dom.localBadgeText) return;
+    if (isRemoteWebRuntime()) {
+      dom.localBadgeText.textContent = "OpenAW Cloud";
+      return;
+    }
     const tel = state.telemetry || {};
     const mesh = tel.mesh || {};
     const peers = Number(mesh.online_peers ?? 0);
@@ -4679,7 +4967,7 @@
     sumCard.querySelector("#btn-edge-probe").addEventListener("click", () => loadEdgePane(true));
     sumCard.querySelector("#btn-edge-triage").addEventListener("click", () => runEdgeTriage("awzeal-swarm10k"));
     sumCard.querySelector("#btn-edge-open-hpc").addEventListener("click", () => {
-      window.location.href = "/hpc";
+      window.location.href = "./hpc";
     });
     dom.extEdgePane.appendChild(sumCard);
 
@@ -5236,10 +5524,15 @@
       return;
     }
     dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-desc">${deep ? "Running deep web synthesis…" : "Searching locally via AitherSearch…"}</div></div>`;
-    const res = await api(deep ? "/api/search/deep" : "/api/search/web", {
-      method: "POST",
-      body: JSON.stringify({ query: q, limit: 8 }),
-    });
+    let res = isRemoteWebRuntime()
+      ? { ok: false, offline: true }
+      : await api(deep ? "/api/search/deep" : "/api/search/web", {
+          method: "POST",
+          body: JSON.stringify({ query: q, limit: 8 }),
+        });
+    if (!res || res.offline || res.source === "offline") {
+      res = await askRemoteOrParentAi(q, { mode: "search", needWebSearch: true });
+    }
     dom.brainResults.innerHTML = "";
     const results = (res && Array.isArray(res.results)) ? res.results : [];
     if (res && res.answer) {
@@ -5914,7 +6207,7 @@
     if (fCmd) {
       togglePopover(false);
       if (fCmd.dataset.fairiesCmd === "open-hpc") {
-        window.location.href = "/hpc";
+        window.location.href = "./hpc";
       } else if (fCmd.dataset.fairiesCmd === "workos-fleet") {
         invokeNativeAction("app.open", { app: "workos-fleet" });
         showHearthToast(APP_TOAST_LABELS["workos-fleet"]);
@@ -6074,7 +6367,12 @@
         return;
       }
       dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Searching OpenAW &amp; local spaces…</div></div>`;
-      const res = await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: queryText }) });
+      let res = isRemoteWebRuntime()
+        ? { ok: false, offline: true }
+        : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: queryText }) });
+      if (!res || res.offline || res.ok === false) {
+        res = await askRemoteOrParentAi(queryText, { mode: "ask", needWebSearch: true });
+      }
       const cards = [];
       if (res && res.answer) {
         cards.push(`<div class="homeos-item-card"><div class="homeos-item-title">✦ Answer (${escapeHtml(res.engine || "local")})</div><div class="homeos-item-body">${escapeHtml(res.answer)}</div></div>`);
@@ -6170,13 +6468,21 @@
         if (dom.homeosInput) dom.homeosInput.value = "";
         homeosState.chatHistory.push({ role: "user", content: val });
         await loadHomeOsViewData("chat");
-        const res = await api("/api/openaw/chat", {
-          method: "POST",
-          body: JSON.stringify({ message: val, history: homeosState.chatHistory.slice(-6) }),
-        });
+        let res = isRemoteWebRuntime()
+          ? { ok: false, offline: true }
+          : await api("/api/openaw/chat", {
+              method: "POST",
+              body: JSON.stringify({ message: val, history: homeosState.chatHistory.slice(-6) }),
+            });
+        if (!res || res.offline || res.ok === false) {
+          const aiRes = await askRemoteOrParentAi(val, { mode: "chat", needWebSearch: true });
+          if (aiRes && aiRes.ok) {
+            res = { ok: true, reply: aiRes.answer || (aiRes.results && aiRes.results[0]?.snippet) || "", model: aiRes.engine || "OpenAW" };
+          }
+        }
         homeosState.chatHistory.push({
           role: "assistant",
-          content: (res && res.reply) || "Unable to reach local chat.",
+          content: (res && (res.reply || res.answer)) || "Unable to reach OpenAW chat.",
           model: (res && res.model) || "HomeOS",
         });
         await loadHomeOsViewData("chat");
@@ -6223,7 +6529,7 @@
     } else if (state.composerMode === "search") {
       dispatchComposerSearch(val);
     } else if (/^(\/hpc|open\s+\/hpc|hpc\s+spec|cluster\s+estimator)$/i.test(val)) {
-      window.location.href = "/hpc";
+      window.location.href = "./hpc";
     } else if (/^(deep\s+research|research:|r:|search\s+the\s+web|search\s+for|search\s+|web:|w:|s:|look\s+up\s+|find\s+online\s+)/i.test(val)) {
       dispatchComposerSearch(val);
     } else if (/^(!\s*|drive:\s*|computer:\s*|click\s+|scroll\s+|go\s+to\s+https?:)/i.test(val)) {
@@ -6579,7 +6885,7 @@
       } else if (act === "brain") {
         openBrainDrawer();
       } else if (act === "fairies-hpc") {
-        window.location.href = "/hpc";
+        window.location.href = "./hpc";
       } else if (act === "theme") {
         invokeNativeAction("app.open", { app: "theme-studio" });
       } else if (act === "stage-toggle") {
@@ -6596,14 +6902,38 @@
     });
   }
 
+  // Parent <-> Embedded Iframe Bridge (openaw:tier & openaw:ai_result)
+  window.addEventListener("message", (ev) => {
+    const origin = String((ev && ev.origin) || "");
+    const trustedOrigin = (origin && origin === window.location.origin)
+      || /^(https:\/\/([a-z0-9-]+\.)?(openaw\.org|aitherium\.com)|https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?)$/i.test(origin);
+    if (!trustedOrigin) return;
+    const d = ev && ev.data;
+    if (!d || typeof d !== "object") return;
+    if (d.type === "openaw:ai_result" && d.requestId && _pendingParentAi.has(d.requestId)) {
+      const cb = _pendingParentAi.get(d.requestId);
+      if (cb) cb(d);
+    } else if (d.type === "openaw:tier" && d.tier) {
+      show(d.tier, d.theme ? { color_scheme: d.theme } : {});
+    }
+  });
+
   // Boot
+  if (IS_EMBEDDED && dom.body) {
+    dom.body.classList.add("is-embedded");
+  }
+  if (INITIAL_SHELL) {
+    show(INITIAL_SHELL);
+  }
   resizeCanvas();
   initSwarmMotes(48);
   hydrateFromServer(false);
-  refreshBackendBadgeQuiet();
-  refreshEdgeBadgeQuiet();
+  if (!isRemoteWebRuntime()) {
+    refreshBackendBadgeQuiet();
+    refreshEdgeBadgeQuiet();
+  }
   setInterval(() => {
-    if (!isAnimationPaused()) {
+    if (!isAnimationPaused() && !isRemoteWebRuntime()) {
       refreshTelemetry();
     }
   }, 8000);
