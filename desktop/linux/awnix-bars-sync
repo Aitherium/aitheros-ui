@@ -604,7 +604,9 @@ def sync_boot_surfaces(
         actions["hearth_css_updated"] = ensure_hearth_waybar_css(home=h, script_dir=script_dir)
 
     has_hearth_bin = (h / ".local" / "bin" / "awnix-hearth-desktop").exists()
-    use_living_seed = is_hearth or is_fairies or (not is_uprize and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
+    has_uprize_bin = (h / ".local" / "bin" / "awnix-uprize-desktop").exists()
+    use_spatial_desktop = (is_uprize or (not is_hearth and not is_fairies)) and has_uprize_bin
+    use_living_seed = is_hearth or is_fairies or ((not use_spatial_desktop) and (not is_uprize) and has_hearth_bin and not bool(state.get("legacy_cairo_canvas", False)))
 
     has_systemctl = bool(shutil.which("systemctl"))
     hearth_stops_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
@@ -661,12 +663,14 @@ def sync_boot_surfaces(
                 "awnix-hearth-desktop.service",
             ])
         else:
-            # Stage 2 (AitherOS Pro): living cyan seed backdrop replaces legacy Cairo canvas
-            stop_units.append("awnix-uprize-desktop.service")
-            if use_living_seed:
-                stop_units.append("awnix-desktop-canvas.service")
+            # Stage 2 (AitherOS Hybrid): Spatial UI + Living 1M Particles via awnix-uprize-desktop
+            # (falls back to awnix-hearth-desktop only if awnix-uprize-desktop is absent).
+            if use_spatial_desktop:
+                stop_units.extend(["awnix-desktop-canvas.service", "awnix-hearth-desktop.service"])
+            elif use_living_seed:
+                stop_units.extend(["awnix-uprize-desktop.service", "awnix-desktop-canvas.service"])
             else:
-                stop_units.append("awnix-hearth-desktop.service")
+                stop_units.extend(["awnix-uprize-desktop.service", "awnix-hearth-desktop.service"])
 
         subprocess.run(
             ["systemctl", "--user", "stop", "--no-block", *stop_units],
@@ -725,9 +729,11 @@ def sync_boot_surfaces(
         start_batch.append("awnix-waybar-top.service")
 
     if has_systemctl and not is_zen and canvas_enabled:
-        if is_hearth or use_living_seed:
+        if use_spatial_desktop:
+            start_batch.append("awnix-uprize-desktop.service")
+        elif is_hearth or use_living_seed:
             start_batch.append("awnix-hearth-desktop.service")
-        elif is_uprize and (h / ".local" / "bin" / "awnix-uprize-desktop").exists():
+        elif is_uprize and has_uprize_bin:
             start_batch.append("awnix-uprize-desktop.service")
 
     if has_systemctl and start_batch:

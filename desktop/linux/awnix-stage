@@ -64,7 +64,8 @@ STRIP_W = 208
 STRIP_MARGIN_L = 8
 STRIP_GAP = 10
 THUMB_W = 186
-THUMB_H = 108
+THUMB_H = 88
+DESK_STACK_H = 92
 
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
     (4, 3),
@@ -196,6 +197,7 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("obs", "●"),
     ("gimp", "✦"),
     ("swappy", "✦"),
+    ("chuzz", "◉"),
     ("artcraft", "✦"),
     ("aither", "✦"),
     ("awnix", "✦"),
@@ -780,7 +782,7 @@ def glyph_for_class(cls: str, title: str = "") -> str:
     for key, glyph in APP_GLYPHS:
         if key in low:
             return glyph
-    return "□"
+    return "◈"
 
 
 def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
@@ -3114,7 +3116,233 @@ def _run_daemon() -> int:
             "peek_until": 0.0,
             "refresh_pending": False,
             "last_render_key": "",
+            "expanded_desks": set(),
         }
+
+        _cairo_mod: Any = None
+        try:
+            import cairo as _cairo_mod  # type: ignore
+        except Exception:
+            _cairo_mod = None
+        _surf_cache: Dict[Tuple[str, int], Any] = {}
+
+        def _load_cairo_png(path: Optional[Path]) -> Any:
+            if _cairo_mod is None or path is None or not path.is_file():
+                return None
+            try:
+                mt = int(path.stat().st_mtime_ns)
+            except OSError:
+                return None
+            key = (str(path), mt)
+            if key in _surf_cache:
+                return _surf_cache[key]
+            try:
+                surf = _cairo_mod.ImageSurface.create_from_png(str(path))
+                if len(_surf_cache) > 48:
+                    _surf_cache.clear()
+                _surf_cache[key] = surf
+                return surf
+            except Exception:
+                return None
+
+        def _rounded_rect_path(cr: Any, x: float, y: float, w: float, h: float, r: float) -> None:
+            r = max(0.0, min(r, min(w, h) * 0.5))
+            pi2 = 1.5707963267948966
+            cr.new_sub_path()
+            cr.arc(x + w - r, y + r, r, -pi2, 0.0)
+            cr.arc(x + w - r, y + h - r, r, 0.0, pi2)
+            cr.arc(x + r, y + h - r, r, pi2, 3.141592653589793)
+            cr.arc(x + r, y + r, r, 3.141592653589793, 3.0 * pi2)
+            cr.close_path()
+
+        def _draw_cover_card(
+            cr: Any,
+            surf: Any,
+            x: float,
+            y: float,
+            w: float,
+            h: float,
+            *,
+            radius: float = 7.0,
+            alpha: float = 1.0,
+            border_rgba: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.14),
+            fallback_glyph: str = "◈",
+        ) -> None:
+            cr.save()
+            _rounded_rect_path(cr, x, y, w, h, radius)
+            cr.set_source_rgba(0.043, 0.051, 0.071, min(1.0, alpha * 0.96))
+            cr.fill_preserve()
+            cr.clip()
+            if surf is not None:
+                iw = max(1, int(surf.get_width()))
+                ih = max(1, int(surf.get_height()))
+                # Top-anchored aspect-fill (COVER): never creates 340px skyscrapers or 30px dark slivers
+                scale = max(float(w) / float(iw), float(h) / float(ih))
+                draw_w = iw * scale
+                dx = x + (w - draw_w) * 0.5
+                dy = y  # anchor top so app titlebar & top content stay legible
+                cr.save()
+                cr.translate(dx, dy)
+                cr.scale(scale, scale)
+                cr.set_source_surface(surf, 0.0, 0.0)
+                cr.paint_with_alpha(alpha)
+                cr.restore()
+            else:
+                # Sleek dark-glass window silhouette when thumbnail isn't cached yet
+                cr.set_source_rgba(0.09, 0.11, 0.15, alpha * 0.92)
+                cr.rectangle(x, y, w, 14)
+                cr.fill()
+                for di, dc in enumerate(((0.95, 0.42, 0.42), (0.96, 0.72, 0.28), (0.20, 0.83, 0.60))):
+                    cr.set_source_rgba(dc[0], dc[1], dc[2], alpha * 0.65)
+                    cr.arc(x + 9 + di * 8, y + 7, 2.1, 0.0, 6.2831853)
+                    cr.fill()
+                # Crisp Cairo vector emblem (never falls back to toy-font tofu rectangles)
+                cx = x + w * 0.5
+                cy = y + 14.0 + (h - 14.0) * 0.5
+                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.22)
+                cr.arc(cx, cy, 13.0, 0.0, 6.2831853)
+                cr.fill()
+                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.72)
+                cr.move_to(cx, cy - 7.0)
+                cr.line_to(cx + 7.0, cy)
+                cr.line_to(cx, cy + 7.0)
+                cr.line_to(cx - 7.0, cy)
+                cr.close_path()
+                cr.fill()
+            cr.restore()
+            _rounded_rect_path(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius)
+            cr.set_source_rgba(*border_rgba)
+            cr.set_line_width(1.0)
+            cr.stroke()
+
+        def _make_staged_thumb_widget(thumb_path: Optional[Path], fallback_glyph: str) -> Gtk.Widget:
+            surf = _load_cairo_png(thumb_path)
+            if _cairo_mod is not None:
+                da = Gtk.DrawingArea()
+                da.set_content_width(THUMB_W)
+                da.set_content_height(THUMB_H)
+                da.set_hexpand(True)
+                da.set_vexpand(False)
+
+                def _draw(_area: Any, cr: Any, w: int, h: int, s: Any = surf, g: str = fallback_glyph) -> None:
+                    _draw_cover_card(
+                        cr,
+                        s,
+                        0.0,
+                        0.0,
+                        float(w),
+                        float(h),
+                        radius=7.0,
+                        alpha=1.0,
+                        border_rgba=(1.0, 1.0, 1.0, 0.14),
+                        fallback_glyph=g,
+                    )
+
+                da.set_draw_func(_draw)
+                return da
+            gl = Gtk.Label(label=fallback_glyph)
+            gl.add_css_class("stage-thumb-glyph")
+            gl.set_size_request(THUMB_W, THUMB_H)
+            return gl
+
+        def _make_desktop_stack_widget(
+            thumb_paths: List[Path],
+            total_apps: int,
+            fallback_glyphs: List[str],
+        ) -> Gtk.Widget:
+            """Render a true macOS Stage Manager fanned multi-window visual stack in exact fixed dimensions."""
+            surfs = [_load_cairo_png(p) for p in (thumb_paths or [])[:3]]
+            if _cairo_mod is not None:
+                da = Gtk.DrawingArea()
+                da.set_content_width(THUMB_W - 8)
+                da.set_content_height(DESK_STACK_H)
+                da.set_hexpand(True)
+                da.set_vexpand(False)
+
+                def _draw(
+                    _area: Any,
+                    cr: Any,
+                    w: int,
+                    h: int,
+                    slist: List[Any] = surfs,
+                    n_apps: int = total_apps,
+                    glyphs: List[str] = fallback_glyphs,
+                ) -> None:
+                    fw = float(w)
+                    fh = float(h)
+                    depth = min(3, max(1, int(n_apps)))
+                    g0 = glyphs[0] if glyphs else "◈"
+                    g1 = glyphs[1] if len(glyphs) > 1 else g0
+                    g2 = glyphs[2] if len(glyphs) > 2 else g1
+                    # Back-most stacked window card (top-right offset)
+                    if depth >= 3:
+                        _draw_cover_card(
+                            cr,
+                            slist[2] if len(slist) > 2 else None,
+                            14.0,
+                            0.0,
+                            max(40.0, fw - 14.0),
+                            max(32.0, fh - 16.0),
+                            radius=6.0,
+                            alpha=0.52,
+                            border_rgba=(1.0, 1.0, 1.0, 0.14),
+                            fallback_glyph=g2,
+                        )
+                    # Middle stacked window card
+                    if depth >= 2:
+                        _draw_cover_card(
+                            cr,
+                            slist[1] if len(slist) > 1 else None,
+                            7.0,
+                            6.0 if depth >= 3 else 0.0,
+                            max(40.0, fw - 14.0),
+                            max(32.0, fh - (16.0 if depth >= 3 else 10.0)),
+                            radius=6.5,
+                            alpha=0.76,
+                            border_rgba=(1.0, 1.0, 1.0, 0.18),
+                            fallback_glyph=g1,
+                        )
+                    # Front primary window card (full brightness, crisp accent edge)
+                    top_y = 12.0 if depth >= 3 else (8.0 if depth == 2 else 0.0)
+                    right_pad = 12.0 if depth >= 3 else (7.0 if depth == 2 else 0.0)
+                    _draw_cover_card(
+                        cr,
+                        slist[0] if slist else None,
+                        0.0,
+                        top_y,
+                        max(40.0, fw - right_pad),
+                        max(32.0, fh - top_y),
+                        radius=7.0,
+                        alpha=1.0,
+                        border_rgba=(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, 0.34),
+                        fallback_glyph=g0,
+                    )
+                    # Sleek bottom-right stack count pill (+N)
+                    if n_apps > 1:
+                        tag = f"+{n_apps - 1}"
+                        cr.select_font_face("Monospace", 0, 1)
+                        cr.set_font_size(9.5)
+                        ext = cr.text_extents(tag)
+                        pw = ext.width + 10.0
+                        ph = 15.0
+                        px = max(2.0, fw - right_pad - pw - 5.0)
+                        py = max(2.0, fh - ph - 5.0)
+                        _rounded_rect_path(cr, px, py, pw, ph, 4.0)
+                        cr.set_source_rgba(0.03, 0.04, 0.06, 0.88)
+                        cr.fill_preserve()
+                        cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, 0.55)
+                        cr.set_line_width(1.0)
+                        cr.stroke()
+                        cr.set_source_rgba(0.92, 0.96, 1.0, 0.96)
+                        cr.move_to(px + 5.0 - ext.x_bearing, py + 11.2)
+                        cr.show_text(tag)
+
+                da.set_draw_func(_draw)
+                return da
+            gl = Gtk.Label(label=" ".join(fallback_glyphs[:3]) or "◈")
+            gl.add_css_class("stage-thumb-glyph")
+            gl.set_size_request(THUMB_W - 8, DESK_STACK_H)
+            return gl
 
         def _clear_box(box: Gtk.Box) -> None:
             while True:
@@ -3287,30 +3515,29 @@ def _run_daemon() -> int:
                 for c in staged_wins[:max_cards]:
                     addr = str(c["address"])
                     cls = str(c.get("class") or "")
-                    app_name, title = clean_app_label(cls, str(c.get("title") or ""), max_len=20)
+                    raw_t = str(c.get("title") or "")
+                    app_name, title = clean_app_label(cls, raw_t, max_len=20)
+                    if app_name == "A2UI" and raw_t.strip():
+                        app_name = short_stack_label(cls, raw_t, max_len=18)
+                        clean_rt = re.sub(r"^[▲◈✿✦◆◉▸\s]+", "", raw_t).strip()
+                        parts_rt = re.split(r"\s+[—–-]\s+", clean_rt, maxsplit=1)
+                        if len(parts_rt) > 1 and parts_rt[1].strip():
+                            sub_rt = parts_rt[1].strip()
+                            title = (sub_rt[:19] + "…") if len(sub_rt) > 20 else sub_rt
                     card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                     card.add_css_class("stage-card")
 
-                    # Thumbnail preview box
+                    # Compact top-anchored aspect-cover thumbnail (fixed 186x88 — zero portrait skyscraper blowout)
                     tframe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
                     tframe.add_css_class("stage-thumb-frame")
                     tframe.set_overflow(Gtk.Overflow.HIDDEN)
-                    tframe.set_size_request(THUMB_W, THUMB_H)
                     tp = _thumb_path_for_client(c)
-                    if tp.is_file():
-                        pic = Gtk.Picture.new_for_filename(str(tp))
-                        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
-                        pic.set_can_shrink(True)
-                        pic.set_hexpand(True)
-                        pic.set_vexpand(True)
-                        pic.set_size_request(THUMB_W, THUMB_H)
-                        tframe.append(pic)
-                    else:
-                        gl = Gtk.Label(label=glyph_for_class(cls, str(c.get("title") or "")))
-                        gl.add_css_class("stage-thumb-glyph")
-                        gl.set_vexpand(True)
-                        gl.set_valign(Gtk.Align.CENTER)
-                        tframe.append(gl)
+                    tframe.append(
+                        _make_staged_thumb_widget(
+                            tp if tp.is_file() else None,
+                            glyph_for_class(cls, str(c.get("title") or "")),
+                        )
+                    )
                     card.append(tframe)
 
                     # Footer: App badge + action buttons (+ pair, close)
@@ -3507,64 +3734,62 @@ def _run_daemon() -> int:
                     dhdr.add_controller(hdr_click)
                     dcard.append(dhdr)
 
-                    # 2. Mini Visual App Stack Deck (layered peek cards + live thumbnail or glyph stack)
+                    # 2. True Fanned Multi-Window Visual Stack Deck (macOS Stage Manager style — up to 3 overlapping window cards)
                     deck = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
                     deck.set_tooltip_text(f"Switch to Desktop {ows_id} ({all_names})")
-                    if stack_depth >= 3:
-                        p2 = Gtk.Box()
-                        p2.add_css_class("stage-stack-peek-2")
-                        deck.append(p2)
-                    if stack_depth >= 2:
-                        p1 = Gtk.Box()
-                        p1.add_css_class("stage-stack-peek-1")
-                        deck.append(p1)
-
-                    if primary_thumb is not None and primary_thumb.is_file():
-                        dthumb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-                        dthumb.add_css_class("stage-desk-thumb")
-                        dthumb.set_overflow(Gtk.Overflow.HIDDEN)
-                        dthumb.set_size_request(THUMB_W - 10, 56)
-                        ov = Gtk.Overlay()
-                        pic = Gtk.Picture.new_for_filename(str(primary_thumb))
-                        pic.set_content_fit(Gtk.ContentFit.CONTAIN)
-                        pic.set_can_shrink(True)
-                        pic.set_hexpand(True)
-                        pic.set_vexpand(True)
-                        pic.set_size_request(THUMB_W - 10, 56)
-                        ov.set_child(pic)
-                        if total_apps > 1:
-                            sbadge = Gtk.Label(label=f"+{total_apps - 1} stacked")
-                            sbadge.add_css_class("stage-desk-stack-badge")
-                            sbadge.set_halign(Gtk.Align.END)
-                            sbadge.set_valign(Gtk.Align.END)
-                            sbadge.set_margin_end(4)
-                            sbadge.set_margin_bottom(4)
-                            ov.add_overlay(sbadge)
-                        dthumb.append(ov)
-                        deck.append(dthumb)
-                    else:
-                        gbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                        gbar.add_css_class("stage-desk-glyphbar")
-                        for gch in desk["preview_glyphs"]:
-                            gt = Gtk.Label(label=gch)
-                            gt.add_css_class("stage-desk-glyph-tile")
-                            gbar.append(gt)
-                        if total_apps > len(desk["preview_glyphs"]):
-                            gmore = Gtk.Label(label=f"+{total_apps - len(desk['preview_glyphs'])}")
-                            gmore.add_css_class("stage-desk-tag")
-                            gmore.set_hexpand(True)
-                            gmore.set_xalign(1.0)
-                            gbar.append(gmore)
-                        deck.append(gbar)
-
+                    deck.append(
+                        _make_desktop_stack_widget(
+                            list(desk.get("preview_thumbs") or []),
+                            total_apps,
+                            list(desk.get("preview_glyphs") or []),
+                        )
+                    )
                     deck_click = Gtk.GestureClick.new()
                     deck_click.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
                     deck.add_controller(deck_click)
                     dcard.append(deck)
 
-                    # 3. Compact Stack of Apps on This Desktop (click any app to jump & focus/promote!)
+                    # 3. Single-line compact app summary + click-to-expand chevron (keeps ALL desktops visible without clipping!)
+                    is_expanded = ows_id in state["expanded_desks"]
+                    summary_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    summary_row.add_css_class("stage-desk-app-row")
+                    short_names = " · ".join(
+                        f"{it['label']}{' ×' + str(it['count']) if it['count'] > 1 else ''}"
+                        for it in desk["all_items"][:2]
+                    )
+                    extra_distinct = max(0, len(desk["all_items"]) - 2)
+                    if extra_distinct > 0:
+                        short_names = f"{short_names} +{extra_distinct}"
+                    slbl = Gtk.Label(label=short_names or f"Desktop {ows_id}", xalign=0.0)
+                    slbl.add_css_class("stage-desk-app-lbl")
+                    slbl.set_ellipsize(Pango.EllipsizeMode.END)
+                    slbl.set_hexpand(True)
+                    s_click = Gtk.GestureClick.new()
+                    s_click.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
+                    slbl.add_controller(s_click)
+                    summary_row.append(slbl)
+
+                    if total_apps > 1:
+                        exp_btn = Gtk.Button(label="▴" if is_expanded else "▾")
+                        exp_btn.add_css_class("stage-mini-btn")
+                        exp_btn.set_tooltip_text("Show/hide individual apps on this desktop")
+
+                        def _toggle_desk_expand(_b: Any, wid: int = ows_id) -> None:
+                            if wid in state["expanded_desks"]:
+                                state["expanded_desks"].discard(wid)
+                            else:
+                                state["expanded_desks"].add(wid)
+                            state["last_render_key"] = ""
+                            GLib.idle_add(_refresh_strip)
+
+                        exp_btn.connect("clicked", _toggle_desk_expand)
+                        summary_row.append(exp_btn)
+                    dcard.append(summary_row)
+
+                    # Expandable individual app jump rows (collapsed by default so all desktop stacks stay crisp)
                     apps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
                     apps_box.add_css_class("stage-desk-apps")
+                    apps_box.set_visible(is_expanded)
                     for item in desk["items"]:
                         oaddr = str(item["address"])
                         ostg = bool(item["staged"])
