@@ -175,10 +175,11 @@ def test_every_index_html_button_and_data_action_wired():
                 f"[{attr}=\"{val}\"] has NO allowlist handler in resolve_hearth_action()"
             )
 
-    # Ensure key HomeOS, AitherOS, and FAIRIES launchers are all present
+    # Ensure key HomeOS, AitherOS Dev & Platform, and FAIRIES launchers are all present
     for required_app in (
         "gobbonet", "browser", "photos", "calendar", "artcraft", "aitherone", "calm",
-        "terminal", "awcopilot", "persona", "mission-control", "files", "expeditions",
+        "opencopilot", "terminal", "mcp-portal", "router", "microsec", "build-app",
+        "repos", "aitherbench", "dev-docs",
         "workos-fleet", "vault", "open-hpc", "fairies-fabric",
     ):
         assert required_app in discovered_apps, f"Expected launcher `{required_app}` missing from index.html"

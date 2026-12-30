@@ -747,10 +747,15 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     assert "body.is-embedded .prompt-pill" in hcss
     assert "body.is-embedded .aitheros-operator-hud" in hcss
 
-    # 5. AitherOS-only activity verb bar (hidden in HomeOS & FAIRIES, zero grey scrollbar)
-    assert 'id="aitheros-activity-bar"' in idx and 'data-tier-scope="aitheros-only"' in idx
-    for verb in ("shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"):
-        assert f'data-activity-verb="{verb}"' in idx
-    assert 'body[data-shell="aitheros"] .activity-verb-bar[data-tier-scope="aitheros-only"]' in hcss
-    assert "scrollbar-width: none" in hcss and ".activity-verb-bar::-webkit-scrollbar" in hcss
-    assert "ACTIVITY_VERB_META" in hjs
+    # 5. AitherOS Dev & Platform cockpit + OpenCopilot (zero consumer verbs, zero awcopilot/Companion Fairies clutter)
+    assert 'id="aitheros-activity-bar"' not in idx
+    assert "awcopilot &amp; Companion Fairies" not in idx
+    assert "Persona &amp; Companion Fairies" not in idx
+    assert "Personal Spaces" not in idx
+    for dev_app in ("opencopilot", "terminal", "mcp-portal", "router", "microsec", "build-app", "repos", "aitherbench", "dev-docs"):
+        assert f'data-op-app="{dev_app}"' in idx
+    assert "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix" in hjs
+    assert "awcopilot" not in hjs.split("OpenCopilot · AitherOS Platform")[1][:120]
+    assert "Aitherium Cloud" in hjs and "OpenAW Cloud" not in hjs
+    assert "openaw:open_workspace_tab" in hjs and "DEV_WORKSPACE_TAB_MAP" in hjs
+    assert "body.is-embedded .stage-toggle" in hcss and "body.is-embedded .copilot-edge-handle" in hcss

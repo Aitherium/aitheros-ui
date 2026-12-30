@@ -834,7 +834,7 @@
       : (isUprize
         ? "10-Headed OccupySaaS Hydra · Autonomous Ops · 4 Sovereign Roles · Proton Privacy"
         : (isPro
-          ? "Obsidian + Electric Blue (#38BDF8) · Clean fast Dev & Platform OS · AitherShell & awcopilot"
+          ? "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix"
         : "100% on this PC · Plain English · Zero jargon"));
 
     if (state.headlineOverride) {
@@ -2729,7 +2729,7 @@
   function updateLocalBadge() {
     if (!dom.localBadgeText) return;
     if (isRemoteWebRuntime()) {
-      dom.localBadgeText.textContent = "OpenAW Cloud";
+      dom.localBadgeText.textContent = "Aitherium Cloud";
       return;
     }
     const tel = state.telemetry || {};
@@ -6073,9 +6073,16 @@
     artcraft: "Opening ArtCraft Studio…",
     aitherone: "Opening AitherOne Workspace…",
     calm: "Toggling Calm Mode…",
-    terminal: "Opening AitherShell Terminal…",
-    awcopilot: "Opening awcopilot & Companion Fairies…",
-    persona: "Opening Persona · Avatars & Fairies…",
+    terminal: "Opening AitherShell & awnix…",
+    opencopilot: "Opening OpenCopilot & ForgeIDE…",
+    "forge-ide": "Opening OpenCopilot & ForgeIDE…",
+    "mcp-portal": "Opening MCP Portal & awpack…",
+    router: "Opening Aither Router & awzeal…",
+    microsec: "Opening AitherMicroSec & awseal…",
+    "build-app": "Opening Build App · Workspaces…",
+    repos: "Opening Repos & PRs…",
+    aitherbench: "Opening AitherBench Silicon…",
+    "dev-docs": "Opening AitherOS Dev Docs…",
     "mission-control": "Opening Mission Control…",
     expeditions: "Opening Expeditions…",
     files: "Opening Strata Files…",
@@ -6139,24 +6146,19 @@
       showHearthToast(APP_TOAST_LABELS["workos-fleet"]);
     });
   }
-  const btnAitherSpaces = document.getElementById("btn-aitheros-spaces");
-  if (btnAitherSpaces) {
-    btnAitherSpaces.addEventListener("click", () => {
-      state.aitherosShowSpaces = !state.aitherosShowSpaces;
-      if (state.aitherosShowSpaces) {
-        dom.body.dataset.aitherosSpaces = "1";
-      } else {
-        delete dom.body.dataset.aitherosSpaces;
-      }
-      btnAitherSpaces.textContent = state.aitherosShowSpaces ? "◈ Operator Launchpad" : "✿ Personal Spaces";
-      renderScene([]);
-      updateHeadline();
-      if (state.aitherosShowSpaces && state.cards.length === 0) {
-        showHearthToast("Personal Spaces ready — type a prompt below to grow a space");
-        if (dom.promptInput) dom.promptInput.focus();
-      }
-    });
-  }
+  const DEV_WORKSPACE_TAB_MAP = {
+    opencopilot:   { tab: "ws:__dev__",    title: "OpenCopilot & ForgeIDE",     prompt: "Open OpenCopilot IDE, CodeGraph, and local Fusion workspace" },
+    "forge-ide":   { tab: "ws:__dev__",    title: "OpenCopilot & ForgeIDE",     prompt: "Open OpenCopilot IDE, CodeGraph, and local Fusion workspace" },
+    terminal:      { tab: "Linux OS",      title: "AitherShell & awnix",        prompt: "Open AitherShell PTY harness and awnix terminal" },
+    "mcp-portal":  { tab: "ws:__agents__", title: "MCP Portal & awpack",        prompt: "Inspect 336 MCP modules, 2,568 tools, 37 awpack toolpacks & 102 aw* bricks" },
+    router:        { tab: "ws:__swarms__", title: "Aither Router & awzeal",     prompt: "Inspect AitherZeal-35B / AitherApex-284B, LoRA cartridges & $0 routing" },
+    microsec:      { tab: "ws:__docs__",   title: "AitherMicroSec & awseal",    prompt: "Run zero-libc AitherMicroSec triage, Ed25519 receipts & Plane-2 audit" },
+    "build-app":   { tab: "Build",         title: "Build App · WFP Deploy",     prompt: "Create and deploy a new app through OpenAW Workers for Platforms" },
+    repos:         { tab: "ws:__dev__",    title: "Repos & PRs · Gidora",       prompt: "Inspect active git repos, pull requests, and Gidora issues" },
+    files:         { tab: "Files",         title: "Strata Mesh Files",          prompt: "Browse indexed files across sovereign nodes" },
+    aitherbench:   { tab: "ws:__swarms__", title: "AitherBench Silicon",        prompt: "Inspect batch=1 TPS, TTFT, and SWE-Atlas-QnA benchmarks" },
+    "dev-docs":    { tab: "ws:__docs__",   title: "AitherOS Dev Docs",          prompt: "Open AitherOS, awdk, and awsh developer documentation" },
+  };
   document.addEventListener("click", (e) => {
     const homeosViewBtn = e.target.closest("[data-homeos-view]");
     if (homeosViewBtn) {
@@ -6199,6 +6201,24 @@
     if (opApp) {
       const appName = opApp.dataset.opApp;
       togglePopover(false);
+      const devSpec = DEV_WORKSPACE_TAB_MAP[appName];
+      if ((IS_EMBEDDED || isRemoteWebRuntime()) && devSpec) {
+        if (window.parent && window.parent !== window.self) {
+          try {
+            window.parent.postMessage({
+              type: "openaw:open_workspace_tab",
+              tab: devSpec.tab,
+              title: devSpec.title,
+              prompt: devSpec.prompt,
+              app: appName,
+            }, "*");
+            setTemporaryHeadline(`Opening ${devSpec.title}…`, 1800);
+            return;
+          } catch (_) {}
+        }
+        growFromPrompt(devSpec.prompt);
+        return;
+      }
       invokeNativeAction("app.open", { app: appName });
       showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
       return;
@@ -6901,69 +6921,6 @@
       }
     });
   }
-
-  // AitherOS-only Activity Verb Bar (Shop | Create | Research | News | Watch | Listen | Read | Fix | Locate | Social | Finance)
-  const ACTIVITY_VERB_META = {
-    shop:     { mode: "search",   prompt: "Compare top options, deals, and buying guides for ", placeholder: "What would you like to shop for or compare?" },
-    create:   { mode: "grow",     prompt: "", placeholder: "What would you like to create or build in AitherOS?" },
-    research: { mode: "research", prompt: "", placeholder: "Topic to deeply research with citations…" },
-    news:     { mode: "search",   prompt: "Today's top technology, AI, and world news briefing", placeholder: "Search news or press Enter for today's briefing…" },
-    watch:    { mode: "search",   prompt: "Trending technical talks, demos, and video guides to watch", placeholder: "Find talks, streams, or videos to watch…" },
-    listen:   { mode: "search",   prompt: "Top engineering podcasts, audio briefings, and focus playlists", placeholder: "Find podcasts, music, or audio to listen to…" },
-    read:     { mode: "search",   prompt: "Essential long-form articles, papers, and documentation to read today", placeholder: "Search papers, docs, or articles to read…" },
-    fix:      { mode: "grow",     prompt: "Diagnose and fix ", placeholder: "Describe the issue or error to diagnose & fix…" },
-    locate:   { mode: "search",   prompt: "Find files, tools, places, or services: ", placeholder: "Locate a file, app, node, or place…" },
-    social:   { mode: "search",   prompt: "OpenAW feed highlights and community discussions", placeholder: "Search social feed & spaces or ask OpenAW…" },
-    finance:  { mode: "search",   prompt: "Market summary, treasury yields, and fintech briefing", placeholder: "Ask about markets, budgets, or financial metrics…" },
-  };
-  document.querySelectorAll(".activity-verb-btn[data-activity-verb]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const verb = String(btn.dataset.activityVerb || "").toLowerCase();
-      document.querySelectorAll(".activity-verb-btn[data-activity-verb]").forEach((b) => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-pressed", String(active));
-      });
-      const spec = ACTIVITY_VERB_META[verb];
-      if (!spec) return;
-      const existing = dom.promptInput ? dom.promptInput.value.trim() : "";
-      if (verb === "create") {
-        setComposerMode("grow");
-        if (dom.promptInput) {
-          dom.promptInput.placeholder = spec.placeholder;
-          dom.promptInput.focus();
-        }
-        return;
-      }
-      if (verb === "research") {
-        await openBrainDrawer("research");
-        if (existing) {
-          if (dom.brainSearchInput) dom.brainSearchInput.value = existing;
-          startDeepResearch(existing);
-        } else if (dom.brainSearchInput) {
-          dom.brainSearchInput.placeholder = spec.placeholder;
-          dom.brainSearchInput.focus();
-        }
-        return;
-      }
-      if (verb === "fix" && !existing) {
-        setComposerMode("grow");
-        if (dom.promptInput) {
-          dom.promptInput.placeholder = spec.placeholder;
-          dom.promptInput.focus();
-        }
-        return;
-      }
-      const query = existing ? `${spec.prompt}${existing}`.trim() : spec.prompt;
-      if (spec.mode === "grow") {
-        await growFromPrompt(query);
-      } else {
-        await openBrainDrawer("search");
-        if (dom.brainSearchInput) dom.brainSearchInput.value = query;
-        await runWebSearch(query, false);
-      }
-    });
-  });
 
   // Parent <-> Embedded Iframe Bridge (openaw:tier & openaw:ai_result)
   window.addEventListener("message", (ev) => {
