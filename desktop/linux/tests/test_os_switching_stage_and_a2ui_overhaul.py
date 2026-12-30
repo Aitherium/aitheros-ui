@@ -647,6 +647,30 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
     assert {"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"}.issubset(stopped)
     assert not ({"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"} & started)
 
+    # 2b. One-time migration clears legacy persisted gestures: true unless gestures_user_enabled: true
+    legacy_cfg_p = tmp_path / "legacy_desktop.json"
+    legacy_cfg_p.write_text(json.dumps({"schema": 3, "ui_shell": "hearth", "modules": {"gestures": True}}), encoding="utf-8")
+    migrated = ad.load_config(legacy_cfg_p, aitherd_agent_active=False)
+    assert migrated["modules"]["gestures"] is False
+    assert migrated["gestures_default_migrated"] is True
+    persisted = json.loads(legacy_cfg_p.read_text(encoding="utf-8"))
+    assert persisted["modules"]["gestures"] is False and persisted["gestures_default_migrated"] is True
+
+    opted_in_cfg_p = tmp_path / "opted_in_desktop.json"
+    opted_in_cfg_p.write_text(
+        json.dumps({"schema": 3, "ui_shell": "hearth", "gestures_user_enabled": True, "modules": {"gestures": True}}),
+        encoding="utf-8",
+    )
+    kept = ad.load_config(opted_in_cfg_p, aitherd_agent_active=False)
+    assert kept["modules"]["gestures"] is True
+    assert kept["gestures_user_enabled"] is True
+
+    # On-demand only: gestures/xr removed from default_services and awnix-xr.service Wants=
+    for svc in ("awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"):
+        assert svc not in ad.PROGRESSION_STAGES["uprizeos"]["default_services"]
+    xr_unit_txt = (repo_root / "desktop/linux/awnix-xr.service").read_text(encoding="utf-8")
+    assert "awnix-gestures.service" not in xr_unit_txt
+
     # 3. Zero banned teal/cyan tokens in awnix-fairy-voice and Electron desk theme/orb files
     banned_re = _re.compile(r"(#5ec9cc|#4fd8dc|#0b7a83|#a8faff|#00e5ff|#7adde0|#22d3ee|#2dd4bf)", _re.IGNORECASE)
     for rel in (
