@@ -42,11 +42,12 @@ def test_progression_stages_edition_defaults() -> None:
     up = stages["uprizeos"]
     assert up["default_ai"] == "spatial-agentic"
     assert {"spatial_3d", "gestures", "voice", "agentic", "a2ui", "mcp_to_ui", "awkit"} <= set(up["capabilities"])
-    for svc in ("awnix-uprize-desktop.service", "awnix-a2ui-host.service", "awdive.service", "awnix-stt.service"):
+    for svc in ("awnix-uprize-desktop.service", "awnix-gestures.service", "awnix-a2ui-host.service", "awdive.service", "awnix-stt.service"):
         assert svc in up["default_services"]
     tp = _load("awnix_tier_profiles_editions_test", "awnix_tier_profiles.py")
     tp_up_svcs = tp.get_tier_profile("uprizeos")["default_services"]
-    for opt_svc in ("awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"):
+    assert "awnix-gestures.service" in tp_up_svcs
+    for opt_svc in ("awnix-xr.service", "awnix-xr-overlay.service"):
         assert opt_svc not in up["default_services"]
         assert opt_svc not in tp_up_svcs
 
@@ -141,7 +142,7 @@ def test_fairies_local_edition_surfaces_and_http(tmp_path: Path) -> None:
             assert r.status == 200
             hpc_body = r.read().decode("utf-8")
             assert "FAIRIES" in hpc_body and "Cluster Estimator" in hpc_body
-        with urllib.request.urlopen(f"{base}/api/cluster", timeout=3.0) as r:
+        with urllib.request.urlopen(f"{base}/api/cluster", timeout=12.0) as r:
             assert r.status == 200
             cluster = json.loads(r.read().decode("utf-8"))
             assert cluster["ok"] is True

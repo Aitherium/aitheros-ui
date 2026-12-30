@@ -594,9 +594,10 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         assert env["AWDESK_DISABLE_AVATAR"] == "1"
         assert env["AWDESK_DISABLE_CARD_TOASTS"] == "1"
 
-    # 2. DEFAULT_CONFIG["modules"]["gestures"] is False, and reconcile_modules stops
-    # active gestures/XR services on uprizeos unless explicitly toggled True.
-    assert ad.DEFAULT_CONFIG["modules"]["gestures"] is False
+    # 2. Native laptop touchpad gestures (awnix-gestures.service: 3F down minimize,
+    # workspace swipes) default True, while webcam hand-tracking XR (awnix-xr*) stays
+    # strictly opt-in False and stopped unless explicitly enabled.
+    assert ad.DEFAULT_CONFIG["modules"]["gestures"] is True
 
     cfg_dir = tmp_path / "cfg_xr" / ".config" / "awnix"
     cfg_dir.mkdir(parents=True)
@@ -614,7 +615,7 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
 
     run_calls = []
     active_units = {
-        "awnix-gestures.service": True,
+        "awnix-gestures.service": False,
         "awnix-xr.service": True,
         "awnix-xr-overlay.service": True,
         "awnix-uprize-desktop.service": True,
@@ -630,6 +631,28 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         return mock.Mock(returncode=0, stdout="")
 
     monkeypatch.setattr(ad.subprocess, "run", fake_run)
+    # Default gestures=True starts touchpad gestures while stopping webcam XR services
+    cfg_up_def = {
+        "schema": 3,
+        "ui_shell": "uprizeos",
+        "layout_mode": "command",
+        "top_bar_mode": "single",
+        "modules": {"canvas": True, "mmo_hotbar": True, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": True, "port9001": False, "fairy_pin": True},
+        "theme": {"preset": "uprizeos", **ad.PRESETS["uprizeos"]},
+    }
+    st_def = ad.reconcile_modules(cfg_up_def, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    assert st_def["gestures"] is True and st_def["xr"] is False
+    stop_calls_def = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
+    start_calls_def = [c for c in run_calls if c[:3] == ["systemctl", "--user", "start"]]
+    stopped_def = set(stop_calls_def[0][4:]) if stop_calls_def else set()
+    started_def = set(start_calls_def[0][4:]) if start_calls_def else set()
+    assert {"awnix-xr.service", "awnix-xr-overlay.service"}.issubset(stopped_def)
+    assert "awnix-gestures.service" in started_def
+    assert not ({"awnix-xr.service", "awnix-xr-overlay.service"} & started_def)
+
+    # Explicit gestures=False still stops awnix-gestures.service cleanly
+    run_calls.clear()
+    active_units["awnix-gestures.service"] = True
     cfg_up = {
         "schema": 3,
         "ui_shell": "uprizeos",
@@ -647,26 +670,31 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
     assert {"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"}.issubset(stopped)
     assert not ({"awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"} & started)
 
-    # 2b. One-time migration clears legacy persisted gestures: true unless gestures_user_enabled: true
-    legacy_cfg_p = tmp_path / "legacy_desktop.json"
-    legacy_cfg_p.write_text(json.dumps({"schema": 3, "ui_shell": "hearth", "modules": {"gestures": True}}), encoding="utf-8")
-    migrated = ad.load_config(legacy_cfg_p, aitherd_agent_active=False)
-    assert migrated["modules"]["gestures"] is False
-    assert migrated["gestures_default_migrated"] is True
-    persisted = json.loads(legacy_cfg_p.read_text(encoding="utf-8"))
-    assert persisted["modules"]["gestures"] is False and persisted["gestures_default_migrated"] is True
-
-    opted_in_cfg_p = tmp_path / "opted_in_desktop.json"
-    opted_in_cfg_p.write_text(
-        json.dumps({"schema": 3, "ui_shell": "hearth", "gestures_user_enabled": True, "modules": {"gestures": True}}),
+    # 2b. One-time migration heals poisoned gestures=False (including PR #172's gestures_default_migrated)
+    # back to True, while respecting explicit gestures_user_disabled=True opt-outs.
+    poisoned_cfg_p = tmp_path / "poisoned_desktop.json"
+    poisoned_cfg_p.write_text(
+        json.dumps({"schema": 3, "ui_shell": "hearth", "gestures_default_migrated": True, "modules": {"gestures": False}}),
         encoding="utf-8",
     )
-    kept = ad.load_config(opted_in_cfg_p, aitherd_agent_active=False)
-    assert kept["modules"]["gestures"] is True
-    assert kept["gestures_user_enabled"] is True
+    healed = ad.load_config(poisoned_cfg_p, aitherd_agent_active=False)
+    assert healed["modules"]["gestures"] is True
+    assert healed["touchpad_gestures_restored_v2"] is True
+    persisted = json.loads(poisoned_cfg_p.read_text(encoding="utf-8"))
+    assert persisted["modules"]["gestures"] is True and persisted["touchpad_gestures_restored_v2"] is True
 
-    # On-demand only: gestures/xr removed from default_services and awnix-xr.service Wants=
-    for svc in ("awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"):
+    opted_out_cfg_p = tmp_path / "opted_out_desktop.json"
+    opted_out_cfg_p.write_text(
+        json.dumps({"schema": 3, "ui_shell": "hearth", "gestures_user_disabled": True, "modules": {"gestures": False}}),
+        encoding="utf-8",
+    )
+    kept_off = ad.load_config(opted_out_cfg_p, aitherd_agent_active=False)
+    assert kept_off["modules"]["gestures"] is False
+    assert kept_off["gestures_user_disabled"] is True
+
+    # Native touchpad gestures stay in default_services; webcam XR stays opt-in only & decoupled
+    assert "awnix-gestures.service" in ad.PROGRESSION_STAGES["uprizeos"]["default_services"]
+    for svc in ("awnix-xr.service", "awnix-xr-overlay.service"):
         assert svc not in ad.PROGRESSION_STAGES["uprizeos"]["default_services"]
     xr_unit_txt = (repo_root / "desktop/linux/awnix-xr.service").read_text(encoding="utf-8")
     assert "awnix-gestures.service" not in xr_unit_txt

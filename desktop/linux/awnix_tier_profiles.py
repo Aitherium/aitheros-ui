@@ -234,6 +234,7 @@ _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
         "default_apps": ["server-manager", "workos", "occupysaas", "salescompel", "backends", "proton", "zeroauthy", "browser", "terminal"],
         "default_services": [
             "awnix-uprize-desktop.service",
+            "awnix-gestures.service",
             "awnix-a2ui-host.service",
             "awdive.service",
             "awnix-stt.service",
