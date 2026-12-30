@@ -835,7 +835,7 @@ def _run_radial(
     cursor_origin = None if daemon else _read_cursor_local_pos()
     init_idx = _resolve_tier_index(initial_tier)
     arm = _load_activity_rings_mod()
-    act_nav = arm.ActivityRingNavigator() if arm is not None else None
+    act_nav = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(os_tier=arm._read_active_os_tier())) if arm is not None else None
     if act_nav is not None and initial_verb:
         act_nav.focus_verb(initial_verb)
     if initial_mode == "rings":
@@ -1725,7 +1725,7 @@ def _run_radial(
                     state["rings_ctrl"].expanded_rings = len(state["rings_ctrl"].rings)
             elif mode_override == "activity" and arm is not None:
                 state["mode"] = "activity"
-                state["act_nav"] = arm.ActivityRingNavigator()
+                state["act_nav"] = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(os_tier=arm._read_active_os_tier()))
                 if tier_arg:
                     state["act_nav"].focus_verb(tier_arg)
                 state["act_hover_r1"] = -1
@@ -1905,7 +1905,7 @@ def _run_radial(
                 elif state["mode"] == "rings" and arm is not None:
                     state["mode"] = "activity"
                     if state["act_nav"] is None:
-                        state["act_nav"] = arm.ActivityRingNavigator()
+                        state["act_nav"] = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(os_tier=arm._read_active_os_tier()))
                     state["bloom"] = 0.55
                     _sync_activity_hotbar(True)
                 else:

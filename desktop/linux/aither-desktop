@@ -8039,7 +8039,8 @@ def _sync_activity_hotbar_state(active: bool, *, home: Path, lbin: Path) -> None
                 sys.modules["_awnix_activity_rings_sync"] = _arm
                 _sp.loader.exec_module(_arm)
                 _nav = _arm.ActivityRingNavigator(home=home)
-                _nav.focus_verb("watch")
+                _tier_active = _arm._read_active_os_tier(home) if hasattr(_arm, "_read_active_os_tier") else "aitheros"
+                _nav.focus_verb("fabric" if _tier_active == "fairies" else "watch")
                 exported = _nav.export_state(active=True)
                 _arm.write_activity_state(exported)
                 if hasattr(_arm, "notify_hotbar_activity"):

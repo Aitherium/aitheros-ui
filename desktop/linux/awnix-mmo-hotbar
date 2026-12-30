@@ -213,7 +213,7 @@ def build_activity_deck_slots(act_state: Dict[str, Any]) -> List[Dict[str, Any]]
             return out
     arm = _load_activity_rings_mod()
     if arm is not None:
-        nav = arm.ActivityRingNavigator()
+        nav = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(os_tier=arm._read_active_os_tier()))
         verb = str(act_state.get("verb") or "").strip()
         if verb:
             nav.focus_verb(verb)
@@ -4369,7 +4369,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             if arm is None:
                 return None
             act_st = state.get("activity_state") if isinstance(state.get("activity_state"), dict) else _read_activity_state()
-            nav = arm.ActivityRingNavigator()
+            nav = arm.ActivityRingNavigator(verbs=arm.load_activity_tree(os_tier=arm._read_active_os_tier()))
             verb = str(act_st.get("verb") or "").strip()
             if verb:
                 nav.focus_verb(verb)

@@ -169,6 +169,118 @@ def _node(
     return out
 
 
+# Tier 4 FAIRIES Spatial & HPC Cluster Verbs (1:1 parity with M2 uprizeos FAIRIES_CLUSTER_VERBS)
+FAIRIES_CLUSTER_VERBS: List[Dict[str, Any]] = [
+    {
+        "id": "fabric",
+        "index": 1,
+        "label": "Fabric",
+        "sub": "GPU Silicon · 3FS KV",
+        "icon": "⚡",
+        "color": (0.22, 0.74, 0.97),
+        "rolodex_apps": [
+            _node("app_fab_shell", "Cluster Shell", "awsh · GPU supernode CLI", ">_", kind="app", app_id="terminal", cmd="~/.local/bin/awsh"),
+        ],
+        "children": [
+            _node("fairies_fab_5090", "RTX 5090 Node", "awzeal-35b · NVML telemetry", "⚡", prompt="Inspect RTX 5090 GPU VRAM, temperature, and batch=1 decode TPS telemetry"),
+            _node("fairies_fab_spark", "DGX Spark Node", "AitherApex 284B · 128 GiB", "✦", prompt="Check DGX Spark mesh latency, memory headroom, and 284B endpoint posture"),
+            _node("fairies_fab_3fs", "awzeal-3fs KV", "1.04M ctx · TurboQuant 1.58b", "◈", prompt="Show awzeal-3fs tiered KV-cache placement and compression metrics"),
+            _node("fairies_fab_gateway", "Gateway Fabric", "MicroScheduler & routes", "⬡", prompt="Generate a live FAIRIES GPU cluster & MicroScheduler routing board"),
+            _node("fairies_fab_nvlink", "H100 · NVLink Pool", "Multi-node pooled inference", "◎", prompt="Summarize multi-GPU llama.cpp RPC + NVLink pooled inference topology"),
+        ],
+    },
+    {
+        "id": "swarms",
+        "index": 2,
+        "label": "Swarms",
+        "sub": "Swarm100K · BeadSpace",
+        "icon": "🐝",
+        "color": (0.96, 0.62, 0.04),
+        "rolodex_apps": [],
+        "children": [
+            _node("fairies_swarm_beadspace", "Live BeadSpace", "Multi-agent work graph", "🐝", prompt="Open Live Agents Working BeadSpace graph"),
+            _node("fairies_swarm_100k", "Swarm100K Dispatch", "CF WASM · Merkle receipt", "⚡", prompt="Run a Swarm100K cluster verification and edge latency probe"),
+            _node("fairies_swarm_mcp", "A2A · MCP Studio", "16 Agent Cards & 30+ tools", "◈", prompt="Open A2A Agent Cards and MCP Studio"),
+            _node("fairies_swarm_fusion", "Fusion Sovereign", "$0.00 local RTX 5090 + Spark", "✦", prompt="Inspect sovereign $0.00 Copilot Fusion routing policy and queue telemetry"),
+            _node("fairies_swarm_bench", "Silicon TPS Gate", "batch=1 TTFT & tok/s", "◎", prompt="Build a batch=1 TPS and TTFT benchmark comparison across local silicon"),
+            _node("fairies_swarm_chronicle", "Chronicle Receipts", "Merkle SHA-256 logs", "▤", prompt="Inspect recent cluster swarm Merkle receipts and audit logs"),
+        ],
+    },
+    {
+        "id": "models",
+        "index": 3,
+        "label": "Models / awzeal",
+        "sub": "Zero-Libc · MoLoRA",
+        "icon": "◈",
+        "color": (0.22, 0.74, 0.97),
+        "rolodex_apps": [
+            _node("app_models_browser", "Endpoint Inspector", "Open live telemetry UI", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
+        ],
+        "children": [
+            _node("fairies_models_core", "awzeal-core", "15.8 KB ELF · zero-libc", "⚡", prompt="Inspect zero-libc awzeal-core runtime footprint and CUDA tensor engine"),
+            _node("fairies_models_35b", "AitherZeal-35B", "Local coding flagship :8126", "◈", prompt="Check AitherZeal-35B :8126 context capacity, quantization, and speed"),
+            _node("fairies_models_284b", "AitherApex-284B", "DGX Spark MoE lane :8131", "✦", prompt="Inspect AitherApex-284B :8131 mesh endpoint and routing rules"),
+            _node("fairies_models_molora", "MoLoRA Cartridges", "metaskills · ignis · decision", "⬡", prompt="List active awseal Ed25519-signed MoLoRA adapter cartridges"),
+            _node("fairies_models_backends", "Model Backends", "Local / Hybrid / BYOK", "⚙", prompt="Open AI Model Backends configuration"),
+        ],
+    },
+    {
+        "id": "mesh",
+        "index": 4,
+        "label": "Mesh / PXE",
+        "sub": "AitherMesh · a30.sh",
+        "icon": "⬡",
+        "color": (0.22, 0.74, 0.97),
+        "rolodex_apps": [
+            _node("app_mesh_strata", "Strata & MinIO", "Distributed cluster artifacts", "▤", kind="app", app_id="aitherone", cmd="~/.local/bin/awnix-aitherone"),
+        ],
+        "children": [
+            _node("fairies_mesh_a30", "a30.sh Bootstrap", "1-command cluster join", "✦", prompt="Generate a30.sh cluster onboarding and Headscale node join status"),
+            _node("fairies_mesh_pxe", "awboot PXE Boot", "UEFI HTTP & ProxyDHCP", "⬡", prompt="Inspect awboot PXE UEFI HTTP Boot and bare-metal image catalog"),
+            _node("fairies_mesh_wg", "AitherMesh Peers", "WireGuard 100.64.0.x RTT", "◈", prompt="Check live AitherMesh WireGuard peer RTTs and subnet routing"),
+            _node("fairies_mesh_server", "Server Control", "4 Sovereign Roles · awpatch", "▣", prompt="Open Server Manager Control Plane"),
+            _node("fairies_mesh_caddy", "Caddy TLS Ingress", "Split-horizon mTLS", "🔒", prompt="Inspect split-horizon Caddy TLS ingress routes across mesh zones"),
+        ],
+    },
+    {
+        "id": "osint_earth",
+        "index": 5,
+        "label": "OSINT / Earth",
+        "sub": "3D Planet Earth · Signals",
+        "icon": "◎",
+        "color": (0.98, 0.45, 0.09),
+        "rolodex_apps": [],
+        "children": [
+            _node("fairies_earth_expand", "Enlarge 3D Earth", "Interactive OSINT globe", "◎", prompt="Expand interactive 3D Planet Earth OSINT Explorer"),
+            _node("fairies_earth_air", "Global Aviation", "Live ADS-B tracks & corridors", "✦", prompt="Generate a live global aviation ADS-B and airspace intelligence tracker"),
+            _node("fairies_earth_sea", "Maritime Grid", "Shipping lanes & port feeds", "◈", prompt="Generate a global maritime shipping and AIS corridor telemetry board"),
+            _node("fairies_earth_rf", "Orbital & RF Sweep", "LEO passes & spectrum telemetry", "⚡", prompt="Show orbital satellite telemetry passes and RF spectrum monitor"),
+            _node("fairies_earth_radar", "Threat Radar", "Edge probes & awwall", "🛡", prompt="Audit edge threat intelligence blocks and awwall egress rules"),
+            _node("fairies_earth_live", "Signal Dashboard", "Live global OSINT feed", "▤", prompt="Synthesize a live global signal and hardware infrastructure briefing"),
+        ],
+    },
+]
+
+
+def _read_active_os_tier(home: Optional[Path] = None) -> str:
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "desktop.json"
+    try:
+        if cfg_p.is_file():
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                sh = str(raw.get("ui_shell") or "").strip().lower()
+                if sh in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc"):
+                    return "fairies"
+                if sh in ("uprizeos", "uprize", "enterprise", "business", "activity", "spatial"):
+                    return "uprizeos"
+                if sh in ("hearth", "homeos", "home", "family", "seed", "aither-hearth"):
+                    return "hearth"
+    except Exception:
+        pass
+    return "aitheros"
+
+
 # Canonical 11 Human Verbs (Ring 1) — ELI5 front door that expands into N rings & real Rolodex apps
 DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
     {
@@ -587,10 +699,13 @@ def load_activity_tree(
     home: Optional[Path] = None,
     customer_tenant: Optional[bool] = None,
     include_tasks: bool = True,
+    os_tier: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Load canonical 11-verb tree merged with user overrides, local tasks, and habit ranking."""
+    """Load tier-appropriate activity verb tree (FAIRIES cluster verbs vs 11 AitherOS human verbs)."""
     is_cust = is_customer_tenant(home) if customer_tenant is None else bool(customer_tenant)
-    tree = _deep_copy_nodes(DEFAULT_ACTIVITY_VERBS)
+    eff_tier = str(os_tier if os_tier is not None else (_read_active_os_tier(home) if home is not None else "aitheros")).strip().lower()
+    base_verbs = FAIRIES_CLUSTER_VERBS if eff_tier in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc") else DEFAULT_ACTIVITY_VERBS
+    tree = _deep_copy_nodes(base_verbs)
 
     # Merge optional user override file (~/.config/awnix/activity-rings.json)
     cfg_p = activity_config_path(home)
@@ -681,11 +796,15 @@ class ActivityRingNavigator:
       - ring2_nodes = focused ring1 node's children (if any) or its parent verb's real-app handoffs
     """
 
-    verbs: List[Dict[str, Any]] = field(default_factory=lambda: load_activity_tree())
+    verbs: Optional[List[Dict[str, Any]]] = None
     path: List[str] = field(default_factory=list)
     focused_index: int = 0
     deck_mode_index: int = 0  # 0=suggestions, 1=tasks, 2=apps
     home: Optional[Path] = None
+
+    def __post_init__(self) -> None:
+        if self.verbs is None:
+            self.verbs = load_activity_tree(home=self.home)
 
     def _find_by_id(self, nodes: Sequence[Dict[str, Any]], node_id: str) -> Optional[Dict[str, Any]]:
         want = node_id.strip().lower()

@@ -696,6 +696,22 @@ def test_four_tier_split_fairies_owns_spatial_os_not_aitheros() -> None:
     assert "planet earth" in tp["tiers"]["fairies"]["description"].lower()
     assert "1m webgl2 particles" in tp["tiers"]["fairies"]["description"].lower()
 
+    # FAIRIES activity ring verbs use cluster verbs (Fabric | Swarms | Models / awzeal | Mesh / PXE | OSINT / Earth), NEVER Shop | Watch | Sci-Fi & Anime
+    arm = _load("arm_fairies_verbs_test", "awnix_activity_rings.py")
+    assert arm.FAIRIES_CLUSTER_VERBS and [v["id"] for v in arm.FAIRIES_CLUSTER_VERBS] == ["fabric", "swarms", "models", "mesh", "osint_earth"]
+    fa_verbs = arm.load_activity_tree(os_tier="fairies", customer_tenant=False, include_tasks=False)
+    assert [v["id"] for v in fa_verbs] == ["fabric", "swarms", "models", "mesh", "osint_earth"]
+    assert "Sci-Fi & Anime" not in json.dumps(fa_verbs)
+    aith_verbs = arm.load_activity_tree(os_tier="aitheros", customer_tenant=False, include_tasks=False)
+    assert len(aith_verbs) == 11 and aith_verbs[0]["id"] == "shop"
+    import tempfile as _tf
+    with _tf.TemporaryDirectory(prefix="awnix-nav-fa-") as _td:
+        _fh = Path(_td)
+        (_fh / ".config" / "awnix").mkdir(parents=True)
+        (_fh / ".config" / "awnix" / "desktop.json").write_text(json.dumps({"ui_shell": "fairies"}), encoding="utf-8")
+        nav_fa = arm.ActivityRingNavigator(home=_fh)
+        assert [v["id"] for v in nav_fa.verbs] == ["fabric", "swarms", "models", "mesh", "osint_earth"]
+
 
 def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     """Verify hearth-web supports /hearth/ relative paths, ?shell=hearth|aitheros&embed=1 init, responsive ~700px embed CSS, and OpenAW parent postMessage + CORS bridge."""
