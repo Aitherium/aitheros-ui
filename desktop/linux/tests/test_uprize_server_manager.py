@@ -80,8 +80,16 @@ def test_catalog_embedded_and_external_plus_open_core_licensing(tmp_path: Path, 
     assert cat["catalog_source"] == "embedded"
     assert cat["domain_controller"] == "zeroauthy-dc"
     assert len(cat["core_roles"]) == 9
-    assert len(cat["solutions"]) == 11
+    assert len(cat["solutions"]) == 15
     assert len(cat["blueprints"]) == 4
+    assert len(cat["sovereign_foundation_roles"]) == 4
+    assert {r["id"] for r in cat["sovereign_foundation_roles"]} == {
+        "ai-governance", "secure-networking", "secure-storage", "secure-secrets",
+    }
+    sec_secrets = next(r for r in cat["sovereign_foundation_roles"] if r["id"] == "secure-secrets")
+    assert sec_secrets["plane2_isolated"] is True
+    sol_ids = {s["id"] for s in cat["solutions"]}
+    assert {"hr-serenehr", "chat-whisperwell", "support-greetwell", "obs-datawell"} <= sol_ids
     role_ids = {r["id"] for r in cat["core_roles"]}
     assert "patch-awpatch" in role_ids
     patch_role = next(r for r in cat["core_roles"] if r["id"] == "patch-awpatch")
@@ -397,7 +405,8 @@ def test_uprize_desktop_http_server_routes_and_oobe_one_code_join(tmp_path: Path
 
         # 1. GET /api/server/catalog
         c, cat = _req("GET", "api/server/catalog?org=acme&domain=acme.internal&probe_live=0")
-        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 9 and len(cat["solutions"]) == 11
+        assert c == 200 and cat["ok"] is True and len(cat["core_roles"]) == 9 and len(cat["solutions"]) == 15
+        assert len(cat["sovereign_foundation_roles"]) == 4
 
         # 2. POST /api/server/plan (dry-run)
         c, plan = _req("POST", "api/server/plan", {"org": "acme", "internal_domain": "acme.internal", "blueprint_id": "smb-in-a-box"})
@@ -636,20 +645,27 @@ elif sub == "export-awpack":
         assert c == 200 and ex_live["ok"] is True and ex_live["exported"] is True
         assert (srv_dir / "acme" / "awpacks" / "awpatch.rules-1.0.0.awpack").is_file()
 
-        # 10. GPO auto-populates awpatch_signer_pubkey + awpatch_mode across workstations, gpo & join-codes/verify
+        # 10. GPO auto-populates awpatch_signer_pubkey + awpatch_mode + default_shell_mode across workstations, gpo & join-codes/verify
         c, ws = _req("GET", "api/server/workstations?org=acme")
         assert c == 200 and ws["gpo"]["awpatch_signer_pubkey"] == fake_key and ws["gpo"]["awpatch_mode"] == "enforce"
+        assert ws["gpo"]["default_shell_mode"] == "hydra"
 
         c, bad_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_signer_pubkey": "not-a-hex-key"})
         assert c == 400 and bad_gpo["ok"] is False
 
+        c, bad_mode = _req("POST", "api/server/gpo", {"org": "acme", "default_shell_mode": "invalid-mode"})
+        assert c == 400 and bad_mode["ok"] is False
+
         custom_key = "d" * 64
-        c, ok_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_mode": "audit", "awpatch_signer_pubkey": custom_key})
+        # Legacy alias "workos" silently normalizes to "hydra"
+        c, ok_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_mode": "audit", "awpatch_signer_pubkey": custom_key, "default_shell_mode": "workos"})
         assert c == 200 and ok_gpo["gpo"]["awpatch_mode"] == "audit" and ok_gpo["gpo"]["awpatch_signer_pubkey"] == custom_key
+        assert ok_gpo["gpo"]["default_shell_mode"] == "hydra"
 
         jc = _req("POST", "api/server/join-codes", {"org": "acme", "ttl_minutes": 30, "max_uses": 2})[1]["join_code"]["code"]
         c, enr = _req("POST", "api/server/join-codes/verify", {"code": jc, "hostname": "ws-patch-01", "os_name": "linux", "user": "alice"})
         assert c == 200 and enr["verified"] is True
         assert enr["gpo"]["awpatch_mode"] == "audit" and enr["gpo"]["awpatch_signer_pubkey"] == custom_key
+        assert enr["gpo"]["default_shell_mode"] == "hydra"
     finally:
         srv.stop()

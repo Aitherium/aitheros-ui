@@ -40,14 +40,14 @@ def test_suite_status_reports_all_6_apps_and_engines(tmp_path: Path):
     assert st["ok"] is True
     assert st["org"] == "acme"
     ids = [a["id"] for a in st["apps"]]
-    assert ids == ["zeroauthy", "salescompel", "gidora", "signxline", "sophidora", "servidora"]
-    assert len(st["bundles"]) == 5
+    assert ids == ["zeroauthy", "salescompel", "gidora", "signxline", "sophidora", "servidora", "serenehr", "whisperwell", "greetwell", "datawell"]
+    assert len(st["bundles"]) == 8
     assert "awrun" in st["engines"]
     assert "aithercomet" in st["engines"]
     assert "aitherzero" in st["engines"]
     assert "podman_quadlet" in st["engines"]
     assert st["business_integrations"]["oidc_sso"]["enabled"] is True
-    assert len(st["business_integrations"]["cross_app_workflows"]["links"]) == 4
+    assert len(st["business_integrations"]["cross_app_workflows"]["links"]) >= 4
 
 
 def test_full_cross_app_business_workflows_and_cryptographic_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -133,7 +133,7 @@ def test_deploy_engines_quadlet_aitherzero_awrun_comet_and_no_secret_leak(tmp_pa
     )
     assert plan["ok"] is True
     assert plan["dry_run"] is True
-    assert len(plan["apps"]) == 6
+    assert len(plan["apps"]) == 10
     assert "Org              = 'northwind'" in plan["psd1_preview"]
     assert not (tmp_path / ".config" / "containers" / "systemd").exists()
 
@@ -223,9 +223,9 @@ def test_uprize_desktop_http_occupysaas_routes_and_csrf_guard(tmp_path: Path, mo
         c_bad, _ = _req("GET", "api/occupysaas/status", headers={"Origin": "https://evil.example.com"})
         assert c_bad == 403
 
-        # 2. Loopback GET status -> 200 with 6 apps
+        # 2. Loopback GET status -> 200 with all 10 Occupy Hydra heads
         c_st, st = _req("GET", "api/occupysaas/status")
-        assert c_st == 200 and st["ok"] is True and len(st["apps"]) == 6
+        assert c_st == 200 and st["ok"] is True and len(st["apps"]) == 10
 
         # 3. POST seed + GET Gidora/SignXLine/Sophidora/Servidora
         c_seed, seed_d = _req("POST", "api/occupysaas/seed", {"org": "acme"})

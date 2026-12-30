@@ -58,6 +58,7 @@ DEPLOY_ENGINES = ("auto", "quadlet", "aitherzero", "awrun", "aithercomet")
 UPLINK_MODES = ("sovereign-offline", "aitherium-account", "fairies-cluster")
 GPO_AI_ROUTING_MODES = ("local_only", "local_first", "hybrid_fusion")
 GPO_SHELL_TIERS = ("hearth", "aitheros", "uprizeos", "fairies")
+GPO_SHELL_MODES = ("hydra", "workspace", "zen", "power")
 AWPATCH_MODES = ("audit", "enforce")
 AWPATCH_CHANNELS = ("stable", "beta", "canary", "pinned")
 
@@ -74,7 +75,7 @@ DEFAULT_THREAT_FEED_URL = "http://127.0.0.1:8240"
 _STATE_LOCK = threading.RLock()
 
 
-# ── Canonical Embedded Catalog (9 Core Roles, 11 Solutions, 4 Blueprints) ────
+# ── Canonical Embedded Catalog (9 Core Roles, 15 Solutions, 4 Blueprints, 4 Sovereign Foundation Roles) ──
 
 EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
     "schema": "uprize.server.catalog.v1",
@@ -330,6 +331,78 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
             "summary": "ServiceNow Table API-compatible IT service desk, incidents, CMDB, and change tables.",
         },
         {
+            "id": "hr-serenehr",
+            "name": "SereneHR",
+            "replaces": "BambooHR",
+            "category": "HR & People Ops",
+            "subdomain": "hr",
+            "port": 8089,
+            "scheme": "http",
+            "health_path": "/healthz",
+            "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
+            "license": "core",
+            "license_spdx": "Apache-2.0",
+            "ram_mb": 384,
+            "disk_gb": 5,
+            "occupysaas_id": "serenehr",
+            "aw_bricks": ["awiam", "awbac", "awdit", "awseal", "awclassify"],
+            "summary": "BambooHR-compatible employee directory, PTO, reviews, onboarding, and segregated ADA medical vault.",
+        },
+        {
+            "id": "chat-whisperwell",
+            "name": "Whisperwell",
+            "replaces": "Slack / Zulip",
+            "category": "Team Messaging",
+            "subdomain": "chat",
+            "port": 8091,
+            "scheme": "http",
+            "health_path": "/healthz",
+            "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
+            "license": "core",
+            "license_spdx": "Apache-2.0",
+            "ram_mb": 384,
+            "disk_gb": 5,
+            "occupysaas_id": "whisperwell",
+            "aw_bricks": ["awrelay", "awdit", "awlert", "awdesk"],
+            "summary": "Zulip /api/v1/* team and agent rooms over hosted AitherRelay and AitherMesh wire.",
+        },
+        {
+            "id": "support-greetwell",
+            "name": "Greetwell",
+            "replaces": "Intercom / Fin",
+            "category": "Customer Support",
+            "subdomain": "support",
+            "port": 8093,
+            "scheme": "http",
+            "health_path": "/healthz",
+            "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
+            "license": "core",
+            "license_spdx": "Apache-2.0",
+            "ram_mb": 384,
+            "disk_gb": 5,
+            "occupysaas_id": "greetwell",
+            "aw_bricks": ["awrouter", "awmail", "awrelay", "awbrain", "awdit"],
+            "summary": "Intercom-compatible shared inbox, website chat widget, help center & $0.00/resolution local AI.",
+        },
+        {
+            "id": "obs-datawell",
+            "name": "DataWell",
+            "replaces": "Datadog",
+            "category": "Observability & Data",
+            "subdomain": "data",
+            "port": 8095,
+            "scheme": "http",
+            "health_path": "/healthz",
+            "requires_roles": ["zeroauthy-dc", "ingress-caddy"],
+            "license": "core",
+            "license_spdx": "Apache-2.0",
+            "ram_mb": 512,
+            "disk_gb": 10,
+            "occupysaas_id": "datawell",
+            "aw_bricks": ["awdit", "awseal", "awlert", "awtoll", "awstorage", "awrecover"],
+            "summary": "Datadog-compatible metrics, logs, OTLP traces, SLO monitors & Chronicle .anb replay receipts across all 10 Hydra heads.",
+        },
+        {
             "id": "community-discourse",
             "name": "Discourse",
             "replaces": "Community / Forum",
@@ -490,6 +563,55 @@ EMBEDDED_UPRIZE_CATALOG: Dict[str, Any] = {
     ],
 }
 
+SOVEREIGN_FOUNDATION_ROLES: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "ai-governance",
+        "name": "AI Governance & Autonomous Policy",
+        "pillar": "AI Governance",
+        "summary": "T0/T1/T2 earned-autonomy guardrails, awgov policy checks, awpermit approvals, tamper-evident awdit receipts, and verified awpatch enforcement.",
+        "license": "core",
+        "license_spdx": "Apache-2.0",
+        "plane2_isolated": False,
+        "mapped_roles": ["ai-local-engine", "patch-awpatch", "workstation-fleet"],
+        "aw_bricks": ["awgov", "awpermit", "awdit", "awdecide", "awpatch", "awrouter"],
+        "trust_tiers": ["T0", "T1", "T2"],
+    },
+    {
+        "id": "secure-networking",
+        "name": "Secure Networking & Split-Horizon Mesh",
+        "pillar": "Secure Networking",
+        "summary": "Zero-trust AitherMesh overlay, Caddy split-horizon internal CA TLS, awwall firewalling, awtunnel egress-free public ingress, and AitherRelay messaging.",
+        "license": "core",
+        "license_spdx": "Apache-2.0",
+        "plane2_isolated": False,
+        "mapped_roles": ["ingress-caddy", "mail-smtp"],
+        "aw_bricks": ["awwall", "awtunnel", "awport", "awrelay", "awdit"],
+    },
+    {
+        "id": "secure-storage",
+        "name": "Secure Storage & Verified Recovery",
+        "pillar": "Secure Storage",
+        "summary": "Encrypted S3-compatible AitherStrata buckets, awclassify sensitivity tagging, awshare scoped bundles, and awrecover atomic snapshot rollback.",
+        "license": "core",
+        "license_spdx": "Apache-2.0",
+        "plane2_isolated": False,
+        "mapped_roles": ["storage-strata", "backup-recover"],
+        "aw_bricks": ["awstorage", "awclassify", "awshare", "awrecover", "awrise"],
+    },
+    {
+        "id": "secure-secrets",
+        "name": "Secure Secrets & Plane-2 Key Isolation",
+        "pillar": "Secure Secrets",
+        "summary": "Plane-2 isolated cryptographic key custody, Ed25519 awseal signing, ZeroAuthy passkey/OIDC root, and strict SoD breakglass isolation (raw secrets never exposed to Plane-1 UI/HTTP).",
+        "license": "core",
+        "license_spdx": "Apache-2.0",
+        "plane2_isolated": True,
+        "sod_enforced": True,
+        "mapped_roles": ["zeroauthy-dc"],
+        "aw_bricks": ["awseal", "awiam", "awbac", "awdit"],
+    },
+)
+
 DEFAULT_GPO: Dict[str, Any] = {
     "schema": 1,
     "pinned_apps": [
@@ -504,6 +626,7 @@ DEFAULT_GPO: Dict[str, Any] = {
     "trust_org_ca": True,
     "allow_cloud_byok": False,
     "default_shell_tier": "aitheros",
+    "default_shell_mode": "hydra",
     "awpatch_mode": "enforce",
     "awpatch_signer_pubkey": "",
 }
@@ -841,6 +964,10 @@ def load_catalog() -> Tuple[Dict[str, Any], str]:
                 emb_b = {b["id"]: b for b in EMBEDDED_UPRIZE_CATALOG["blueprints"]}
                 merged_roles = [{**emb_r.get(r["id"], {}), **r} for r in roles]
                 merged_sols = [{**emb_s.get(s["id"], {}), **s} for s in sols]
+                seen_sol_ids = {s["id"] for s in merged_sols}
+                for emb_sol in EMBEDDED_UPRIZE_CATALOG["solutions"]:
+                    if emb_sol["id"] not in seen_sol_ids and emb_sol.get("license") == "core":
+                        merged_sols.append(copy.deepcopy(emb_sol))
                 merged_bps = [{**emb_b.get(b["id"], {}), **b} for b in bps]
                 for bp in merged_bps:
                     bp.setdefault("label", bp.get("name") or bp["id"])
@@ -896,7 +1023,7 @@ def read_license_state() -> Dict[str, Any]:
         "grant_all_addons": False,
         "status": "free_core",
         "summary": "Free Core · Unlimited Seats",
-        "note": "Core server roles & all 6 Apache-2.0 OccupySaaS apps run free forever without a license file.",
+        "note": "Core server roles & all 10 Apache-2.0 Occupy Hydra apps run free forever without a license file.",
     }
     if not lic_p.is_file():
         return base
@@ -1307,6 +1434,19 @@ def get_catalog(
     )
     caddy_preview = render_split_horizon_caddyfile(eff_org, eff_internal, eff_public, caddy_items, exposures)
 
+    foundation_out: List[Dict[str, Any]] = []
+    for frole in SOVEREIGN_FOUNDATION_ROLES:
+        mapped = list(frole.get("mapped_roles") or [])
+        mapped_installed = any(r in installed_roles for r in mapped)
+        mapped_healthy = any(roles_by_id.get(r, {}).get("healthy") for r in mapped)
+        foundation_out.append({
+            **copy.deepcopy(frole),
+            "entitled": True,
+            "installed": mapped_installed,
+            "healthy": mapped_healthy,
+            "status": "running" if mapped_healthy else ("installed" if mapped_installed else "ready"),
+        })
+
     return {
         "ok": True,
         "mode": "live-server-bridge",
@@ -1320,6 +1460,7 @@ def get_catalog(
         "internal_domain": eff_internal,
         "public_domain": eff_public,
         "license": lic,
+        "sovereign_foundation_roles": foundation_out,
         "core_roles": core_roles_out,
         "solutions": solutions_out,
         "blueprints": blueprints_out,
@@ -2344,6 +2485,14 @@ def update_gpo(
             return {"ok": False, "error": f"invalid default_shell_tier (expected {', '.join(GPO_SHELL_TIERS)})"}
         updates["default_shell_tier"] = st
 
+    if "default_shell_mode" in patch:
+        sm = str(patch["default_shell_mode"] or "").strip().lower()
+        if sm == "workos":
+            sm = "hydra"
+        if sm not in GPO_SHELL_MODES:
+            return {"ok": False, "error": f"invalid default_shell_mode (expected {', '.join(GPO_SHELL_MODES)})"}
+        updates["default_shell_mode"] = sm
+
     for bool_key in ("require_awdit", "trust_org_ca", "allow_cloud_byok"):
         if bool_key in patch:
             if not isinstance(patch[bool_key], bool):
@@ -2707,6 +2856,10 @@ def _hydrate_gpo(raw_gpo: Optional[Dict[str, Any]], *, home_dir: Optional[Path] 
         out.update(copy.deepcopy(raw_gpo))
     if out.get("awpatch_mode") not in AWPATCH_MODES:
         out["awpatch_mode"] = DEFAULT_GPO["awpatch_mode"]
+    raw_sm = str(out.get("default_shell_mode") or "").strip().lower()
+    if raw_sm == "workos":
+        raw_sm = "hydra"
+    out["default_shell_mode"] = raw_sm if raw_sm in GPO_SHELL_MODES else DEFAULT_GPO["default_shell_mode"]
     pk = str(out.get("awpatch_signer_pubkey") or "").strip().lower()
     if not pk or not _HEX64_RE.fullmatch(pk):
         live_pk, live_mode = _probe_live_awpatch_signer(home_dir=home_dir)
