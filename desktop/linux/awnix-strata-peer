@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 from datetime import datetime, timezone
+import gc
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -86,10 +88,138 @@ CONTRIBUTE_FRACTION = float(os.environ.get("AWNIX_STRATA_CONTRIBUTE_FRACTION", "
 MAX_CONTRIBUTE_BYTES = int(os.environ.get("AWNIX_STRATA_MAX_CONTRIBUTE_GB", "1000")) * 1024**3
 HEARTBEAT_INTERVAL_S = int(os.environ.get("AWNIX_STRATA_HEARTBEAT_S", "60"))
 INTROSPECT_TTL_S = 60.0
+BUDGET_RESYNC_INTERVAL_S = float(os.environ.get("AWNIX_STRATA_BUDGET_RESYNC_S", "1800"))
+MAX_HTTP_WORKERS = max(2, int(os.environ.get("AWNIX_STRATA_MAX_WORKERS", "4")))
+SOCKET_TIMEOUT_S = float(os.environ.get("AWNIX_STRATA_SOCKET_TIMEOUT_S", "30.0"))
+MALLOC_TRIM_MIN_BYTES = 256 * 1024
 
 _VERDICT_CACHE: Dict[str, Tuple[float, Tuple[str, str]]] = {}
 _VERDICT_LOCK = threading.Lock()
 _PEER_STATE: Dict[str, Any] = {"peer_id": "", "node_id": "", "wg_ip": "", "port": PORT}
+
+
+def _malloc_trim() -> None:
+    """Return freed glibc heap arenas back to the OS kernel."""
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+class _BudgetTracker:
+    """O(1) cached incremental shard accounting to avoid O(N) rglob walks per write/health."""
+
+    def __init__(self, resync_interval_s: float = BUDGET_RESYNC_INTERVAL_S) -> None:
+        self._lock = threading.Lock()
+        self._used_shards = 0
+        self._file_count = 0
+        self._last_scan_mono = 0.0
+        self._scanning = False
+        self._resync_interval_s = max(60.0, float(resync_interval_s))
+
+    def _scan_dir(self, root: Path) -> Tuple[int, int]:
+        used = 0
+        count = 0
+        stack = [str(root)]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                            elif entry.is_file(follow_symlinks=False) and not entry.name.endswith(".tmp"):
+                                used += entry.stat(follow_symlinks=False).st_size
+                                count += 1
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return used, count
+
+    def resync(self, root: Path) -> Tuple[int, int]:
+        used, count = self._scan_dir(root)
+        with self._lock:
+            self._used_shards = used
+            self._file_count = count
+            self._last_scan_mono = time.monotonic()
+            self._scanning = False
+        return used, count
+
+    def snapshot(self, root: Path) -> Tuple[int, int]:
+        now = time.monotonic()
+        need_bg = False
+        with self._lock:
+            if self._last_scan_mono <= 0.0:
+                first_scan = True
+            else:
+                first_scan = False
+                if (now - self._last_scan_mono) >= self._resync_interval_s and not self._scanning:
+                    self._scanning = True
+                    need_bg = True
+                used, count = self._used_shards, self._file_count
+        if first_scan:
+            return self.resync(root)
+        if need_bg:
+            threading.Thread(target=self.resync, args=(root,), daemon=True).start()
+        return used, count
+
+    def record_write(self, prev_size: Optional[int], new_size: int) -> None:
+        with self._lock:
+            if self._last_scan_mono <= 0.0:
+                return
+            if prev_size is None:
+                self._used_shards += max(0, int(new_size))
+                self._file_count += 1
+            else:
+                self._used_shards = max(0, self._used_shards + int(new_size) - max(0, int(prev_size)))
+
+    def record_delete(self, prev_size: Optional[int]) -> None:
+        with self._lock:
+            if self._last_scan_mono <= 0.0 or prev_size is None:
+                return
+            self._used_shards = max(0, self._used_shards - max(0, int(prev_size)))
+            self._file_count = max(0, self._file_count - 1)
+
+
+_BUDGET_TRACKER = _BudgetTracker()
+
+
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer bounded to MAX_HTTP_WORKERS so glibc per-thread arenas cannot explode."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = MAX_HTTP_WORKERS):
+        self._worker_sem = threading.Semaphore(max(1, int(max_workers)))
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            request.settimeout(SOCKET_TIMEOUT_S)
+        except OSError:
+            pass
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._worker_sem.release()
+
+    def process_request(self, request, client_address) -> None:
+        self._worker_sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._worker_sem.release()
+            raise
+
+    def handle_error(self, request, client_address) -> None:
+        exc_type = sys.exc_info()[0]
+        if exc_type in (ConnectionResetError, BrokenPipeError, TimeoutError, socket.timeout):
+            return
+        super().handle_error(request, client_address)
 
 
 def _tailscale_self() -> Tuple[str, str]:
@@ -122,19 +252,11 @@ def _tailscale_self() -> Tuple[str, str]:
     return node_id, wg_ip
 
 
-def _disk_budget() -> Tuple[int, int, int, int]:
-    """Return (total_bytes, free_bytes, used_shard_bytes, contributed_bytes)."""
+def _disk_budget() -> Tuple[int, int, int, int, int]:
+    """Return (total_bytes, free_bytes, used_shard_bytes, contributed_bytes, file_count) in O(1)."""
     SHARD_ROOT.mkdir(parents=True, exist_ok=True)
     du = shutil.disk_usage(SHARD_ROOT)
-    used_shards = 0
-    file_count = 0
-    for p in SHARD_ROOT.rglob("*"):
-        if p.is_file() and not p.name.endswith(".tmp"):
-            try:
-                used_shards += p.stat().st_size
-                file_count += 1
-            except OSError:
-                pass
+    used_shards, file_count = _BUDGET_TRACKER.snapshot(SHARD_ROOT)
     eff_reserve = min(RESERVE_BYTES, int(du.total * 0.10))
     headroom = max(0, int(du.free) - eff_reserve)
     contributed = min(MAX_CONTRIBUTE_BYTES, int(headroom * CONTRIBUTE_FRACTION) + used_shards)
@@ -289,10 +411,22 @@ class _ShardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "sha256 mismatch"})
                 return
             target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+            prev_size: Optional[int] = None
+            try:
+                if target.is_file():
+                    prev_size = target.stat().st_size
+            except OSError:
+                prev_size = None
+            tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
             tmp.write_bytes(blob)
             os.replace(tmp, target)
-            self._send_json(200, {"status": "ok", "size": len(blob), "sha256": got_hash})
+            written_len = len(blob)
+            _BUDGET_TRACKER.record_write(prev_size, written_len)
+            del raw, body, blob
+            if written_len >= MALLOC_TRIM_MIN_BYTES:
+                gc.collect()
+                _malloc_trim()
+            self._send_json(200, {"status": "ok", "size": written_len, "sha256": got_hash})
             return
 
         # /strata/write/stream
@@ -304,7 +438,13 @@ class _ShardHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid path"})
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+        prev_size_s: Optional[int] = None
+        try:
+            if target.is_file():
+                prev_size_s = target.stat().st_size
+        except OSError:
+            prev_size_s = None
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         h = hashlib.sha256()
         remaining = clen
         written = 0
@@ -324,6 +464,9 @@ class _ShardHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": "sha256 mismatch"})
                 return
             os.replace(tmp, target)
+            _BUDGET_TRACKER.record_write(prev_size_s, written)
+            if written >= MALLOC_TRIM_MIN_BYTES:
+                _malloc_trim()
             self._send_json(200, {"status": "ok", "size": written, "sha256": got_hash})
         except OSError as exc:
             tmp.unlink(missing_ok=True)
@@ -340,7 +483,14 @@ class _ShardHandler(BaseHTTPRequestHandler):
         if target is None:
             self._send_json(400, {"error": "invalid path"})
             return
+        prev_size_d: Optional[int] = None
+        try:
+            if target.is_file():
+                prev_size_d = target.stat().st_size
+        except OSError:
+            prev_size_d = None
         target.unlink(missing_ok=True)
+        _BUDGET_TRACKER.record_delete(prev_size_d)
         self._send_json(200, {"status": "deleted"})
 
 
@@ -436,6 +586,13 @@ def _registration_loop(stop_evt: threading.Event, device_class: str) -> None:
                         _PEER_STATE["peer_id"] = ""  # self-heal after Strata restart
         except Exception:
             pass
+        # Prune expired bearer verdicts and return idle arenas to the kernel.
+        now_m = time.monotonic()
+        with _VERDICT_LOCK:
+            for k in [k for k, (exp, _) in _VERDICT_CACHE.items() if exp <= now_m]:
+                _VERDICT_CACHE.pop(k, None)
+        gc.collect()
+        _malloc_trim()
         stop_evt.wait(HEARTBEAT_INTERVAL_S)
 
 
@@ -449,6 +606,14 @@ def main() -> int:
     if args.self_test:
         assert _safe_relpath("cold/test/a.bin") is not None
         assert _safe_relpath("../escape") is None
+        bt = _BudgetTracker()
+        bt._last_scan_mono = time.monotonic()
+        bt.record_write(None, 4096)
+        assert bt._used_shards == 4096 and bt._file_count == 1
+        bt.record_write(4096, 1024)
+        assert bt._used_shards == 1024 and bt._file_count == 1
+        bt.record_delete(1024)
+        assert bt._used_shards == 0 and bt._file_count == 0
         print("awnix-strata-peer: self-test OK")
         return 0
 
@@ -463,7 +628,7 @@ def main() -> int:
     t = threading.Thread(target=_registration_loop, args=(stop_evt, args.device_class), daemon=True)
     t.start()
 
-    srv = ThreadingHTTPServer((wg_ip, args.port), _ShardHandler)
+    srv = _BoundedHTTPServer((wg_ip, args.port), _ShardHandler, max_workers=MAX_HTTP_WORKERS)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

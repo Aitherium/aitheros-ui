@@ -2211,6 +2211,25 @@ def run_item(item: Dict[str, str]) -> int:
     cmd = item.get("cmd", "")
     if dispatch == "exec":
         argv = ["sh", "-c", cmd]
+        if (
+            shutil.which("systemd-run")
+            and os.environ.get("AWNIX_PALETTE_NO_SCOPE") != "1"
+            and os.environ.get("XDG_RUNTIME_DIR")
+            and Path(os.environ["XDG_RUNTIME_DIR"], "systemd", "private").exists()
+        ):
+            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(item.get("id") or "app")).strip("-")[:32] or "app"
+            argv = [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                f"--unit=app-awnix-{slug}-{int(time.time() * 1000)}",
+                "--",
+                "sh",
+                "-c",
+                cmd,
+            ]
     else:
         argv = ["hyprctl", "dispatch", dispatch] + ([cmd] if cmd else [])
     env = dict(os.environ)

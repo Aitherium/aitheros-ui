@@ -1898,13 +1898,14 @@ def sync_awdive(
 
     restarted = False
     if changed and not dry_run and home.resolve() == Path.home().resolve():
+        role_now = detect_node_role(home)
         if shutil.which("systemctl"):
             subprocess.run(["systemctl", "--user", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-            if unit_changed or any(c.startswith("awdive/lib/") or c.startswith("awdive/bin/") for c in changed):
+            if role_now != "compute" and (unit_changed or any(c.startswith("awdive/lib/") or c.startswith("awdive/bin/") for c in changed)):
                 subprocess.run(["systemctl", "--user", "enable", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 r_rst = subprocess.run(["systemctl", "--user", "restart", "awdive.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 restarted = r_rst.returncode == 0
-        if hypr_changed and shutil.which("hyprctl"):
+        if role_now != "compute" and hypr_changed and shutil.which("hyprctl"):
             subprocess.run(["hyprctl", "reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
     return {
@@ -6706,6 +6707,362 @@ def _ensure_global_user_units_no_root_guard(
     }
 
 
+USER_MALLOC_ARENA_DROPIN_NAME = "20-awnix-malloc-arena.conf"
+USER_MALLOC_ARENA_DROPIN_CONTENT = (
+    "# Managed by awnix-fleet-checkin (memory-diet)\n"
+    "# Prevent glibc per-thread 64 MiB malloc arena explosion across Python/Node/C++ daemons.\n"
+    "[Service]\n"
+    "Environment=MALLOC_ARENA_MAX=2\n"
+)
+
+# On-demand desktop services whose launchers already run `systemctl --user start <unit>`
+# before opening. Disabling boot autostart (NEVER masking) saves ~300-500 MiB at rest
+# while keeping click-launch latency <0.4s.
+DESKTOP_ONDEMAND_UNITS: Tuple[str, ...] = (
+    "awnix-aac.service",
+    "aither-artcraft-bridge.service",
+    "awnix-remote.service",
+    "awnix-voice-remote.service",
+    "awnix-support-hud.service",
+    "awnix-strata-fm1.service",
+)
+
+# Desktop, Wayland, audio, and personal-app user units that must NEVER run on headless
+# GPU/compute nodes (e.g. DGX Spark / rack nodes).
+COMPUTE_EXCLUDED_USER_UNITS: Tuple[str, ...] = (
+    "awdive.service",
+    "aither-hellod.service",
+    "aither-one.service",
+    "awnix-hearth-desktop.service",
+    "awnix-uprize-desktop.service",
+    "awnix-desktop-canvas.service",
+    "awnix-waybar-top.service",
+    "awnix-taskbar-top.service",
+    "awnix-mmo-hotbar.service",
+    "awnix-right-handle.service",
+    "awnix-stage.service",
+    "awnix-window-fx.service",
+    "awnix-radial.service",
+    "awnix-palette.service",
+    "awnix-gestures.service",
+    "awnix-xr.service",
+    "awnix-stt.service",
+    "awnix-stt-shim.service",
+    "awnix-fairy-voice.service",
+    "awnix-clipboard-sync.service",
+    "awnix-clipboard-images.service",
+    "awnix-control-center.service",
+    "awnix-mission-control.service",
+    "awnix-strata-files.service",
+    "awnix-gobbonet.service",
+    "awnix-a2ui-host.service",
+    "awnix-snapshot.service",
+    "awnix-calm.service",
+    "awnix-idle.service",
+    "pipewire.service",
+    "pipewire-pulse.service",
+    "wireplumber.service",
+    "mpris-proxy.service",
+    "obex.service",
+    "pipewire.socket",
+    "pipewire-pulse.socket",
+    *DESKTOP_ONDEMAND_UNITS,
+)
+
+ZRAM_CONF_BY_ROLE: Dict[str, str] = {
+    "desktop": (
+        "# Managed by awnix-fleet-checkin (memory-diet: desktop)\n"
+        "[zram0]\n"
+        "zram-size = min(ram / 4, 8192)\n"
+        "compression-algorithm = zstd\n"
+        "swap-priority = 100\n"
+    ),
+    "compute": (
+        "# Managed by awnix-fleet-checkin (memory-diet: compute)\n"
+        "[zram0]\n"
+        "zram-size = min(ram / 16, 4096)\n"
+        "compression-algorithm = zstd\n"
+        "swap-priority = 100\n"
+    ),
+}
+
+SYSCTL_MEM_CONF_BY_ROLE: Dict[str, str] = {
+    "desktop": (
+        "# Managed by awnix-fleet-checkin (memory-diet: desktop)\n"
+        "vm.swappiness = 15\n"
+        "vm.vfs_cache_pressure = 150\n"
+        "vm.watermark_boost_factor = 0\n"
+        "vm.page-cluster = 0\n"
+    ),
+    "compute": (
+        "# Managed by awnix-fleet-checkin (memory-diet: compute)\n"
+        "vm.swappiness = 1\n"
+        "vm.vfs_cache_pressure = 200\n"
+        "vm.watermark_boost_factor = 0\n"
+        "vm.page-cluster = 0\n"
+    ),
+}
+
+JOURNALD_SLIM_CONF = (
+    "# Managed by awnix-fleet-checkin (memory-diet)\n"
+    "[Journal]\n"
+    "RuntimeMaxUse=64M\n"
+    "SystemMaxUse=256M\n"
+    "MaxRetentionSec=7day\n"
+)
+
+
+def _normalize_node_role(raw: str) -> str:
+    val = (raw or "").strip().lower()
+    if val in ("compute", "headless", "server", "gpu-server", "spark", "dgx", "hpc"):
+        return "compute"
+    if val in ("desktop", "workstation", "laptop", "gui"):
+        return "desktop"
+    return ""
+
+
+def detect_node_role(
+    home: Optional[Path] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    etc_awnix_dir: Path = Path("/etc/awnix"),
+    runtime_dir: Optional[Path] = None,
+    machine_arch: Optional[str] = None,
+    allow_live_probe: Optional[bool] = None,
+) -> str:
+    """Resolve canonical node role ('compute' vs 'desktop') deterministically."""
+    env_role = _normalize_node_role(os.environ.get("AWNIX_NODE_ROLE", ""))
+    if env_role:
+        return env_role
+    if isinstance(cfg, dict):
+        cfg_role = _normalize_node_role(str(cfg.get("node_role") or ""))
+        if cfg_role:
+            return cfg_role
+    h = _home(home)
+    cfg_p = config_path(h)
+    if cfg is None and cfg_p.is_file():
+        cfg_role = _normalize_node_role(str(_read_json_dict(cfg_p).get("node_role") or ""))
+        if cfg_role:
+            return cfg_role
+    role_file = etc_awnix_dir / "node-role"
+    if role_file.is_file():
+        try:
+            file_role = _normalize_node_role(role_file.read_text(encoding="utf-8", errors="ignore"))
+            if file_role:
+                return file_role
+        except OSError:
+            pass
+    if (etc_awnix_dir / "headless").exists():
+        return "compute"
+
+    live_probe = (
+        (home is None or h == Path.home().resolve())
+        if allow_live_probe is None
+        else bool(allow_live_probe)
+    )
+    if not live_probe:
+        return "desktop"
+
+    rt = runtime_dir if runtime_dir is not None else Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    has_wayland = False
+    try:
+        if rt.is_dir():
+            has_wayland = any(
+                (not p.name.endswith(".lock")) and p.is_socket()
+                for p in rt.glob("wayland-*")
+            )
+    except OSError:
+        has_wayland = False
+    if has_wayland:
+        return "desktop"
+
+    arch = (machine_arch if machine_arch is not None else platform.machine()).lower()
+    if arch in ("aarch64", "arm64") and not (h / ".config" / "awnix" / "desktop.json").is_file():
+        return "compute"
+    return "desktop"
+
+
+def _inactive_shell_units_for_desktop(home: Path) -> List[str]:
+    """Return inactive shell-tier units that should not sit resident in RAM."""
+    dcfg = _read_json_dict(desktop_config_path(home))
+    shell = str(dcfg.get("ui_shell") or "aitheros").strip().lower()
+    keep_warm = bool(dcfg.get("keep_warm_standby", False))
+    units: List[str] = []
+    if not keep_warm:
+        if shell not in ("uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+            units.append("awnix-uprize-desktop.service")
+        if shell in ("uprizeos", "uprize", "activity", "spatial"):
+            units.append("awnix-hearth-desktop.service")
+    if shell not in ("hearth", "homeos", "home", "family", "seed", "aither-hearth"):
+        units.append("awnix-gobbonet.service")
+    if shell not in ("uprizeos", "uprize", "activity", "spatial"):
+        units.append("awnix-a2ui-host.service")
+    return units
+
+
+def _sync_system_memory_configs(
+    role: str,
+    *,
+    dry_run: bool = False,
+    etc_root: Path = Path("/etc"),
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Dict[str, Any]:
+    """Idempotently converge zram-generator, sysctl, and journald memory caps."""
+    eff_role = "compute" if role == "compute" else "desktop"
+    targets: List[Tuple[Path, str]] = [
+        (etc_root / "systemd" / "zram-generator.conf", ZRAM_CONF_BY_ROLE[eff_role]),
+        (etc_root / "sysctl.d" / "90-awnix-memory.conf", SYSCTL_MEM_CONF_BY_ROLE[eff_role]),
+        (etc_root / "systemd" / "journald.conf.d" / "90-awnix-slim.conf", JOURNALD_SLIM_CONF),
+    ]
+    pending: List[Tuple[Path, str]] = []
+    for dst, want in targets:
+        try:
+            cur = dst.read_text(encoding="utf-8", errors="replace") if dst.is_file() else ""
+        except OSError:
+            cur = ""
+        if cur != want:
+            pending.append((dst, want))
+    if not pending:
+        return {"ok": True, "status": "up_to_date", "changed": [], "pending": []}
+    pending_paths = [str(p) for p, _ in pending]
+    if dry_run:
+        return {"ok": True, "status": "would_update", "changed": [], "pending": pending_paths}
+
+    writable = all(
+        os.access(p, os.W_OK)
+        or (not p.exists() and (os.access(p.parent, os.W_OK) or (not p.parent.exists() and os.access(etc_root, os.W_OK))))
+        for p, _ in pending
+    )
+    if writable:
+        changed: List[str] = []
+        try:
+            for dst, want in pending:
+                _atomic_write_bytes(dst, want.encode("utf-8"), mode=0o644)
+                changed.append(str(dst))
+            return {"ok": True, "status": "updated_direct", "changed": changed, "pending": []}
+        except OSError as exc:
+            return {"ok": False, "status": "write_failed", "changed": changed, "pending": pending_paths, "error": str(exc)}
+
+    if not shutil.which("sudo"):
+        return {"ok": True, "status": "skipped_no_sudo", "changed": [], "pending": pending_paths}
+
+    # Write atomically via sudo -n with positional args (zero shell injection) and live-apply sysctl/journald.
+    script = (
+        "set -eu\n"
+        "applied_sysctl=0; applied_journald=0\n"
+        'while [ "$#" -ge 2 ]; do\n'
+        '  dst="$1"; content="$2"; shift 2\n'
+        '  mkdir -p "$(dirname "$dst")"\n'
+        '  printf "%s" "$content" > "${dst}.tmp"\n'
+        '  chmod 0644 "${dst}.tmp"\n'
+        '  mv -f "${dst}.tmp" "$dst"\n'
+        '  case "$dst" in\n'
+        '    */sysctl.d/*) applied_sysctl=1 ;;\n'
+        '    */journald.conf.d/*) applied_journald=1 ;;\n'
+        "  esac\n"
+        "done\n"
+        'if [ "$applied_sysctl" = 1 ] && command -v sysctl >/dev/null 2>&1; then\n'
+        '  sysctl -p /etc/sysctl.d/90-awnix-memory.conf >/dev/null 2>&1 || true\n'
+        "fi\n"
+        'if [ "$applied_journald" = 1 ] && command -v systemctl >/dev/null 2>&1; then\n'
+        '  systemctl restart systemd-journald >/dev/null 2>&1 || true\n'
+        "fi\n"
+    )
+    args_flat: List[str] = []
+    for dst, want in pending:
+        args_flat.extend([str(dst), want])
+    rc, _, err = run_cmd(["sudo", "-n", "/bin/sh", "-c", script, "--", *args_flat], timeout=20)
+    if rc == 0:
+        return {"ok": True, "status": "updated_sudo", "changed": pending_paths, "pending": []}
+    return {
+        "ok": True,
+        "status": "skipped_no_sudo",
+        "changed": [],
+        "pending": pending_paths,
+        "detail": (err or "").strip()[:200],
+    }
+
+
+def reconcile_memory_diet(
+    home: Optional[Path] = None,
+    *,
+    role: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    manage_system: bool = True,
+    etc_root: Path = Path("/etc"),
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Converge role-aware OS memory hygiene (glibc arenas, zram/sysctl/journald, idle units).
+
+    - Installs `~/.config/systemd/user/service.d/20-awnix-malloc-arena.conf` (`MALLOC_ARENA_MAX=2`)
+      so every user daemon avoids 64 MiB glibc per-thread arena bloat.
+    - Disables boot auto-start (NEVER masks) for on-demand desktop units and inactive shell tiers
+      so click-launch works in <0.4s without pinning 1-2 GiB of idle Python/WebKit daemons.
+    - On `compute` nodes (e.g. DGX Spark), disables & stops all desktop/Wayland/audio user units.
+    - Converges `/etc/systemd/zram-generator.conf`, `/etc/sysctl.d/90-awnix-memory.conf`, and
+      `/etc/systemd/journald.conf.d/90-awnix-slim.conf`.
+    """
+    h = _home(home)
+    eff_role = _normalize_node_role(role or "") or detect_node_role(h, cfg, etc_awnix_dir=etc_root / "awnix")
+    user_unit_dir = h / ".config" / "systemd" / "user"
+    dropin_p = user_unit_dir / "service.d" / USER_MALLOC_ARENA_DROPIN_NAME
+    env = systemd_env if systemd_env is not None else _systemd_env()
+
+    dropin_changed = False
+    try:
+        cur_dropin = dropin_p.read_text(encoding="utf-8", errors="replace") if dropin_p.is_file() else ""
+    except OSError:
+        cur_dropin = ""
+    if cur_dropin != USER_MALLOC_ARENA_DROPIN_CONTENT:
+        dropin_changed = True
+        if not dry_run:
+            _atomic_write_bytes(dropin_p, USER_MALLOC_ARENA_DROPIN_CONTENT.encode("utf-8"), mode=0o644)
+
+    target_units: List[str] = (
+        list(dict.fromkeys(COMPUTE_EXCLUDED_USER_UNITS))
+        if eff_role == "compute"
+        else list(dict.fromkeys((*DESKTOP_ONDEMAND_UNITS, *_inactive_shell_units_for_desktop(h))))
+    )
+
+    disabled_units: List[str] = []
+    need_reload = dropin_changed
+    can_systemctl = manage_services and (run_cmd is not _default_run_cmd or bool(shutil.which("systemctl")))
+    if can_systemctl:
+        if need_reload and not dry_run:
+            run_cmd(["systemctl", "--user", "daemon-reload"], timeout=12, env=env)
+            need_reload = False
+        for unit in target_units:
+            rc_e, out_e, err_e = run_cmd(["systemctl", "--user", "is-enabled", unit], timeout=8, env=env)
+            if _is_systemd_bus_error(f"{err_e}\n{out_e}"):
+                break
+            rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+            is_en = rc_e == 0 and out_e.strip() == "enabled"
+            is_ac = rc_a == 0 and out_a.strip() in ("active", "activating")
+            if is_en or is_ac:
+                if not dry_run:
+                    run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
+                disabled_units.append(unit)
+
+    system_cfg = (
+        _sync_system_memory_configs(eff_role, dry_run=dry_run, etc_root=etc_root, run_cmd=run_cmd)
+        if manage_system
+        else {"ok": True, "status": "skipped", "changed": [], "pending": []}
+    )
+
+    return {
+        "ok": bool(system_cfg.get("ok", True)),
+        "role": eff_role,
+        "dry_run": dry_run,
+        "malloc_arena_dropin": str(dropin_p),
+        "malloc_arena_changed": dropin_changed,
+        "disabled_units": disabled_units,
+        "system_configs": system_cfg,
+    }
+
+
 def _heal_stale_llm_dropins_and_cpu_voice_lease(home_dir: Path) -> Dict[str, bool]:
     """One-time self-healing for two stale local-model hijacks:
 
@@ -7651,6 +8008,7 @@ def run_checkin(
         # via /etc/systemd/user/<unit>.d/10-awnix-no-root.conf so sudo -> user@0.service never
         # runs desktop/agent units as root or cross-kills the desktop user's Waybar.
         is_live_home = (home is None) or (h == Path.home().resolve())
+        node_role = detect_node_role(h, cfg, allow_live_probe=is_live_home)
         if os.name == "posix" and is_live_home and run_cmd is _default_run_cmd:
             global_no_root_guard = _ensure_global_user_units_no_root_guard(dry_run=dry_run, run_cmd=run_cmd)
             if global_no_root_guard.get("guarded"):
@@ -7666,30 +8024,46 @@ def run_checkin(
                             reloaded_units.append("systemd-logind(HUP)")
                     except Exception:
                         pass
+            memory_diet = reconcile_memory_diet(
+                h,
+                role=node_role,
+                cfg=cfg,
+                dry_run=dry_run,
+                manage_services=True,
+                manage_system=True,
+                run_cmd=run_cmd,
+                systemd_env=s_env,
+            )
+            if memory_diet.get("disabled_units"):
+                reloaded_units.append(f"memory-diet-trimmed({len(memory_diet['disabled_units'])})")
         else:
             global_no_root_guard = {"ok": True, "status": "skipped_non_live_home", "guarded": [], "pending": []}
+            memory_diet = {"ok": True, "role": node_role, "status": "skipped_non_live_home", "disabled_units": []}
 
-        # Check whether aither-one.service is already active; only restart on diff (or start if inactive)
-        rc_act, out_act, _ = run_cmd(["systemctl", "--user", "is-active", "aither-one.service"], timeout=10, env=s_env)
-        was_active = rc_act == 0 and out_act.strip() == "active"
-
-        if aither_one_changed:
-            run_cmd(["systemctl", "--user", "enable", "aither-one.service"], timeout=10, env=s_env)
-            rc_rs, _, _ = run_cmd(["systemctl", "--user", "restart", "aither-one.service"], timeout=15, env=s_env)
-            if rc_rs == 0:
-                reloaded_units.append("aither-one.service")
-                aither_one_active = True
-            else:
-                aither_one_active = False
-        elif not was_active and (h / ".config" / "systemd" / "user" / "aither-one.service").is_file():
-            rc_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "aither-one.service"], timeout=15, env=s_env)
-            if rc_en == 0:
-                reloaded_units.append("aither-one.service(started)")
-                aither_one_active = True
-            else:
-                aither_one_active = False
+        # Check whether aither-one.service is already active; never auto-enable on compute nodes
+        if node_role == "compute":
+            aither_one_active = False
         else:
-            aither_one_active = was_active
+            rc_act, out_act, _ = run_cmd(["systemctl", "--user", "is-active", "aither-one.service"], timeout=10, env=s_env)
+            was_active = rc_act == 0 and out_act.strip() == "active"
+
+            if aither_one_changed:
+                run_cmd(["systemctl", "--user", "enable", "aither-one.service"], timeout=10, env=s_env)
+                rc_rs, _, _ = run_cmd(["systemctl", "--user", "restart", "aither-one.service"], timeout=15, env=s_env)
+                if rc_rs == 0:
+                    reloaded_units.append("aither-one.service")
+                    aither_one_active = True
+                else:
+                    aither_one_active = False
+            elif not was_active and (h / ".config" / "systemd" / "user" / "aither-one.service").is_file():
+                rc_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "aither-one.service"], timeout=15, env=s_env)
+                if rc_en == 0:
+                    reloaded_units.append("aither-one.service(started)")
+                    aither_one_active = True
+                else:
+                    aither_one_active = False
+            else:
+                aither_one_active = was_active
 
         # One-time self-healing for two silent local-model hijacks:
         # 1. Remove stale awsh-agent.service.d/96-model-sync.conf hardcoding AITHER_LLM_MODEL/AITHER_MODEL
@@ -8101,17 +8475,21 @@ def run_checkin(
     for tgt in moonlight_ini_sync.get("changed_targets") or []:
         changed_files.append(f"moonlight-ini/{tgt}")
 
-    hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
-        h,
-        h / ".local" / "bin",
-        h / ".config" / "systemd" / "user",
-        dry_run=dry_run,
-        manage_services=bool(cfg.get("manage_services", True)),
-        run_cmd=run_cmd,
-        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
-        allow_pw_dump=(is_live_home and run_cmd is _default_run_cmd),
-        allow_model_download=(is_live_home and not dry_run),
-    )
+    node_role_now = detect_node_role(h, cfg, allow_live_probe=is_live_home)
+    if node_role_now == "compute":
+        hello_audio_bootstrap = {"ok": True, "status": "skipped_compute_role", "hellod": {"status": "skipped_compute_role", "active": False, "started": False}, "amd_acp_mic": {"detected": False, "reloaded": False}, "neural_models": {"status": "skipped_compute_role"}}
+    else:
+        hello_audio_bootstrap = _bootstrap_aither_hello_and_audio(
+            h,
+            h / ".local" / "bin",
+            h / ".config" / "systemd" / "user",
+            dry_run=dry_run,
+            manage_services=bool(cfg.get("manage_services", True)),
+            run_cmd=run_cmd,
+            systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+            allow_pw_dump=(is_live_home and run_cmd is _default_run_cmd),
+            allow_model_download=(is_live_home and not dry_run),
+        )
     if hello_audio_bootstrap.get("hellod", {}).get("started"):
         reloaded_units.append("aither-hellod.service(started)")
     if hello_audio_bootstrap.get("amd_acp_mic", {}).get("reloaded"):
@@ -8226,6 +8604,8 @@ def run_checkin(
         "hello_audio_bootstrap": hello_audio_bootstrap,
         "awsettings_pull": awsettings_pull,
         "global_no_root_guard": global_no_root_guard,
+        "memory_diet": locals().get("memory_diet", {"ok": True, "role": node_role_now, "disabled_units": []}),
+        "node_role": node_role_now,
         "aitherd_retirement": aitherd_retirement,
         "antigravity_daemon": agy_daemon_health,
         "disk_headroom": disk_headroom,
@@ -8504,9 +8884,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rb = sub.add_parser("desk-rollback", help="Roll back ~/.local/share/awdesk/current to previous snapshot")
     p_rb.add_argument("--dry-run", action="store_true", help="Inspect rollback without modifying disk")
     p_rb.add_argument("--no-restart", action="store_true", help="Do not restart awdesk after rollback")
+    p_md = sub.add_parser("memory-diet", help="Converge role-aware OS memory hygiene (zram/sysctl/journald/arenas/idle units)")
+    p_md.add_argument("--role", choices=["auto", "compute", "desktop"], default="auto", help="Node memory role profile")
+    p_md.add_argument("--dry-run", action="store_true", help="Compute memory diet plan without modifying disk or units")
+    p_md.add_argument("--no-system", action="store_true", help="Skip /etc zram/sysctl/journald updates")
 
     args = ap.parse_args(argv)
     cmd = args.cmd or "run"
+
+    if cmd == "memory-diet":
+        role_arg = None if getattr(args, "role", "auto") == "auto" else str(args.role)
+        res = reconcile_memory_diet(
+            Path.home(),
+            role=role_arg,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            manage_services=True,
+            manage_system=not bool(getattr(args, "no_system", False)),
+        )
+        print(json.dumps(res, indent=2, sort_keys=True))
+        return 0 if res.get("ok") else 1
 
     if cmd == "desk-rollback":
         res = rollback_desk_asset(

@@ -2258,6 +2258,7 @@ cmd_stt_serve() {
     wcache="${XDG_CACHE_HOME:-$HOME/.cache}/awnix/whisper"
     mkdir -p "$wcache" 2>/dev/null || wcache="/tmp/awnix-whisper-cache"
     mkdir -p "$wcache" 2>/dev/null || true
+    export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
     exec "$py" - "$port" "$wcache" "$VOICE_DIR/whisper" "$VOICE_DIR" <<'PY'
 import base64, ctypes, gc, json, os, pathlib, re, sys, tempfile, threading, time, urllib.error, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -2452,7 +2453,7 @@ def _ensure_model():
 
 
 def _idle_evict_loop() -> None:
-    global model, ambient_model
+    global model, ambient_model, tts_voice
     if IDLE_UNLOAD_S <= 0:
         return
     while True:
@@ -2467,6 +2468,16 @@ def _idle_evict_loop() -> None:
                         print(f"[awnix-stt] evicted idle ambient WhisperModel after {int(IDLE_UNLOAD_S)}s", flush=True)
                 finally:
                     ambient_lock.release()
+        if tts_voice is not None and (time.monotonic() - last_tts_used) >= IDLE_UNLOAD_S:
+            if tts_lock.acquire(blocking=False):
+                try:
+                    if tts_voice is not None and (time.monotonic() - last_tts_used) >= IDLE_UNLOAD_S:
+                        tts_voice = None
+                        gc.collect()
+                        _malloc_trim()
+                        print(f"[awnix-stt] evicted idle fallback PiperVoice after {int(IDLE_UNLOAD_S)}s", flush=True)
+                finally:
+                    tts_lock.release()
         if model is None:
             continue
         if (time.monotonic() - last_stt_used) < IDLE_UNLOAD_S:
@@ -2485,26 +2496,41 @@ def _idle_evict_loop() -> None:
 if EAGER_LOAD:
     with lock:
         _ensure_model()
-threading.Thread(target=_idle_evict_loop, daemon=True, name="stt-idle-evict").start()
 
-# Pre-warm local fallback ONNX voice (~100ms synth when remote Chatterbox-Turbo is unreachable)
+# Lazy-loaded local fallback ONNX voice (loaded ONLY when remote Chatterbox-Turbo fails,
+# then idle-evicted after IDLE_UNLOAD_S so we never pin ~150 MiB of ONNX Runtime at rest).
 tts_voice = None
+last_tts_used = 0.0
 tts_lock = threading.Lock()
 recent_spoken = {}  # norm_text -> monotonic_ts (suppresses burst fairy repeats)
-try:
-    for sp in (
-        "/usr/lib/awnix/components/awvoice/current/lib64/python3.11/site-packages",
-        "/usr/lib/awnix/components/awvoice/current/lib/python3.11/site-packages",
-    ):
-        if os.path.isdir(sp) and sp not in sys.path:
-            sys.path.insert(0, sp)
-    onnx_p = pathlib.Path(voice_dir) / "aither-voice.onnx"
-    cfg_p = pathlib.Path(voice_dir) / "aither-voice.onnx.json"
-    if onnx_p.is_file() and cfg_p.is_file():
+_tts_onnx_p = pathlib.Path(voice_dir) / "aither-voice.onnx"
+_tts_cfg_p = pathlib.Path(voice_dir) / "aither-voice.onnx.json"
+_tts_available = _tts_onnx_p.is_file() and _tts_cfg_p.is_file()
+
+
+def _ensure_tts_voice():
+    global tts_voice, last_tts_used
+    if tts_voice is not None:
+        last_tts_used = time.monotonic()
+        return tts_voice
+    if not _tts_available:
+        return None
+    try:
+        for sp in (
+            "/usr/lib/awnix/components/awvoice/current/lib64/python3.11/site-packages",
+            "/usr/lib/awnix/components/awvoice/current/lib/python3.11/site-packages",
+        ):
+            if os.path.isdir(sp) and sp not in sys.path:
+                sys.path.insert(0, sp)
         from awvoice.aither_voice_runtime import PiperVoice
-        tts_voice = PiperVoice(onnx_p, cfg_p)
-except Exception:
-    tts_voice = None
+        tts_voice = PiperVoice(_tts_onnx_p, _tts_cfg_p)
+        last_tts_used = time.monotonic()
+    except Exception:
+        tts_voice = None
+    return tts_voice
+
+
+threading.Thread(target=_idle_evict_loop, daemon=True, name="stt-idle-evict").start()
 
 
 AWZEAL_URL = (os.environ.get("AWNIX_AWZEAL_URL") or os.environ.get("AITHER_AWZEAL_AUDIO_URL") or "http://127.0.0.1:10000").strip().rstrip("/")
@@ -2792,11 +2818,12 @@ class Handler(BaseHTTPRequestHandler):
             if not local_only and not req_voice.lower().startswith("local:"):
                 wav, backend = _synth_awzeal(txt, voice=req_voice, speed=spd)
             if not wav:
-                if tts_voice is None:
-                    self._send_json(503, {"error": "awzeal and local tts unavailable"})
-                    return
                 with tts_lock:
-                    wav = tts_voice.synthesize(txt, speed=spd)
+                    v_inst = _ensure_tts_voice()
+                    if v_inst is None:
+                        self._send_json(503, {"error": "awzeal and local tts unavailable"})
+                        return
+                    wav = v_inst.synthesize(txt, speed=spd)
                 backend = "local_piper_onnx"
             if self.path.startswith("/synthesize"):
                 self._send_json(200, {"audio_base64": base64.b64encode(wav).decode("ascii"), "text": txt, "backend": backend, "voice": req_voice})
@@ -2906,6 +2933,8 @@ class Handler(BaseHTTPRequestHandler):
                     "avg_logprob": float(getattr(s, "avg_logprob", 0.0) or 0.0),
                     "no_speech_prob": float(getattr(s, "no_speech_prob", 0.0) or 0.0),
                 } for s in seg_list]
+            if amb is not None and (stt_stats["ambient"] % 32 == 0):
+                _malloc_trim()
             self._send_json(200, out)
         except Exception as exc:
             self._send_json(500, {"error": str(exc)})
@@ -2917,8 +2946,37 @@ class Handler(BaseHTTPRequestHandler):
                     pass
 
 
-print(f"[awnix-stt] READY http://127.0.0.1:{port} stt={model_name} device={stt_device} compute={stt_compute} threads={threads} load_s={load_s} warm_tts={tts_voice is not None}", flush=True)
-ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
+class _BoundedSTTServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = 4):
+        self._sem = threading.Semaphore(max(1, int(max_workers)))
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def process_request(self, request, client_address):
+        self._sem.acquire()
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._sem.release()
+            raise
+
+    def handle_error(self, request, client_address):
+        if sys.exc_info()[0] in (BrokenPipeError, ConnectionResetError, TimeoutError):
+            return
+        super().handle_error(request, client_address)
+
+
+print(f"[awnix-stt] READY http://127.0.0.1:{port} stt={model_name} device={stt_device} compute={stt_compute} threads={threads} load_s={load_s} warm_tts={tts_voice is not None} lazy_tts={_tts_available}", flush=True)
+_BoundedSTTServer(("127.0.0.1", port), Handler, max_workers=4).serve_forever()
 PY
 }
 
