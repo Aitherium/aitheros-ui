@@ -434,7 +434,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "left_rail": True,
         "right_rail": True,
         "bottom_dock": False,
-        "gestures": False,
+        "gestures": True,
         "port9001": True,
         "fairy_pin": True,
     },
@@ -3648,6 +3648,14 @@ def _migrate_loaded_config(
             cfg["modules"]["port9001"] = False
         cfg["aitherd_port9001_migrated"] = True
         dirty = True
+    # One-time migration: restore native laptop touchpad gestures (3F minimize, workspace
+    # swipe, 2F hold-drag) after commit 2146115 conflated webcam XR with awnix-gestures.service
+    # and wrote modules.gestures=false. Webcam/hand XR (modules.xr) stays strictly False.
+    if not cfg.get("touchpad_gestures_restored_v1"):
+        if not cfg.get("gestures_user_disabled") and cfg["modules"].get("gestures") is False:
+            cfg["modules"]["gestures"] = True
+        cfg["touchpad_gestures_restored_v1"] = True
+        dirty = True
     return dirty
 
 
@@ -5313,10 +5321,9 @@ def reconcile_modules(
             units_to_stop.append("awnix-agent-port9001.service")
         st["port9001"] = False
 
-    # 3. Touchpad gestures & Edition-default AI / Spatial OS services
-    # Strictly respect mods["gestures"] (default False) & mods["xr"] (default False) —
-    # never force-enable gestures/XR behind the user's back on OS switch or initial boot!
-    if mods.get("gestures", False):
+    # 3. Native touchpad gestures (default True: 3F down minimize, 3F workspace swipe, 2F drag)
+    # vs. webcam hand-tracking XR (default False: strictly opt-in, never auto-started on OS switch).
+    if mods.get("gestures", True):
         if not active_map.get("awnix-gestures.service"):
             units_to_start.append("awnix-gestures.service")
         st["gestures"] = True
@@ -5357,7 +5364,7 @@ def reconcile_modules(
             if not active_map.get(u):
                 units_to_start.append(u)
         st["spatial_controls"] = {
-            "gestures": bool(mods.get("gestures", False)),
+            "gestures": bool(mods.get("gestures", True)),
             "voice": True,
             "a2ui": "awnix-a2ui-host.service" in installed_spatial,
             "mcp_to_ui": True,
@@ -6400,6 +6407,11 @@ def create_daemon_server(
                                     state["config"].pop("mmo_hotbar_user_enabled", None)
                                     if "layout_mode" not in data:
                                         state["config"]["mmo_hotbar_user_disabled"] = True
+                            elif k == "gestures":
+                                if bool(v):
+                                    state["config"].pop("gestures_user_disabled", None)
+                                else:
+                                    state["config"]["gestures_user_disabled"] = True
                     elif ui_shell_changed:
                         cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
                         if cur_sh_new in ("hearth", "uprizeos", "fairies"):
@@ -9080,6 +9092,11 @@ def main(argv: List[str]) -> int:
             cfg = load_config()
             if args.module in cfg["modules"]:
                 cfg["modules"][args.module] = val
+                if args.module == "gestures":
+                    if val:
+                        cfg.pop("gestures_user_disabled", None)
+                    else:
+                        cfg["gestures_user_disabled"] = True
                 save_config(cfg)
             res = {"ok": True, "offline_saved": True, "modules": cfg["modules"]}
         print(json.dumps(res, indent=2))

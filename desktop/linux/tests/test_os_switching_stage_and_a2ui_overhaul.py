@@ -594,9 +594,18 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         assert env["AWDESK_DISABLE_AVATAR"] == "1"
         assert env["AWDESK_DISABLE_CARD_TOASTS"] == "1"
 
-    # 2. DEFAULT_CONFIG["modules"]["gestures"] is False, and reconcile_modules stops
-    # active gestures/XR services on uprizeos unless explicitly toggled True.
-    assert ad.DEFAULT_CONFIG["modules"]["gestures"] is False
+    # 2. Native laptop touchpad gestures (awnix-gestures.service: 3F down minimize,
+    # workspace swipes) default True, while webcam hand-tracking XR (awnix-xr*) stays
+    # strictly opt-in False and stopped unless explicitly enabled. Explicit gestures=False
+    # still stops awnix-gestures.service, and one-time migration heals prior poisoned configs.
+    assert ad.DEFAULT_CONFIG["modules"]["gestures"] is True
+    migrated_cfg = {"schema": 3, "modules": {"gestures": False, "xr": False}}
+    assert ad._migrate_loaded_config(migrated_cfg, 3, None, False) is True
+    assert migrated_cfg["modules"]["gestures"] is True
+    assert migrated_cfg["touchpad_gestures_restored_v1"] is True
+    opted_out_cfg = {"schema": 3, "modules": {"gestures": False}, "gestures_user_disabled": True}
+    ad._migrate_loaded_config(opted_out_cfg, 3, None, False)
+    assert opted_out_cfg["modules"]["gestures"] is False
 
     cfg_dir = tmp_path / "cfg_xr" / ".config" / "awnix"
     cfg_dir.mkdir(parents=True)
@@ -614,7 +623,7 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
 
     run_calls = []
     active_units = {
-        "awnix-gestures.service": True,
+        "awnix-gestures.service": False,
         "awnix-xr.service": True,
         "awnix-xr-overlay.service": True,
         "awnix-uprize-desktop.service": True,
@@ -630,7 +639,29 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         return mock.Mock(returncode=0, stdout="")
 
     monkeypatch.setattr(ad.subprocess, "run", fake_run)
-    cfg_up = {
+    # Default gestures=True keeps touchpad gestures active while stopping webcam XR services
+    cfg_up_default = {
+        "schema": 3,
+        "ui_shell": "uprizeos",
+        "layout_mode": "command",
+        "top_bar_mode": "single",
+        "modules": {"canvas": True, "mmo_hotbar": True, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": True, "port9001": False, "fairy_pin": True},
+        "theme": {"preset": "uprizeos", **ad.PRESETS["uprizeos"]},
+    }
+    st_def = ad.reconcile_modules(cfg_up_default, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    assert st_def["gestures"] is True and st_def["xr"] is False
+    stop_calls_def = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
+    start_calls_def = [c for c in run_calls if c[:3] == ["systemctl", "--user", "start"]]
+    stopped_def = set(stop_calls_def[0][4:]) if stop_calls_def else set()
+    started_def = set(start_calls_def[0][4:]) if start_calls_def else set()
+    assert {"awnix-xr.service", "awnix-xr-overlay.service"}.issubset(stopped_def)
+    assert "awnix-gestures.service" in started_def
+    assert not ({"awnix-xr.service", "awnix-xr-overlay.service"} & started_def)
+
+    # Explicit gestures=False still stops awnix-gestures.service cleanly
+    run_calls.clear()
+    active_units["awnix-gestures.service"] = True
+    cfg_up_off = {
         "schema": 3,
         "ui_shell": "uprizeos",
         "layout_mode": "command",
@@ -638,7 +669,7 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         "modules": {"canvas": True, "mmo_hotbar": True, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": False, "port9001": False, "fairy_pin": True},
         "theme": {"preset": "uprizeos", **ad.PRESETS["uprizeos"]},
     }
-    st = ad.reconcile_modules(cfg_up, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    st = ad.reconcile_modules(cfg_up_off, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
     assert st["gestures"] is False and st["xr"] is False
     stop_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
     start_calls = [c for c in run_calls if c[:3] == ["systemctl", "--user", "start"]]
