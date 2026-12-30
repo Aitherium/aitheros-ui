@@ -203,7 +203,7 @@ def build_activity_deck_slots(act_state: Dict[str, Any]) -> List[Dict[str, Any]]
                         "icon": str(s.get("icon") or "✦"),
                         "label": str(s.get("label") or "—")[:11],
                         "active": bool(s.get("active", False)),
-                        "color": str(s.get("color") or act_state.get("accent") or "#00E5FF"),
+                        "color": str(s.get("color") or act_state.get("accent") or "#38BDF8"),
                         "desc": str(s.get("desc") or s.get("label") or ""),
                         "cmd": str(s.get("cmd") or ""),
                         "verb": str(s.get("verb") or act_state.get("verb") or "watch"),
@@ -237,9 +237,9 @@ def build_magnify_deck_slots(mag_state: Dict[str, Any]) -> List[Dict[str, Any]]:
     is_loupe = mode == "loupe"
     return [
         {"action": "out",    "icon": "−",  "label": "Out",         "active": False,    "color": "#E2E8F0", "desc": "Zoom Out (Super + -)"},
-        {"action": "cycle",  "icon": "🔍", "label": f"{zoom:.1f}×","active": True,     "color": "#00E5FF", "desc": "Cycle zoom level (1.5× / 2× / 3× / 4×)"},
+        {"action": "cycle",  "icon": "🔍", "label": f"{zoom:.1f}×","active": True,     "color": "#38BDF8", "desc": "Cycle zoom level (1.5× / 2× / 3× / 4×)"},
         {"action": "in",     "icon": "+",  "label": "In",          "active": False,    "color": "#E2E8F0", "desc": "Zoom In (Super + =)"},
-        {"action": "loupe",  "icon": "◎",  "label": "Loupe" if is_loupe else "Full", "active": is_loupe, "color": "#00E5FF" if is_loupe else "#CBD5E1", "desc": "Toggle Cursor Loupe vs Full-Screen Zoom"},
+        {"action": "loupe",  "icon": "◎",  "label": "Loupe" if is_loupe else "Full", "active": is_loupe, "color": "#38BDF8" if is_loupe else "#CBD5E1", "desc": "Toggle Cursor Loupe vs Full-Screen Zoom"},
         {"action": "size",   "icon": "⬚",  "label": f"Size {size_lbl}", "active": False, "color": "#CBD5E1", "desc": "Cycle Loupe size (S 220 / M 280 / L 360)"},
         {"action": "freeze", "icon": "❄",  "label": "Frozen" if frozen else "Freeze", "active": frozen, "color": "#FBBF24" if frozen else "#CBD5E1", "desc": "Freeze / unfreeze Loupe frame"},
         {"action": "read",   "icon": "🔊", "label": "Read",        "active": False,    "color": "#38BDF8", "desc": "OCR under lens & read aloud via chatterbox:aither"},
@@ -255,7 +255,7 @@ CONTEXT_ORDER: Tuple[str, ...] = ("browser", "code", "terminal", "files", "media
 CONTEXT_META: Dict[str, Dict[str, str]] = {
     "browser":  {"label": "BROWSER",  "color": "#38BDF8", "icon": "\uf0ac"},
     "code":     {"label": "CODE",     "color": "#10B981", "icon": "\uf121"},
-    "terminal": {"label": "TERMINAL", "color": "#22D3EE", "icon": "\uf120"},
+    "terminal": {"label": "TERMINAL", "color": "#38BDF8", "icon": "\uf120"},
     "files":    {"label": "FILES",    "color": "#F59E0B", "icon": "\uf07c"},
     "media":    {"label": "MEDIA",    "color": "#F472B6", "icon": "\uf008"},
     "chat":     {"label": "CHAT",     "color": "#A78BFA", "icon": "\uf086"},
@@ -267,7 +267,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         [
             {"key": "F1",  "id": "br_newtab",   "icon": "\uf067", "color": "#38BDF8", "label": "New Tab",    "desc": "Open a new browser tab (Ctrl+T)",                "cmd": "wtype -M ctrl -k t -m ctrl"},
             {"key": "F2",  "id": "br_back",     "icon": "\uf060", "color": "#94A3B8", "label": "Back",       "desc": "Navigate back (Alt+Left)",                       "cmd": "wtype -M alt -k Left -m alt"},
-            {"key": "F3",  "id": "br_reload",   "icon": "\uf021", "color": "#22D3EE", "label": "Reload",     "desc": "Reload current page (Ctrl+R)",                   "cmd": "wtype -M ctrl -k r -m ctrl"},
+            {"key": "F3",  "id": "br_reload",   "icon": "\uf021", "color": "#38BDF8", "label": "Reload",     "desc": "Reload current page (Ctrl+R)",                   "cmd": "wtype -M ctrl -k r -m ctrl"},
             {"key": "F4",  "id": "br_find",     "icon": "\uf002", "color": "#FACC15", "label": "Find",       "desc": "Find on page (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
             {"key": "F5",  "id": "br_bookmark", "icon": "\uf02e", "color": "#F59E0B", "label": "Bookmark",   "desc": "Bookmark page (Ctrl+D)",                         "cmd": "wtype -M ctrl -k d -m ctrl"},
             {"key": "F6",  "id": "br_read",     "icon": "\uf028", "color": "#34D399", "label": "Read Page",  "desc": "Read selection or page aloud locally",           "cmd": "~/.local/bin/awnix-read-aloud toggle"},
@@ -279,7 +279,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         [
             {"key": "F1",  "id": "br_reopen",   "icon": "\uf0e2", "color": "#38BDF8", "label": "Reopen",     "desc": "Reopen closed tab (Ctrl+Shift+T)",               "cmd": "wtype -M ctrl -M shift -k t -m shift -m ctrl"},
             {"key": "F2",  "id": "br_dev",      "icon": "\uf121", "color": "#10B981", "label": "DevTools",   "desc": "Toggle browser DevTools (F12)",                  "cmd": "wtype -k F12"},
-            {"key": "F3",  "id": "br_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Zoom +",     "desc": "Zoom in (Ctrl+=)",                               "cmd": "wtype -M ctrl -k equal -m ctrl"},
+            {"key": "F3",  "id": "br_zoom_in",  "icon": "\uf00e", "color": "#38BDF8", "label": "Zoom +",     "desc": "Zoom in (Ctrl+=)",                               "cmd": "wtype -M ctrl -k equal -m ctrl"},
             {"key": "F4",  "id": "br_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Zoom -",     "desc": "Zoom out (Ctrl+-)",                              "cmd": "wtype -M ctrl -k minus -m ctrl"},
             {"key": "F5",  "id": "br_pin",      "icon": "\uf08d", "color": "#F59E0B", "label": "Pin URL",    "desc": "Copy URL & pin to desktop canvas",               "cmd": "wtype -M ctrl -k l -m ctrl"},
             {"key": "F6",  "id": "br_dictate",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "desc": "Voice dictate into focused input",               "cmd": "~/.local/bin/awnix-dictate toggle"},
@@ -293,18 +293,18 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         [
             {"key": "F1",  "id": "cd_palette",  "icon": "\uf120", "color": "#10B981", "label": "CmdPal",     "desc": "IDE command palette (Ctrl+Shift+P)",             "cmd": "wtype -M ctrl -M shift -k p -m shift -m ctrl"},
             {"key": "F2",  "id": "cd_files",    "icon": "\uf002", "color": "#38BDF8", "label": "QuickOpen",  "desc": "Quick open file (Ctrl+P)",                       "cmd": "wtype -M ctrl -k p -m ctrl"},
-            {"key": "F3",  "id": "cd_term",     "icon": "\uf544", "color": "#22D3EE", "label": "Term",       "desc": "Toggle integrated terminal (Ctrl+`)",            "cmd": "wtype -M ctrl -k grave -m ctrl"},
+            {"key": "F3",  "id": "cd_term",     "icon": "\uf544", "color": "#38BDF8", "label": "Term",       "desc": "Toggle integrated terminal (Ctrl+`)",            "cmd": "wtype -M ctrl -k grave -m ctrl"},
             {"key": "F4",  "id": "cd_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Open native AwCode / awsh coding harness",       "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
             {"key": "F5",  "id": "cd_test",     "icon": "\uf058", "color": "#34D399", "label": "Run Tests",  "desc": "Run test suite in AitherShell",                  "cmd": "~/.local/bin/awdesk terminal --title 'Tests' --cmd 'pytest -q'"},
             {"key": "F6",  "id": "cd_git",      "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "desc": "Inspect git / awgit working tree status",        "cmd": "~/.local/bin/awdesk terminal --title 'Git Status' --cmd 'git status -sb'"},
             {"key": "F7",  "id": "cd_format",   "icon": "\uf0d0", "color": "#A78BFA", "label": "Format",     "desc": "Format document (Ctrl+Shift+I)",                 "cmd": "wtype -M ctrl -M shift -k i -m shift -m ctrl"},
-            {"key": "F8",  "id": "cd_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Run local computer-use agent on editor",         "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F8",  "id": "cd_agent",    "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent Do",   "desc": "Run local computer-use agent on editor",         "cmd": "~/.local/bin/awnix-agent-do"},
             {"key": "F9",  "id": "cd_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn native Dynamic AI code helper window",     "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
             {"key": "F10", "id": "cd_save",     "icon": "\uf0c7", "color": "#FACC15", "label": "Save All",   "desc": "Save current file (Ctrl+S)",                     "cmd": "wtype -M ctrl -k s -m ctrl"},
         ],
         [
             {"key": "F1",  "id": "cd_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Grep All",   "desc": "Workspace search (Ctrl+Shift+F)",                "cmd": "wtype -M ctrl -M shift -k f -m shift -m ctrl"},
-            {"key": "F2",  "id": "cd_split",    "icon": "\uf0db", "color": "#22D3EE", "label": "Split",      "desc": "Split editor (Ctrl+\\)",                         "cmd": "wtype -M ctrl -k backslash -m ctrl"},
+            {"key": "F2",  "id": "cd_split",    "icon": "\uf0db", "color": "#38BDF8", "label": "Split",      "desc": "Split editor (Ctrl+\\)",                         "cmd": "wtype -M ctrl -k backslash -m ctrl"},
             {"key": "F3",  "id": "cd_sidebar",  "icon": "\uf0c9", "color": "#94A3B8", "label": "Sidebar",    "desc": "Toggle sidebar (Ctrl+B)",                        "cmd": "wtype -M ctrl -k b -m ctrl"},
             {"key": "F4",  "id": "cd_brain",    "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "desc": "Open local 6-Pillars cognitive HUD (:9446)",     "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
             {"key": "F5",  "id": "cd_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run local adk doctor diagnostics",               "cmd": "~/.local/bin/awdesk terminal --title 'AitherOS Doctor' --cmd 'adk doctor'"},
@@ -317,7 +317,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
     ],
     "terminal": [
         [
-            {"key": "F1",  "id": "tm_new",      "icon": "\uf120", "color": "#22D3EE", "label": "New Term",   "desc": "Open new AitherShell tab",                       "cmd": "~/.local/bin/awdesk terminal --new-tab"},
+            {"key": "F1",  "id": "tm_new",      "icon": "\uf120", "color": "#38BDF8", "label": "New Term",   "desc": "Open new AitherShell tab",                       "cmd": "~/.local/bin/awdesk terminal --new-tab"},
             {"key": "F2",  "id": "tm_awsh",     "icon": "\uf544", "color": "#10B981", "label": "awsh",       "desc": "Open awsh local agent shell",                    "cmd": "~/.local/bin/awdesk terminal --awsh"},
             {"key": "F3",  "id": "tm_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy terminal selection (Ctrl+Shift+C)",         "cmd": "wtype -M ctrl -M shift -k c -m shift -m ctrl"},
             {"key": "F4",  "id": "tm_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste into terminal (Ctrl+Shift+V)",             "cmd": "wtype -M ctrl -M shift -k v -m shift -m ctrl"},
@@ -331,11 +331,11 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         [
             {"key": "F1",  "id": "tm_git",      "icon": "\uf126", "color": "#FB923C", "label": "Git Diff",   "desc": "Open git status & diff in AitherShell",          "cmd": "~/.local/bin/awdesk terminal --title 'Git Diff' --cmd 'git status -sb; git diff --stat'"},
             {"key": "F2",  "id": "tm_doctor",   "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",     "desc": "Run adk doctor diagnostics",                     "cmd": "~/.local/bin/awdesk terminal --title 'AitherOS Doctor' --cmd 'adk doctor'"},
-            {"key": "F3",  "id": "tm_zoom_in",  "icon": "\uf00e", "color": "#22D3EE", "label": "Font +",     "desc": "Increase terminal font size",                    "cmd": "wtype -M ctrl -k plus -m ctrl"},
+            {"key": "F3",  "id": "tm_zoom_in",  "icon": "\uf00e", "color": "#38BDF8", "label": "Font +",     "desc": "Increase terminal font size",                    "cmd": "wtype -M ctrl -k plus -m ctrl"},
             {"key": "F4",  "id": "tm_zoom_out", "icon": "\uf010", "color": "#94A3B8", "label": "Font -",     "desc": "Decrease terminal font size",                    "cmd": "wtype -M ctrl -k minus -m ctrl"},
             {"key": "F5",  "id": "tm_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard manager",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
             {"key": "F6",  "id": "tm_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open Strata Files",                              "cmd": "~/.local/bin/awnix-strata-files"},
-            {"key": "F7",  "id": "tm_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F7",  "id": "tm_mc",       "icon": "\uf14e", "color": "#38BDF8", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
             {"key": "F8",  "id": "tm_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch AwCode CLI",                              "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
             {"key": "F9",  "id": "tm_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
             {"key": "F10", "id": "tm_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle terminal maximize",                       "cmd": "hyprctl dispatch fullscreen 1"},
@@ -345,11 +345,11 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         [
             {"key": "F1",  "id": "fl_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",     "desc": "Open native AitherStrata File Manager",          "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F2",  "id": "fl_home",     "icon": "\uf015", "color": "#10B981", "label": "Home",       "desc": "Open Home directory",                            "cmd": "xdg-open ~"},
-            {"key": "F3",  "id": "fl_dl",       "icon": "\uf019", "color": "#22D3EE", "label": "Downloads",  "desc": "Open ~/Downloads",                               "cmd": "xdg-open ~/Downloads"},
+            {"key": "F3",  "id": "fl_dl",       "icon": "\uf019", "color": "#38BDF8", "label": "Downloads",  "desc": "Open ~/Downloads",                               "cmd": "xdg-open ~/Downloads"},
             {"key": "F4",  "id": "fl_newdir",   "icon": "\uf65e", "color": "#F59E0B", "label": "New Dir",    "desc": "Create new folder (Ctrl+Shift+N)",               "cmd": "wtype -M ctrl -M shift -k n -m shift -m ctrl"},
             {"key": "F5",  "id": "fl_rename",   "icon": "\uf044", "color": "#FACC15", "label": "Rename",     "desc": "Rename selected item (F2)",                      "cmd": "wtype -k F2"},
             {"key": "F6",  "id": "fl_search",   "icon": "\uf002", "color": "#38BDF8", "label": "Find File",  "desc": "Search files (Ctrl+F)",                          "cmd": "wtype -M ctrl -k f -m ctrl"},
-            {"key": "F7",  "id": "fl_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Term Here",  "desc": "Open native AitherShell",                        "cmd": "~/.local/bin/awdesk terminal"},
+            {"key": "F7",  "id": "fl_term",     "icon": "\uf120", "color": "#38BDF8", "label": "Term Here",  "desc": "Open native AitherShell",                        "cmd": "~/.local/bin/awdesk terminal"},
             {"key": "F8",  "id": "fl_snip",     "icon": "\uf0c4", "color": "#FB7185", "label": "Snip",       "desc": "Capture screenshot to ~/Screenshots",            "cmd": "~/.local/bin/awnix-screenshot region"},
             {"key": "F9",  "id": "fl_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window to organize files",      "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
             {"key": "F10", "id": "fl_clip",     "icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "desc": "Open clipboard history",                         "cmd": "~/.local/bin/awnix-palette --clipboard"},
@@ -361,10 +361,10 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F4",  "id": "fl_trash",    "icon": "\uf2ed", "color": "#FB7185", "label": "Delete",     "desc": "Move selected item to trash (Delete)",           "cmd": "wtype -k Delete"},
             {"key": "F5",  "id": "fl_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open Iris local Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
             {"key": "F6",  "id": "fl_notes",    "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open Quick Notes palette",                       "cmd": "~/.local/bin/awnix-palette --notes"},
-            {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
             {"key": "F8",  "id": "fl_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace desktop canvas",             "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F9",  "id": "fl_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric radial menu",                    "cmd": "~/.local/bin/awnix-radial --rings"},
-            {"key": "F10", "id": "fl_refresh",  "icon": "\uf021", "color": "#22D3EE", "label": "Refresh",    "desc": "Reload directory view (F5)",                     "cmd": "wtype -k F5"},
+            {"key": "F10", "id": "fl_refresh",  "icon": "\uf021", "color": "#38BDF8", "label": "Refresh",    "desc": "Reload directory view (F5)",                     "cmd": "wtype -k F5"},
         ],
     ],
     "media": [
@@ -378,7 +378,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F7",  "id": "md_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Toggle screen recording",                        "cmd": "~/.local/bin/awnix-record"},
             {"key": "F8",  "id": "md_snip",     "icon": "\uf0c4", "color": "#F59E0B", "label": "Snip Edit",  "desc": "Capture & annotate region",                      "cmd": "~/.local/bin/awnix-screenshot edit"},
             {"key": "F9",  "id": "md_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open local Iris Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
-            {"key": "F10", "id": "md_full",     "icon": "\uf065", "color": "#22D3EE", "label": "FullScr",    "desc": "Toggle fullscreen playback",                     "cmd": "hyprctl dispatch fullscreen 1"},
+            {"key": "F10", "id": "md_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle fullscreen playback",                     "cmd": "hyprctl dispatch fullscreen 1"},
         ],
         [
             {"key": "F1",  "id": "md_draw",     "icon": "\uf303", "color": "#FBBF24", "label": "Draw",       "desc": "Open native Kids Draw / Stylus Studio",          "cmd": "~/.local/bin/awnix-kids-draw"},
@@ -411,9 +411,9 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F2",  "id": "ch_notes",    "icon": "\uf249", "color": "#FACC15", "label": "QuickNote",  "desc": "Save meeting note locally",                      "cmd": "~/.local/bin/awnix-palette --notes"},
             {"key": "F3",  "id": "ch_cal",      "icon": "\uf073", "color": "#34D399", "label": "Calendar",   "desc": "Open local Calendar (:9446/calendar)",           "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
             {"key": "F4",  "id": "ch_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
-            {"key": "F5",  "id": "ch_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy identity window",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F5",  "id": "ch_auth",     "icon": "\uf023", "color": "#38BDF8", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy identity window",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             {"key": "F6",  "id": "ch_copilot",  "icon": "\uf0e7", "color": "#10B981", "label": "Copilot",    "desc": "Toggle awcopilot desktop rail",                  "cmd": "~/.local/bin/awnix-shell-mode copilot"},
-            {"key": "F7",  "id": "ch_agent",    "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",   "desc": "Ask local agent to act on active chat",          "cmd": "~/.local/bin/awnix-agent-do"},
+            {"key": "F7",  "id": "ch_agent",    "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent Do",   "desc": "Ask local agent to act on active chat",          "cmd": "~/.local/bin/awnix-agent-do"},
             {"key": "F8",  "id": "ch_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace agents",                     "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F9",  "id": "ch_rolodex",  "icon": "\uf02e", "color": "#38BDF8", "label": "Rolodex",    "desc": "Open native Rolodex deck",                       "cmd": "~/.local/bin/awnix-palette --rolodex"},
             {"key": "F10", "id": "ch_keys",     "icon": "\uf11c", "color": "#94A3B8", "label": "TouchKeys",  "desc": "Toggle non-focus-stealing touch keys",           "cmd": "~/.local/bin/awnix-touch-keys toggle"},
@@ -422,11 +422,11 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
     "desktop": [
         [
             {"key": "F1",  "id": "dk_radial",   "icon": "\uf192", "color": "#10B981", "label": "Rings",      "desc": "Open concentric 3-ring radial menu",             "cmd": "~/.local/bin/awnix-radial --rings"},
-            {"key": "F2",  "id": "dk_beads",    "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace",  "desc": "Focus live agent BeadSpace desktop canvas",      "cmd": "hyprctl dispatch workspace empty"},
+            {"key": "F2",  "id": "dk_beads",    "icon": "\uf542", "color": "#38BDF8", "label": "BeadSpace",  "desc": "Focus live agent BeadSpace desktop canvas",      "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F3",  "id": "dk_globe",    "icon": "\uf57d", "color": "#10B981", "label": "Earth 3D",   "desc": "Focus interactive 3D Planet Earth OSINT globe",  "cmd": "hyprctl dispatch workspace empty"},
             {"key": "F4",  "id": "dk_a2ui",     "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn a native Dynamic AI OS Window",            "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
             {"key": "F5",  "id": "dk_files",    "icon": "\uf07c", "color": "#38BDF8", "label": "Files",      "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
-            {"key": "F6",  "id": "dk_term",     "icon": "\uf120", "color": "#22D3EE", "label": "Terminal",   "desc": "Open native AitherShell",                        "cmd": "~/.local/bin/awdesk terminal"},
+            {"key": "F6",  "id": "dk_term",     "icon": "\uf120", "color": "#38BDF8", "label": "Terminal",   "desc": "Open native AitherShell",                        "cmd": "~/.local/bin/awdesk terminal"},
             {"key": "F7",  "id": "dk_browser",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",    "desc": "Open native AitherBrowser in AitherDesk",        "cmd": "~/.local/bin/awnix-open-browser --aitherbrowser"},
             {"key": "F8",  "id": "dk_voice",    "icon": "\uf130", "color": "#FB7185", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
             {"key": "F9",  "id": "dk_rolodex",  "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",    "desc": "Open synced Rolodex launcher",                   "cmd": "~/.local/bin/awnix-palette --rolodex"},
@@ -434,13 +434,13 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
         ],
         [
             {"key": "F1",  "id": "dk_awcode",   "icon": "\uf121", "color": "#10B981", "label": "AwCode",     "desc": "Launch native AwCode CLI",                       "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
-            {"key": "F2",  "id": "dk_auth",     "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy integration window",     "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F2",  "id": "dk_auth",     "icon": "\uf023", "color": "#38BDF8", "label": "ZeroAuthy",  "desc": "Launch native ZeroAuthy integration window",     "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             {"key": "F3",  "id": "dk_crm",      "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch native SalesCompel integration window",   "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
             {"key": "F4",  "id": "dk_copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "desc": "Toggle local awcopilot rail",                    "cmd": "~/.local/bin/awnix-shell-mode copilot"},
-            {"key": "F5",  "id": "dk_mc",       "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
+            {"key": "F5",  "id": "dk_mc",       "icon": "\uf14e", "color": "#38BDF8", "label": "CmdCtr",     "desc": "Open local Mission Control (:9446)",             "cmd": "~/.local/bin/awnix-mission-control"},
             {"key": "F6",  "id": "dk_snip",     "icon": "\uf0c4", "color": "#F87171", "label": "Snip",       "desc": "Freeze-screen region snip",                      "cmd": "~/.local/bin/awnix-screenshot region"},
             {"key": "F7",  "id": "dk_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Start/stop screen recording",                    "cmd": "~/.local/bin/awnix-record"},
-            {"key": "F8",  "id": "dk_magnify",  "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "desc": "Toggle cursor loupe & zoom",                     "cmd": "~/.local/bin/awnix-magnify toggle"},
+            {"key": "F8",  "id": "dk_magnify",  "icon": "\uf00e", "color": "#38BDF8", "label": "Magnify",    "desc": "Toggle cursor loupe & zoom",                     "cmd": "~/.local/bin/awnix-magnify toggle"},
             {"key": "F9",  "id": "dk_shell",    "icon": "\uf0db", "color": "#FACC15", "label": "AitherOS",   "desc": "Switch shell between UprizeOS and AitherOS",     "cmd": "~/.local/bin/aither-desktop toggle-ui"},
             {"key": "F10", "id": "dk_lock",     "icon": "\uf023", "color": "#94A3B8", "label": "Lock",       "desc": "Lock session",                                   "cmd": "~/.local/bin/awnix-power lock"},
         ],
@@ -672,10 +672,10 @@ TIER_ADAPTIVE_DECKS: Dict[str, Dict[str, Any]] = {
         "icon": "✦",
         "slots": [
             {"key": "F1",  "id": "fr_topo",    "icon": "✦", "color": "#E8B04A", "label": "HPC Topo",  "desc": "Dual-Plane GPU/HPC cluster topology & 3FS",         "cmd": "~/.local/bin/awnix-mission-control --view fleet"},
-            {"key": "F2",  "id": "fr_workos",  "icon": "🛡","color": "#38BDF8", "label": "WorkOS C2", "desc": "Control Plane WorkOS / AitherIdentity fleet",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"key": "F2",  "id": "fr_workos",  "icon": "🛡","color": "#38BDF8", "label": "Identity C2", "desc": "Control Plane AitherIdentity fleet",        "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             {"key": "F3",  "id": "fr_forge",   "icon": "⚒", "color": "#F59E0B", "label": "Forge",     "desc": "Model Forge, MoLoRA cartridges & inference tiers",  "cmd": "~/.local/bin/awnix-model-forge"},
             {"key": "F4",  "id": "fr_mesh",    "icon": "◉", "color": "#10B981", "label": "Mesh Probe","desc": "Probe AitherMesh peer GPUs & latency",              "cmd": "~/.local/bin/awnix-mesh-pill --open"},
-            {"key": "F5",  "id": "fr_term",    "icon": "❯", "color": "#22D3EE", "label": "ClusterSh", "desc": "Open AitherShell cluster terminal",                 "cmd": "~/.local/bin/awdesk terminal"},
+            {"key": "F5",  "id": "fr_term",    "icon": "❯", "color": "#38BDF8", "label": "ClusterSh", "desc": "Open AitherShell cluster terminal",                 "cmd": "~/.local/bin/awdesk terminal"},
             {"key": "F6",  "id": "fr_drive",   "icon": "◎", "color": "#6EA8FE", "label": "awdive",    "desc": "Toggle computer-use agent (:9452)",                 "cmd": "~/.local/bin/awdive toggle"},
             {"key": "F7",  "id": "fr_ctx",     "icon": "◈", "color": "#A78BFA", "label": "Context",   "desc": "Inspect active ContextEnvelope & ledger",           "cmd": "~/.local/bin/awnix-palette --context-ui"},
             {"key": "F8",  "id": "fr_files",   "icon": "📁","color": "#38BDF8", "label": "Strata",    "desc": "Open AitherStrata mesh files",                      "cmd": "~/.local/bin/awnix-strata-files"},
@@ -742,27 +742,27 @@ TIER_CONTEXT_OVERRIDES: Dict[str, Dict[str, Dict[int, Dict[str, str]]]] = {
         "code": {
             3: {"id": "cd_awcode",  "icon": "\uf121", "color": "#10B981", "label": "AwCode",    "desc": "Open AwCode local coding harness", "cmd": "~/.local/bin/awdesk terminal --title 'AwCode' --cmd 'command -v awcode >/dev/null && exec awcode || exec awsh'"},
             5: {"id": "cd_git",     "icon": "\uf126", "color": "#FB923C", "label": "awGit",     "desc": "Inspect semantic awgit status & leases", "cmd": "~/.local/bin/awdesk terminal --title 'awGit Status' --cmd 'git status -sb'"},
-            7: {"id": "cd_agent",   "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent Do",  "desc": "Run local computer-use agent with aither.context.v1", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Inspect the focused code window and suggest or apply the next fix."},
+            7: {"id": "cd_agent",   "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent Do",  "desc": "Run local computer-use agent with aither.context.v1", "cmd": "~/.local/bin/awnix-agent-do", "agent_prompt": "Inspect the focused code window and suggest or apply the next fix."},
             8: {"id": "cd_fusion",  "icon": "\uf542", "color": "#C084FC", "label": "Fusion",    "desc": "Route task via local Fusion :8150", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch fusion", "swarm_target": "fusion"},
         },
         "terminal": {
             1: {"id": "tm_awsh",    "icon": "\uf544", "color": "#10B981", "label": "awsh",      "desc": "Open awsh local agent shell (:8362)", "cmd": "~/.local/bin/awdesk terminal --awsh"},
-            8: {"id": "tm_swarm",   "icon": "\uf0e7", "color": "#00E5FF", "label": "Swarm",     "desc": "Dispatch local awsh/microsec swarm triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch awsh", "swarm_target": "awsh"},
+            8: {"id": "tm_swarm",   "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm",     "desc": "Dispatch local awsh/microsec swarm triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch awsh", "swarm_target": "awsh"},
         },
     },
     "uprizeos": {
         "desktop": {
             0: {"id": "dk_radial",  "icon": "\uf192", "color": "#10B981", "label": "Rings",     "desc": "Open UprizeOS concentric 3-ring radial menu", "cmd": "~/.local/bin/awnix-radial --rings"},
-            1: {"id": "dk_beads",   "icon": "\uf542", "color": "#22D3EE", "label": "BeadSpace", "desc": "Focus enterprise agent BeadSpace", "cmd": "hyprctl dispatch workspace empty"},
+            1: {"id": "dk_beads",   "icon": "\uf542", "color": "#38BDF8", "label": "BeadSpace", "desc": "Focus enterprise agent BeadSpace", "cmd": "hyprctl dispatch workspace empty"},
             3: {"id": "dk_a2ui",    "icon": "\uf0e7", "color": "#C084FC", "label": "AI Window", "desc": "Spawn Dynamic AI OS Window", "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
-            6: {"id": "up_auth",    "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy enterprise identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            6: {"id": "up_auth",    "icon": "\uf023", "color": "#38BDF8", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy enterprise identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             7: {"id": "up_crm",     "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch SalesCompel CRM integration window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
             8: {"id": "dk_rolodex", "icon": "\uf02e", "color": "#F59E0B", "label": "Rolodex",   "desc": "Open enterprise Rolodex deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
         },
         "chat": {
             3: {"id": "ch_decide",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions", "desc": "Open enterprise Decisions Inbox", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
             4: {"id": "ch_crm",     "icon": "\uf0b1", "color": "#F59E0B", "label": "SalesCompel","desc": "Launch SalesCompel window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
-            5: {"id": "ch_auth",    "icon": "\uf023", "color": "#22D3EE", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            5: {"id": "ch_auth",    "icon": "\uf023", "color": "#38BDF8", "label": "ZeroAuthy", "desc": "Launch ZeroAuthy identity window", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
         },
     },
     "fairies": {
@@ -773,7 +773,7 @@ TIER_CONTEXT_OVERRIDES: Dict[str, Dict[str, Dict[int, Dict[str, str]]]] = {
             3: {"id": "fa_s10k",    "icon": "\uf0e7", "color": "#C084FC", "label": "Swarm10K",  "desc": "Dispatch Swarm10K zero-libc microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm10k", "swarm_target": "swarm10k"},
             4: {"id": "fa_fusion",  "icon": "\uf542", "color": "#10B981", "label": "Fusion",    "desc": "Balance workload across Fusion :8150 cluster", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch fusion", "swarm_target": "fusion"},
             5: {"id": "fa_quota",   "icon": "\uf201", "color": "#FACC15", "label": "Quota HUD", "desc": "Inspect local + cloud quota telemetry", "cmd": "~/.local/bin/awnix-mmo-hotbar quota-status"},
-            6: {"id": "fa_awbeam",  "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",    "desc": "Connect to cluster node via awbeam", "cmd": "~/.local/bin/awnix-remote connect"},
+            6: {"id": "fa_awbeam",  "icon": "\uf108", "color": "#38BDF8", "label": "awbeam",    "desc": "Connect to cluster node via awbeam", "cmd": "~/.local/bin/awnix-remote connect"},
         },
         "terminal": {
             7: {"id": "fa_s100k",   "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm100K", "desc": "Dispatch Swarm100K microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm100k", "swarm_target": "swarm100k"},
@@ -1526,7 +1526,7 @@ AWCONNECT_CLASS = "chrome-127.0.0.1__copilot_sidepanel.html-Default"
 TASKBAR_CLASS = "chrome-127.0.0.1__embed_taskbar-Default"
 
 LEVEL_META: List[Dict[str, str]] = [
-    {"id": "1",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#00E5FF", "css": "lvl-1"},
+    {"id": "1",  "code": "DOCK 1/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "0", "page_cnt": "2", "kind": "dock",            "key": "dock1",       "color": "#38BDF8", "css": "lvl-1"},
     {"id": "2",  "code": "DOCK 2/2",   "cat": "DOCK",    "cat_idx": "0", "page_idx": "1", "page_cnt": "2", "kind": "dock",            "key": "dock2",       "color": "#38BDF8", "css": "lvl-2"},
     {"id": "3",  "code": "APPS 1/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "0", "page_cnt": "2", "kind": "apps",            "key": "apps1",       "color": "#FACC15", "css": "lvl-3"},
     {"id": "4",  "code": "APPS 2/2",   "cat": "APPS",    "cat_idx": "1", "page_idx": "1", "page_cnt": "2", "kind": "apps",            "key": "apps2",       "color": "#FB923C", "css": "lvl-4"},
@@ -1578,18 +1578,18 @@ WING_SHORTCUT_META: Dict[str, Dict[str, str]] = {
 
 ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "voice_dictate", "icon": "\uf130", "color": "#FB7185", "label": "Dictate",    "domains": ["code", "web", "files", "comms", "ops"], "base": 92, "desc": "1-Click Voice Dictation straight into active cursor (no keyboard)", "cmd": "~/.local/bin/awnix-dictate toggle", "rclick_cmd": "~/.local/bin/awnix-dictate continuous"},
-    {"id": "sys_magnify",   "icon": "\uf00e", "color": "#00E5FF", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
-    {"id": "agent_do",      "icon": "\uf0e7", "color": "#00E5FF", "label": "Agent",      "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
+    {"id": "sys_magnify",   "icon": "\uf00e", "color": "#38BDF8", "label": "Magnify",    "domains": ["code", "web", "files", "comms", "ops"], "base": 91, "desc": "System Magnifying Glass & Loupe (OCR Read/Copy + Ask AI) · Right-click: Loupe", "cmd": "~/.local/bin/awnix-magnify toggle", "rclick_cmd": "~/.local/bin/awnix-magnify loupe"},
+    {"id": "agent_do",      "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent",      "domains": ["code", "web", "files", "comms", "ops"], "base": 90, "desc": "Context-Aware Computer-Use Agent — tell Aither to act on your active window", "cmd": "~/.local/bin/awnix-agent-do"},
     {"id": "read_aloud",    "icon": "\uf028", "color": "#38BDF8", "label": "Read",       "domains": ["web", "comms", "files", "code", "ops"], "base": 85, "desc": "Left: Read highlighted text or screen aloud · Right: Toggle Auto-Read on highlight", "cmd": "~/.local/bin/awnix-read-aloud toggle", "rclick_cmd": "~/.local/bin/awnix-read-aloud watch-toggle"},
-    {"id": "touch_keys",    "icon": "\uf11c", "color": "#00E5FF", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
+    {"id": "touch_keys",    "icon": "\uf11c", "color": "#38BDF8", "label": "Keys",       "domains": ["code", "web", "files", "comms", "ops"], "base": 84, "desc": "Non-focus-stealing Obsidian Touch-Key & QWERTY Overlay", "cmd": "~/.local/bin/awnix-touch-keys toggle"},
     {"id": "screen_ai",     "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",   "domains": ["web", "code", "files", "comms", "ops"], "base": 84, "desc": "Capture screen region & ask local vision agent to explain or act", "cmd": "~/.local/bin/awnix-vision region"},
-    {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 78, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
+    {"id": "rolodex_deck",  "icon": "\uf02e", "color": "#38BDF8", "label": "Rolodex",    "domains": ["web", "code", "files", "comms", "ops"], "base": 78, "desc": "Account-synced Rolodex — Play, Create & Ops deck", "cmd": "~/.local/bin/awnix-palette --rolodex"},
     {"id": "brain_pillars", "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "domains": ["ops", "code", "web", "files", "comms"], "base": 79, "desc": "Full 6 Pillars Cognitive Spine + Active Neurons + Flame Graph", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain"},
     {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["ops", "code", "comms"],                 "base": 74, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame"},
     {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 82, "desc": "Demi (Demiurge) Code Architect & Forge Studio", "cmd": "~/.local/bin/awnix-demi"},
     {"id": "awgit_status",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "domains": ["code"],                                 "base": 58, "desc": "Semantic awgit status, leases & attribution ledger", "cmd": "~/.local/bin/awdesk terminal --title 'awGit Status' --cmd 'awgit --help | head -n 30'"},
     {"id": "deep_research", "icon": "\uf002", "color": "#38BDF8", "label": "Research",   "domains": ["web", "code", "comms"],                 "base": 79, "desc": "Lyra Evidence-Grounded Research Studio", "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"},
-    {"id": "voice_council", "icon": "\uf0c0", "color": "#00E5FF", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 81, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "~/.local/bin/awnix-mission-control"},
+    {"id": "voice_council", "icon": "\uf0c0", "color": "#38BDF8", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 81, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "~/.local/bin/awnix-mission-control"},
     {"id": "read_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "domains": ["comms", "ops", "web"],                  "base": 80, "desc": "Aither Fairy summarizes & reads top Decision Card aloud", "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
     {"id": "decisions_hub", "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "domains": ["comms", "ops"],                         "base": 79, "desc": "Local Obsidian Decision Center (1-click answer & clear)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
     {"id": "media_gen",     "icon": "\uf03e", "color": "#EC4899", "label": "MediaGen",   "domains": ["files", "web"],                         "base": 78, "desc": "Iris Media Director & SANA local image/video forge", "cmd": "~/.local/bin/awnix-media-director"},
@@ -1599,7 +1599,7 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "atlas_ops",     "icon": "\uf57d", "color": "#38BDF8", "label": "AtlasOps",   "domains": ["ops", "files"],                         "base": 73, "desc": "Atlas Fleet & Project Orchestrator", "cmd": "~/.local/bin/awnix-atlas"},
     {"id": "vera_specs",    "icon": "\uf058", "color": "#4ADE80", "label": "VeraHerald", "domains": ["code", "web"],                          "base": 66, "desc": "Vera — The Herald Editorial & Spec Studio", "cmd": "~/.local/bin/awnix-vera"},
     {"id": "hera_comms",    "icon": "\uf1ea", "color": "#F87171", "label": "HeraWire",   "domains": ["comms", "web"],                         "base": 66, "desc": "Hera — The Wire Broadcast Newsroom & Growth Ops", "cmd": "~/.local/bin/awnix-hera"},
-    {"id": "warm_kv",       "icon": "\uf0e7", "color": "#00E5FF", "label": "WarmKV",     "domains": ["ops", "code", "comms"],                 "base": 69, "desc": "Pre-warm shared room prefix in GPU KV+DeltaNet slot", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
+    {"id": "warm_kv",       "icon": "\uf0e7", "color": "#38BDF8", "label": "WarmKV",     "domains": ["ops", "code", "comms"],                 "base": 69, "desc": "Pre-warm shared room prefix in GPU KV+DeltaNet slot", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
     {"id": "compact_ctx",   "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "domains": ["ops", "code", "comms"],                 "base": 67, "desc": "Surgically compact older unpinned context turns", "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null"},
     {"id": "fleet_pulse",   "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "domains": ["ops"],                                  "base": 67, "desc": "Live AitherOS Fleet Pulse across all nodes", "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'"},
     {"id": "skills_hub",    "icon": "\uf542", "color": "#FACC15", "label": "SkillHub",   "domains": ["web", "code", "files", "comms", "ops"], "base": 64, "desc": "Browse & install AitherOS Agent Skills", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/skills?embed=1&host=os'"},
@@ -1607,7 +1607,7 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "clipboard_hist","icon": "\uf328", "color": "#A3E635", "label": "Clipboard",  "domains": ["web", "code", "files", "comms", "ops"], "base": 72, "desc": "Clipboard history & 1-click AI text/image transform", "cmd": "~/.local/bin/awnix-palette --clipboard"},
     {"id": "record_screen", "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "domains": ["files", "web", "ops"],                  "base": 65, "desc": "Start/stop screen recording", "cmd": "~/.local/bin/awnix-record"},
     {"id": "wing-copilot",  "icon": "\uf0e6", "color": "#38BDF8", "label": "Copilot",    "domains": ["code", "web", "files", "comms", "ops"], "base": 83, "desc": "Toggle live awcopilot browser & desktop agent rail", "cmd": "~/.local/bin/awnix-shell-mode copilot"},
-    {"id": "awbeam",        "icon": "\uf108", "color": "#00E5FF", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop", "cmd": "~/.local/bin/awnix-remote connect"},
+    {"id": "awbeam",        "icon": "\uf108", "color": "#38BDF8", "label": "awbeam",     "domains": ["ops", "code", "files", "web", "comms"], "base": 86, "desc": "awbeam — 1-click AitherMesh Remote Desktop", "cmd": "~/.local/bin/awnix-remote connect"},
     {"id": "awcast",        "icon": "\uf519", "color": "#10B981", "label": "awcast",     "domains": ["ops", "comms", "code"],                 "base": 76, "desc": "awcast — Host Console & Screen Sharing", "cmd": "~/.local/bin/awnix-remote connect --webui"},
     {"id": "swarm_triage",  "icon": "\uf0e7", "color": "#38BDF8", "label": "Swarm100K",  "domains": ["ops", "code", "web"],                   "base": 74, "desc": "Dispatch Swarm100K / Swarm10K zero-libc WASM microagent triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch swarm100k", "swarm_target": "swarm100k"},
     {"id": "microsec_shield","icon": "\uf3ed","color": "#34D399", "label": "MicroSec",   "domains": ["ops", "code"],                          "base": 75, "desc": "Trigger awzeal-microsec (:8240) policy & safety triage", "cmd": "~/.local/bin/awnix-mmo-hotbar swarm-dispatch microsec", "swarm_target": "microsec"},
@@ -1648,18 +1648,18 @@ def _read_magnify_state() -> Dict[str, Any]:
 DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps1": [
         {"key": "F1",  "icon": "\uf0e7", "color": "#FACC15", "label": "AGY",      "cmd": "antigravity", "match": "antigravity"},
-        {"key": "F2",  "icon": "\uf14e", "color": "#00E5FF", "label": "CmdCtr",   "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
-        {"key": "F3",  "icon": "\uf544", "color": "#22D3EE", "label": "awsh",     "cmd": "~/.local/bin/awdesk terminal --awsh", "match": "aithershell"},
+        {"key": "F2",  "icon": "\uf14e", "color": "#38BDF8", "label": "CmdCtr",   "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
+        {"key": "F3",  "icon": "\uf544", "color": "#38BDF8", "label": "awsh",     "cmd": "~/.local/bin/awdesk terminal --awsh", "match": "aithershell"},
         {"key": "F4",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",  "cmd": "~/.local/bin/awnix-open-browser --aitherbrowser", "match": ""},
         {"key": "F5",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",   "cmd": "~/.local/bin/awnix-strata-files", "match": "strata"},
         {"key": "F6",  "icon": "\uf008", "color": "#F472B6", "label": "Iris",     "cmd": "~/.local/bin/awnix-iris", "match": "ext_iris"},
         {"key": "F7",  "icon": "\uf303", "color": "#FBBF24", "label": "Draw",     "cmd": "~/.local/bin/awnix-kids-draw", "match": "awnix-kids-draw"},
         {"key": "F8",  "icon": "\uf0c4", "color": "#F87171", "label": "Snip",     "cmd": "~/.local/bin/awnix-screenshot region", "match": "swappy"},
         {"key": "F9",  "icon": "\uf192", "color": "#C084FC", "label": "Radial",   "cmd": "~/.local/bin/awnix-radial", "match": "awnix-radial"},
-        {"key": "F10", "icon": "\uf02e", "color": "#00E5FF", "label": "Rolodex",  "cmd": "~/.local/bin/awnix-palette --rolodex", "match": ""},
+        {"key": "F10", "icon": "\uf02e", "color": "#38BDF8", "label": "Rolodex",  "cmd": "~/.local/bin/awnix-palette --rolodex", "match": ""},
     ],
     "apps2": [
-        {"key": "F1",  "icon": "\uf086", "color": "#00E5FF", "label": "AitherChat", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats", "match": ""},
+        {"key": "F1",  "icon": "\uf086", "color": "#38BDF8", "label": "AitherChat", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats", "match": ""},
         {"key": "F2",  "icon": "\uf03d", "color": "#F472B6", "label": "Eusyra",     "cmd": "~/.local/bin/awnix-eusyra-studio", "match": "ext_eusyra-studio"},
         {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "Iris Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'", "match": ""},
@@ -1673,14 +1673,14 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "input1": [
         {"key": "F1",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",  "cmd": "~/.local/bin/awnix-dictate toggle", "match": ""},
         {"key": "F2",  "icon": "\uf534", "color": "#F472B6", "label": "LoopMic",  "cmd": "~/.local/bin/awnix-dictate continuous", "match": ""},
-        {"key": "F3",  "icon": "\uf3be", "color": "#00E5FF", "label": "Enter",    "cmd": "~/.local/bin/awnix-touch-keys key Return", "match": ""},
+        {"key": "F3",  "icon": "\uf3be", "color": "#38BDF8", "label": "Enter",    "cmd": "~/.local/bin/awnix-touch-keys key Return", "match": ""},
         {"key": "F4",  "icon": "\uf55a", "color": "#FACC15", "label": "Back",     "cmd": "~/.local/bin/awnix-touch-keys key BackSpace", "match": ""},
         {"key": "F5",  "icon": "\uf00d", "color": "#94A3B8", "label": "Esc",      "cmd": "~/.local/bin/awnix-touch-keys key Escape", "match": ""},
         {"key": "F6",  "icon": "\uf0ec", "color": "#38BDF8", "label": "Tab",      "cmd": "~/.local/bin/awnix-touch-keys key Tab", "match": ""},
         {"key": "F7",  "icon": "\uf0c5", "color": "#4ADE80", "label": "Ctrl+C",   "cmd": "~/.local/bin/awnix-touch-keys key CTRL c", "match": ""},
-        {"key": "F8",  "icon": "\uf0ea", "color": "#22D3EE", "label": "Paste",    "cmd": "~/.local/bin/awnix-touch-keys paste", "match": ""},
+        {"key": "F8",  "icon": "\uf0ea", "color": "#38BDF8", "label": "Paste",    "cmd": "~/.local/bin/awnix-touch-keys paste", "match": ""},
         {"key": "F9",  "icon": "\uf0e2", "color": "#C084FC", "label": "Undo",     "cmd": "~/.local/bin/awnix-touch-keys key CTRL z", "match": ""},
-        {"key": "F10", "icon": "\uf11c", "color": "#00E5FF", "label": "QWERTY",   "cmd": "~/.local/bin/awnix-touch-keys full", "match": ""},
+        {"key": "F10", "icon": "\uf11c", "color": "#38BDF8", "label": "QWERTY",   "cmd": "~/.local/bin/awnix-touch-keys full", "match": ""},
     ],
     "input2": [
         {"key": "F1",  "icon": "\uf060", "color": "#38BDF8", "label": "Left",     "cmd": "~/.local/bin/awnix-touch-keys key Left", "match": ""},
@@ -1696,7 +1696,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
     "skills": [
         {"key": "F1",  "icon": "\uf002", "color": "#38BDF8", "label": "Research",  "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
-        {"key": "F2",  "icon": "\uf0c0", "color": "#00E5FF", "label": "Council",   "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
+        {"key": "F2",  "icon": "\uf0c0", "color": "#38BDF8", "label": "Council",   "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
         {"key": "F3",  "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",  "cmd": "~/.local/bin/awnix-vision region", "match": ""},
         {"key": "F4",  "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",  "cmd": "~/.local/bin/awnix-fairy-voice --read-now", "match": ""},
         {"key": "F5",  "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",    "cmd": "~/.local/bin/awdesk terminal --title 'AitherOS Doctor' --cmd 'adk doctor'", "match": ""},
@@ -1709,17 +1709,17 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "pillars": [
         {"key": "F1",  "icon": "\uf5dc", "color": "#34D399", "label": "6-Pillars",  "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain", "match": ""},
         {"key": "F2",  "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame", "match": ""},
-        {"key": "F3",  "icon": "\uf542", "color": "#00E5FF", "label": "Neurons",    "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#neurons", "match": ""},
+        {"key": "F3",  "icon": "\uf542", "color": "#38BDF8", "label": "Neurons",    "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#neurons", "match": ""},
         {"key": "F4",  "icon": "\uf0e7", "color": "#38BDF8", "label": "WarmKV",     "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"warm_kv\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
         {"key": "F5",  "icon": "\uf066", "color": "#C084FC", "label": "Compact",    "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"compact_history\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
         {"key": "F6",  "icon": "\uf1f8", "color": "#FB7185", "label": "PruneCtx",   "cmd": "curl -fsS -X POST -H 'Content-Type: application/json' -d '{\"action\":\"prune_stale\"}' http://127.0.0.1:9446/api/cognitive/curate >/dev/null", "match": ""},
         {"key": "F7",  "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "cmd": "~/.local/bin/awnix-fairy-voice --read-now", "match": ""},
         {"key": "F8",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "match": ""},
-        {"key": "F9",  "icon": "\uf0c0", "color": "#22D3EE", "label": "Council",    "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
+        {"key": "F9",  "icon": "\uf0c0", "color": "#38BDF8", "label": "Council",    "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
         {"key": "F10", "icon": "\uf0ae", "color": "#4ADE80", "label": "Tasks",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks", "match": ""},
     ],
     "spirits": [
-        {"key": "F1",  "icon": "\uf005", "color": "#00E5FF", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
+        {"key": "F1",  "icon": "\uf005", "color": "#38BDF8", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
         {"key": "F2",  "icon": "\uf57d", "color": "#38BDF8", "label": "Atlas",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'", "match": ""},
         {"key": "F3",  "icon": "\uf121", "color": "#F59E0B", "label": "Demiurge",  "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf02d", "color": "#A78BFA", "label": "Lyra",      "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
@@ -1735,7 +1735,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F2",  "icon": "\uf0e7", "color": "#FACC15", "label": "Apollo",     "cmd": "~/.local/bin/awdesk terminal --agent apollo", "match": ""},
         {"key": "F3",  "icon": "\uf188", "color": "#FB7185", "label": "Chaos",      "cmd": "~/.local/bin/awdesk terminal --agent chaos", "match": ""},
         {"key": "F4",  "icon": "\uf06d", "color": "#FB923C", "label": "Prometheus", "cmd": "~/.local/bin/awdesk terminal --agent prometheus", "match": ""},
-        {"key": "F5",  "icon": "\uf085", "color": "#22D3EE", "label": "Genesis",    "cmd": "~/.local/bin/awdesk terminal --agent genesis", "match": ""},
+        {"key": "F5",  "icon": "\uf085", "color": "#38BDF8", "label": "Genesis",    "cmd": "~/.local/bin/awdesk terminal --agent genesis", "match": ""},
         {"key": "F6",  "icon": "\uf303", "color": "#C084FC", "label": "Scribe",     "cmd": "~/.local/bin/awdesk terminal --agent scribe", "match": ""},
         {"key": "F7",  "icon": "\uf233", "color": "#4ADE80", "label": "Terra",      "cmd": "~/.local/bin/awdesk terminal --agent terra", "match": ""},
         {"key": "F8",  "icon": "\uf06d", "color": "#F87171", "label": "Ignis",      "cmd": "~/.local/bin/awdesk terminal --agent ignis", "match": ""},
@@ -1919,8 +1919,8 @@ button.mmo-slot.running {
     background: rgba(255, 255, 255, 0.055);
 }
 button.mmo-slot.focused-win {
-    border-color: rgba(0, 229, 255, 0.72);
-    border-bottom: 2px solid #00E5FF;
+    border-color: rgba(56, 189, 248, 0.72);
+    border-bottom: 2px solid #38BDF8;
     background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(10, 18, 28, 0.98) 100%);
     color: #FFFFFF;
 }
@@ -1935,18 +1935,18 @@ button.mmo-slot.empty-slot {
     border-bottom-color: rgba(30, 41, 59, 0.45);
 }
 button.mmo-slot.selected {
-    border: 1px solid rgba(0, 229, 255, 0.72);
-    box-shadow: 0 0 6px rgba(0, 229, 255, 0.28);
+    border: 1px solid rgba(56, 189, 248, 0.72);
+    box-shadow: 0 0 6px rgba(56, 189, 248, 0.28);
 }
 button.mmo-slot.flash {
-    background: linear-gradient(180deg, rgba(0, 229, 255, 0.42), rgba(124, 77, 255, 0.34));
-    border-color: #00E5FF;
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.42), rgba(124, 77, 255, 0.34));
+    border-color: #38BDF8;
     color: #FFFFFF;
 }
 button.mmo-slot.heat-hot {
     background: rgba(18, 24, 34, 0.96);
-    border: 1px solid rgba(0, 229, 255, 0.72);
-    border-bottom: 2px solid #00E5FF;
+    border: 1px solid rgba(56, 189, 248, 0.72);
+    border-bottom: 2px solid #38BDF8;
     color: #FFFFFF;
 }
 button.mmo-slot.heat-hot .slot-lbl {
@@ -1997,11 +1997,11 @@ button.dock-handle {
     font-weight: 700;
 }
 button.dock-handle:hover {
-    border-color: #00E5FF;
-    color: #00E5FF;
+    border-color: #38BDF8;
+    color: #38BDF8;
 }
 button.dock-handle.adaptive-on {
-    border-color: rgba(0, 229, 255, 0.42);
+    border-color: rgba(56, 189, 248, 0.42);
     color: #E2E8F0;
 }
 
@@ -2044,11 +2044,11 @@ button.bridge-btn {
     min-height: 44px;
 }
 button.bridge-btn:hover {
-    background-color: rgba(0, 229, 255, 0.14);
-    border-bottom: 2px solid rgba(0, 229, 255, 0.78);
+    background-color: rgba(56, 189, 248, 0.14);
+    border-bottom: 2px solid rgba(56, 189, 248, 0.78);
 }
 button.bridge-btn:active {
-    background-color: rgba(0, 229, 255, 0.28);
+    background-color: rgba(56, 189, 248, 0.28);
 }
 button.wing-badge-btn {
     background: rgba(15, 23, 42, 0.65);
@@ -2063,17 +2063,17 @@ button.wing-badge-btn {
     font-weight: 700;
 }
 button.wing-badge-btn:hover {
-    border-color: rgba(0, 229, 255, 0.65);
-    color: #00E5FF;
-    background: rgba(0, 229, 255, 0.12);
+    border-color: rgba(56, 189, 248, 0.65);
+    color: #38BDF8;
+    background: rgba(56, 189, 248, 0.12);
 }
 button.wing-badge-btn.pinned {
-    border-color: rgba(0, 229, 255, 0.55);
-    color: #00E5FF;
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #38BDF8;
 }
 popover.wing-picker > contents {
     background-color: #07080B;
-    border: 1px solid rgba(0, 229, 255, 0.42);
+    border: 1px solid rgba(56, 189, 248, 0.42);
     border-radius: 10px;
     padding: 6px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.82);
@@ -2089,8 +2089,8 @@ button.wing-pick-row {
     font-weight: 600;
 }
 button.wing-pick-row:hover {
-    background: rgba(0, 229, 255, 0.14);
-    border-color: rgba(0, 229, 255, 0.55);
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.55);
     color: #FFFFFF;
 }
 """
@@ -2632,7 +2632,7 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
         # Stale pinned Chromium tab masquerading as a duplicate Web-AGY app -> heal to native awsh.
         slot["label"] = "awsh"
         slot["icon"] = "\uf544"
-        slot["color"] = "#22D3EE"
+        slot["color"] = "#38BDF8"
         slot["cmd"] = "~/.local/bin/awdesk terminal --awsh"
         slot["match"] = "aithershell"
         slot.pop("pinned", None)
@@ -2705,7 +2705,7 @@ def _apply_hotbar_manifest() -> None:
                     "key": str(it.get("key") or f"F{i + 1}"),
                     "id": str(it.get("id") or ""),
                     "icon": str(it.get("icon") or "\uf005"),
-                    "color": str(it.get("color") or "#00E5FF"),
+                    "color": str(it.get("color") or "#38BDF8"),
                     "label": str(it.get("label") or f"App{i + 1}"),
                     "cmd": str(it.get("linux_cmd") or it.get("cmd") or ""),
                     "match": str(it.get("match") or ""),
@@ -2890,7 +2890,7 @@ def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
     if "antigravity" in cl:
         return ("\uf0e7", "#FACC15")
     if "awconnect" in c or "awcopilot" in c or "sidepanel" in cl or "hlmfknhcfhjjngckfpacg" in c:
-        return ("\uf1e6", "#22D3EE")
+        return ("\uf1e6", "#38BDF8")
     if "aitherone" in c:
         return ("\uf15c", "#38BDF8")
     if "fusion" in c:
@@ -2904,7 +2904,7 @@ def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
     if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c or "artcraft" in c:
         return ("\uf008", "#F472B6")
     if "command center" in c or "mission" in c or cl == "chrome-127.0.0.1__-default":
-        return ("\uf14e", "#00E5FF")
+        return ("\uf14e", "#38BDF8")
     if "control center" in c:
         return ("\uf1de", "#94A3B8")
     if "workspace_chats" in c or "chat" in c or "engine of creation" in c:
@@ -2916,7 +2916,7 @@ def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
     if "portal" in c or "open file" in c or "save file" in c:
         return ("\uf15b", "#CBD5E1")
     if "awsh" in c:
-        return ("\uf544", "#22D3EE")
+        return ("\uf544", "#38BDF8")
     if "foot" in c or "term" in c or "kitty" in c:
         return ("\uf120", "#4ADE80")
     if "code" in c or "nvim" in c or "cursor" in c:
@@ -3897,7 +3897,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
     app = Gtk.Application(application_id="com.aitherium.awnix.mmohotbar")
 
     def _on_activate(a: Gtk.Application) -> None:
-        live_acc = "#00E5FF"
+        live_acc = "#38BDF8"
         live_bg = "#07080B"
         try:
             dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
@@ -3913,10 +3913,10 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         except Exception:
             pass
         h_a = live_acc.lstrip("#")
-        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (0, 229, 255)
+        ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (56, 189, 248)
         dyn_css = CSS.decode("utf-8")
-        if live_acc != "#00E5FF":
-            dyn_css = dyn_css.replace("#00E5FF", live_acc).replace("#00e5ff", live_acc).replace("rgba(0, 229, 255,", f"rgba({ar}, {ag}, {ab},")
+        if live_acc != "#38BDF8":
+            dyn_css = dyn_css.replace("#38BDF8", live_acc).replace("#38bdf8", live_acc).replace("rgba(56, 189, 248,", f"rgba({ar}, {ag}, {ab},")
         if live_bg != "#07080B":
             dyn_css = dyn_css.replace("#07080B", live_bg)
         prov = Gtk.CssProvider()
@@ -4791,7 +4791,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     if wit.get("domain_match"):
                         wb.add_css_class("running")
                     wico = GLib.markup_escape_text(wit.get("icon", "\uf0e7"))
-                    ico_col = "#00E5FF" if (wit.get("id") == "sys_magnify" and mag_active) else "#CBD5E1"
+                    ico_col = "#38BDF8" if (wit.get("id") == "sys_magnify" and mag_active) else "#CBD5E1"
                     wsw["ico"].set_markup(f"<span foreground='{ico_col}'>{wico}</span>")
                     wsw["lbl"].set_text(str(wit.get("label") or "")[:9])
                     smeta = WING_SHORTCUT_META.get(str(wit.get("id") or ""), {})
@@ -4982,7 +4982,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                             )
                         elif ent.get("focused"):
                             b.add_css_class("focused-win")
-                            ico_fg = "#00E5FF"
+                            ico_fg = "#38BDF8"
                             disp_lbl = disp_base
                             state_hdr = f"● ACTIVE (Desktop {ws_id_e})"
                             action_hint = "Click to minimize to dock · Right-click to close"
@@ -5029,7 +5029,7 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                     if tier in ("hot", "warm", "cold"):
                         b.add_css_class(f"heat-{tier}")
                     ico = GLib.markup_escape_text(it.get("icon", "\uf005"))
-                    ico_fg = "#00E5FF" if tier == "hot" else ("#F59E0B" if tier == "warm" else "#CBD5E1")
+                    ico_fg = "#38BDF8" if tier == "hot" else ("#F59E0B" if tier == "warm" else "#CBD5E1")
                     sw["ico"].set_markup(f"<span foreground='{ico_fg}'>{ico}</span>")
                     lbl_txt = str(it.get("label", ""))
                     if it.get("pinned"):

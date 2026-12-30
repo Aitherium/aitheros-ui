@@ -59,7 +59,7 @@ def test_12_themes_schema_and_flagship_default():
         assert set(t["wallpaper"].keys()) == {"top", "mid", "bottom", "glow", "accent_orb"}
     obsidian = themes[0]
     assert obsidian["bg_deep"].lower() == "#07080b"
-    assert obsidian["accent"].lower() == "#00e5ff"
+    assert obsidian["accent"].lower() == "#38bdf8"
     assert themes[-1]["id"] == "daylight"
     assert themes[-1]["is_light"] is True
 

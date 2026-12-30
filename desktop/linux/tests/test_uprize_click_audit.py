@@ -371,8 +371,10 @@ def test_local_server_cors_options_basepath_and_full_api_route_matrix():
 def test_uprizeos_frontend_click_audit_invariants():
     repo_root = LINUX_DIR.parent.parent
     cands = [
+        repo_root.parent / "uprizeos" / ".worktrees" / "openaw-exact-themes" / "src",
         repo_root.parent / "uprizeos" / ".worktrees" / "swarm-click-audit-20261228" / "src",
         repo_root.parent / "uprizeos" / "src",
+        repo_root.parent.parent.parent / "uprizeos" / ".worktrees" / "openaw-exact-themes" / "src",
         repo_root.parent.parent.parent / "uprizeos" / ".worktrees" / "swarm-click-audit-20261228" / "src",
         repo_root.parent.parent.parent / "uprizeos" / "src",
     ]
@@ -400,12 +402,17 @@ def test_uprizeos_frontend_click_audit_invariants():
     ud_src = (LINUX_DIR / "awnix-uprize-desktop").read_text(encoding="utf-8")
     api_re = re.compile(r"['\"`](/api/[a-z0-9_/-]+)")
     referenced = set()
+    openaw_fetch_re = re.compile(r"openawFetch(?:<[^>]*>)?\s*\(\s*['\"`](/api/[a-z0-9_/-]+)")
     for f in list(src_dir.rglob("*.ts")) + list(src_dir.rglob("*.tsx")):
-        if "/app/api/" in str(f):
+        if "/app/api/" in str(f) or f.name == "openaw-cloud-bridge.ts":
             continue
         code_only = re.sub(r"/\*[\s\S]*?\*/", "", f.read_text(encoding="utf-8"))
         code_only = re.sub(r"(?m)//.*$", "", code_only)
+        # Skip external https://www.openaw.org calls routed through openawFetch(...)
+        openaw_spans = [om.span(1) for om in openaw_fetch_re.finditer(code_only)]
         for m in api_re.finditer(code_only):
+            if any(s <= m.start(1) <= e for (s, e) in openaw_spans):
+                continue
             referenced.add(m.group(1).rstrip("/"))
     missing = sorted(
         ep for ep in referenced

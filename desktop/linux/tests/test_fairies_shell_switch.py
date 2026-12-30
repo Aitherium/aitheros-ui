@@ -56,7 +56,7 @@ def test_resolve_brand_info_fairies_no_nameerror_and_roundtrip(tmp_path: Path):
     assert b_fairies["slug"] == "fairies"
     assert b_fairies["accent"] == "#e8b04a"
     assert "HPC" in b_fairies["subtitle"]
-    assert b_fairies["portal_url"] == "https://fairies.space/"
+    assert b_fairies["portal_url"] == "https://a30.sh/"
 
     # Switching away from FAIRIES must NOT treat slug="fairies" as a locked custom tenant
     b_uprize = ad.resolve_brand_info(

@@ -296,7 +296,7 @@ DEFAULT_ACTIVITY_VERBS: List[Dict[str, Any]] = [
         "label": "Watch",
         "sub": "Streams · Video",
         "icon": "▶",
-        "color": (0.00, 0.90, 1.00),
+        "color": (0.22, 0.74, 0.97),
         "rolodex_apps": [
             _node("app_watch_browser", "Browser", "AitherBrowser — full web player", "🌐", kind="app", app_id="aitherbrowser", cmd="~/.local/bin/awnix-open-browser"),
             _node("app_watch_media", "Media", "Media Deck — local & fleet video", "▶", kind="app", app_id="media", cmd="~/.local/bin/awnix-open-app 'https://app.aitherium.com/solo?app=media'"),
@@ -664,7 +664,7 @@ def rgb_tuple_to_hex(col: Sequence[float]) -> str:
         b = max(0, min(255, int(round(float(col[2]) * 255))))
         return f"#{r:02X}{g:02X}{b:02X}"
     except Exception:
-        return "#00E5FF"
+        return "#38BDF8"
 
 
 @dataclass
@@ -1038,7 +1038,7 @@ class ActivityRingNavigator:
                 "icon": "◉",
                 "label": "Ask Voice",
                 "active": True,
-                "color": "#00E5FF",
+                "color": "#38BDF8",
                 "desc": f"Speak to Aither in {verb.get('label', 'Activity')} context",
                 "cmd": "~/.local/bin/awnix-dictate toggle",
                 "verb": verb_id,

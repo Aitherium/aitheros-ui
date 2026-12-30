@@ -171,6 +171,12 @@
     devicesList: document.getElementById("devices-list"),
     focusBackdrop: document.getElementById("focus-backdrop"),
     cardsStage: document.getElementById("cards-stage"),
+    homeosPanel: document.getElementById("homeos-openaw-panel"),
+    btnHomeosClose: document.getElementById("btn-homeos-openaw-close"),
+    homeosForm: document.getElementById("homeos-openaw-form"),
+    homeosInput: document.getElementById("homeos-openaw-input"),
+    btnHomeosGo: document.getElementById("btn-homeos-openaw-go"),
+    homeosBody: document.getElementById("homeos-openaw-body"),
     meshStage: document.getElementById("mesh-stage"),
     meshSeedSummary: document.getElementById("mesh-seed-summary"),
     meshStatusText: document.getElementById("mesh-status-text"),
@@ -213,6 +219,7 @@
     extBackendsPane: document.getElementById("ext-backends-pane"),
     extEdgePane: document.getElementById("ext-edge-pane"),
     extProtonPane: document.getElementById("ext-proton-pane"),
+    extCatalogPane: document.getElementById("ext-catalog-pane"),
     postureHwTitle: document.getElementById("posture-hw-title"),
     postureActiveBadge: document.getElementById("posture-active-badge"),
     postureHwMeta: document.getElementById("posture-hw-meta"),
@@ -359,49 +366,38 @@
     return "seed";
   }
 
-  const CURATED_CANVAS_PALETTES = {
-    obsidian: {
-      hearth: { bg_void: "#040303", bg_mid: "#0a0605", bg_center: "#130b07", primary: "#f4a261", secondary: "#e07a5f", highlight: "#ffcf5c" },
-      fairies: { bg_void: "#03040a", bg_mid: "#060917", bg_center: "#0d1228", primary: "#e8b04a", secondary: "#38bdf8", highlight: "#ffd479" },
-      aitheros: { bg_void: "#111214", bg_mid: "#16181c", bg_center: "#1f2228", primary: "#6ea8fe", secondary: "#9096a2", highlight: "#9cc2fe" },
-      uprizeos: { bg_void: "#030508", bg_mid: "#040c0d", bg_center: "#061a16", primary: "#34d399", secondary: "#38bdf8", highlight: "#6ee7b7" },
-    },
-    stone: {
-      hearth: { bg_void: "#e6ded1", bg_mid: "#ddd3c3", bg_center: "#f4eee4", primary: "#b84a1e", secondary: "#9a5510", highlight: "#c2410c" },
-      fairies: { bg_void: "#e4e0d8", bg_mid: "#dad5cb", bg_center: "#f3efe7", primary: "#9a5510", secondary: "#1d4ed8", highlight: "#b45309" },
-      aitheros: { bg_void: "#e2e0da", bg_mid: "#d8d5cd", bg_center: "#f4f2ec", primary: "#1d4ed8", secondary: "#6d28d9", highlight: "#0369a1" },
-      uprizeos: { bg_void: "#e2dcd0", bg_mid: "#d8d2c4", bg_center: "#f5f0e7", primary: "#0f6b4e", secondary: "#0c4a6e", highlight: "#047857" },
-    },
-    nordic: {
-      hearth: { bg_void: "#232a38", bg_mid: "#2b3446", bg_center: "#364158", primary: "#f09a59", secondary: "#6bc4ff", highlight: "#ffcf5c" },
-      fairies: { bg_void: "#1f273d", bg_mid: "#283350", bg_center: "#334166", primary: "#f3bd59", secondary: "#6bc4ff", highlight: "#ffd479" },
-      aitheros: { bg_void: "#1f2c3d", bg_mid: "#27374d", bg_center: "#314460", primary: "#6bc4ff", secondary: "#a78bfa", highlight: "#93c5fd" },
-      uprizeos: { bg_void: "#1d2f34", bg_mid: "#253c42", bg_center: "#2f4b53", primary: "#38d9a9", secondary: "#6bc4ff", highlight: "#6ee7b7" },
-    },
-    forest: {
-      hearth: { bg_void: "#1c1511", bg_mid: "#261d17", bg_center: "#33271f", primary: "#f49b56", secondary: "#d8a648", highlight: "#ffcf5c" },
-      fairies: { bg_void: "#13211a", bg_mid: "#1b2e24", bg_center: "#243d30", primary: "#e8b04a", secondary: "#52d6a8", highlight: "#ffd479" },
-      aitheros: { bg_void: "#111f1b", bg_mid: "#182c26", bg_center: "#223b33", primary: "#52d6a8", secondary: "#d8a648", highlight: "#6ee7b7" },
-      uprizeos: { bg_void: "#102119", bg_mid: "#172e23", bg_center: "#204031", primary: "#d8a648", secondary: "#34d399", highlight: "#f0c36d" },
-    },
-    contrast: {
-      hearth: { bg_void: "#000000", bg_mid: "#080706", bg_center: "#110f0d", primary: "#ffaa33", secondary: "#ffd84d", highlight: "#ffe082" },
-      fairies: { bg_void: "#000000", bg_mid: "#070914", bg_center: "#0f1428", primary: "#ffd84d", secondary: "#4ce8ff", highlight: "#fff0a6" },
-      aitheros: { bg_void: "#000000", bg_mid: "#080c14", bg_center: "#101724", primary: "#4ce8ff", secondary: "#d49bff", highlight: "#9eeeff" },
-      uprizeos: { bg_void: "#000000", bg_mid: "#06100b", bg_center: "#0c1d15", primary: "#34f5a5", secondary: "#4ce8ff", highlight: "#7efcd0" },
-    },
+  // Exact openaw.org Theme Engine palettes (verbatim from cloudflare/openaw-app/public/openaw-themes.css)
+  const OPENAW_CANVAS_PALETTES = {
+    aither:   { bg_void: "#07080B", bg_mid: "#0C0E14", bg_center: "#11141B", primary: "#38BDF8", secondary: "#60A5FA", highlight: "#E4E8F0" },
+    graphite: { bg_void: "#13151A", bg_mid: "#181B22", bg_center: "#1E222B", primary: "#38BDF8", secondary: "#60A5FA", highlight: "#E4E8F0" },
+    platinum: { bg_void: "#07080B", bg_mid: "#0C0E14", bg_center: "#13151A", primary: "#E4E8F0", secondary: "#9AA3B2", highlight: "#FFFFFF" },
+    nixmas:   { bg_void: "#060C0E", bg_mid: "#0B1518", bg_center: "#112025", primary: "#F0C65A", secondary: "#34D399", highlight: "#E84855" },
+    frost:    { bg_void: "#070B13", bg_mid: "#0D1522", bg_center: "#142033", primary: "#68C7FF", secondary: "#93C5FD", highlight: "#6EE7B7" },
+    hearth:   { bg_void: "#0D0907", bg_mid: "#16100C", bg_center: "#211812", primary: "#F5A642", secondary: "#E87A45", highlight: "#FFCF5C" },
+    obsidian: { bg_void: "#0D0C0A", bg_mid: "#16140F", bg_center: "#1F1C15", primary: "#E8B04A", secondary: "#8FD19E", highlight: "#F5D080" },
+    daylight: { bg_void: "#F5F2EB", bg_mid: "#F7F3EA", bg_center: "#FFFDF8", primary: "#9A6300", secondary: "#137A55", highlight: "#8A5700" },
   };
 
-  // --- Theme-Adaptive Shell Profile (Hearth Home <-> AitherOS Pro <-> UprizeOS Spatial) ---
+  function normalizeOpenAwTheme(raw, isLightFallback) {
+    const s = String(raw || "").trim().toLowerCase();
+    if (s === "daylight" || s === "light" || s === "stone" || s === "paper" || s === "warm-stone") return "daylight";
+    if (s === "graphite" || s === "grey") return "graphite";
+    if (s === "platinum") return "platinum";
+    if (s === "aither" || s === "contrast" || s === "high-contrast" || s === "electric-blue") return "aither";
+    if (s === "nixmas" || s === "holiday" || s === "forest" || s === "ember") return "nixmas";
+    if (s === "frost" || s === "arctic" || s === "glacier" || s === "nordic" || s === "slate") return "frost";
+    if (s === "hearth" || s === "fireside" || s === "warm") return "hearth";
+    if (s === "obsidian" || s === "dark") return "obsidian";
+    return isLightFallback ? "daylight" : "obsidian";
+  }
+
+  // --- Theme-Adaptive Shell Profile (Hearth Home <-> AitherOS Spatial <-> UprizeOS Hydra <-> FAIRIES HPC) ---
   function applyShellProfile(profile) {
     if (!profile || typeof profile !== "object") return;
     const rawStage = String(profile.stage || "hearth").toLowerCase();
     const base = STAGE_THEMES[rawStage] || STAGE_THEMES.hearth;
-    const rawMode = String(profile.color_scheme || "").trim().toLowerCase();
-    const themeMode = (rawMode === "light" || rawMode === "stone" || rawMode === "daylight") ? "stone"
-      : (["obsidian", "nordic", "forest", "contrast"].includes(rawMode) ? rawMode : (profile.is_light ? "stone" : "obsidian"));
-    const stageKey = ["aitheros", "uprizeos", "fairies"].includes(rawStage) ? rawStage : "hearth";
-    const curatedPal = (CURATED_CANVAS_PALETTES[themeMode] && CURATED_CANVAS_PALETTES[themeMode][stageKey]) || {};
+    const themeMode = normalizeOpenAwTheme(profile.color_scheme, Boolean(profile.is_light));
+    const curatedPal = OPENAW_CANVAS_PALETTES[themeMode] || OPENAW_CANVAS_PALETTES.obsidian;
     const pal = (profile.palette && !profile._useCuratedPalette) ? profile.palette : curatedPal;
     const bottomPad = Number.isFinite(Number(profile.bottom_pad)) ? Number(profile.bottom_pad) : base.bottomPad;
 
@@ -412,7 +408,7 @@
     const sec = hexToRgbTuple(hexSec, base.sec);
     const hi = hexToRgbTuple(hexHi, base.hi);
 
-    const isLight = (themeMode === "stone");
+    const isLight = (themeMode === "daylight");
     const nextSig = `${rawStage}:${bottomPad}:${themeMode}:${hexPri}:${hexSec}`;
     state.shellProfile = profile;
     state.activeTheme = rawStage;
@@ -423,13 +419,17 @@
     dom.body.dataset.shell = shellAttr;
     dom.body.dataset.appearance = themeMode;
     document.documentElement.dataset.appearance = themeMode;
+    document.documentElement.setAttribute("data-theme", themeMode === "daylight" ? "light" : (themeMode === "obsidian" ? "dark" : themeMode));
     document.documentElement.style.setProperty("--shell-bottom-pad", `${bottomPad}px`);
     const THEME_META = {
-      obsidian: { label: "Obsidian", bg: "#0e1718", ring: "#f4a261" },
-      stone: { label: "Stone", bg: "#e6ded1", ring: "#b84a1e" },
-      nordic: { label: "Nordic", bg: "#283447", ring: "#6bc4ff" },
-      forest: { label: "Forest", bg: "#172720", ring: "#d8a648" },
-      contrast: { label: "Contrast", bg: "#06080d", ring: "#ffffff" },
+      aither:   { label: "Aither",   bg: "#07080B", ring: "#38BDF8" },
+      graphite: { label: "Graphite", bg: "#13151A", ring: "#38BDF8" },
+      platinum: { label: "Platinum", bg: "#07080B", ring: "#E4E8F0" },
+      nixmas:   { label: "Nixmas",   bg: "#060C0E", ring: "#F0C65A" },
+      frost:    { label: "Frost",    bg: "#070B13", ring: "#7DD3FC" },
+      hearth:   { label: "Hearth",   bg: "#0D0907", ring: "#F5A642" },
+      obsidian: { label: "Obsidian", bg: "#0D0C0A", ring: "#E8B04A" },
+      daylight: { label: "Daylight", bg: "#F5F2EB", ring: "#9A6300" },
     };
     const tMeta = THEME_META[themeMode] || THEME_META.obsidian;
     const appLbl = document.getElementById("appearance-label");
@@ -583,7 +583,7 @@
       setTemporaryHeadline("Returning to HomeOS · Hearth Seed…", 2200);
     } else if (t === "zen") {
       spawnShockwave(origin.x, origin.y, 210, anim.theme.hi);
-      setTemporaryHeadline("Entering Zen Mode (aitherium.com/os)…", 2200);
+      setTemporaryHeadline("Entering Zen Mode (OpenAW)…", 2200);
     }
 
     invokeNativeAction("shell.switch", { target: t });
@@ -670,7 +670,7 @@
     }
     if (dom.promptInput && (!state.composerMode || state.composerMode === "grow")) {
       const ph = isFairies
-        ? "Dispatch to FAIRIES cluster (e.g. 'benchmark 284B', 'probe mesh', 'workos status', 'open /hpc')…"
+        ? "Dispatch to FAIRIES cluster (e.g. 'benchmark 284B', 'probe mesh', 'control plane status', 'open /hpc')…"
         : (mode === "hearth" ? "What would you like to create today?" : "What do you want this to be?");
       if (dom.promptInput.placeholder !== ph) {
         dom.promptInput.placeholder = ph;
@@ -2458,7 +2458,7 @@
   // --- Theme-Adaptive Canvas Drawing Routines ---
   function drawAnimatedFlame(cx, cy, t, mode) {
     // Organic multi-layered flame: warm amber/gold for HomeOS (hearth),
-    // electric cyan-blue + neon pink/magenta plasma for AitherOS.
+    // electric blue + luminous plasma for AitherOS.
     const isAither = mode === "aitheros";
     const sway1 = Math.sin(t * 3.1) * 4.2 + Math.sin(t * 5.7) * 1.8;
     const sway2 = Math.cos(t * 3.9 + 0.8) * 3.0 + Math.sin(t * 6.9) * 1.2;
@@ -2698,7 +2698,7 @@
     const plCtrl = document.getElementById("fairies-plane-control");
     const plCtrlMeta = document.getElementById("fairies-plane-control-meta");
     if (plCtrl && cp) {
-      plCtrl.textContent = cp.fairies_reachable ? "WORKOS LIVE" : "SOVEREIGN";
+      plCtrl.textContent = cp.fairies_reachable ? "IDENTITY LIVE" : "SOVEREIGN";
       if (plCtrlMeta && cp.workos_summary) {
         plCtrlMeta.textContent = String(cp.workos_summary);
       }
@@ -3919,7 +3919,7 @@
   }
 
   function setExtTab(tab) {
-    const t = ["packs", "skills", "agents", "shop", "models", "backends", "edge", "proton"].includes(tab) ? tab : "packs";
+    const t = ["packs", "skills", "agents", "shop", "catalog", "models", "backends", "edge", "proton"].includes(tab) ? tab : "packs";
     state.extTab = t;
     if (dom.extTabs) {
       dom.extTabs.querySelectorAll(".drawer-tab").forEach((btn) => {
@@ -3932,12 +3932,14 @@
     const isBackends = t === "backends";
     const isEdge = t === "edge";
     const isProton = t === "proton";
-    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isBackends || isEdge || isProton;
-    if (dom.extList) dom.extList.hidden = isModels || isBackends || isEdge || isProton;
+    const isCatalog = t === "catalog";
+    if (dom.extSearchRow) dom.extSearchRow.hidden = isModels || isBackends || isEdge || isProton || isCatalog;
+    if (dom.extList) dom.extList.hidden = isModels || isBackends || isEdge || isProton || isCatalog;
     if (dom.extPosturePane) dom.extPosturePane.hidden = !isModels;
     if (dom.extBackendsPane) dom.extBackendsPane.hidden = !isBackends;
     if (dom.extEdgePane) dom.extEdgePane.hidden = !isEdge;
     if (dom.extProtonPane) dom.extProtonPane.hidden = !isProton;
+    if (dom.extCatalogPane) dom.extCatalogPane.hidden = !isCatalog;
     if (isModels) {
       loadPosturePlan();
     } else if (isBackends) {
@@ -3946,9 +3948,96 @@
       loadEdgePane(false);
     } else if (isProton) {
       loadProtonSuitePane();
+    } else if (isCatalog) {
+      loadCatalogPane();
     } else {
       loadExtensions(t, state.extQuery);
     }
+  }
+
+
+  async function loadCatalogPane() {
+    if (!dom.extCatalogPane) return;
+    dom.extCatalogPane.innerHTML = `<div class="ext-item-card"><div class="ext-item-desc">Syncing Projects, Completed Apps &amp; Completed Solutions…</div></div>`;
+    const res = await api("/api/apps/catalog");
+    const tax = (res && res.taxonomy) || {};
+    const projects = Array.isArray(tax.projects) ? tax.projects : [];
+    const apps = Array.isArray(tax.completed_apps) ? tax.completed_apps : [];
+    const solutions = Array.isArray(tax.completed_solutions) ? tax.completed_solutions : [];
+
+    dom.extCatalogPane.innerHTML = "";
+    const addBox = document.createElement("form");
+    addBox.className = "ext-item-card";
+    addBox.innerHTML = `
+      <div class="ext-item-top">
+        <span class="ext-item-name">✦ Deploy OpenAW App to Desktop Anywhere</span>
+        <button type="button" id="btn-catalog-sync" class="drawer-ghost-btn">↻ Sync</button>
+      </div>
+      <div class="ext-item-desc">Register or sync OpenAW Build App deployments into your local OS launcher.</div>
+      <div class="inline-add-form">
+        <input class="inline-input cat-app-name" type="text" placeholder="App name" maxlength="64" />
+        <input class="inline-input cat-app-url" type="url" placeholder="https://app.openaw.org/..." required />
+        <button type="submit" class="inline-add-btn">+ Pin</button>
+      </div>
+    `;
+    addBox.querySelector("#btn-catalog-sync").addEventListener("click", () => loadCatalogPane());
+    addBox.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nm = addBox.querySelector(".cat-app-name").value.trim() || "OpenAW App";
+      const ur = addBox.querySelector(".cat-app-url").value.trim();
+      if (!ur) return;
+      const r = await api("/api/openaw/deployed-apps", { method: "POST", body: JSON.stringify({ name: nm, url: ur }) });
+      if (r && r.ok) {
+        showHearthToast(`Pinned ${nm} to desktop`);
+        loadCatalogPane();
+      } else {
+        showHearthToast((r && r.error) || "Could not pin deployed app");
+      }
+    });
+    dom.extCatalogPane.appendChild(addBox);
+
+    const renderGroup = (title, items, kindTag) => {
+      const hdr = document.createElement("div");
+      hdr.className = "pop-section-label";
+      hdr.textContent = `${title} (${items.length})`;
+      dom.extCatalogPane.appendChild(hdr);
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "ext-item-card";
+        empty.innerHTML = `<div class="ext-item-desc">No ${escapeHtml(title.toLowerCase())} synced yet — deploy via OpenAW Build App or pin above.</div>`;
+        dom.extCatalogPane.appendChild(empty);
+        return;
+      }
+      items.forEach((it) => {
+        const card = document.createElement("div");
+        card.className = "ext-item-card";
+        card.innerHTML = `
+          <div class="ext-item-top">
+            <span class="ext-item-name">${escapeHtml(it.name || it.id)}</span>
+            <span class="ext-badge">${escapeHtml(kindTag)}</span>
+          </div>
+          <div class="ext-item-desc">${escapeHtml(it.description || "")}</div>
+          <div class="ext-item-foot">
+            <span class="ext-item-meta">${escapeHtml(it.source || it.category || kindTag)}</span>
+            <button type="button" class="drawer-primary-btn cat-launch-btn">Launch</button>
+          </div>
+        `;
+        card.querySelector(".cat-launch-btn").addEventListener("click", () => {
+          if (it.url) {
+            invokeNativeAction("app.open", { app: "openaw-deployed", url: it.url, slug: it.slug || it.id, name: it.name });
+            showHearthToast(`Launching ${it.name || "OpenAW app"} on desktop…`);
+          } else if (it.app_id) {
+            invokeNativeAction("app.open", { app: it.app_id });
+            showHearthToast(`Launching ${it.name || it.app_id}…`);
+          }
+        });
+        dom.extCatalogPane.appendChild(card);
+      });
+    };
+
+    renderGroup("Projects", projects, "Project");
+    renderGroup("Completed Apps", apps, "App");
+    renderGroup("Completed Solutions", solutions, "Solution");
   }
 
   function openExtensionsDrawer(tab = "") {
@@ -4584,14 +4673,14 @@
         <div class="brain-hit-actions">
           <button type="button" id="btn-edge-probe" class="drawer-primary-btn">↻ Probe</button>
           <button type="button" id="btn-edge-triage" class="drawer-ghost-btn">✦ Run Triage</button>
-          <button type="button" id="btn-edge-open-web" class="drawer-ghost-btn">Open fairies.space ↗</button>
+          <button type="button" id="btn-edge-open-hpc" class="drawer-ghost-btn">⚡ Open Cluster View (/hpc)</button>
         </div>
       </div>
     `;
     sumCard.querySelector("#btn-edge-probe").addEventListener("click", () => loadEdgePane(true));
     sumCard.querySelector("#btn-edge-triage").addEventListener("click", () => runEdgeTriage("awzeal-swarm10k"));
-    sumCard.querySelector("#btn-edge-open-web").addEventListener("click", () => {
-      invokeNativeAction("app.open", { app: "fairies-web" });
+    sumCard.querySelector("#btn-edge-open-hpc").addEventListener("click", () => {
+      window.location.href = "/hpc";
     });
     dom.extEdgePane.appendChild(sumCard);
 
@@ -4618,7 +4707,7 @@
           <span class="ext-item-name">✦ Edge Triage</span>
           <span class="ext-badge">Ready</span>
         </div>
-        <div class="ext-item-desc">Run live WASM Swarm10K/100K triage or probe fairies.space without leaving Hearth.</div>
+        <div class="ext-item-desc">Run live WASM Swarm10K/100K triage or probe cluster workers without leaving Hearth.</div>
       `;
     }
     dom.extEdgePane.appendChild(triageBox);
@@ -5566,7 +5655,7 @@
         if (pop) pop.hidden = true;
         const btnA = document.getElementById("btn-appearance");
         if (btnA) btnA.setAttribute("aria-expanded", "false");
-        applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "stone", _useCuratedPalette: true });
+        applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "daylight", _useCuratedPalette: true });
         invokeNativeAction("theme.scheme", { scheme: nextScheme });
         return;
       }
@@ -5700,7 +5789,7 @@
     files: "Opening Strata Files…",
     decisions: "Opening Decisions…",
     vault: "Opening AitherSecrets Vault…",
-    "workos-fleet": "Opening WorkOS Control Plane (UprizeOS Fleet)…",
+    "workos-fleet": "Opening UprizeOS Control Plane…",
     "fairies-veil": "Opening Production Veil + Genesis…",
     "fairies-fabric": "Opening AitherComet · Flow · AitherZero…",
     "veil-neuralnet": "Opening AitherNeuralNet Canvas…",
@@ -5708,7 +5797,7 @@
     "veil-flow": "Opening AitherFlow…",
     "veil-os": "Opening Full AitherVeil OS…",
     "veil-model-forge": "Opening Model Forge…",
-    "fairies-web": "Opening fairies.space…",
+    "fairies-hpc": "Opening FAIRIES HPC Cluster Console…",
     "veil-fleet": "Opening Fleet Operations…",
     "swarm-board": "Opening Swarm Board…",
   };
@@ -5777,18 +5866,25 @@
     });
   }
   document.addEventListener("click", (e) => {
-    const famDemo = e.target.closest("[data-family-demo]");
-    if (famDemo) {
-      const prompts = {
-        recipes: "Plan tonight's family dinner with simple recipes and grocery list",
-        study: "Create a calm weekly homework and reading helper for the kids",
-        budget: "Build a simple monthly household budget and savings tracker",
-      };
-      const pr = prompts[famDemo.dataset.familyDemo] || "Create a helpful local family space";
-      if (dom.promptInput) {
-        dom.promptInput.value = pr;
-        if (dom.promptForm) dom.promptForm.requestSubmit();
+    const homeosViewBtn = e.target.closest("[data-homeos-view]");
+    if (homeosViewBtn) {
+      openHomeOsView(homeosViewBtn.dataset.homeosView || "ask");
+      return;
+    }
+    const launchDepBtn = e.target.closest(".homeos-launch-deployed");
+    if (launchDepBtn) {
+      const u = launchDepBtn.dataset.depUrl || "";
+      const sl = launchDepBtn.dataset.depSlug || "openaw-app";
+      const nm = launchDepBtn.dataset.depName || sl;
+      if (u) {
+        invokeNativeAction("app.open", { app: "openaw-deployed", url: u, slug: sl, name: nm });
+        showHearthToast(`Launching ${nm} on desktop…`);
       }
+      return;
+    }
+    const homeosTabBtn = e.target.closest("[data-homeos-tab]");
+    if (homeosTabBtn) {
+      openHomeOsView(homeosTabBtn.dataset.homeosTab || "ask");
       return;
     }
     const famApp = e.target.closest("[data-family-app]");
@@ -5922,6 +6018,191 @@
     }
   }
 
+
+  // --- HomeOS (Tier 1) Real OpenAW Personal Capabilities ---
+  const homeosState = {
+    view: "ask",
+    chatHistory: [],
+  };
+
+  function closeHomeOsPanel() {
+    if (dom.homeosPanel) dom.homeosPanel.hidden = true;
+  }
+
+  async function openHomeOsView(viewName, initialQuery = "") {
+    const v = ["ask", "chat", "feed", "spaces", "messages", "notes"].includes(String(viewName))
+      ? String(viewName)
+      : "ask";
+    homeosState.view = v;
+    if (!dom.homeosPanel) return;
+    dom.homeosPanel.hidden = false;
+    document.querySelectorAll(".homeos-tab-btn").forEach((b) => {
+      const active = b.dataset.homeosTab === v;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    const placeholders = {
+      ask: "Ask anything or search OpenAW & the web…",
+      chat: "Chat with HomeOS (local $0 or OpenAW)…",
+      feed: "Filter or refresh OpenAW feed…",
+      spaces: "Describe a new personal space to grow…",
+      messages: "Send a personal message…",
+      notes: "Write a note to save on this PC…",
+    };
+    const btnLabels = {
+      ask: "Search",
+      chat: "Send",
+      feed: "Refresh",
+      spaces: "+ Grow",
+      messages: "Send",
+      notes: "Save Note",
+    };
+    if (dom.homeosInput) {
+      dom.homeosInput.placeholder = placeholders[v] || "Ask anything…";
+      if (initialQuery) dom.homeosInput.value = initialQuery;
+    }
+    if (dom.btnHomeosGo) {
+      dom.btnHomeosGo.textContent = btnLabels[v] || "Go";
+    }
+    await loadHomeOsViewData(v, initialQuery);
+  }
+
+  async function loadHomeOsViewData(v, queryText = "") {
+    if (!dom.homeosBody) return;
+    if (v === "ask") {
+      if (!queryText) {
+        dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-title">HomeOS Ask &amp; Search</div><div class="homeos-item-body">Search your local spaces, AitherSearch, and live OpenAW from one calm view.</div></div>`;
+        return;
+      }
+      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Searching OpenAW &amp; local spaces…</div></div>`;
+      const res = await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: queryText }) });
+      const cards = [];
+      if (res && res.answer) {
+        cards.push(`<div class="homeos-item-card"><div class="homeos-item-title">✦ Answer (${escapeHtml(res.engine || "local")})</div><div class="homeos-item-body">${escapeHtml(res.answer)}</div></div>`);
+      }
+      (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
+        cards.push(`<div class="homeos-item-card"><div class="homeos-item-title">${escapeHtml(r.title || "Result")}</div><div class="homeos-item-meta">${escapeHtml(r.source || "openAW")}${r.url ? " · " + escapeHtml(r.url) : ""}</div><div class="homeos-item-body">${escapeHtml(r.snippet || "")}</div></div>`);
+      });
+      dom.homeosBody.innerHTML = cards.join("") || `<div class="homeos-item-card"><div class="homeos-item-body">No matches found.</div></div>`;
+      return;
+    }
+
+    if (v === "chat") {
+      if (homeosState.chatHistory.length === 0) {
+        dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-title">HomeOS Personal Chat</div><div class="homeos-item-body">Ask a question or start a conversation — powered by local Aither or OpenAW.</div></div>`;
+      } else {
+        dom.homeosBody.innerHTML = homeosState.chatHistory.map((m) =>
+          `<div class="homeos-item-card"><div class="homeos-item-meta">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</div><div class="homeos-item-body">${escapeHtml(m.content)}</div></div>`
+        ).join("");
+      }
+      return;
+    }
+
+    if (v === "feed") {
+      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Loading OpenAW feed…</div></div>`;
+      const res = await api("/api/openaw/feed");
+      const items = (res && Array.isArray(res.items)) ? res.items : [];
+      dom.homeosBody.innerHTML = items.map((it) =>
+        `<div class="homeos-item-card"><div class="homeos-item-title">${escapeHtml(it.title || "Feed item")}</div><div class="homeos-item-meta">${escapeHtml(it.author || "openaw")} · ${escapeHtml(it.kind || "post")}</div><div class="homeos-item-body">${escapeHtml(it.body || "")}</div></div>`
+      ).join("") || `<div class="homeos-item-card"><div class="homeos-item-body">Feed is empty right now.</div></div>`;
+      return;
+    }
+
+    if (v === "spaces") {
+      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Loading Personal &amp; OpenAW spaces…</div></div>`;
+      const [res, depRes] = await Promise.all([
+        api("/api/openaw/spaces"),
+        api("/api/openaw/deployed-apps").catch(() => ({ apps: [] })),
+      ]);
+      const depApps = (depRes && Array.isArray(depRes.apps)) ? depRes.apps : [];
+      const pSpaces = (res && Array.isArray(res.personal_spaces)) ? res.personal_spaces : [];
+      const oSpaces = (res && Array.isArray(res.openaw_spaces)) ? res.openaw_spaces : [];
+      const blocks = [];
+      pSpaces.forEach((sp) => {
+        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">✿ ${escapeHtml(sp.title || "Space")}</div><div class="homeos-item-meta">On This PC</div><div class="homeos-item-body">${escapeHtml(sp.summary || sp.prompt || "")}</div></div>`);
+      });
+      depApps.forEach((da) => {
+        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">◈ Project · ${escapeHtml(da.name || da.slug || "OpenAW App")}</div><div class="homeos-item-meta">${escapeHtml(da.source || "openaw")} · Deployed to Desktop</div><div class="homeos-item-body">${escapeHtml(da.description || da.url || "")}</div><div class="brain-hit-actions"><button type="button" class="drawer-primary-btn homeos-launch-deployed" data-dep-url="${escapeHtml(da.url || "")}" data-dep-slug="${escapeHtml(da.slug || da.id || "")}" data-dep-name="${escapeHtml(da.name || "")}">Open on Desktop</button></div></div>`);
+      });
+      oSpaces.forEach((sp) => {
+        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">⊞ ${escapeHtml(sp.display_name || sp.handle || "Space")}</div><div class="homeos-item-meta">@${escapeHtml(sp.handle || "")} · ${escapeHtml(sp.entity_type || "space")}</div><div class="homeos-item-body">${escapeHtml(sp.mood || "")}</div></div>`);
+      });
+      dom.homeosBody.innerHTML = blocks.join("") || `<div class="homeos-item-card"><div class="homeos-item-body">No spaces yet — describe one above to grow it locally.</div></div>`;
+      return;
+    }
+
+    if (v === "messages") {
+      const res = await api("/api/openaw/messages");
+      const msgs = (res && Array.isArray(res.messages)) ? res.messages : [];
+      dom.homeosBody.innerHTML = msgs.map((m) =>
+        `<div class="homeos-item-card"><div class="homeos-item-meta">${escapeHtml(m.sender || "You")} · #${escapeHtml(m.channel || "personal")}</div><div class="homeos-item-body">${escapeHtml(m.text || "")}</div></div>`
+      ).join("") || `<div class="homeos-item-card"><div class="homeos-item-title">Personal Messaging</div><div class="homeos-item-body">Send a message above to save to your local personal thread.</div></div>`;
+      return;
+    }
+
+    if (v === "notes") {
+      const res = await api("/api/openaw/notes");
+      const notes = (res && Array.isArray(res.notes)) ? res.notes : [];
+      const files = (res && Array.isArray(res.files)) ? res.files : [];
+      const parts = [];
+      notes.forEach((n) => {
+        parts.push(`<div class="homeos-item-card"><div class="homeos-item-title">▤ ${escapeHtml(n.title || "Note")}</div><div class="homeos-item-meta">Saved locally</div><div class="homeos-item-body">${escapeHtml(n.content || "")}</div></div>`);
+      });
+      files.forEach((f) => {
+        parts.push(`<div class="homeos-item-card"><div class="homeos-item-title">📄 ${escapeHtml(f.name || "File")}</div><div class="homeos-item-meta">${Number(f.size_bytes || 0).toLocaleString()} bytes · ~/Documents</div></div>`);
+      });
+      dom.homeosBody.innerHTML = parts.join("") || `<div class="homeos-item-card"><div class="homeos-item-title">Files &amp; Notes</div><div class="homeos-item-body">Write a quick note above — stored privately on this PC.</div></div>`;
+    }
+  }
+
+  if (dom.btnHomeosClose) {
+    dom.btnHomeosClose.addEventListener("click", () => closeHomeOsPanel());
+  }
+  if (dom.homeosForm) {
+    dom.homeosForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const val = dom.homeosInput ? dom.homeosInput.value.trim() : "";
+      const v = homeosState.view;
+      if (v === "ask") {
+        if (!val) return;
+        await loadHomeOsViewData("ask", val);
+      } else if (v === "chat") {
+        if (!val) return;
+        if (dom.homeosInput) dom.homeosInput.value = "";
+        homeosState.chatHistory.push({ role: "user", content: val });
+        await loadHomeOsViewData("chat");
+        const res = await api("/api/openaw/chat", {
+          method: "POST",
+          body: JSON.stringify({ message: val, history: homeosState.chatHistory.slice(-6) }),
+        });
+        homeosState.chatHistory.push({
+          role: "assistant",
+          content: (res && res.reply) || "Unable to reach local chat.",
+          model: (res && res.model) || "HomeOS",
+        });
+        await loadHomeOsViewData("chat");
+      } else if (v === "feed") {
+        await loadHomeOsViewData("feed", val);
+      } else if (v === "spaces") {
+        if (val) {
+          if (dom.homeosInput) dom.homeosInput.value = "";
+          await growFromPrompt(val);
+        }
+        await loadHomeOsViewData("spaces");
+      } else if (v === "messages") {
+        if (!val) return;
+        if (dom.homeosInput) dom.homeosInput.value = "";
+        await api("/api/openaw/messages", { method: "POST", body: JSON.stringify({ text: val, channel: "personal" }) });
+        await loadHomeOsViewData("messages");
+      } else if (v === "notes") {
+        if (!val) return;
+        if (dom.homeosInput) dom.homeosInput.value = "";
+        await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ content: val }) });
+        await loadHomeOsViewData("notes");
+      }
+    });
+  }
+
   dom.promptForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = dom.promptInput.value.trim();
@@ -5964,7 +6245,9 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (dom.extDrawer && !dom.extDrawer.hidden) {
+      if (dom.homeosPanel && !dom.homeosPanel.hidden) {
+        closeHomeOsPanel();
+      } else if (dom.extDrawer && !dom.extDrawer.hidden) {
         closeExtensionsDrawer();
       } else if (dom.brainDrawer && !dom.brainDrawer.hidden) {
         closeBrainDrawer();

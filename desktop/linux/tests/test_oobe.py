@@ -36,7 +36,7 @@ def test_tenant_branding_garg_vs_aitherium(tmp_path: Path):
     ab = mod.detect_tenant_brand(aith_cfg)
     assert ab["is_garg"] is False
     assert ab["brand"] == "AitherOS"
-    assert ab["accent"] == "#00E5FF"
+    assert ab["accent"] == "#38BDF8"
 
 
 def test_read_sso_status_multi_profile_and_flat(tmp_path: Path):

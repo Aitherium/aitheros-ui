@@ -138,7 +138,7 @@ def test_gargbot_vs_darkglass_theme_tokens_and_css(tmp_path: Path):
     dg_theme = mod.resolve_theme_tokens(home=dg_home)
     assert dg_theme["theme_id"] == "darkglass"
     assert dg_theme["brand_name"] == "AitherOS"
-    assert dg_theme["accent"] == "#00E5FF"
+    assert dg_theme["accent"] == "#38BDF8"
     assert dg_theme["glyph"] == "◈"
     assert dg_theme["is_custom_tenant"] is False
 

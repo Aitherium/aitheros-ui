@@ -92,25 +92,25 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     "aitherium-obsidian": {
         "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
         "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
-        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa",
         "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "aither-dark": {
         "bg_deep": "#070b16", "bg_base": "#0b1020", "bg_surface": "#1c2540", "bg_elevated": "#2a3558",
         "fg": "#e6f0ff", "fg_dim": "#c8d3ea", "muted": "#8a94b0",
-        "accent": "#00c8d7", "accent_alt": "#7c5cff",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa",
         "good": "#3ddc97", "warn": "#ffc857", "urgent": "#ff5c7a", "border": "#1c2540", "opacity": 0.92, "radius": 10, "is_light": False,
     },
     "aitherium-dark-glass": {
         "bg_deep": "#07080b", "bg_base": "#090b10", "bg_surface": "#0c0e13", "bg_elevated": "#141824",
         "fg": "#f1f5f9", "fg_dim": "#cbd5e1", "muted": "#64748b",
-        "accent": "#00e5ff", "accent_alt": "#8b5cf6",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa",
         "good": "#34d399", "warn": "#f59e0b", "urgent": "#f87171", "border": "#1e2433", "opacity": 0.94, "radius": 10, "is_light": False,
     },
-    "obsidian-cyan": {
+    "obsidian-blue": {
         "bg_deep": "#05070c", "bg_base": "#0a0e18", "bg_surface": "#141c2f", "bg_elevated": "#1f2b45",
         "fg": "#eef6ff", "fg_dim": "#cbd8ee", "muted": "#7d8aa8",
-        "accent": "#00e5ff", "accent_alt": "#38bdf8",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa",
         "good": "#4ade80", "warn": "#facc15", "urgent": "#fb7185", "border": "#1f2b45", "opacity": 0.94, "radius": 10, "is_light": False,
     },
     "midnight-violet": {
@@ -122,7 +122,7 @@ LEGACY_PRESETS: Dict[str, Dict[str, Any]] = {
     "emerald-noir": {
         "bg_deep": "#040d0a", "bg_base": "#081713", "bg_surface": "#122b24", "bg_elevated": "#1c4036",
         "fg": "#e8fff7", "fg_dim": "#bce6d7", "muted": "#78a698",
-        "accent": "#10b981", "accent_alt": "#06b6d4",
+        "accent": "#10b981", "accent_alt": "#38bdf8",
         "good": "#4ade80", "warn": "#f59e0b", "urgent": "#ef4444", "border": "#1c4036", "opacity": 0.93, "radius": 10, "is_light": False,
     },
     "ember-glass": {
@@ -226,7 +226,7 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "tagline": "Pro · awcopilot + AitherOne + openAW",
         "description": "Expanded AitherOS workstation with awcopilot right-rail, AitherRelay, Spaces & openAW Genesis",
         "preset": "aitherium-obsidian",
-        "accent": "#00e5ff",
+        "accent": "#38bdf8",
         "accent_alt": "#8b5cf6",
         "bottom_clearance_px": 64,
     },
@@ -294,12 +294,71 @@ def normalize_progression_stage(target: str, current_shell: str = "hearth") -> s
     return cur
 
 
+ZEN_OPENAW_URL = "https://www.openaw.org"
+
+
+def _openaw_theme_query_param(cfg: Optional[Dict[str, Any]] = None) -> str:
+    mode = _resolve_color_scheme(cfg)
+    if mode == "daylight":
+        return "light"
+    if mode == "obsidian":
+        return "dark"
+    return mode
+
+
+def _launch_zen_openaw_app(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> bool:
+    """Open or immediately restore the standalone chromeless OpenAW app window for Zen Mode."""
+    h = home or HOME
+    open_app_bin = _resolve_native_bin("awnix-open-app", h / ".local" / "bin")
+    if not open_app_bin.exists():
+        return False
+    theme_q = _openaw_theme_query_param(cfg)
+    url = f"{ZEN_OPENAW_URL}/?theme={theme_q}"
+    try:
+        subprocess.Popen(
+            [str(open_app_bin), url],
+            env=_hypr_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _park_zen_openaw_windows(env: Optional[Dict[str, str]] = None) -> int:
+    """Park any open chromeless OpenAW Zen window to special:minimized when switching back to HomeOS/AitherOS/UprizeOS/FAIRIES."""
+    if _awnix_wm is None:
+        return 0
+    try:
+        clients = _awnix_wm.hypr_json(["clients"]) or []
+        cmds: List[str] = []
+        for cl in clients:
+            if not isinstance(cl, dict) or not cl.get("mapped"):
+                continue
+            cls_low = str(cl.get("class") or "").lower()
+            ws_name = str((cl.get("workspace") or {}).get("name") or "")
+            if ws_name.startswith("special:"):
+                continue
+            if "openaw.org" in cls_low:
+                addr = str(cl.get("address") or "").strip()
+                if addr.startswith("0x"):
+                    cmds.append(f"dispatch movetoworkspacesilent special:minimized,address:{addr}")
+        if cmds:
+            _awnix_wm.hypr_batch(cmds)
+        return len(cmds)
+    except Exception:
+        return 0
+
+
 def get_progression_stage_status(
     cfg: Optional[Dict[str, Any]] = None,
     *,
     cfg_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Return structured status of the 4-stage Home <-> Pro <-> Spatial <-> FAIRIES HPC progression (+ Zen overlay state)."""
+    """Return structured status of the 4-stage Home <-> Pro <-> Spatial <-> FAIRIES HPC progression (+ Zen OpenAW mode)."""
     c = cfg if isinstance(cfg, dict) else load_config(cfg_path)
     stage_id = normalize_progression_stage(str(c.get("ui_shell") or "aitheros"), "aitheros")
     zen = is_zen_mode(c)
@@ -312,7 +371,7 @@ def get_progression_stage_status(
         "stages": [copy.deepcopy(PROGRESSION_STAGES[s]) for s in PROGRESSION_STAGE_ORDER],
         "layout_mode": str(c.get("layout_mode") or "command"),
         "zen": zen,
-        "zen_overlay_url": "https://aitherium.com/os/?mode=overlay",
+        "zen_overlay_url": ZEN_OPENAW_URL,
     }
 
 
@@ -555,6 +614,25 @@ def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Option
 def save_config(cfg: Dict[str, Any], cfg_path: Optional[Path] = None) -> None:
     p = cfg_path or DESKTOP_CFG
     _atomic_write(p, json.dumps(cfg, indent=2) + "\n")
+    # Keep legacy ~/.config/aither/desktop.json in sync so readers (mmo-hotbar, model router,
+    # os-control, palette) never read a stale ui_shell like "fairies" after switching desktops.
+    try:
+        if p.resolve() == DESKTOP_CFG.resolve():
+            legacy_p = HOME / ".config/aither/desktop.json"
+            if legacy_p.parent.is_dir():
+                legacy_data: Dict[str, Any] = {}
+                if legacy_p.is_file():
+                    try:
+                        parsed = json.loads(legacy_p.read_text(encoding="utf-8"))
+                        if isinstance(parsed, dict):
+                            legacy_data = parsed
+                    except Exception:
+                        legacy_data = {}
+                legacy_data["ui_shell"] = str(cfg.get("ui_shell") or "aitheros")
+                legacy_data["color_scheme"] = _resolve_color_scheme(cfg)
+                _atomic_write(legacy_p, json.dumps(legacy_data, indent=2) + "\n")
+    except Exception:
+        pass
 
 
 def render_darkglass_css(theme: Dict[str, Any]) -> str:
@@ -628,7 +706,7 @@ def render_darkglass_css(theme: Dict[str, Any]) -> str:
   --glass-border: {_rgba(accent, 0.24)};
   --accent: {accent};
   --accent-primary: {accent};
-  --accent-cyan: {accent};
+  --accent-blue: {accent};
   --accent-green: {theme["good"]};
   --accent-coral: {theme["warn"]};
   --accent-danger: {theme["urgent"]};
@@ -670,7 +748,7 @@ DEFAULT_PLATFORM_WORKSPACE: Dict[str, Any] = {
     "portal_url": "https://app.aitherium.com",
     "api_base_url": "https://api.aitherium.com",
     "oidc_issuer": "https://idp.aitherium.com",
-    "accent": "#00e5ff",
+    "accent": "#38bdf8",
     "theme": "aitherium-obsidian",
     "tier": "prime",
 }
@@ -996,7 +1074,7 @@ def save_workspace_record(
         portal_url = str(tdict.get("portal_url") or "https://app.aitherium.com")
         api_base_url = str(tdict.get("api_base_url") or "https://api.aitherium.com")
         oidc_issuer = str(tdict.get("oidc_issuer") or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]).strip() or DEFAULT_PLATFORM_WORKSPACE["oidc_issuer"]
-        accent = _valid_hex(tdict.get("accent"), "#00e5ff")
+        accent = _valid_hex(tdict.get("accent"), "#38bdf8")
         theme_name = str(tdict.get("theme") or "aitherium-obsidian")
         tier = str(tdict.get("tier") or "prime")
     elif is_uprize:
@@ -1127,7 +1205,7 @@ PROGRESSION_STAGES["fairies"] = {
     "default_services": ["awnix-hearth-desktop.service"],
     "capabilities": ["server_control_plane", "workos_fleet_host", "hpc_cluster", "awzeal_3fs", "molora", "pxe_bootc", "cluster_estimator"],
     "tagline": "Tier 4 · FAIRIES Server & Supercomputer Cluster OS (Control Plane + HPC Fabric)",
-    "description": "FAIRIES (fairies.space) Server & Supercomputer Cluster OS — Control Plane (AitherIdentity/WorkOS enrollment, Secrets, Registry) + HPC Compute Plane (/hpc Estimator, awzeal-3fs KV & MoLoRA)",
+    "description": "FAIRIES (fairies.space) Server & Supercomputer Cluster OS — Control Plane (AitherIdentity enrollment, Secrets, Registry) + HPC Compute Plane (/hpc Estimator, awzeal-3fs KV & MoLoRA)",
     "preset": "fairies",
     "accent": "#e8b04a",
     "accent_alt": "#38bdf8",
@@ -1155,134 +1233,100 @@ if _tier_profiles is not None:
         pass
 
 
-# Curated 5-Theme Contrasting Palettes across ALL 4 OS Editions (registered after line 1000)
-# Themes: obsidian (default), stone (Warm Stone editorial paper), nordic (Nordic Slate mid-tone),
-#         forest (Forest & Ember botanical/brass), contrast (High-Contrast Studio WCAG-AAA)
-_CURATED_THEME_MODES: Tuple[str, ...] = ("obsidian", "stone", "nordic", "forest", "contrast")
+# openaw.org Universal 6-Theme Engine — exact tokens ported 1:1 from cloudflare/openaw-app/public/openaw-themes.css
+# Themes: aither (Obsidian + Electric Blue), graphite (Charcoal + Electric Blue), platinum (Monochrome), nixmas (Pine-Obsidian + Gold/Holly/Berry), frost (Arctic Glacier),
+#         hearth (Fireside Espresso + Amber), obsidian (Wesyn Dark + Warm Gold), daylight (Crisp Alabaster #F5F2EB + #FFFDF8)
+_CURATED_THEME_MODES: Tuple[str, ...] = ("aither", "graphite", "platinum", "nixmas", "frost", "hearth", "obsidian", "daylight")
 
-_CURATED_STAGE_PRESETS: Dict[str, Dict[str, Any]] = {
-    # ── Warm Stone (Editorial Sandstone Paper — ZERO blinding #fff!) ──
-    "hearth-stone": {
-        "bg_deep": "#e6ded1", "bg_base": "#ddd3c3", "bg_surface": "#f4eee4", "bg_elevated": "#d2c5b2",
-        "fg": "#1e1813", "fg_dim": "#473c32", "muted": "#6e6154",
-        "accent": "#b84a1e", "accent_alt": "#9a5510", "good": "#166534", "warn": "#9a5510", "urgent": "#991b1b",
-        "border": "#c4b6a1", "opacity": 0.97, "radius": 14, "is_light": True, "theme_mode": "stone",
+_OPENAW_BASE_THEMES: Dict[str, Dict[str, Any]] = {
+    "aither": {
+        "bg_deep": "#07080b", "bg_base": "#090b0f", "bg_surface": "#0c0e14", "bg_elevated": "#11141b",
+        "fg": "#ffffff", "fg_dim": "#d4dbe6", "muted": "#8f99ab",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa", "good": "#34d399", "warn": "#e6b84c", "urgent": "#f06a76",
+        "border": "#1e2330", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "aither",
     },
-    "aitheros-stone": {
-        "bg_deep": "#e2e0da", "bg_base": "#d8d5cd", "bg_surface": "#f4f2ec", "bg_elevated": "#ccc8be",
-        "fg": "#151923", "fg_dim": "#3a4356", "muted": "#5e687a",
-        "accent": "#1d4ed8", "accent_alt": "#6d28d9", "good": "#166534", "warn": "#9a5510", "urgent": "#b91c1c",
-        "border": "#beb9ae", "opacity": 0.97, "radius": 10, "is_light": True, "theme_mode": "stone",
+    "graphite": {
+        "bg_deep": "#13151a", "bg_base": "#15181e", "bg_surface": "#181b22", "bg_elevated": "#1e222b",
+        "fg": "#ffffff", "fg_dim": "#dce2ec", "muted": "#9ba4b5",
+        "accent": "#38bdf8", "accent_alt": "#60a5fa", "good": "#34d399", "warn": "#e6b84c", "urgent": "#f06a76",
+        "border": "#262b36", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "graphite",
     },
-    "uprizeos-stone": {
-        "bg_deep": "#e2dcd0", "bg_base": "#d8d2c4", "bg_surface": "#f5f0e7", "bg_elevated": "#cbc4b4",
-        "fg": "#161d19", "fg_dim": "#38463e", "muted": "#5b6961",
-        "accent": "#0f6b4e", "accent_alt": "#b84a1e", "good": "#0f6b4e", "warn": "#9a5510", "urgent": "#9f1239",
-        "border": "#c0b8a8", "opacity": 0.97, "radius": 12, "is_light": True, "theme_mode": "stone",
+    "platinum": {
+        "bg_deep": "#07080b", "bg_base": "#090b0f", "bg_surface": "#0c0e14", "bg_elevated": "#13151a",
+        "fg": "#ffffff", "fg_dim": "#e4e8f0", "muted": "#9aa3b2",
+        "accent": "#e4e8f0", "accent_alt": "#9aa3b2", "good": "#34d399", "warn": "#e6b84c", "urgent": "#f06a76",
+        "border": "#1e222b", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "platinum",
     },
-    "fairies-stone": {
-        "bg_deep": "#e4e0d8", "bg_base": "#dad5cb", "bg_surface": "#f3efe7", "bg_elevated": "#ccc6b9",
-        "fg": "#171a26", "fg_dim": "#38405a", "muted": "#5d657d",
-        "accent": "#9a5510", "accent_alt": "#1d4ed8", "good": "#166534", "warn": "#9a5510", "urgent": "#b91c1c",
-        "border": "#c2bbb0", "opacity": 0.97, "radius": 10, "is_light": True, "theme_mode": "stone",
+    "nixmas": {
+        "bg_deep": "#060c0e", "bg_base": "#091215", "bg_surface": "#0b1518", "bg_elevated": "#112025",
+        "fg": "#eff6f9", "fg_dim": "#a6c0ca", "muted": "#6d8a96",
+        "accent": "#f0c65a", "accent_alt": "#34d399", "good": "#34d399", "warn": "#f0c65a", "urgent": "#e84855",
+        "border": "#1b3138", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "nixmas",
     },
-    # ── Nordic Slate (Cool Twilight Mid-Tone — ZERO pitch-black, ZERO glare!) ──
-    "hearth-nordic": {
-        "bg_deep": "#232530", "bg_base": "#2b2e3b", "bg_surface": "#353949", "bg_elevated": "#404558",
-        "fg": "#f3f0ea", "fg_dim": "#d3cec6", "muted": "#9c9aa8",
-        "accent": "#f09a59", "accent_alt": "#e07a5f", "good": "#4ade80", "warn": "#fbbf24", "urgent": "#f87171",
-        "border": "#4d5369", "opacity": 0.96, "radius": 14, "is_light": False, "theme_mode": "nordic",
+    "frost": {
+        "bg_deep": "#070b13", "bg_base": "#0a111d", "bg_surface": "#0d1522", "bg_elevated": "#142033",
+        "fg": "#edf6ff", "fg_dim": "#9fbad6", "muted": "#6885a6",
+        "accent": "#7dd3fc", "accent_alt": "#93c5fd", "good": "#6ee7b7", "warn": "#fde047", "urgent": "#fda4af",
+        "border": "#1d314d", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "frost",
     },
-    "aitheros-nordic": {
-        "bg_deep": "#1f2836", "bg_base": "#273245", "bg_surface": "#303d54", "bg_elevated": "#3b4b66",
-        "fg": "#eef4fc", "fg_dim": "#c5d4e8", "muted": "#8ea3bf",
-        "accent": "#6bc4ff", "accent_alt": "#a78bfa", "good": "#4ade80", "warn": "#fbbf24", "urgent": "#f87171",
-        "border": "#475a78", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "nordic",
+    "hearth": {
+        "bg_deep": "#0d0907", "bg_base": "#120d0a", "bg_surface": "#16100c", "bg_elevated": "#211812",
+        "fg": "#faf2e9", "fg_dim": "#c7b29c", "muted": "#8f7762",
+        "accent": "#f5a642", "accent_alt": "#e87a45", "good": "#84cc8a", "warn": "#f5a642", "urgent": "#f08074",
+        "border": "#33251b", "opacity": 0.96, "radius": 12, "is_light": False, "theme_mode": "hearth",
     },
-    "uprizeos-nordic": {
-        "bg_deep": "#1d2a2d", "bg_base": "#25363a", "bg_surface": "#2e4247", "bg_elevated": "#395157",
-        "fg": "#ecf7f4", "fg_dim": "#c1dbd4", "muted": "#88aba2",
-        "accent": "#38d9a9", "accent_alt": "#6bc4ff", "good": "#38d9a9", "warn": "#fbbf24", "urgent": "#fb7185",
-        "border": "#466269", "opacity": 0.96, "radius": 12, "is_light": False, "theme_mode": "nordic",
+    "obsidian": {
+        "bg_deep": "#0d0c0a", "bg_base": "#12100c", "bg_surface": "#16140f", "bg_elevated": "#1f1c15",
+        "fg": "#f1ece2", "fg_dim": "#c7c0b3", "muted": "#8c8577",
+        "accent": "#e8b04a", "accent_alt": "#8fd19e", "good": "#8fd19e", "warn": "#e8b04a", "urgent": "#f19a8a",
+        "border": "#2c2820", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "obsidian",
     },
-    "fairies-nordic": {
-        "bg_deep": "#1f2438", "bg_base": "#282f48", "bg_surface": "#323b59", "bg_elevated": "#3e496d",
-        "fg": "#f2f4ff", "fg_dim": "#cbd3ee", "muted": "#8e9bc2",
-        "accent": "#f3bd59", "accent_alt": "#6bc4ff", "good": "#4ade80", "warn": "#f3bd59", "urgent": "#f87171",
-        "border": "#4b5882", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "nordic",
-    },
-    # ── Forest & Ember (Organic Deep Evergreen & Warm Brass) ──
-    "hearth-forest": {
-        "bg_deep": "#1b1411", "bg_base": "#251c17", "bg_surface": "#31251f", "bg_elevated": "#3f3028",
-        "fg": "#faf2e8", "fg_dim": "#dfd0bf", "muted": "#a6927f",
-        "accent": "#f49b56", "accent_alt": "#d8a648", "good": "#52d6a8", "warn": "#f4b956", "urgent": "#f87171",
-        "border": "#523e33", "opacity": 0.96, "radius": 14, "is_light": False, "theme_mode": "forest",
-    },
-    "aitheros-forest": {
-        "bg_deep": "#111c1a", "bg_base": "#182724", "bg_surface": "#213430", "bg_elevated": "#2b433e",
-        "fg": "#edf7f3", "fg_dim": "#c5ddd5", "muted": "#89aba0",
-        "accent": "#52d6a8", "accent_alt": "#d8a648", "good": "#52d6a8", "warn": "#e8b04a", "urgent": "#f87171",
-        "border": "#36544d", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "forest",
-    },
-    "uprizeos-forest": {
-        "bg_deep": "#101b16", "bg_base": "#17261f", "bg_surface": "#20342b", "bg_elevated": "#2b4438",
-        "fg": "#eef7f1", "fg_dim": "#c5ddd0", "muted": "#89aa98",
-        "accent": "#d8a648", "accent_alt": "#34d399", "good": "#34d399", "warn": "#d8a648", "urgent": "#fb7185",
-        "border": "#375546", "opacity": 0.96, "radius": 12, "is_light": False, "theme_mode": "forest",
-    },
-    "fairies-forest": {
-        "bg_deep": "#1a1118", "bg_base": "#251822", "bg_surface": "#32202e", "bg_elevated": "#412a3c",
-        "fg": "#faf0f5", "fg_dim": "#e0cad6", "muted": "#a88d9c",
-        "accent": "#f0b650", "accent_alt": "#6bc4ff", "good": "#52d6a8", "warn": "#f0b650", "urgent": "#fb7185",
-        "border": "#54374e", "opacity": 0.96, "radius": 10, "is_light": False, "theme_mode": "forest",
-    },
-    # ── High-Contrast Studio (WCAG-AAA 14:1+ Crisp Matte Ink + High-Vis Borders) ──
-    "hearth-contrast": {
-        "bg_deep": "#090807", "bg_base": "#141210", "bg_surface": "#1c1916", "bg_elevated": "#26221e",
-        "fg": "#ffffff", "fg_dim": "#ece6df", "muted": "#c2b8ae",
-        "accent": "#ff9e2c", "accent_alt": "#ffd24c", "good": "#34f59a", "warn": "#ffd24c", "urgent": "#ff5c77",
-        "border": "#8f8072", "opacity": 0.99, "radius": 12, "is_light": False, "theme_mode": "contrast",
-    },
-    "aitheros-contrast": {
-        "bg_deep": "#05070b", "bg_base": "#0e131c", "bg_surface": "#141b28", "bg_elevated": "#1d2638",
-        "fg": "#ffffff", "fg_dim": "#e2ebf8", "muted": "#b2c2db",
-        "accent": "#38d6ff", "accent_alt": "#c084fc", "good": "#34f59a", "warn": "#ffd24c", "urgent": "#ff5c77",
-        "border": "#7b93b8", "opacity": 0.99, "radius": 10, "is_light": False, "theme_mode": "contrast",
-    },
-    "uprizeos-contrast": {
-        "bg_deep": "#050b08", "bg_base": "#0d1914", "bg_surface": "#13241d", "bg_elevated": "#1b3128",
-        "fg": "#ffffff", "fg_dim": "#e0f5eb", "muted": "#a9cfbd",
-        "accent": "#22f2a6", "accent_alt": "#38d6ff", "good": "#22f2a6", "warn": "#ffd24c", "urgent": "#ff5c77",
-        "border": "#6fa38d", "opacity": 0.99, "radius": 10, "is_light": False, "theme_mode": "contrast",
-    },
-    "fairies-contrast": {
-        "bg_deep": "#050610", "bg_base": "#0f1224", "bg_surface": "#161b33", "bg_elevated": "#202646",
-        "fg": "#ffffff", "fg_dim": "#e4e8ff", "muted": "#b4bde6",
-        "accent": "#ffd24c", "accent_alt": "#38d6ff", "good": "#34f59a", "warn": "#ffd24c", "urgent": "#ff5c77",
-        "border": "#8390c4", "opacity": 0.99, "radius": 10, "is_light": False, "theme_mode": "contrast",
+    "daylight": {
+        "bg_deep": "#f5f2eb", "bg_base": "#f7f3ea", "bg_surface": "#fffdf8", "bg_elevated": "#ede8dc",
+        "fg": "#1a1814", "fg_dim": "#524b3f", "muted": "#7a7162",
+        "accent": "#9a6300", "accent_alt": "#137a55", "good": "#137a55", "warn": "#9a6300", "urgent": "#a3321f",
+        "border": "#ddd6c7", "opacity": 0.97, "radius": 10, "is_light": True, "theme_mode": "daylight",
     },
 }
-# Backward-compatible aliases so legacy *-light references resolve to editorial Warm Stone
+
+_CURATED_STAGE_PRESETS: Dict[str, Dict[str, Any]] = {}
 for _st_k in ("hearth", "aitheros", "uprizeos", "fairies"):
-    _CURATED_STAGE_PRESETS[f"{_st_k}-light"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-stone"])
+    for _tm_k, _tm_v in _OPENAW_BASE_THEMES.items():
+        _entry = copy.deepcopy(_tm_v)
+        if _tm_k == "daylight" and _st_k == "uprizeos":
+            _entry["accent"] = "#137a55"
+            _entry["accent_alt"] = "#9a6300"
+        _CURATED_STAGE_PRESETS[f"{_st_k}-{_tm_k}"] = _entry
+    # Backward-compatible legacy preset aliases
+    _CURATED_STAGE_PRESETS[f"{_st_k}-light"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-daylight"])
+    _CURATED_STAGE_PRESETS[f"{_st_k}-stone"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-daylight"])
+    _CURATED_STAGE_PRESETS[f"{_st_k}-nordic"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-frost"])
+    _CURATED_STAGE_PRESETS[f"{_st_k}-forest"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-nixmas"])
+    _CURATED_STAGE_PRESETS[f"{_st_k}-contrast"] = copy.deepcopy(_CURATED_STAGE_PRESETS[f"{_st_k}-aither"])
 PRESETS.update(_CURATED_STAGE_PRESETS)
 
 
 def _normalize_theme_mode(raw: Any) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("stone", "light", "daylight", "paper", "warm-stone", "high-contrast-light"):
-        return "stone"
-    if s in ("nordic", "slate", "nordic-slate", "dusk"):
-        return "nordic"
-    if s in ("forest", "ember", "botanical", "forest-ember"):
-        return "forest"
-    if s in ("contrast", "high-contrast", "studio"):
-        return "contrast"
+    if s in ("daylight", "light", "stone", "paper", "warm-stone", "high-contrast-light"):
+        return "daylight"
+    if s in ("graphite", "grey"):
+        return "graphite"
+    if s == "platinum":
+        return "platinum"
+    if s in ("aither", "contrast", "high-contrast", "studio", "electric-blue"):
+        return "aither"
+    if s in ("nixmas", "holiday", "forest", "ember", "botanical", "forest-ember"):
+        return "nixmas"
+    if s in ("frost", "arctic", "glacier", "nordic", "slate", "nordic-slate", "dusk"):
+        return "frost"
+    if s in ("hearth", "fireside", "warm", "candle"):
+        return "hearth"
     return "obsidian"
 
 
 def _resolve_color_scheme(cfg: Optional[Dict[str, Any]]) -> str:
-    """Return curated theme mode: 'obsidian' | 'stone' | 'nordic' | 'forest' | 'contrast'."""
+    """Return openaw.org theme mode: 'aither' | 'nixmas' | 'frost' | 'hearth' | 'obsidian' | 'daylight'."""
     if not isinstance(cfg, dict):
         return "obsidian"
     cs = str(cfg.get("color_scheme") or "").strip().lower()
@@ -1293,25 +1337,24 @@ def _resolve_color_scheme(cfg: Optional[Dict[str, Any]]) -> str:
         if th.get("theme_mode"):
             return _normalize_theme_mode(th.get("theme_mode"))
         if bool(th.get("is_light", False)):
-            return "stone"
+            return "daylight"
     if isinstance(th, str):
         p = PRESETS.get(th.strip().lower())
         if isinstance(p, dict):
             if p.get("theme_mode"):
                 return _normalize_theme_mode(p.get("theme_mode"))
             if bool(p.get("is_light", False)):
-                return "stone"
+                return "daylight"
     return "obsidian"
 
 
 def _resolve_preset_for_stage(stage: str, cfg: Optional[Dict[str, Any]] = None) -> str:
-    """Map progression stage + active curated theme mode to the exact per-OS preset."""
+    """Map progression stage + active openaw.org theme mode to the exact per-OS preset."""
     s = str(stage or "aitheros").strip().lower()
     mode = _resolve_color_scheme(cfg)
-    if mode != "obsidian":
-        cand = f"{s}-{mode}"
-        if cand in PRESETS:
-            return cand
+    cand = f"{s}-{mode}"
+    if cand in PRESETS:
+        return cand
     meta = PROGRESSION_STAGES.get(s) or PROGRESSION_STAGES["aitheros"]
     return str(meta.get("preset") or "aitherium-obsidian")
 
@@ -1488,7 +1531,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         accent = "#e8b04a"
         subtitle = "HPC Supercomputer Cluster OS"
         if has_explicit_tenant and (not portal_url or "/uprize" in portal_url or "app.aitherium.com" in portal_url):
-            portal_url = "https://fairies.space/"
+            portal_url = "https://a30.sh/"
 
     is_branded = bool(brand and brand.lower() not in ("aither", "aitheros", "aitherium", "on this pc", "local"))
 
@@ -1514,7 +1557,7 @@ def resolve_brand_info(cfg: Optional[Dict[str, Any]] = None, *, home: Optional[P
         if not subtitle:
             subtitle = "HPC Supercomputer Cluster OS"
         if has_explicit_tenant and not portal_url:
-            portal_url = "https://fairies.space/"
+            portal_url = "https://a30.sh/"
         if has_explicit_tenant and not api_base_url:
             api_base_url = DEFAULT_PLATFORM_WORKSPACE["api_base_url"]
         if not accent:
@@ -2583,7 +2626,7 @@ def _hex_rgb_ints(hex_color: str, fallback: Tuple[int, int, int] = (7, 8, 11)) -
 
 
 def render_theme_wallpaper_png(theme: Dict[str, Any], width: int = 640, height: int = 400) -> bytes:
-    """Pure-stdlib PNG generator for Dark Glass OS wallpapers (UprizeOS emerald/orange, AitherOS cyan/violet, etc.)."""
+    """Pure-stdlib PNG generator for Dark Glass OS wallpapers (UprizeOS emerald/orange, AitherOS electric-blue/graphite, etc.)."""
     bg_r, bg_g, bg_b = _hex_rgb_ints(theme.get("bg_deep", "#111214"), (17, 18, 20))
     sf_r, sf_g, sf_b = _hex_rgb_ints(theme.get("bg_surface", "#16181c"), (22, 24, 28))
     a1_r, a1_g, a1_b = _hex_rgb_ints(theme.get("accent", "#6ea8fe"), (110, 168, 254))
@@ -2593,9 +2636,9 @@ def render_theme_wallpaper_png(theme: Dict[str, Any], width: int = 640, height: 
     is_hearth = preset in ("hearth", "aither-hearth", "family", "seed")
 
     # Radial glow centers:
-    # - Hearth: calm centered bioluminescent seed glow (cyan core + sprout-mint lower-left aura) + fine dot-grid
+    # - Hearth: calm centered bioluminescent seed glow (amber core + sprout-mint lower-left aura) + fine dot-grid
     # - UprizeOS: bold emerald crown + warm solar-orange lower-left horizon
-    # - AitherOS: deep obsidian + crisp upper-left cyan & lower-right violet glow
+    # - AitherOS: deep obsidian + crisp upper-left electric-blue & lower-right platinum glow
     if is_hearth:
         c1x, c1y, s1 = (0.50, 0.44, 0.36)
         c2x, c2y, s2 = (0.14, 0.80, 0.28)
@@ -5120,8 +5163,6 @@ def reconcile_modules(
         "awnix-stt.service",
         "awnix-stt-shim.service",
         "awnix-fairy-voice.service",
-        "awnix-xr.service",
-        "awnix-xr-overlay.service",
     ]
     installed_home: List[str] = []
     installed_spatial: List[str] = []
@@ -5263,7 +5304,8 @@ def reconcile_modules(
         st["port9001"] = False
 
     # 3. Touchpad gestures & Edition-default AI / Spatial OS services
-    if mods.get("gestures", True) or is_uprize_shell:
+    # Strictly respect mods["gestures"] — never force-enable gestures/XR behind the user's back on OS switch!
+    if mods.get("gestures", True):
         if not active_map.get("awnix-gestures.service"):
             units_to_start.append("awnix-gestures.service")
         st["gestures"] = True
@@ -5296,12 +5338,12 @@ def reconcile_modules(
             if not active_map.get(u):
                 units_to_start.append(u)
         st["spatial_controls"] = {
-            "gestures": True,
+            "gestures": bool(mods.get("gestures", True)),
             "voice": True,
             "a2ui": "awnix-a2ui-host.service" in installed_spatial,
             "mcp_to_ui": True,
             "awkit": True,
-            "xr": "awnix-xr.service" in installed_spatial,
+            "xr": bool(active_map.get("awnix-xr.service", False)),
         }
     elif is_fairies_shell:
         st["default_ai"] = "awzeal-cluster"
@@ -5731,8 +5773,11 @@ def create_daemon_server(
         if flags.get("sync_awdive"):
             _sync_awdive_theme(resolved_th, cfg=job_cfg)
 
-        if flags.get("zen_web_overlay") and is_zen and bool(job_cfg.get("allow_web_overlay", False)):
-            apply_overlay_command("web", cfg_path=eff_cfg_path, live=True)
+        if flags.get("zen_web_overlay") and is_zen:
+            _launch_zen_openaw_app(job_cfg, home=HOME)
+        elif not is_zen and flags.get("close_web_overlay"):
+            _close_web_overlay_windows()
+            _park_zen_openaw_windows()
         elif is_zen and not bool(job_cfg.get("allow_web_overlay", False)):
             _close_web_overlay_windows()
 
@@ -6418,14 +6463,13 @@ def create_daemon_server(
                         state["config"]["modules"]["bottom_dock"] = want_dock
                         save_config(state["config"], eff_cfg_path)
                         watch_mtimes[eff_cfg_path] = eff_cfg_path.stat().st_mtime
-                        allow_web = bool(state["config"].get("allow_web_overlay", False))
                         gen = _schedule_apply_locked(
                             apply_topbar=True,
                             apply_reserved=True,
                             reconcile=True,
                             sync_awdive=True,
-                            zen_web_overlay=allow_web,
-                            close_web_overlay=(not allow_web),
+                            zen_web_overlay=True,
+                            close_web_overlay=False,
                             poke_hearth=False,
                         )
                         body = {
@@ -6514,7 +6558,7 @@ def create_daemon_server(
                     resp_body = json.dumps({
                         "ok": True,
                         "color_scheme": nxt_sc,
-                        "is_light": (nxt_sc == "stone"),
+                        "is_light": (nxt_sc == "daylight"),
                         "preset": preset_app,
                         "ui_shell": cur_sh_app,
                         "apply_gen": gen,
@@ -7016,6 +7060,7 @@ def apply_layout_command(
                 for d_pat in zen_kill_pats:
                     _kill_matching_procs(d_pat)
                 _close_web_overlay_windows()
+                _launch_zen_openaw_app(cfg, home=eff_home or HOME)
             want_dock_zen = (
                 (not want_hotbar_zen)
                 and bool(cfg.get("modules", {}).get("bottom_dock", False))
@@ -7047,6 +7092,7 @@ def apply_layout_command(
             is_real_home = (eff_home is None) or (eff_home.resolve() == HOME.resolve())
             if is_real_home:
                 _close_web_overlay_windows()
+                _park_zen_openaw_windows()
             cur_shell = str(cfg.get("ui_shell") or "aitheros").strip().lower()
             is_hearth_live = cur_shell in ("hearth", "family", "seed", "aither-hearth")
             is_uprize_live = cur_shell in ("uprizeos", "uprize", "activity", "spatial")
@@ -8286,7 +8332,7 @@ def apply_ui_shell(
                 body = "Local fairies.space Tier 4 desktop, /hpc Topology & Estimator, awzeal-3fs & MoLoRA"
             else:
                 title = "◈ AitherOS · Pro Expanded"
-                body = "Same living seed expanded into AitherOS with cyan cockpit, MMO hotbar & rails"
+                body = "Same living seed expanded into AitherOS with Electric Blue cockpit, MMO hotbar & rails"
             subprocess.Popen(
                 ["notify-send", "-a", "AitherLayout", "-t", "2600", "-h", "string:x-canonical-private-synchronous:layout-theme", title, body],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -8332,7 +8378,7 @@ def apply_progression_stage(
             home=home,
             live=live,
         )
-        return {**res, "stage": "zen", "zen_overlay_url": "https://aitherium.com/os/?mode=overlay"}
+        return {**res, "stage": "zen", "zen_overlay_url": ZEN_OPENAW_URL}
     cur_cfg = load_config(cfg_path)
     resolved = normalize_progression_stage(t_norm, str(cur_cfg.get("ui_shell") or "hearth"))
     return apply_ui_shell(
@@ -8425,7 +8471,7 @@ BOOT_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     "occupysaas-suite": {
         "name": "occupysaas-suite",
-        "label": "OccupySaaS WorkOS Business Suite",
+        "label": "OccupySaaS Business Suite",
         "description": "Full 6-app sovereign OccupySaaS suite: ZeroAuthy (:8443), SalesCompel (:8080), Gidora (:8084), SignXLine (:8444), Sophidora (:8086), Servidora (:8088).",
         "default_enabled": False,
         "opt_in": True,
@@ -8641,8 +8687,8 @@ def main(argv: List[str]) -> int:
     p_tb.add_argument("mode", choices=["single", "dual"])
     sub.add_parser("toggle-topbar")
     sub.add_parser("cycle-theme")
-    p_cs = sub.add_parser("color-scheme", help="Switch curated contrasting color theme across all 4 OS editions")
-    p_cs.add_argument("scheme", choices=["obsidian", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle", "status"])
+    p_cs = sub.add_parser("color-scheme", help="Switch openaw.org 6-theme palette across all 4 OS editions")
+    p_cs.add_argument("scheme", choices=["aither", "nixmas", "frost", "hearth", "obsidian", "daylight", "light", "dark", "stone", "nordic", "forest", "contrast", "toggle", "status"])
     p_th = sub.add_parser("set-theme")
     p_th.add_argument("--preset", choices=sorted(PRESETS.keys()))
     p_th.add_argument("--accent")
@@ -8762,7 +8808,7 @@ def main(argv: List[str]) -> int:
         cfg = load_config()
         cur_sc = _resolve_color_scheme(cfg)
         if args.scheme == "status":
-            print(json.dumps({"ok": True, "color_scheme": cur_sc, "is_light": (cur_sc == "stone"), "ui_shell": cfg.get("ui_shell", "aitheros")}, indent=2))
+            print(json.dumps({"ok": True, "color_scheme": cur_sc, "is_light": (cur_sc == "daylight"), "ui_shell": cfg.get("ui_shell", "aitheros")}, indent=2))
             return 0
         d_res = _delegate_appearance_to_daemon(args.scheme)
         if d_res is not None:
@@ -8782,7 +8828,7 @@ def main(argv: List[str]) -> int:
         apply_theme(resolve_theme_dict(cfg), sync_live_file=True, ui_shell=str(cfg.get("ui_shell") or "aitheros"))
         _poke_uprize_desktop(f"appearance {nxt_sc}")
         _poke_hearth_desktop(f"appearance {nxt_sc}")
-        print(json.dumps({"ok": True, "color_scheme": nxt_sc, "is_light": (nxt_sc == "stone"), "preset": preset_cs}, indent=2))
+        print(json.dumps({"ok": True, "color_scheme": nxt_sc, "is_light": (nxt_sc == "daylight"), "preset": preset_cs}, indent=2))
         return 0
     if args.cmd == "cycle-theme":
         names = sorted(PRESETS.keys())

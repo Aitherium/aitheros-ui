@@ -269,7 +269,7 @@ NATIVE_BRIDGE_INJECT_JS = """
       const btn = document.createElement("button");
       btn.type = "button";
       btn.setAttribute("data-uprize-stage-btn", "fairies");
-      btn.title = "FAIRIES — Tier 4 HPC Supercomputer Cluster OS (fairies.space)";
+      btn.title = "FAIRIES — Tier 4 HPC Supercomputer Cluster OS";
       btn.className = "rounded-full px-3 py-1 font-medium transition border border-transparent text-slate-400 hover:bg-white/[0.05] hover:text-amber-200";
       btn.style.color = "#e8b04a";
       btn.textContent = "✦ FAIRIES";
@@ -526,6 +526,14 @@ def resolve_bridge_action(
             return [str(lbin / "awnix-open-browser"), safe_url]
         if app in ("aitherbrowser", "aither-browser") and safe_url:
             return [str(lbin / "awnix-open-browser"), "--aitherbrowser", safe_url]
+        if app in ("openaw-deployed", "deployed-app"):
+            raw_u = p.get("url")
+            if raw_u is None or str(raw_u).strip() == "":
+                return [str(lbin / "awnix-open-app"), "https://www.openaw.org/", "openaw-deployed"]
+            if safe_url:
+                slug_s = re.sub(r"[^a-z0-9_-]+", "-", str(p.get("slug") or p.get("name") or "openaw-app").lower()).strip("-") or "openaw-app"
+                return [str(lbin / "awnix-open-app"), safe_url, slug_s]
+            return None
         app_map: Dict[str, List[str]] = {
             "files": [str(lbin / "awnix-strata-files")],
             "strata": [str(lbin / "awnix-strata-files")],
@@ -540,14 +548,14 @@ def resolve_bridge_action(
             "inbox": [str(lbin / "awnix-decisions")],
             "zeroauthy": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "zeroauthy"],
             "salescompel": [str(lbin / "awnix-a2ui-host"), "launch", "--app", "salescompel"],
-            "gidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8084/", "gidora-issues"],
-            "signxline": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8444/", "signxline-esign"],
-            "sophidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8086/", "sophidora-wiki"],
-            "servidora": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8088/", "servidora-itsm"],
-            "serenehr": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8089/", "serenehr-people"],
-            "whisperwell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8091/", "whisperwell-chat"],
-            "greetwell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8093/", "greetwell-support"],
-            "datawell": [str(lbin / "awnix-open-app"), "http://127.0.0.1:8095/", "datawell-obs"],
+            "gidora": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8084/", "gidora-issues"] if _probe_port(8084, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "gidora"]),
+            "signxline": ([str(lbin / "awnix-open-app"), "https://127.0.0.1:8444/", "signxline-esign"] if _probe_port(8444, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "signxline"]),
+            "sophidora": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8086/", "sophidora-wiki"] if _probe_port(8086, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "sophidora"]),
+            "servidora": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8088/", "servidora-itsm"] if _probe_port(8088, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "servidora"]),
+            "serenehr": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8089/", "serenehr-people"] if _probe_port(8089, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "serenehr"]),
+            "whisperwell": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8091/", "whisperwell-chat"] if _probe_port(8091, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "whisperwell"]),
+            "greetwell": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8093/", "greetwell-support"] if _probe_port(8093, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "greetwell"]),
+            "datawell": ([str(lbin / "awnix-open-app"), "http://127.0.0.1:8095/", "datawell-obs"] if _probe_port(8095, 0.04) else [str(lbin / "awnix-uprize-desktop"), "--scene", "datawell"]),
             "occupysaas": [str(lbin / "awnix-uprize-desktop"), "--scene", "occupysaas"],
             "hydra-desk": [str(lbin / "awnix-uprize-desktop"), "--scene", "hydra-desk"],
             "hydra_desk": [str(lbin / "awnix-uprize-desktop"), "--scene", "hydra-desk"],
@@ -584,9 +592,9 @@ def resolve_bridge_action(
             "calm": [str(lbin / "awnix-settings"), "--tab", "care"],
             "chat": [str(lbin / "awnix-chat")],
             "aither-chat": [str(lbin / "awnix-chat")],
-            "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
-            "aithermail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
-            "aither-mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
+            "mail": ([str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"] if _probe_port(8205, 0.04) else [str(lbin / "awnix-open-app"), "https://mail.proton.me/", "proton-mail"]),
+            "aithermail": ([str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"] if _probe_port(8205, 0.04) else [str(lbin / "awnix-open-app"), "https://mail.proton.me/", "proton-mail"]),
+            "aither-mail": ([str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"] if _probe_port(8205, 0.04) else [str(lbin / "awnix-open-app"), "https://mail.proton.me/", "proton-mail"]),
             "proton-mail": [str(lbin / "awnix-open-app"), "https://mail.proton.me/", "proton-mail"],
             "aitherbrowser": [str(lbin / "awnix-open-browser"), "--aitherbrowser"],
             "aither-browser": [str(lbin / "awnix-open-browser"), "--aitherbrowser"],
@@ -959,19 +967,25 @@ def _read_active_os_tier(home: Optional[Path] = None) -> str:
     return "uprizeos"
 
 
-_VALID_THEME_MODES = ("obsidian", "stone", "nordic", "forest", "contrast")
+_VALID_THEME_MODES = ("aither", "graphite", "platinum", "nixmas", "frost", "hearth", "obsidian", "daylight")
 
 
 def _normalize_theme_mode(raw: Any) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("stone", "light", "daylight", "paper", "warm-stone", "high-contrast-light"):
-        return "stone"
-    if s in ("nordic", "slate", "nordic-slate", "dusk"):
-        return "nordic"
-    if s in ("forest", "ember", "botanical", "forest-ember"):
-        return "forest"
-    if s in ("contrast", "high-contrast", "studio"):
-        return "contrast"
+    if s in ("daylight", "light", "stone", "paper", "warm-stone", "high-contrast-light"):
+        return "daylight"
+    if s in ("graphite", "grey"):
+        return "graphite"
+    if s == "platinum":
+        return "platinum"
+    if s in ("aither", "contrast", "high-contrast", "studio", "electric-blue"):
+        return "aither"
+    if s in ("nixmas", "holiday", "forest", "ember", "botanical", "forest-ember"):
+        return "nixmas"
+    if s in ("frost", "arctic", "glacier", "nordic", "slate", "nordic-slate", "dusk"):
+        return "frost"
+    if s in ("hearth", "fireside", "warm", "candle"):
+        return "hearth"
     return "obsidian"
 
 
@@ -1051,7 +1065,7 @@ def dispatch_appearance_switch(
 ) -> Dict[str, Any]:
     """Switch desktop curated theme palette via serialized aither-desktop daemon or CLI fallback."""
     raw = str(body.get("scheme") or body.get("appearance") or body.get("color_scheme") or "toggle").strip().lower()
-    if raw not in ("obsidian", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle"):
+    if raw not in ("aither", "graphite", "grey", "platinum", "nixmas", "frost", "hearth", "obsidian", "daylight", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle"):
         return {"ok": False, "error": f"unsupported scheme: {raw}"}
     norm = "toggle" if raw == "toggle" else _normalize_theme_mode(raw)
     h = home or Path.home()
@@ -1187,7 +1201,7 @@ def collect_os_snapshot() -> Dict[str, Any]:
         "uiShell": active_tier,
         "stage": active_tier,
         "colorScheme": color_scheme,
-        "isLight": (color_scheme == "stone"),
+        "isLight": (color_scheme == "daylight"),
         "services": services,
         "drive": drive_st,
         "ts": round(time.time(), 2),
@@ -1688,6 +1702,10 @@ PLATFORM_API_PREFIXES = (
     "/api/awm/",
     "/api/graph/",
     "/api/apps/",
+    "/api/openaw/",
+    "/api/uprize/telemetry",
+    "/api/uprize/triage",
+    "/api/now/",
     "/api/a2a/",
     "/api/mcp-ui/",
     "/api/spatial/",
@@ -3143,6 +3161,90 @@ def _platform_route_m4_m5(
     return None
 
 
+
+def _uprize_deployed_apps(method: str, body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "deployed-apps.json"
+    apps: List[Dict[str, Any]] = []
+    if cfg_p.is_file():
+        try:
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            rows = raw.get("apps") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for item in rows:
+                if isinstance(item, dict) and _sanitize_open_url(item.get("url") or item.get("deployed_url")):
+                    apps.append(item)
+        except Exception:
+            apps = []
+    if method == "POST":
+        b = body or {}
+        url = _sanitize_open_url(b.get("url") or b.get("deployed_url"))
+        if not url:
+            return 400, {"ok": False, "error": "invalid_url"}
+        name = str(b.get("name") or b.get("title") or b.get("script_name") or "OpenAW App").strip()[:80]
+        slug = re.sub(r"[^a-z0-9_-]+", "-", str(b.get("slug") or b.get("id") or name).lower()).strip("-") or f"app-{int(time.time())}"
+        entry = {"id": slug, "slug": slug, "name": name, "url": url, "description": str(b.get("description") or "Deployed from OpenAW to desktop").strip()[:180], "source": str(b.get("source") or "openaw-deploy"), "category": "projects", "updated_at": round(time.time(), 2)}
+        apps = [entry] + [a for a in apps if a.get("id") != slug and a.get("url") != url]
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        cfg_p.write_text(json.dumps({"schema": 1, "apps": apps[:64], "updated_at": round(time.time(), 2)}, indent=2) + "\n", encoding="utf-8")
+        return 200, {"ok": True, "app": entry, "apps": apps}
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1" and os.environ.get("AITHER_OFFLINE") != "1":
+        base_oa = os.environ.get("AITHER_OPENAW_URL", "https://www.openaw.org").rstrip("/")
+        by_url = {str(a.get("url")): dict(a) for a in apps if a.get("url")}
+        synced = False
+        for ep in ("/api/my/apps", "/api/wfp/apps"):
+            try:
+                req = urllib.request.Request(f"{base_oa}{ep}", headers={"Accept": "application/json", "User-Agent": "AitherUprize/1.0"})
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    if 200 <= int(resp.status) < 300:
+                        doc = json.loads(resp.read(262144).decode("utf-8", errors="ignore") or "{}")
+                        for it in (doc.get("apps") or doc.get("items") or []):
+                            if not isinstance(it, dict):
+                                continue
+                            u = _sanitize_open_url(it.get("url") or it.get("deployed_url") or it.get("live_url"))
+                            if not u:
+                                continue
+                            nm = str(it.get("name") or it.get("title") or it.get("script_name") or "OpenAW App").strip()[:80]
+                            sl = re.sub(r"[^a-z0-9_-]+", "-", str(it.get("slug") or it.get("id") or nm).lower()).strip("-") or "openaw-app"
+                            by_url[u] = {"id": sl, "slug": sl, "name": nm, "url": u, "description": str(it.get("description") or "OpenAW Build App deployment").strip()[:180], "source": "openaw.org", "category": "projects"}
+                            synced = True
+            except Exception:
+                continue
+        if synced:
+            apps = list(by_url.values())
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(json.dumps({"schema": 1, "apps": apps[:64], "updated_at": round(time.time(), 2)}, indent=2) + "\n", encoding="utf-8")
+    return 200, {"ok": True, "apps": apps}
+
+
+def _uprize_apps_catalog(home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    _, dep = _uprize_deployed_apps("GET", None, home=home)
+    deployed = list(dep.get("apps") or [])
+    return 200, {
+        "ok": True,
+        "taxonomy": {
+            "projects": deployed,
+            "completed_apps": [
+                {"id": "salescompel", "name": "SalesCompel", "description": "Native sovereign CRM & pipeline desk", "category": "completed_apps", "app_id": "salescompel"},
+                {"id": "gidora", "name": "Gidora", "description": "Engineering issues, triage & sprint tracker", "category": "completed_apps", "app_id": "gidora"},
+                {"id": "signxline", "name": "SignXLine", "description": "Cryptographic e-signature & contract flow", "category": "completed_apps", "app_id": "signxline"},
+                {"id": "sophidora", "name": "Sophidora", "description": "Team wiki & verified knowledge base", "category": "completed_apps", "app_id": "sophidora"},
+                {"id": "servidora", "name": "Servidora", "description": "ITSM incidents, SLAs & service catalog", "category": "completed_apps", "app_id": "servidora"},
+                {"id": "serenehr", "name": "SereneHR", "description": "People directory, onboarding & PTO", "category": "completed_apps", "app_id": "serenehr"},
+                {"id": "whisperwell", "name": "Whisperwell", "description": "Private team rooms & encrypted chat", "category": "completed_apps", "app_id": "whisperwell"},
+                {"id": "greetwell", "name": "Greetwell", "description": "Customer inbox & escalation desk", "category": "completed_apps", "app_id": "greetwell"},
+                {"id": "datawell", "name": "DataWell", "description": "Observability, metrics & trace explorer", "category": "completed_apps", "app_id": "datawell"},
+                {"id": "zeroauthy", "name": "ZeroAuthy", "description": "Sovereign OIDC, Passkeys & SSO identity", "category": "completed_apps", "app_id": "zeroauthy"},
+            ],
+            "completed_solutions": [
+                {"id": "occupysaas-suite", "name": "OccupySaaS Sovereign Business Suite", "description": "Full 10-Headed Hydra enterprise suite inside UprizeOS", "category": "completed_solutions", "app_id": "occupysaas"},
+                {"id": "sovereign-dev-studio", "name": "Sovereign Dev Studio", "description": "AitherOS workstation + OpenAW + awsh + Strata files", "category": "completed_solutions", "app_id": "mission-control"},
+                {"id": "homeos-personal-suite", "name": "HomeOS Personal Suite", "description": "OpenAW Ask/Search, Chat, Feed, Spaces, Messaging & Notes", "category": "completed_solutions", "app_id": "openaw"},
+            ],
+        },
+        "deployed_apps": deployed,
+    }
+
+
 def platform_route(
     method: str,
     path: str,
@@ -3160,6 +3262,48 @@ def platform_route(
         return str(vals[0]) if vals else default
 
     # ── M1: Extensions / AitherShop / Hardware posture ──
+    if path == "/api/uprize/telemetry" and m == "GET":
+        snap = collect_os_snapshot()
+        return 200, {
+            "ok": True,
+            "source": "uprize-local",
+            "ts": snap.get("ts"),
+            "ui_shell": snap.get("uiShell", "uprizeos"),
+            "color_scheme": snap.get("colorScheme", "aither"),
+            "services": snap.get("services") or {},
+            "summary": {"edge_workers": 0, "microswarms": 1, "local_ready": True},
+        }
+    if path == "/api/uprize/triage" and m == "POST":
+        target = str(body.get("target") or "microswarm").strip()[:48]
+        items = body.get("items") if isinstance(body.get("items"), list) else []
+        prompt_t = str(body.get("prompt") or "").strip()[:280]
+        return 200, {
+            "ok": True,
+            "target": target,
+            "items_count": len(items),
+            "summary": f"Triaged {len(items)} item(s) via {target}" if items else (f"Triaged prompt via {target}: {prompt_t}" if prompt_t else f"{target} ready"),
+            "results": items[:25],
+            "ts": round(time.time(), 2),
+        }
+    if path == "/api/now/table/incident" and m in ("GET", "POST"):
+        org = str(q1("project") or q1("org") or body.get("project") or body.get("org") or "acme").strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(org):
+            org = "acme"
+        if m == "GET":
+            inv = platform_invoke(OCCUPYSAAS_MODULE, ("servidora_list_incidents",), named={"org": org})
+            return _platform_payload(inv, "incidents")
+        inc_body = {
+            "short_description": str(body.get("short_description") or body.get("title") or "Incident").strip()[:200],
+            "description": str(body.get("description") or "").strip()[:2000],
+            "category": str(body.get("category") or "infrastructure").strip()[:48],
+            "priority": f"P{str(body.get('impact') or '3').strip()[:1]}",
+        }
+        inv = platform_invoke(OCCUPYSAAS_MODULE, ("servidora_create_incident",), named={"org": org, "body": inc_body})
+        return _platform_payload(inv, "incident")
+    if path == "/api/openaw/deployed-apps" and m in ("GET", "POST"):
+        return _uprize_deployed_apps(m, body)
+    if path == "/api/apps/catalog" and m == "GET":
+        return _uprize_apps_catalog()
     if path == "/api/extensions" and m == "GET":
         kind = (q1("kind", "all") or "all").strip().lower()
         if kind not in EXTENSION_KINDS:
@@ -6485,7 +6629,7 @@ if _GTK_AVAILABLE:
 
             zen_btn = Gtk.Button(label="✦ Zen")
             zen_btn.add_css_class("up-pill")
-            zen_btn.set_tooltip_text("Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay")
+            zen_btn.set_tooltip_text("Zen Mode — distraction-free OpenAW app & UI")
             zen_btn.connect("clicked", lambda *_: _spawn_detached(resolve_bridge_action("shell.switch", {"target": "zen"}) or []))
             top.append(zen_btn)
 
@@ -7186,14 +7330,17 @@ if _WEBKIT_AVAILABLE:
             if self.webview is None:
                 return
             bg_map = {
-                "stone": "#e2dcd0",
-                "nordic": "#1f3339",
-                "forest": "#12241b",
-                "contrast": "#000000",
-                "obsidian": "#030508",
+                "aither": "#07080b",
+                "graphite": "#13151a",
+                "platinum": "#07080b",
+                "nixmas": "#060c0e",
+                "frost": "#070b13",
+                "hearth": "#0d0907",
+                "obsidian": "#0d0c0a",
+                "daylight": "#f5f2eb",
             }
             rgba = Gdk.RGBA()
-            rgba.parse(bg_map.get(s, "#030508"))
+            rgba.parse(bg_map.get(s, "#0d0c0a"))
             self.webview.set_background_color(rgba)
             js = (
                 f"document.documentElement.dataset.appearance = {json.dumps(s)};"

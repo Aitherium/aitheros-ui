@@ -670,12 +670,12 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     assert prof_h["palette"]["primary"].lower() == "#f4a261"
     assert prof_h["bottom_pad"] == 0
 
-    # Stage 2: AitherOS (Command · Expanded from Seed) — cyan #00e5ff, bottom_pad 64px for default-ON Action Bar
+    # Stage 2: AitherOS (Command · Expanded from Seed) — Electric Blue #38bdf8, bottom_pad 64px for default-ON Action Bar
     ad.apply_ui_shell("aitheros", open_surface=False, cfg_path=cfg_p, waybar_dir=wb_dir, theme_dir=th_dir, src_dir=LINUX_DIR, home=tmp_path, live=False)
     prof_a = hd.load_active_shell_profile(home=tmp_path)
     assert prof_a["stage"] == "aitheros"
     assert prof_a["tier"] == "Command"
-    assert prof_a["palette"]["primary"].lower() == "#00e5ff"
+    assert prof_a["palette"]["primary"].lower() == "#38bdf8"
     assert prof_a["bottom_pad"] == 64
     # When user explicitly opts out of mmo_hotbar, bottom_pad collapses back to 0px
     cfg_opt_a = json.loads(cfg_p.read_text(encoding="utf-8"))
@@ -743,7 +743,7 @@ def test_reconciled_four_modes_progression_and_retired_gtk_pill(tmp_path: Path, 
     # 4. Theme loading in awnix-os-overlay across Hearth / AitherOS / UprizeOS
     for shell, accent, glyph in (
         ("hearth", "#f4a261", "✿"),
-        ("aitheros", "#00e5ff", "◈"),
+        ("aitheros", "#38bdf8", "◈"),
         ("uprizeos", "#10b981", "▲"),
     ):
         (th_dir / "darkglass-live.json").write_text(
@@ -967,7 +967,7 @@ def test_drive_four_mode_shell_parity_and_self_heal(tmp_path: Path, monkeypatch)
     pl_h = ad.build_awdive_theme_payload(cfg={"ui_shell": "hearth", "layout_mode": "desktop"}, home=tmp_path)
     assert pl_h["ui_shell"] == "hearth" and pl_h["accent"].lower() == "#f4a261"
     pl_a = ad.build_awdive_theme_payload(cfg={"ui_shell": "aitheros", "layout_mode": "command"}, home=tmp_path)
-    assert pl_a["ui_shell"] == "aitheros" and pl_a["accent"].lower() == "#00e5ff"
+    assert pl_a["ui_shell"] == "aitheros" and pl_a["accent"].lower() == "#38bdf8"
     pl_u = ad.build_awdive_theme_payload(cfg={"ui_shell": "uprizeos", "layout_mode": "command"}, home=tmp_path)
     assert pl_u["ui_shell"] == "uprizeos" and pl_u["accent"].lower() == "#10b981"
     pl_z = ad.build_awdive_theme_payload(cfg={"ui_shell": "hearth", "layout_mode": "zen"}, home=tmp_path)

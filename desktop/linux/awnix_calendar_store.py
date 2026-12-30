@@ -29,7 +29,7 @@ except Exception:
 
 WEEKDAY_KEYS: Tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 PRIORITIES: Tuple[str, ...] = ("low", "med", "high")
-EVENT_COLORS: Tuple[str, ...] = ("#00E5FF", "#10B981", "#F59E0B", "#A78BFA", "#F472B6", "#FB7185")
+EVENT_COLORS: Tuple[str, ...] = ("#38BDF8", "#10B981", "#F59E0B", "#A78BFA", "#F472B6", "#FB7185")
 
 
 def default_db_path(home: Optional[Path] = None) -> Path:
@@ -162,7 +162,7 @@ class CalendarStore:
                     start_time TEXT NOT NULL DEFAULT '',
                     end_time TEXT NOT NULL DEFAULT '',
                     notes TEXT NOT NULL DEFAULT '',
-                    color TEXT NOT NULL DEFAULT '#00E5FF',
+                    color TEXT NOT NULL DEFAULT '#38BDF8',
                     remind_min INTEGER NOT NULL DEFAULT 10,
                     reminded_at TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
@@ -232,7 +232,7 @@ class CalendarStore:
         start_time: str = "",
         end_time: str = "",
         notes: str = "",
-        color: str = "#00E5FF",
+        color: str = "#38BDF8",
         remind_min: int = 10,
     ) -> Dict[str, Any]:
         clean_title = str(title or "").strip()
@@ -247,7 +247,7 @@ class CalendarStore:
             raise ValueError("Start time must be HH:MM")
         if et and not re.match(r"^\d{2}:\d{2}$", et):
             raise ValueError("End time must be HH:MM")
-        col = color if color in EVENT_COLORS else "#00E5FF"
+        col = color if color in EVENT_COLORS else "#38BDF8"
         rmin = max(-1, min(1440, int(remind_min)))
         eid = f"ev_{uuid.uuid4().hex[:10]}"
         now_s = _now_iso()
@@ -795,11 +795,11 @@ CALENDAR_HTML = r"""<!doctype html>
     --card: #121621;
     --card-hi: #181E2D;
     --line: rgba(148,163,184,0.16);
-    --line-hi: rgba(0,229,255,0.48);
+    --line-hi: rgba(56,189,248,0.48);
     --text: #F1F5F9;
     --dim: #CBD5E1;
     --muted: #7C8BA1;
-    --cyan: #00E5FF;
+    --blue: #38BDF8;
     --green: #34D399;
     --amber: #F59E0B;
     --red: #FB7185;
@@ -822,10 +822,10 @@ CALENDAR_HTML = r"""<!doctype html>
   .hdr {
     padding: 12px 14px 10px; border-bottom: 1px solid var(--line);
     background: var(--panel); display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
-    border-top: 2px solid var(--cyan);
+    border-top: 2px solid var(--blue);
   }
   .time-now { font-size: 26px; font-weight: 750; letter-spacing: 0.02em; color: #F8FAFC; line-height: 1.08; }
-  .date-now { font-size: 11.5px; color: var(--cyan); margin-top: 2px; }
+  .date-now { font-size: 11.5px; color: var(--blue); margin-top: 2px; }
   .tz-chip {
     margin-top: 4px; display: inline-flex; align-items: center; gap: 6px;
     font-size: 10.5px; color: var(--muted); background: rgba(255,255,255,0.03);
@@ -838,7 +838,7 @@ CALENDAR_HTML = r"""<!doctype html>
     background: rgba(255,255,255,0.04); border: 1px solid var(--line); border-radius: 6px;
     color: var(--muted); padding: 4px 8px; font-size: 11.5px; font-weight: 600; cursor: pointer;
   }
-  .icon-btn:hover { color: #FFF; border-color: var(--line-hi); background: rgba(0,229,255,0.12); }
+  .icon-btn:hover { color: #FFF; border-color: var(--line-hi); background: rgba(56,189,248,0.12); }
 
   .alert-bar {
     display: none; padding: 9px 12px; background: rgba(251,113,133,0.14);
@@ -858,10 +858,10 @@ CALENDAR_HTML = r"""<!doctype html>
     display: flex; align-items: center; justify-content: center; gap: 4px;
   }
   .tab:hover { color: var(--text); background: rgba(255,255,255,0.04); }
-  .tab.active { color: var(--cyan); background: rgba(0,229,255,0.10); border-color: rgba(0,229,255,0.42); }
+  .tab.active { color: var(--blue); background: rgba(56,189,248,0.10); border-color: rgba(56,189,248,0.42); }
   .badge {
     font-size: 9.5px; padding: 0 4px; border-radius: 99px;
-    background: rgba(0,229,255,0.18); color: var(--cyan); font-weight: 700;
+    background: rgba(56,189,248,0.18); color: var(--blue); font-weight: 700;
   }
   .badge.zero { display: none; }
 
@@ -876,13 +876,13 @@ CALENDAR_HTML = r"""<!doctype html>
     background: var(--card); border: 1px solid var(--line); border-radius: 6px;
     color: var(--text); font-size: 11.5px; font-weight: 600; padding: 5px 9px; cursor: pointer;
   }
-  .btn:hover { background: rgba(0,229,255,0.12); border-color: var(--line-hi); color: #FFF; }
-  .btn.primary { color: #041014; background: var(--cyan); border-color: var(--cyan); font-weight: 750; }
+  .btn:hover { background: rgba(56,189,248,0.12); border-color: var(--line-hi); color: #FFF; }
+  .btn.primary { color: #041014; background: var(--blue); border-color: var(--blue); font-weight: 750; }
   .btn.primary:hover { background: #38EEFF; }
   .btn.danger { color: var(--red); border-color: rgba(251,113,133,0.4); }
   .btn.danger:hover { background: rgba(251,113,133,0.16); color: #FFF; }
   .btn.sm { padding: 3px 7px; font-size: 10.5px; }
-  .btn.active { color: #041014; background: var(--cyan); border-color: var(--cyan); font-weight: 750; }
+  .btn.active { color: #041014; background: var(--blue); border-color: var(--blue); font-weight: 750; }
 
   .dow {
     display: grid; grid-template-columns: repeat(7, 1fr); gap: 3px;
@@ -896,8 +896,8 @@ CALENDAR_HTML = r"""<!doctype html>
   }
   .day:hover { background: rgba(255,255,255,0.06); border-color: var(--line); }
   .day.dim { color: #475569; }
-  .day.today { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.45); color: var(--cyan); font-weight: 750; }
-  .day.selected { background: rgba(0,229,255,0.22); border-color: var(--cyan); color: #FFF; font-weight: 800; }
+  .day.today { background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); color: var(--blue); font-weight: 750; }
+  .day.selected { background: rgba(56,189,248,0.22); border-color: var(--blue); color: #FFF; font-weight: 800; }
   .dots { display: flex; gap: 2px; position: absolute; bottom: 3px; }
   .dot { width: 4px; height: 4px; border-radius: 50%; }
 
@@ -937,17 +937,17 @@ CALENDAR_HTML = r"""<!doctype html>
     background: #080B12; border: 1px solid var(--line); border-radius: 5px;
     color: var(--muted); font-size: 10.5px; font-weight: 700; padding: 4px 0; cursor: pointer; text-align: center;
   }
-  .wk-btn.on { color: #041014; background: var(--cyan); border-color: var(--cyan); }
+  .wk-btn.on { color: #041014; background: var(--blue); border-color: var(--blue); }
 
   .presets { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
   .tmr-time { font-size: 22px; font-weight: 750; color: #F8FAFC; letter-spacing: 0.03em; }
   .tmr-time.ringing { color: var(--red); }
   .prog-bg { height: 4px; background: #1B2335; border-radius: 99px; overflow: hidden; margin-top: 5px; }
-  .prog-fill { height: 100%; background: var(--cyan); transition: width 0.25s linear; }
+  .prog-fill { height: 100%; background: var(--blue); transition: width 0.25s linear; }
 
-  .sw-display { font-size: 28px; font-weight: 750; text-align: center; letter-spacing: 0.04em; padding: 4px 0; color: var(--cyan); }
+  .sw-display { font-size: 28px; font-weight: 750; text-align: center; letter-spacing: 0.04em; padding: 4px 0; color: var(--blue); }
   .empty { text-align: center; color: var(--muted); font-size: 11.5px; padding: 14px 6px; border: 1px dashed var(--line); border-radius: 7px; }
-  .msg { font-size: 10.5px; color: var(--cyan); min-height: 14px; }
+  .msg { font-size: 10.5px; color: var(--blue); min-height: 14px; }
 </style>
 </head>
 <body>
@@ -1116,7 +1116,7 @@ CALENDAR_HTML = r"""<!doctype html>
     <div class="pane" id="pane-tz">
       <div class="card">
         <div class="sec-hdr"><span>SYSTEM TIMEZONE</span><span id="tzNtp" class="mono">NTP</span></div>
-        <div class="mono" id="tzCur" style="font-size:13px;color:var(--cyan);font-weight:700">Detecting timezone...</div>
+        <div class="mono" id="tzCur" style="font-size:13px;color:var(--blue);font-weight:700">Detecting timezone...</div>
         <div class="row">
           <button class="btn" id="btnAutoTz" style="flex:1">Auto TZ: ...</button>
           <button class="btn" id="btnSyncTz">Sync Now</button>
@@ -1244,7 +1244,7 @@ CALENDAR_HTML = r"""<!doctype html>
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
     const prevMonthDays = new Date(viewYear, viewMonth, 0).getDate();
     const evByDate = {};
-    (state.events || []).forEach(e => { (evByDate[e.date] ||= []).push(e.color || "#00E5FF"); });
+    (state.events || []).forEach(e => { (evByDate[e.date] ||= []).push(e.color || "#38BDF8"); });
     const tskByDate = {};
     (state.tasks || []).forEach(t => { if (!t.done && t.due_date) tskByDate[t.due_date] = true; });
 
@@ -1300,7 +1300,7 @@ CALENDAR_HTML = r"""<!doctype html>
     box.innerHTML = evs.map(e => {
       const tm = e.start_time ? (e.end_time ? `${e.start_time}–${e.end_time}` : e.start_time) : "All day";
       const rem = e.remind_min >= 0 && e.start_time ? ` · alert ${e.remind_min}m` : "";
-      return `<div class="item" style="border-left:3px solid ${esc(e.color || '#00E5FF')}">
+      return `<div class="item" style="border-left:3px solid ${esc(e.color || '#38BDF8')}">
         <div class="item-main">
           <div class="item-title">${esc(e.title)}</div>
           <div class="item-sub mono">${esc(tm)}${esc(rem)}${e.notes ? " · " + esc(e.notes) : ""}</div>

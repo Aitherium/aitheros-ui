@@ -98,7 +98,7 @@ def test_mesh_target_worker_lending_and_hearth_consent_persistence():
         assert hc["continuous_voice"] is True
 
         for pal_id, expected_accent in (
-            ("aither", "#00E5FF"),
+            ("aither", "#38BDF8"),
             ("hearth", "#FF8950"),
             ("violet", "#907AE9"),
         ):

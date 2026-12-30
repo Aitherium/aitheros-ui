@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List
@@ -184,23 +185,32 @@ def test_a2ui_host_rejects_audio_lora_hallucinations_and_parses_structured_json(
 
 
 def test_contrasting_light_presets_for_all_four_os_editions_and_appearance_persistence() -> None:
-    """All 4 OS editions expose curated 5-theme contrasting presets (obsidian/stone/nordic/forest/contrast) and preserve color_scheme across OS switches."""
+    """All 4 OS editions expose exact openaw.org 6-theme presets (aither/nixmas/frost/hearth/obsidian/daylight) + legacy aliases."""
     ad = _load("ad_light_presets_test", "aither-desktop")
     for stage in ("hearth", "aitheros", "uprizeos", "fairies"):
-        for mode in ("stone", "nordic", "forest", "contrast"):
+        for mode in ("aither", "nixmas", "frost", "hearth", "obsidian", "daylight"):
             preset = f"{stage}-{mode}"
-            assert preset in ad.PRESETS, f"Missing curated preset {preset}"
+            assert preset in ad.PRESETS, f"Missing openaw.org preset {preset}"
             assert ad._resolve_preset_for_stage(stage, {"color_scheme": mode}) == preset
-        # Legacy 'light' alias maps cleanly to editorial Warm Stone
-        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "light"}) == f"{stage}-stone"
-        assert ad.PRESETS[f"{stage}-stone"].get("is_light") is True
-        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "obsidian"}) != f"{stage}-stone"
-    assert ad._resolve_color_scheme({"color_scheme": "stone"}) == "stone"
-    assert ad._resolve_color_scheme({"color_scheme": "nordic"}) == "nordic"
-    assert ad._resolve_color_scheme({"color_scheme": "forest"}) == "forest"
-    assert ad._resolve_color_scheme({"color_scheme": "contrast"}) == "contrast"
+        # Legacy aliases map cleanly to exact openaw.org themes
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "light"}) == f"{stage}-daylight"
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "stone"}) == f"{stage}-daylight"
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "nordic"}) == f"{stage}-frost"
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "forest"}) == f"{stage}-nixmas"
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "contrast"}) == f"{stage}-aither"
+        assert ad.PRESETS[f"{stage}-daylight"].get("is_light") is True
+        assert ad.PRESETS[f"{stage}-daylight"].get("bg_deep") == "#f5f2eb"
+        assert ad.PRESETS[f"{stage}-daylight"].get("bg_surface") == "#fffdf8"
+        assert ad._resolve_preset_for_stage(stage, {"color_scheme": "obsidian"}) != f"{stage}-daylight"
+    assert ad._resolve_color_scheme({"color_scheme": "daylight"}) == "daylight"
+    assert ad._resolve_color_scheme({"color_scheme": "aither"}) == "aither"
+    assert ad._resolve_color_scheme({"color_scheme": "nixmas"}) == "nixmas"
+    assert ad._resolve_color_scheme({"color_scheme": "frost"}) == "frost"
+    assert ad._resolve_color_scheme({"color_scheme": "hearth"}) == "hearth"
     assert ad._resolve_color_scheme({"color_scheme": "dark"}) == "obsidian"
-    assert ad._resolve_color_scheme({"theme": {"is_light": True}}) == "stone"
+    assert ad._resolve_color_scheme({"theme": {"is_light": True}}) == "daylight"
+    # Zen mode points cleanly to OpenAW
+    assert ad.get_progression_stage_status({"ui_shell": "uprizeos", "layout_mode": "zen"})["zen_overlay_url"] == "https://www.openaw.org"
 
 
 def test_warm_standby_surface_transition_zero_cold_stops(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -221,16 +231,16 @@ def test_warm_standby_surface_transition_zero_cold_stops(monkeypatch: pytest.Mon
     monkeypatch.setattr(ad, "_poke_hearth_desktop", lambda cmd="reload": (poked_hearth.append(cmd) or "ok"))
     monkeypatch.setattr(ad.subprocess, "run", lambda cmd, **_kw: (run_calls.append(list(cmd)) or mock.Mock(returncode=0)))
 
-    # Switch to HomeOS (hearth) in nordic theme -> shows hearth, hides uprize in warm standby (0 systemctl stops!)
+    # Switch to HomeOS (hearth) in frost theme -> shows hearth, hides uprize in warm standby (0 systemctl stops!)
     ad._sync_desktop_surface_transition(
         "hearth",
         use_legacy_cairo=False,
         has_hearth_bin=True,
         has_uprize_bin=True,
-        color_scheme="nordic",
+        color_scheme="frost",
         warm_standby=True,
     )
-    assert "appearance nordic" in poked_hearth
+    assert "appearance frost" in poked_hearth
     assert "show hearth" in poked_hearth
     assert "hide" in poked_uprize
     assert run_calls == [], f"Warm standby should not kill services: {run_calls}"
@@ -243,10 +253,10 @@ def test_warm_standby_surface_transition_zero_cold_stops(monkeypatch: pytest.Mon
         use_legacy_cairo=False,
         has_hearth_bin=True,
         has_uprize_bin=True,
-        color_scheme="nordic",
+        color_scheme="aither",
         warm_standby=True,
     )
-    assert "appearance nordic" in poked_uprize
+    assert "appearance aither" in poked_uprize
     assert "tier uprizeos" in poked_uprize
     assert "hide" in poked_hearth
     assert run_calls == [], f"Warm standby should not kill services: {run_calls}"
@@ -318,42 +328,213 @@ def test_a2ui_daemon_timeout_never_spawns_duplicate_and_renders_rich_html_table(
 
 
 def test_five_theme_appearance_bridge_never_clobbers_to_dark_or_toggle(tmp_path: Path) -> None:
-    """Regression: clicking any of the 5 curated palettes must propagate verbatim through both Hearth and UprizeOS hosts."""
-    hd = _load("hd_5theme_bridge_test", "awnix-hearth-desktop")
-    ud = _load("ud_5theme_bridge_test", "awnix-uprize-desktop")
+    """Regression: clicking any of the 6 openaw.org themes propagates verbatim through Hearth and UprizeOS hosts, and gestures/XR are never force-enabled on OS switch."""
+    hd = _load("hd_6theme_bridge_test", "awnix-hearth-desktop")
+    ud = _load("ud_6theme_bridge_test", "awnix-uprize-desktop")
+    ad = _load("ad_6theme_bridge_test", "aither-desktop")
 
-    # 1. Hearth resolve_hearth_action must pass all 5 palettes verbatim (never collapse to 'toggle'!)
-    for mode in ("obsidian", "stone", "nordic", "forest", "contrast"):
+    # 1. Hearth resolve_hearth_action must pass all 6 openaw.org palettes verbatim (never collapse to 'toggle'!)
+    for mode in ("aither", "nixmas", "frost", "hearth", "obsidian", "daylight"):
         argv = hd.resolve_hearth_action("theme.scheme", {"scheme": mode}, home=tmp_path)
         assert argv is not None and argv[-2:] == ["color-scheme", mode], f"Hearth collapsed {mode} -> {argv}"
 
-    # 2. Hearth load_active_shell_profile(override_scheme=...) must return matching palette & color_scheme
+    # 2. Hearth load_active_shell_profile(override_scheme=...) must return exact openaw.org palettes
     for mode, expected_bg in (
-        ("stone", "#e6ded1"),
-        ("nordic", "#232a38"),
-        ("forest", "#1c1511"),
-        ("contrast", "#000000"),
+        ("aither", "#07080b"),
+        ("nixmas", "#060c0e"),
+        ("frost", "#070b13"),
+        ("hearth", "#0d0907"),
+        ("obsidian", "#0d0c0a"),
+        ("daylight", "#f5f2eb"),
     ):
         prof = hd.load_active_shell_profile(home=tmp_path, override_stage="hearth", override_scheme=mode)
         assert prof["color_scheme"] == mode
-        assert prof["is_light"] is (mode == "stone")
+        assert prof["is_light"] is (mode == "daylight")
         assert prof["palette"]["bg_void"] == expected_bg
 
-    # 3. UprizeOS _dispatch_appearance_js must preserve all 5 palettes (never collapse non-'light' to 'dark'!)
+    # 3. UprizeOS _dispatch_appearance_js must preserve all 6 openaw.org themes + legacy aliases
     linux_dir = Path(__file__).resolve().parent.parent
     uprize_src = (linux_dir / "awnix-uprize-desktop").read_text(encoding="utf-8")
     assert 's = _normalize_theme_mode(scheme)' in uprize_src
     assert 's = "light" if str(scheme or "").strip().lower() == "light" else "dark"' not in uprize_src
-    assert ud._normalize_theme_mode("stone") == "stone"
-    assert ud._normalize_theme_mode("nordic") == "nordic"
-    assert ud._normalize_theme_mode("forest") == "forest"
-    assert ud._normalize_theme_mode("contrast") == "contrast"
-    assert ud._normalize_theme_mode("obsidian") == "obsidian"
+    for mode in ("aither", "nixmas", "frost", "hearth", "obsidian", "daylight"):
+        assert ud._normalize_theme_mode(mode) == mode
+    assert ud._normalize_theme_mode("light") == "daylight"
+    assert ud._normalize_theme_mode("stone") == "daylight"
+    assert ud._normalize_theme_mode("nordic") == "frost"
+    assert ud._normalize_theme_mode("forest") == "nixmas"
+    assert ud._normalize_theme_mode("contrast") == "aither"
 
-    # 4. Hearth CSS must explicitly theme .tier-quick-chip & .tier-quick-warm on Warm Stone (zero dark-on-dark!)
+    # 4. Hearth CSS must explicitly theme Daylight (#F5F2EB / #FFFDF8) + Aither/Nixmas/Frost/Hearth/Obsidian
     hcss = (linux_dir / "hearth-web/hearth.css").read_text(encoding="utf-8")
-    assert 'body[data-appearance="stone"] .tier-quick-chip' in hcss
-    assert 'body[data-appearance="stone"] .tier-quick-chip.tier-quick-warm' in hcss
-    assert 'body[data-appearance="stone"] .hearth-headline' in hcss
+    assert 'body[data-appearance="daylight"] .tier-quick-chip' in hcss
+    assert 'body[data-appearance="daylight"] .tier-quick-chip.tier-quick-warm' in hcss
+    assert 'body[data-appearance="aither"] .tier-quick-chip' in hcss
+    assert 'body[data-appearance="nixmas"] .tier-quick-chip' in hcss
+    assert 'body[data-appearance="frost"] .tier-quick-chip' in hcss
+
+    # 5. aither-desktop must NEVER force-start gestures/XR when switching to UprizeOS
+    ad_src = (linux_dir / "aither-desktop").read_text(encoding="utf-8")
+    assert "if mods.get(\"gestures\", True) or is_uprize_shell:" not in ad_src
+    assert '"awnix-xr.service"' not in ad_src.split("spatial_units = [", 1)[1].split("]", 1)[0]
+
+    # 6. awnix-shell-mode must NOT truncate /api/xr/cam (>180 KiB) at 131072 bytes
+    sm_src = (linux_dir / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "resp.read(131072)" not in sm_src
+    assert "resp.read(4 * 1024 * 1024)" in sm_src
+
+    # 7. save_config mirrors ui_shell into legacy ~/.config/aither/desktop.json
+    legacy_dir = tmp_path / ".config" / "aither"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "desktop.json").write_text('{"ui_shell": "fairies"}\n', encoding="utf-8")
+    awnix_cfg = tmp_path / ".config" / "awnix" / "desktop.json"
+    old_home, old_cfg = ad.HOME, ad.DESKTOP_CFG
+    try:
+        ad.HOME = tmp_path
+        ad.DESKTOP_CFG = awnix_cfg
+        ad.save_config({"ui_shell": "uprizeos", "color_scheme": "aither"}, awnix_cfg)
+    finally:
+        ad.HOME = old_home
+        ad.DESKTOP_CFG = old_cfg
+    synced = json.loads((legacy_dir / "desktop.json").read_text(encoding="utf-8"))
+    assert synced["ui_shell"] == "uprizeos"
+    assert synced["color_scheme"] == "aither"
 
 
+
+
+def test_m3_no_teal_cyan_electric_blue_homeos_openaw_and_no_workos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """M3 gate: zero teal/cyan tokens, Electric Blue #38bdf8/#0284c7 + Graphite/Platinum parity, 6px scrollbars, real HomeOS OpenAW views, zero WorkOS UI copy, and zero fairies.space external popups."""
+    linux_dir = Path(__file__).resolve().parent.parent
+    target_files = [
+        "aither-desktop",
+        "awnix-hearth-desktop",
+        "awnix-uprize-desktop",
+        "awnix-shell-mode",
+        "hearth-web/hearth.css",
+        "hearth-web/hearth.js",
+        "hearth-web/hpc.css",
+        "hearth-web/hpc.html",
+        "hearth-web/hpc.js",
+        "hearth-web/index.html",
+    ]
+    banned_re = re.compile(
+        r"(#5ec9cc|#4fd8dc|#0b7a83|#a8faff|#00e5ff|#7adde0|#22d3ee|#2dd4bf"
+        r"|rgba\(\s*79,\s*216,\s*220|rgba\(\s*94,\s*201,\s*204|rgba\(\s*11,\s*122,\s*131"
+        r"|\bcyan\b|\bteal\b)",
+        re.IGNORECASE,
+    )
+    for rel in target_files:
+        txt = (linux_dir / rel).read_text(encoding="utf-8")
+        m = banned_re.search(txt)
+        assert m is None, f"Banned teal/cyan token {m.group(0)!r} found in {rel}"
+
+    # Electric Blue + Obsidian + Graphite + Platinum + 6px thin scrollbars
+    hcss = (linux_dir / "hearth-web/hearth.css").read_text(encoding="utf-8")
+    assert "#38BDF8" in hcss and "#0284C7" in hcss and "#13151A" in hcss and "#E4E8F0" in hcss
+    assert "width: 6px;" in hcss and "height: 6px;" in hcss and "scrollbar-width: thin;" in hcss
+    hpc_css = (linux_dir / "hearth-web/hpc.css").read_text(encoding="utf-8")
+    assert "#38bdf8" in hpc_css and "width: 6px;" in hpc_css
+
+    ad = _load("ad_m3_electric_blue_test", "aither-desktop")
+    assert ad.PRESETS["aitheros-aither"]["accent"].lower() == "#38bdf8"
+    assert ad.PRESETS["aitheros-graphite"]["bg_deep"].lower() == "#13151a"
+    assert ad.PRESETS["aitheros-platinum"]["accent"].lower() == "#e4e8f0"
+    assert ad.BOOT_PROFILES["occupysaas-suite"]["label"] == "OccupySaaS Business Suite"
+
+    hd = _load("hd_m3_electric_blue_test", "awnix-hearth-desktop")
+    prof_a = hd.load_active_shell_profile(home=tmp_path, override_stage="hearth", override_scheme="aither")
+    assert prof_a["palette"]["primary"].lower() == "#38bdf8"
+    assert prof_a["palette"]["bg_void"].lower() == "#07080b"
+
+    # Zero visible WorkOS UI copy
+    idx_html = (linux_dir / "hearth-web/index.html").read_text(encoding="utf-8")
+    hpc_html = (linux_dir / "hearth-web/hpc.html").read_text(encoding="utf-8")
+    hjs = (linux_dir / "hearth-web/hearth.js").read_text(encoding="utf-8")
+    for text_blob, name in ((idx_html, "index.html"), (hpc_html, "hpc.html"), (hjs, "hearth.js")):
+        assert "Inspect WorkOS" not in text_blob, f"Visible WorkOS copy in {name}"
+        assert "WORKOS LIVE" not in text_blob, f"Visible WORKOS LIVE copy in {name}"
+        assert "WorkOS Control Plane" not in text_blob, f"Visible WorkOS copy in {name}"
+        assert "WorkOS parity" not in text_blob and "WorkOS enrollment" not in text_blob, f"Visible WorkOS copy in {name}"
+        assert "Enterprise WorkOS" not in text_blob, f"Visible WorkOS copy in {name}"
+
+    # Zero hardcoded family demo chips & zero external bounce popups
+    for placeholder in ("data-family-demo", "Dinner Planner", "Homework Helper", "Family Budget"):
+        assert placeholder not in idx_html, f"Hardcoded family demo placeholder {placeholder!r} in index.html"
+    assert "data-family-demo" not in hjs
+    assert "Open fairies.space" not in hjs
+    assert "aitherium.com/os" not in hjs
+    assert "https://fairies.space/" not in str(hd.resolve_hearth_action("app.open", {"app": "fairies-web"}, home=tmp_path))
+
+    # Real HomeOS OpenAW personal capabilities wired in index.html, hearth.js, and awnix-hearth-desktop
+    for view in ("ask", "chat", "feed", "spaces", "messages", "notes"):
+        assert f'data-homeos-view="{view}"' in idx_html
+        assert f'data-homeos-tab="{view}"' in idx_html
+    assert "/api/openaw/ask" in hjs and "/api/openaw/chat" in hjs and "/api/openaw/notes" in hjs
+
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    code_ask, res_ask = hd._hearth_openaw_ask({"query": "aither"}, home=tmp_path, spaces_dir=tmp_path / "sp", state_path=tmp_path / "seed.json")
+    assert code_ask == 200 and res_ask["ok"] is True
+    code_chat, res_chat = hd._hearth_openaw_chat({"message": "hello"}, home=tmp_path)
+    assert code_chat == 200 and res_chat["ok"] is True
+    code_feed, res_feed = hd._hearth_openaw_feed(home=tmp_path, state_path=tmp_path / "seed.json")
+    assert code_feed == 200 and res_feed["ok"] is True
+    code_sp, res_sp = hd._hearth_openaw_spaces(spaces_dir=tmp_path / "sp", state_path=tmp_path / "seed.json")
+    assert code_sp == 200 and res_sp["ok"] is True
+    code_np, res_np = hd._hearth_openaw_notes("POST", {"title": "Groceries", "content": "Apples"}, home=tmp_path)
+    assert code_np == 200 and res_np["ok"] is True
+    code_ng, res_ng = hd._hearth_openaw_notes("GET", None, home=tmp_path)
+    assert code_ng == 200 and any(n["title"] == "Groceries" for n in res_ng["notes"])
+    code_mp, res_mp = hd._hearth_openaw_messages("POST", {"text": "Home check-in"}, home=tmp_path)
+    assert code_mp == 200 and len(res_mp["messages"]) == 1
+
+    # Preserve XR hands-on & gestures check
+    sm_src = (linux_dir / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "✋ Hands ON" in sm_src and "✋ Hands" in sm_src
+
+
+def test_m3_desktop_anywhere_openaw_deployed_apps_and_3part_catalog(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify desktop-anywhere OpenAW deployed app sync (~/.config/awnix/deployed-apps.json) & 3-part Catalog taxonomy (Projects, Completed Apps, Completed Solutions)."""
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    hd = _load("hd_m3_catalog_test", "awnix-hearth-desktop")
+    ud = _load("ud_m3_catalog_test", "awnix-uprize-desktop")
+    linux_dir = Path(__file__).resolve().parent.parent
+
+    # 1. Hearth POST / GET deployed OpenAW app + invalid URL rejection
+    c_bad, _ = hd._hearth_openaw_deployed_apps("POST", {"name": "Bad", "url": "javascript:alert(1)"}, home=tmp_path)
+    assert c_bad == 400
+    c_cidr_bypass, _ = hd._hearth_openaw_deployed_apps("POST", {"name": "Spoof", "url": "http://100.64.attacker.com/app"}, home=tmp_path)
+    assert c_cidr_bypass == 400
+    c_cgnat, _ = hd._hearth_openaw_deployed_apps("POST", {"name": "MeshApp", "url": "http://100.64.0.3:3000/app"}, home=tmp_path)
+    assert c_cgnat == 200
+    c_ok, r_ok = hd._hearth_openaw_deployed_apps("POST", {"name": "My Budget Tracker", "url": "https://budget.openaw.org/"}, home=tmp_path)
+    assert c_ok == 200 and r_ok["ok"] is True and r_ok["app"]["slug"] == "my-budget-tracker"
+    assert (tmp_path / ".config/awnix/deployed-apps.json").is_file()
+
+    c_get, r_get = hd._hearth_openaw_deployed_apps("GET", None, home=tmp_path)
+    assert c_get == 200 and any(a["url"] == "https://budget.openaw.org/" for a in r_get["apps"])
+
+    # 2. 3-Part Catalog Taxonomy in Hearth & UprizeOS
+    c_cat, r_cat = hd._hearth_apps_catalog(home=tmp_path)
+    assert c_cat == 200 and r_cat["ok"] is True
+    tax = r_cat["taxonomy"]
+    assert set(tax.keys()) == {"projects", "completed_apps", "completed_solutions"}
+    assert any(p["name"] == "My Budget Tracker" for p in tax["projects"])
+    assert any(a["id"] == "salescompel" for a in tax["completed_apps"])
+    assert any(s["id"] == "occupysaas-suite" for s in tax["completed_solutions"])
+
+    c_ucat, r_ucat = ud.platform_route("GET", "/api/apps/catalog", {}, {})
+    assert c_ucat == 200 and set(r_ucat["taxonomy"].keys()) == {"projects", "completed_apps", "completed_solutions"}
+
+    # 3. Safe desktop launch argv for openaw-deployed in both Hearth and UprizeOS
+    argv_h = hd.resolve_hearth_action("app.open", {"app": "openaw-deployed", "url": "https://budget.openaw.org/", "slug": "my-budget-tracker"}, home=tmp_path)
+    assert argv_h is not None and argv_h[1:] == ["https://budget.openaw.org/", "my-budget-tracker"]
+    argv_u = ud.resolve_bridge_action("app.open", {"app": "openaw-deployed", "url": "https://budget.openaw.org/", "slug": "my-budget-tracker"}, home=tmp_path)
+    assert argv_u is not None and argv_u[1:] == ["https://budget.openaw.org/", "my-budget-tracker"]
+    assert hd.resolve_hearth_action("app.open", {"app": "openaw-deployed", "url": "file:///etc/passwd"}, home=tmp_path) is None
+
+    # 4. UI exposes Catalog tab cleanly without clutter
+    idx_html = (linux_dir / "hearth-web/index.html").read_text(encoding="utf-8")
+    hjs = (linux_dir / "hearth-web/hearth.js").read_text(encoding="utf-8")
+    assert 'data-ext-tab="catalog"' in idx_html
+    assert "/api/apps/catalog" in hjs and "/api/openaw/deployed-apps" in hjs

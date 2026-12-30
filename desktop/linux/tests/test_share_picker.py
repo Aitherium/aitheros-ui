@@ -141,7 +141,7 @@ def test_theme_resolution_aitherium_and_gargbot_and_css_gtk4_clean(tmp_path: Pat
     th_a = mod.resolve_theme_and_brand(home=tmp_path)
     assert th_a["tenant"] == "aitherium"
     assert th_a["bg_deep"].lower() == "#07080b"
-    assert th_a["accent"].lower() == "#00e5ff"
+    assert th_a["accent"].lower() == "#38bdf8"
     assert "AITHERIUM" in th_a["kicker"]
     css_a = mod.build_css(th_a).decode("utf-8")
     assert ".sp-card" in css_a

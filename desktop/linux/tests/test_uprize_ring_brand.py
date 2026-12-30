@@ -198,10 +198,10 @@ def test_apply_ui_shell_uprizeos_transforms_entire_os_theme_without_forcing_brow
         assert res_back["ok"] is True
         assert res_back["ui_shell"] == "aitheros"
         assert (tdir / "current").read_text(encoding="utf-8").strip() == "aitherium-obsidian"
-        assert "#00e5ff" in (tdir / "waybar.css").read_text(encoding="utf-8")
-        assert "#00e5ff" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
+        assert "#38bdf8" in (tdir / "waybar.css").read_text(encoding="utf-8")
+        assert "#38bdf8" in (home / ".config/gtk-4.0/gtk.css").read_text(encoding="utf-8")
         hypr_dropin_back = (home / ".config/hypr/conf.d/99-awnix-theme.conf").read_text(encoding="utf-8")
-        assert "rgba(00e5ffee)" in hypr_dropin_back
+        assert "rgba(38bdf8ee)" in hypr_dropin_back
         assert "border_size = 1" in hypr_dropin_back
         live_back = json.loads((tdir / "darkglass-live.json").read_text(encoding="utf-8"))
         assert live_back["kicker_brand"] == "AITHERIUM"
