@@ -49,6 +49,7 @@ function harness(saved) {
     ${grab("avatarHiddenByOwner")}
     ${grab("setAvatarHiddenByOwner")}
     ${grab("companionMode")}
+    ${grab("isAvatarDisabledByEnv")}
     ${grab("showOverlay")}
     return showOverlay;`;
   const make = new Function(
