@@ -1205,27 +1205,26 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0);
     font-family: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
     color: #e8edf5; user-select: none; -webkit-font-smoothing: antialiased;
   }
   #backdrop {
     position: fixed; inset: 0; display: flex; align-items: flex-start; justify-content: center;
-    padding-top: min(11vh, 96px);
-    background: rgba(5, 7, 11, 0.36);
+    padding: 12px;
+    background: rgba(0, 0, 0, 0);
   }
   #palette {
-    width: min(700px, calc(100vw - 32px));
-    max-height: min(620px, calc(100vh - 120px));
+    width: min(680px, calc(100vw - 24px));
+    max-height: calc(100vh - 24px);
     display: flex; flex-direction: column; overflow: hidden;
     border-radius: 16px;
-    background: linear-gradient(180deg, rgba(12, 14, 19, 0.97) 0%, rgba(7, 8, 11, 0.98) 100%);
-    border: 1px solid rgba(0, 229, 255, 0.24);
+    background: linear-gradient(180deg, rgba(12, 14, 19, 0.98) 0%, rgba(7, 8, 11, 0.99) 100%);
+    border: 1px solid rgba(0, 229, 255, 0.28);
     box-shadow:
       0 0 0 1px rgba(255, 255, 255, 0.04) inset,
-      0 0 36px rgba(0, 229, 255, 0.12),
-      0 28px 72px rgba(0, 0, 0, 0.82);
-    backdrop-filter: blur(22px);
+      0 0 28px rgba(0, 229, 255, 0.12),
+      0 14px 36px rgba(0, 0, 0, 0.72);
   }
   .header {
     display: flex; align-items: center; gap: 10px;
@@ -1557,10 +1556,30 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
       }
       return;
     }
+    if (e.key === "Home") {
+      e.preventDefault();
+      if (items.length) {
+        activeIdx = 0;
+        updateActiveHighlight();
+      }
+      return;
+    }
+    if (e.key === "End") {
+      e.preventDefault();
+      if (items.length) {
+        activeIdx = items.length - 1;
+        updateActiveHighlight();
+      }
+      return;
+    }
     if (e.key === "Enter") {
       e.preventDefault();
       if (items[activeIdx]) runItem(items[activeIdx]);
     }
+  });
+
+  window.addEventListener("focus", () => {
+    input.focus();
   });
 
   radialBtn.addEventListener("click", (e) => {

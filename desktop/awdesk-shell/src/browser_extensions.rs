@@ -25,6 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 const MAX_EXTENSIONS_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_SINGLE_SCRIPT_BYTES: usize = 256 * 1024;
 const MAX_SYNC_BOOKMARKS: usize = 750;
@@ -442,6 +443,7 @@ pub struct ExtensionInfo {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 struct LoadedContentScript {
     matches: Vec<String>,
     run_at: String,
@@ -451,6 +453,7 @@ struct LoadedContentScript {
 #[derive(Debug, Clone)]
 struct DiscoveredExtension {
     info: ExtensionInfo,
+    #[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
     scripts: Vec<LoadedContentScript>,
 }
 
@@ -472,15 +475,149 @@ fn discover_awconnect_dirs() -> Vec<PathBuf> {
     ]
 }
 
-/// Reports live `awconnect` / `awcopilot` extension discovery and pairing status
+/// Checks whether a URL belongs to an allowlisted Aitherium or loopback origin
+/// permitted to receive `aither-host/1` identity metadata (never in `private` tabs).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_allowlisted_host_origin(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    } else {
+        host_port.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if scheme_lc == "https" {
+        return host == "aitherium.com" || host.ends_with(".aitherium.com");
+    }
+    if scheme_lc == "http" {
+        return matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1");
+    }
+    false
+}
+
+fn read_shared_auth_metadata_from(auth_path: &Path) -> Value {
+    let Ok(raw) = fs::read_to_string(auth_path) else {
+        return json!({
+            "loggedIn": false,
+            "activeProfile": "",
+            "activeTenantId": "",
+            "hasToken": false,
+            "identity": Value::Null,
+        });
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return json!({
+            "loggedIn": false,
+            "activeProfile": "",
+            "activeTenantId": "",
+            "hasToken": false,
+            "identity": Value::Null,
+        });
+    };
+
+    let active_profile = val
+        .get("active_profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let active_tenant_id = val
+        .get("active_tenant_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let profiles = val.get("profiles").and_then(|v| v.as_object());
+    let chosen = profiles.and_then(|map| {
+        if !active_profile.is_empty() {
+            map.get(&active_profile)
+        } else {
+            None
+        }
+        .or_else(|| map.get("cloud"))
+        .or_else(|| map.values().next())
+    });
+
+    let has_token = chosen
+        .and_then(|p| p.get("access_token").and_then(|t| t.as_str()))
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    let identity = chosen
+        .and_then(|p| p.get("user"))
+        .map(|u| {
+            let username = u
+                .get("username")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            let display_name = u
+                .get("display_name")
+                .or_else(|| u.get("name"))
+                .and_then(|x| x.as_str())
+                .unwrap_or(username)
+                .trim();
+            let tenant_id = u
+                .get("tenant_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or(&active_tenant_id)
+                .trim();
+            json!({
+                "username": username,
+                "displayName": display_name,
+                "tenantId": tenant_id,
+            })
+        })
+        .unwrap_or(Value::Null);
+
+    let logged_in = has_token || !identity.is_null();
+    json!({
+        "loggedIn": logged_in,
+        "activeProfile": active_profile,
+        "activeTenantId": active_tenant_id,
+        "hasToken": has_token,
+        "identity": identity,
+    })
+}
+
+/// Reads safe metadata from `~/.aither/auth.json` without ever exposing raw tokens.
+pub fn read_shared_auth_metadata() -> Value {
+    read_shared_auth_metadata_from(&aither_home().join("auth.json"))
+}
+
+fn normalize_awconnect_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("awcopilot") {
+        return "awconnect".to_string();
+    }
+    trimmed
+        .replace("awcopilot", "awconnect")
+        .replace("Awcopilot", "awconnect")
+        .replace("AWCOPILOT", "awconnect")
+}
+
+/// Reports live `awconnect` extension discovery and pairing status
+/// (accepting legacy `"name": "awcopilot"` in `manifest.json` while normalizing UI labels to `"awconnect"`)
 /// without ever reading or returning secret token contents.
 pub fn awconnect_status() -> Value {
     let paired = aither_home().join("awconnect").join("paired_tokens.json").is_file();
+    let auth_meta = read_shared_auth_metadata();
     if let Some(dir) = find_unpacked_awconnect() {
         let manifest = fs::read_to_string(dir.join("manifest.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-        let name = manifest
+        let raw_name = manifest
             .as_ref()
             .and_then(|m| m.get("name").and_then(|v| v.as_str()))
             .unwrap_or("awconnect")
@@ -492,28 +629,37 @@ pub fn awconnect_status() -> Value {
             .to_string();
         let has_sidepanel = dir.join("sidepanel.html").is_file();
         let has_living_os = dir.join("content").join("living-os-bridge.js").is_file();
+        let has_host_protocol = dir.join("content").join("aither-host-protocol.json").is_file();
         json!({
             "ok": true,
             "installed": true,
-            "name": name,
+            "name": "awconnect",
+            "manifestName": raw_name,
             "version": version,
             "path": dir.to_string_lossy().to_string(),
             "paired": paired,
             "hasSidepanel": has_sidepanel,
             "hasLivingOsBridge": has_living_os,
-            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open"],
+            "hasHostProtocol": has_host_protocol,
+            "protocol": "aither-host/1",
+            "auth": auth_meta,
+            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open", "/obscura/sync-from-chrome"],
         })
     } else {
         json!({
             "ok": true,
             "installed": false,
             "name": "awconnect",
+            "manifestName": "",
             "version": "",
             "path": "",
             "paired": paired,
             "hasSidepanel": false,
             "hasLivingOsBridge": false,
-            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open"],
+            "hasHostProtocol": false,
+            "protocol": "aither-host/1",
+            "auth": auth_meta,
+            "relayEndpoints": ["/chrome/status", "/chrome/next", "/chrome/result", "/terminal/open", "/obscura/sync-from-chrome"],
         })
     }
 }
@@ -599,7 +745,7 @@ fn load_mv3_extension(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("extension");
-    let name = manifest
+    let raw_name = manifest
         .get("name")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
@@ -613,7 +759,7 @@ fn load_mv3_extension(
         .filter(|s| !s.is_empty())
         .unwrap_or("0.0.0")
         .to_string();
-    let description = manifest
+    let raw_description = manifest
         .get("description")
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
@@ -627,10 +773,20 @@ fn load_mv3_extension(
             let s = sanitize_id(dir_name);
             if s.is_empty() { None } else { Some(s) }
         })
-        .unwrap_or_else(|| sanitize_id(&name));
+        .unwrap_or_else(|| sanitize_id(&raw_name));
     if id.is_empty() {
         return None;
     }
+    let name = if id == "awconnect" || raw_name.eq_ignore_ascii_case("awcopilot") {
+        normalize_awconnect_label(&raw_name)
+    } else {
+        raw_name
+    };
+    let description = if id == "awconnect" {
+        normalize_awconnect_label(&raw_description)
+    } else {
+        raw_description
+    };
 
     let enabled = state.get(&id).copied().unwrap_or(true);
     let mut scripts: Vec<LoadedContentScript> = Vec::new();
@@ -1069,6 +1225,7 @@ pub fn toggle_extension(id: &str, enabled: bool) -> Value {
     )
 }
 
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 fn build_extensions_init_script_from(
     ext_root: &Path,
     extra_unpacked: &[(&str, PathBuf)],
@@ -1168,6 +1325,7 @@ fn build_extensions_init_script_from(
     out
 }
 
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 pub fn build_extensions_init_script() -> String {
     let extras: Vec<(&str, PathBuf)> = discover_awconnect_dirs()
         .into_iter()
@@ -1176,7 +1334,177 @@ pub fn build_extensions_init_script() -> String {
     build_extensions_init_script_from(&extensions_dir(), &extras, &extensions_state_path())
 }
 
+/// Builds the `aither-host/1` (`aither-host-protocol.json`) handshake script for non-private
+/// browser tabs. Strictly skips `private` tabs and never exposes raw tokens or `~/.aither/auth.json`
+/// metadata to non-allowlisted third-party origins.
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
+pub fn build_aither_host_init_script(port: u16, profile: &str) -> String {
+    if profile.eq_ignore_ascii_case("private") {
+        return String::new();
+    }
+    let auth_meta = read_shared_auth_metadata();
+    let identity_json =
+        serde_json::to_string(&auth_meta.get("identity").cloned().unwrap_or(Value::Null))
+            .unwrap_or_else(|_| "null".to_string());
+    let profile_json = serde_json::to_string(profile).unwrap_or_else(|_| "\"human\"".to_string());
+    format!(
+        r#"(function(){{
+  if (window.__aitherHostBridgeInstalled) return;
+  window.__aitherHostBridgeInstalled = true;
+  var TAB_PROFILE = {profile_json};
+  if (TAB_PROFILE === "private" || window.__aitherTabProfile === "private") return;
+
+  var API = "http://127.0.0.1:{port}";
+  var PROTOCOL = "aither-host/1";
+  var PLANES = ["handshake", "context", "identity", "daemon", "command", "desk"];
+  var ALLOW_DAEMON_PATHS = ["/health", "/api/awconnect/status", "/chrome/status", "/os/state", "/commands"];
+  var ALLOW_CMDS = ["awsh.open", "browser.open", "terminal.open", "inbox.open", "settings.open", "radial.open"];
+  var HOST_IDENTITY = {identity_json};
+
+  function isAllowlistedOrigin() {{
+    try {{
+      var proto = String(location.protocol || "").toLowerCase();
+      var host = String(location.hostname || "").toLowerCase();
+      if (proto === "https:") return host === "aitherium.com" || host.endsWith(".aitherium.com");
+      if (proto === "http:") return host === "127.0.0.1" || host === "localhost" || host === "::1";
+      return false;
+    }} catch (_) {{
+      return false;
+    }}
+  }}
+
+  if (!isAllowlistedOrigin()) return;
+
+  window.addEventListener("message", function(event) {{
+    if (event.source !== window) return;
+    var msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+    var kind = msg.__aither;
+    if (!kind) return;
+
+    if (kind === "os-hello" || kind === "os-ready") {{
+      window.postMessage({{
+        __aither: "host-hello",
+        protocol: PROTOCOL,
+        host: "awconnect",
+        planes: PLANES.slice(),
+        chrome: {{ taskbar: "os" }}
+      }}, window.location.origin);
+      return;
+    }}
+    if (kind === "host-hello") {{
+      window.postMessage({{
+        __aither: "os-hello",
+        protocol: PROTOCOL,
+        planes: PLANES.slice()
+      }}, window.location.origin);
+      return;
+    }}
+    if (kind === "os-identity-request") {{
+      window.postMessage({{
+        __aither: "os-identity",
+        identity: HOST_IDENTITY
+      }}, window.location.origin);
+      return;
+    }}
+    if (kind === "os-token-request") {{
+      // Never expose raw ~/.aither/auth.json bearer tokens over window.postMessage
+      window.postMessage({{
+        __aither: "os-token",
+        token: null
+      }}, window.location.origin);
+      return;
+    }}
+    if (kind === "os-page-context-request") {{
+      var ctx = typeof window.__aitherExtractPageContext === "function"
+        ? window.__aitherExtractPageContext()
+        : {{ url: String(location.href || ""), title: String(document.title || "") }};
+      window.postMessage({{
+        __aither: "os-page-context",
+        context: ctx
+      }}, window.location.origin);
+      return;
+    }}
+    if (kind === "os-daemon-call") {{
+      var reqId = msg.reqId;
+      var path = String(msg.path || "");
+      var method = String(msg.method || "GET").toUpperCase();
+      if (ALLOW_DAEMON_PATHS.indexOf(path) === -1 || method !== "GET") {{
+        window.postMessage({{
+          __aither: "os-daemon-result",
+          reqId: reqId,
+          ok: false,
+          status: 403,
+          error: "daemon path not allowlisted"
+        }}, window.location.origin);
+        return;
+      }}
+      fetch(API + path, {{ method: "GET" }})
+        .then(function(r) {{ return r.json().then(function(data) {{ return {{ ok: r.ok, status: r.status, data: data }}; }}); }})
+        .then(function(res) {{
+          window.postMessage({{
+            __aither: "os-daemon-result",
+            reqId: reqId,
+            ok: res.ok,
+            status: res.status,
+            data: res.data,
+            baseUrl: API
+          }}, window.location.origin);
+        }})
+        .catch(function(err) {{
+          window.postMessage({{
+            __aither: "os-daemon-result",
+            reqId: reqId,
+            ok: false,
+            status: 0,
+            error: String((err && err.message) || err)
+          }}, window.location.origin);
+        }});
+      return;
+    }}
+    if (kind === "os-command") {{
+      var cmdId = String(msg.id || "");
+      if (ALLOW_CMDS.indexOf(cmdId) === -1) return;
+      if (window.ipc && typeof window.ipc.postMessage === "function") {{
+        window.ipc.postMessage(JSON.stringify({{ type: "shell:run", cmd: cmdId, arg: msg.args || null }}));
+      }}
+      return;
+    }}
+    if (kind === "portal→ext") {{
+      var pReq = msg.reqId;
+      var pType = String(msg.type || "");
+      if (pType === "aitherconnect-ping") {{
+        window.postMessage({{ __aither: "ext→portal", reqId: pReq, response: {{ ok: true, host: "awconnect", protocol: PROTOCOL }} }}, window.location.origin);
+      }} else if (pType === "open-panel") {{
+        if (window.ipc && typeof window.ipc.postMessage === "function") {{
+          window.ipc.postMessage(JSON.stringify({{ type: "browser:ctl", action: "toggle-sidecar" }}));
+        }}
+        window.postMessage({{ __aither: "ext→portal", reqId: pReq, response: {{ ok: true }} }}, window.location.origin);
+      }} else {{
+        window.postMessage({{ __aither: "ext→portal", reqId: pReq, response: {{ ok: false, error: "unsupported: " + pType.slice(0, 64) }} }}, window.location.origin);
+      }}
+    }}
+  }});
+
+  window.postMessage({{
+    __aither: "host-hello",
+    protocol: PROTOCOL,
+    host: "awconnect",
+    planes: PLANES.slice(),
+    chrome: {{ taskbar: "os" }}
+  }}, window.location.origin);
+  if (HOST_IDENTITY) {{
+    window.postMessage({{
+      __aither: "os-identity",
+      identity: HOST_IDENTITY
+    }}, window.location.origin);
+  }}
+}})();"#
+    )
+}
+
 pub fn render_extensions_page(port: u16) -> String {
+    let nav = browser_engines::aither_nav_html("extensions");
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -1187,7 +1515,7 @@ pub fn render_extensions_page(port: u16) -> String {
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: #07080b; color: #e8edf5; font-family: Inter, "Segoe UI", system-ui, sans-serif;
-    padding: 28px 36px; max-width: 980px; margin: 0 auto;
+    padding: 28px 36px; max-width: 1040px; margin: 0 auto;
   }}
   h1 {{ font-size: 20px; font-weight: 700; color: #f8fafc; margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }}
   .nav {{ display: flex; gap: 8px; margin-bottom: 22px; border-bottom: 1px solid #1c2538; padding-bottom: 12px; flex-wrap: wrap; }}
@@ -1200,7 +1528,7 @@ pub fn render_extensions_page(port: u16) -> String {
   .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; }}
   .fallback-bar {{
     background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 12px 14px;
-    margin-bottom: 16px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+    margin-bottom: 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
   }}
   .fallback-bar input {{
     flex: 1; min-width: 240px; background: #07080b; color: #e8edf5; border: 1px solid #26324a;
@@ -1230,18 +1558,12 @@ pub fn render_extensions_page(port: u16) -> String {
 </style>
 </head>
 <body>
-<h1>◈ AitherBrowser — Extensions &amp; Userscripts</h1>
-<div class="nav">
-  <a href="/aither-page/bookmarks">Bookmarks</a>
-  <a href="/aither-page/history">History</a>
-  <a href="/aither-page/downloads">Downloads</a>
-  <a href="/aither-page/extensions" class="on">Extensions</a>
-  <a href="/aither-page/passwords">Passwords</a>
-  <a href="/aither-page/engines">Engines</a>
-</div>
+<h1>◈ AitherBrowser — Extensions &amp; awconnect</h1>
+{nav}
+<div id="awconnectCard"></div>
 <div class="fallback-bar">
-  <input id="chromeUrl" type="url" placeholder="https://... (Full Chrome/Edge fallback for Chrome Web Store extensions)" />
-  <button id="launchChromeBtn">Launch Chromium Fallback</button>
+  <input id="chromeUrl" type="url" placeholder="https://... (Full Chrome/Edge fallback with --load-extension awconnect)" />
+  <button id="launchChromeBtn">Launch Edge/Chrome + awconnect</button>
 </div>
 <div class="status" id="statusMsg"></div>
 <div class="toolbar">
@@ -1253,6 +1575,7 @@ pub fn render_extensions_page(port: u16) -> String {
 (() => {{
   const API = "http://127.0.0.1:{port}";
   const root = document.getElementById("root");
+  const awconnectCard = document.getElementById("awconnectCard");
   const summary = document.getElementById("summary");
   const statusMsg = document.getElementById("statusMsg");
   const refreshBtn = document.getElementById("refreshBtn");
@@ -1265,7 +1588,58 @@ pub fn render_extensions_page(port: u16) -> String {
 
   async function load() {{
     try {{
-      const data = await fetch(API + "/api/browser/extensions").then((r) => r.json());
+      const [data, awc] = await Promise.all([
+        fetch(API + "/api/browser/extensions").then((r) => r.json()),
+        fetch(API + "/api/awconnect/status").then((r) => r.json()).catch(() => null)
+      ]);
+
+      clearNode(awconnectCard);
+      if (awc) {{
+        const c = document.createElement("div");
+        c.className = "card";
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        const tr = document.createElement("div");
+        tr.className = "title-row";
+        const t = document.createElement("span");
+        t.className = "title";
+        t.textContent = "awconnect Companion Extension";
+        const v = document.createElement("span");
+        v.className = "ver";
+        const relay = awc.chromeRelay || {{}};
+        v.textContent = "v" + (awc.version || "0.0.0") + " · " + (awc.protocol || "aither-host/1")
+          + " · Relay: " + (relay.connected ? "CONNECTED" : "STANDBY");
+        tr.append(t, v);
+        const desc = document.createElement("div");
+        desc.className = "desc";
+        const ident = awc.auth && awc.auth.identity;
+        const identStr = ident && (ident.displayName || ident.username)
+          ? ("Signed in as " + (ident.displayName || ident.username))
+          : "Local-first mode";
+        desc.textContent = identStr + (awc.paired ? " · Paired" : " · Ready for Chrome/Edge --load-extension");
+        const pEl = document.createElement("div");
+        pEl.className = "path";
+        pEl.textContent = awc.path || "C:\\Users\\wzns\\.aither\\awconnect\\current";
+        meta.append(tr, desc, pEl);
+
+        const acts = document.createElement("div");
+        acts.className = "acts";
+        const b = document.createElement("span");
+        b.className = "badge" + (awc.installed ? "" : " off");
+        b.textContent = awc.installed ? "INSTALLED" : "MISSING";
+        acts.appendChild(b);
+
+        const termBtn = document.createElement("button");
+        termBtn.textContent = "Open Terminal";
+        termBtn.addEventListener("click", async () => {{
+          await fetch(API + "/terminal/open", {{ method: "POST", headers: {{ "Content-Type": "application/json" }}, body: JSON.stringify({{ title: "awconnect" }}) }});
+          statusMsg.textContent = "Opened terminal.";
+        }});
+        acts.appendChild(termBtn);
+        c.append(meta, acts);
+        awconnectCard.appendChild(c);
+      }}
+
       const list = Array.isArray(data.extensions) ? data.extensions : [];
       clearNode(root);
       const dirText = data.extensionsDir ? (" · " + data.extensionsDir) : "";
@@ -1645,6 +2019,7 @@ pub fn reveal_credential(id: &str) -> Value {
 }
 
 pub fn render_passwords_page(port: u16) -> String {
+    let nav = browser_engines::aither_nav_html("passwords");
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -1655,7 +2030,7 @@ pub fn render_passwords_page(port: u16) -> String {
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: #07080b; color: #e8edf5; font-family: Inter, "Segoe UI", system-ui, sans-serif;
-    padding: 28px 36px; max-width: 980px; margin: 0 auto;
+    padding: 28px 36px; max-width: 1040px; margin: 0 auto;
   }}
   h1 {{ font-size: 20px; font-weight: 700; color: #f8fafc; margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }}
   .nav {{ display: flex; gap: 8px; margin-bottom: 22px; border-bottom: 1px solid #1c2538; padding-bottom: 12px; flex-wrap: wrap; }}
@@ -1699,14 +2074,7 @@ pub fn render_passwords_page(port: u16) -> String {
 </head>
 <body>
 <h1>◈ AitherBrowser — Local Passwords Vault</h1>
-<div class="nav">
-  <a href="/aither-page/bookmarks">Bookmarks</a>
-  <a href="/aither-page/history">History</a>
-  <a href="/aither-page/downloads">Downloads</a>
-  <a href="/aither-page/extensions">Extensions</a>
-  <a href="/aither-page/passwords" class="on">Passwords</a>
-  <a href="/aither-page/engines">Engines</a>
-</div>
+{nav}
 <div class="notice">
   Encrypted locally with authenticated SHA-256 vault key (~/.aither/vault.key). Passwords are never listed in plaintext or included in cross-device sync bundles.
 </div>
@@ -2534,6 +2902,8 @@ console.log("dark-gh-active");
         assert!(ext_html.contains("http://127.0.0.1:47931"));
         assert!(ext_html.contains("/api/browser/extensions"));
         assert!(ext_html.contains("/api/browser/launch-chromium-ext"));
+        assert!(ext_html.contains("/api/awconnect/status"));
+        assert!(ext_html.contains("/aither-page/start"));
         assert!(!ext_html.contains("innerHTML"));
         assert!(!ext_html.contains("outerHTML"));
         assert!(!ext_html.contains("document.write"));
@@ -2544,9 +2914,83 @@ console.log("dark-gh-active");
         assert!(pw_html.contains("/api/browser/passwords"));
         assert!(pw_html.contains("/api/browser/passwords/reveal"));
         assert!(pw_html.contains("/api/browser/passwords/delete"));
+        assert!(pw_html.contains("/aither-page/start"));
         assert!(!pw_html.contains("innerHTML"));
         assert!(!pw_html.contains("outerHTML"));
         assert!(!pw_html.contains("document.write"));
+    }
+
+    #[test]
+    fn awconnect_normalizes_awcopilot_and_isolates_auth_and_private_tabs() {
+        let root = temp_test_dir("awconnect-norm");
+        let ext_root = root.join("browser-extensions");
+        let awc_dir = root.join("awconnect");
+        let state_path = root.join("browser-extensions-state.json");
+        let auth_path = root.join("auth.json");
+        fs::create_dir_all(&ext_root).unwrap();
+        fs::create_dir_all(&awc_dir).unwrap();
+
+        fs::write(
+            awc_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "manifest_version": 3,
+                "name": "awcopilot",
+                "short_name": "awcopilot",
+                "version": "5.2.2",
+                "description": "awcopilot for your browser",
+                "content_scripts": [{ "matches": ["https://www.aitherium.com/*"], "js": ["bridge.js"] }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(awc_dir.join("bridge.js"), "window.__AWC = 1;").unwrap();
+
+        let extras = [("awconnect", awc_dir)];
+        let discovered = discover_extensions_in(&ext_root, &extras, &state_path);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].info.id, "awconnect");
+        assert_eq!(discovered[0].info.name, "awconnect");
+        assert_eq!(discovered[0].info.version, "5.2.2");
+        assert!(!discovered[0].info.description.contains("awcopilot"));
+
+        // auth.json metadata extraction must NEVER leak access_token
+        fs::write(
+            &auth_path,
+            serde_json::to_vec_pretty(&json!({
+                "version": 1,
+                "active_profile": "cloud",
+                "active_tenant_id": "tnt_aitherium",
+                "profiles": {
+                    "cloud": {
+                        "access_token": "SECRET_RAW_BEARER_DO_NOT_LEAK",
+                        "user": { "username": "wzns", "display_name": "David", "tenant_id": "tnt_aitherium" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let meta = read_shared_auth_metadata_from(&auth_path);
+        assert_eq!(meta["loggedIn"], true);
+        assert_eq!(meta["hasToken"], true);
+        assert_eq!(meta["identity"]["displayName"], "David");
+        assert!(!meta.to_string().contains("SECRET_RAW_BEARER_DO_NOT_LEAK"));
+
+        assert!(is_allowlisted_host_origin("https://app.aitherium.com/one"));
+        assert!(is_allowlisted_host_origin("https://aitherium.com/"));
+        assert!(is_allowlisted_host_origin("http://127.0.0.1:47931/"));
+        assert!(!is_allowlisted_host_origin("https://evil.example.com/"));
+        assert!(!is_allowlisted_host_origin("http://aitherium.com/"));
+
+        assert!(build_aither_host_init_script(47931, "private").is_empty());
+        let host_js = build_aither_host_init_script(47931, "human");
+        assert!(host_js.contains("aither-host/1"));
+        assert!(host_js.contains("host-hello"));
+        assert!(host_js.contains("os-hello"));
+        assert!(host_js.contains("isAllowlistedOrigin"));
+        assert!(!host_js.contains("SECRET_RAW_BEARER_DO_NOT_LEAK"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

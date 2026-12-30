@@ -155,6 +155,7 @@ impl ControlPlaneState {
     }
 
     /// Drain all queued UI commands in FIFO order.
+    #[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
     pub fn drain_cmds(&self) -> Vec<Value> {
         if let Ok(mut guard) = self.inner.lock() {
             std::mem::take(&mut guard.pending_ui_cmds)
@@ -228,6 +229,42 @@ const CANONICAL_COMMANDS: &[CommandSpec] = &[
         label: "Open Agent Browser Tab",
         category: "browser",
         description: "Open an isolated agent-profile tab in AitherBrowser",
+    },
+    CommandSpec {
+        id: "browser.private-open",
+        label: "Open InPrivate Browser Tab",
+        category: "browser",
+        description: "Open an ephemeral InPrivate tab in AitherBrowser",
+    },
+    CommandSpec {
+        id: "browser.close",
+        label: "Close Browser Tab",
+        category: "browser",
+        description: "Close an AitherBrowser tab by ID",
+    },
+    CommandSpec {
+        id: "browser.sidecar",
+        label: "Toggle Browser Sidecar",
+        category: "browser",
+        description: "Toggle the awconnect sidecar inside AitherBrowser",
+    },
+    CommandSpec {
+        id: "awconnect.status",
+        label: "awconnect Extension Status",
+        category: "browser",
+        description: "Inspect awconnect v5.2.2 installation and Chrome relay status",
+    },
+    CommandSpec {
+        id: "awconnect.launch-chromium",
+        label: "Launch Edge/Chrome with awconnect",
+        category: "browser",
+        description: "Launch Edge or Chrome with --load-extension awconnect",
+    },
+    CommandSpec {
+        id: "command-center.open",
+        label: "Open Command Center",
+        category: "navigation",
+        description: "Open the Alt+Space universal search Command Center",
     },
     CommandSpec {
         id: "chuzz.open",
@@ -457,13 +494,15 @@ pub fn handle_command_run(
         .unwrap_or_else(|| Value::Null);
 
     match cmd {
-        "browser.open" | "browser.agent-open" => {
+        "browser.open" | "browser.agent-open" | "browser.private-open" => {
             let default_profile = if cmd == "browser.agent-open" {
                 "agent"
+            } else if cmd == "browser.private-open" {
+                "private"
             } else {
                 "human"
             };
-            let url = extract_url_arg(body, &arg).unwrap_or("https://app.aitherium.com/one");
+            let url = extract_url_arg(body, &arg).unwrap_or("aither://start");
             if !is_safe_browser_url(url) {
                 return json!({
                     "ok": false,
@@ -496,21 +535,44 @@ pub fn handle_command_run(
                 "url": url,
             })
         }
-        "browser.switch" => {
+        "browser.switch" | "browser.close" => {
             let tab_id = arg
                 .as_u64()
                 .or_else(|| arg.get("id").and_then(|x| x.as_u64()))
                 .or_else(|| body.get("tabId").and_then(|x| x.as_u64()))
+                .or_else(|| body.get("id").and_then(|x| x.as_u64()))
                 .unwrap_or(0);
             if tab_id == 0 {
                 return json!({ "ok": false, "error": "missing_tab_id", "id": cmd });
             }
+            let act = if cmd == "browser.close" { "close-tab" } else { "switch-tab" };
             if let Ok(mut b) = browser_state.lock() {
                 b.pending_cmds
-                    .push(json!({ "action": "switch-tab", "id": tab_id }));
+                    .push(json!({ "action": act, "id": tab_id }));
             }
             cp.push_event("command", json!({ "id": cmd, "tabId": tab_id }));
             json!({ "ok": true, "id": cmd, "queued": true, "tabId": tab_id })
+        }
+        "browser.sidecar" => {
+            if let Ok(mut b) = browser_state.lock() {
+                b.pending_cmds.push(json!({ "action": "toggle-sidecar" }));
+            }
+            cp.push_event("command", json!({ "id": cmd }));
+            json!({ "ok": true, "id": cmd, "queued": true })
+        }
+        "awconnect.status" => {
+            let mut st = crate::browser_extensions::awconnect_status();
+            let relay = chrome_status(cp);
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("chromeRelay".to_string(), relay);
+            }
+            st
+        }
+        "awconnect.launch-chromium" => {
+            let url = extract_url_arg(body, &arg).unwrap_or("");
+            let res = crate::browser_extensions::launch_chromium_with_extensions(url);
+            cp.push_event("command", json!({ "id": cmd, "url": url, "result": res }));
+            res
         }
         "chuzz.open" => {
             let url = extract_url_arg(body, &arg).unwrap_or("");
@@ -540,8 +602,15 @@ pub fn handle_command_run(
             cp.push_event("command", json!({ "id": cmd, "url": url }));
             res
         }
-        "audio.volume" => {
-            let res = apply_audio_action(body, &arg);
+        "audio.volume" | "audio.mute" | "audio.volume.up" | "audio.volume.down" | "audio.mic.mute" => {
+            let effective_arg = match cmd {
+                "audio.mute" => json!("mute"),
+                "audio.volume.up" => json!("up"),
+                "audio.volume.down" => json!("down"),
+                "audio.mic.mute" => json!("mic_mute"),
+                _ => arg,
+            };
+            let res = apply_audio_action(body, &effective_arg);
             cp.push_event("audio", res.clone());
             json!({
                 "ok": true,
@@ -550,30 +619,81 @@ pub fn handle_command_run(
             })
         }
         "radial.open"
+        | "command-center.open"
         | "launcher.open"
         | "snip.region"
         | "capture.studio"
+        | "record.region"
+        | "record.stop"
+        | "record.pause"
         | "terminal.open"
+        | "terminal.pwsh"
         | "files.open"
         | "voice.talk"
+        | "voice.speak"
+        | "read.aloud"
         | "inbox.open"
+        | "chat.open"
         | "settings.open"
+        | "settings.close"
+        | "mission-control.close"
+        | "app.cmdctr.close"
+        | "launcher.close"
         | "mesh.open"
+        | "mesh.close"
+        | "beadspace"
+        | "beadspace.close"
+        | "capture-studio.close"
+        | "capture.close"
+        | "pins.open"
+        | "pins.close"
+        | "boards.open"
+        | "boards.close"
+        | "board.new"
+        | "oobe.open"
+        | "oobe.close"
+        | "clipboard.open"
+        | "app.calendar"
+        | "calendar.close"
+        | "bubble.close"
+        | "bubble.dismiss"
+        | "bubble.snooze"
+        | "expedition.open"
+        | "expedition.close"
+        | "stratagem.close"
+        | "input.dictate-close"
         | "shell.zen"
         | "shell.command"
         | "shell.standard"
+        | "shell.toggle"
         | "shell.sidecar"
-        | "shell.layout-toggle"
+        | "shell.sidecar-close"
+        | "shell.hotbar"
+        | "shell.autohide-left"
+        | "shell.autohide-right"
+        | "shell.minimize-left"
+        | "shell.left-overlay"
+        | "shell.mouse-cycle"
+        | "shell.set-ui-shell"
+        | "shell.tier.hearth"
+        | "shell.tier.aitheros"
+        | "shell.tier.uprizeos"
+        | "shell.tier.fairies"
+        | "shell.fleet-checkin"
         | "display.mode.avatar"
         | "display.mode.fairy"
         | "display.mode.both"
         | "display.mode.swarm"
+        | "avatar.toggle"
         | "fairy.toggle"
-        | "beadspace"
-        | "app.calendar"
+        | "avatar.drawer.toggle"
+        | "avatar.drawer.detach"
         | "power.stay-awake"
         | "power.lock"
-        | "power.sleep" => {
+        | "power.sleep"
+        | "power.hibernate"
+        | "power.settings"
+        | "quit" => {
             let safe_arg = sanitize_ui_command_arg(cmd, &arg, body);
             cp.enqueue_cmd(cmd, safe_arg.clone());
             json!({
@@ -1786,6 +1906,7 @@ mod tests {
             active_tab_id: 1,
             sidecar_open: false,
             pending_cmds: Vec::new(),
+            sidecar_cap: String::new(),
         }));
         (cp, shell_state, decisions, browser_state)
     }
@@ -1890,6 +2011,23 @@ mod tests {
         );
         assert_eq!(bad_url["ok"], false);
         assert_eq!(bad_url["error"], "invalid_url");
+
+        // Browser private/sidecar/close & awconnect status commands
+        let priv_open = handle_command_run(&cp, &browser, &json!({ "id": "browser.private-open" }));
+        assert_eq!(priv_open["ok"], true);
+        assert_eq!(priv_open["profile"], "private");
+        assert_eq!(priv_open["url"], "aither://start");
+
+        let sc = handle_command_run(&cp, &browser, &json!({ "id": "browser.sidecar" }));
+        assert_eq!(sc["ok"], true);
+
+        let awc_st = handle_command_run(&cp, &browser, &json!({ "id": "awconnect.status" }));
+        assert_eq!(awc_st["ok"], true);
+        assert_eq!(awc_st["name"], "awconnect");
+
+        let cc_open = handle_command_run(&cp, &browser, &json!({ "id": "command-center.open" }));
+        assert_eq!(cc_open["ok"], true);
+        assert_eq!(cc_open["queued"], true);
 
         let unknown = handle_command_run(&cp, &browser, &json!({ "id": "rm.rf.slash" }));
         assert_eq!(unknown["ok"], false);

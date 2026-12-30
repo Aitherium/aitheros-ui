@@ -12,6 +12,7 @@ use crate::daemon::{aither_home, now_unix};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -255,12 +256,46 @@ pub fn obscura_start() -> Value {
     }
 }
 
+fn obscura_tcp_preflight(base: &str, timeout_ms: u64) -> Result<(), String> {
+    let trimmed = base.trim();
+    let (default_port, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
+        (443u16, s)
+    } else if let Some(s) = trimmed.strip_prefix("http://") {
+        (80u16, s)
+    } else {
+        (3000u16, trimmed)
+    };
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {
+        return Err("invalid obscura URL".to_string());
+    }
+    let host_port = if authority.starts_with('[') {
+        if authority.contains("]:") {
+            authority.to_string()
+        } else {
+            format!("{authority}:{default_port}")
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:{default_port}")
+    };
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("obscura resolve error: {e}"))?
+        .next()
+        .ok_or_else(|| "obscura resolve produced no address".to_string())?;
+    TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms))
+        .map(|_| ())
+        .map_err(|e| format!("obscura tcp preflight failed: {e}"))
+}
+
 pub fn obscura_status() -> Value {
     let base = obscura_base_url();
     let bin_str = resolve_obscura_bin()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    if let Err(err) = obscura_init(&base, 2000) {
+    if let Err(err) = obscura_tcp_preflight(&base, 250) {
         return json!({
             "ok": true,
             "reachable": false,
@@ -272,11 +307,23 @@ pub fn obscura_status() -> Value {
             "error": err,
         });
     }
-    let tools_count = obscura_rpc(&base, "tools/list", json!({}), 2000)
+    if let Err(err) = obscura_init(&base, 500) {
+        return json!({
+            "ok": true,
+            "reachable": false,
+            "installed": !bin_str.is_empty(),
+            "binary": bin_str,
+            "url": base,
+            "toolsCount": 0,
+            "tabs": [],
+            "error": err,
+        });
+    }
+    let tools_count = obscura_rpc(&base, "tools/list", json!({}), 800)
         .ok()
         .and_then(|v| v.get("tools").and_then(|t| t.as_array()).map(|a| a.len()))
         .unwrap_or(0);
-    let tabs = obscura_call_raw(&base, "browser_tab_list", json!({}), 2000)
+    let tabs = obscura_call_raw(&base, "browser_tab_list", json!({}), 800)
         .ok()
         .and_then(|v| {
             if v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) {
@@ -321,6 +368,10 @@ pub fn obscura_call(tool: &str, args: Value) -> Value {
 
 pub fn obscura_sync_session(state: Value) -> Value {
     let base = obscura_base_url();
+    if obscura_init(&base, 1200).is_err() && resolve_obscura_bin().is_some() {
+        let _ = obscura_start();
+        std::thread::sleep(Duration::from_millis(1200));
+    }
     let payload = if state.get("state").is_some() {
         state
     } else {
@@ -519,6 +570,11 @@ pub fn chuzz_render(url: &str, mode: &str) -> Value {
         cmd.arg("--dump-dom");
     }
     cmd.arg(clean).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     match cmd.output() {
         Ok(out) if out.status.success() => {
             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
@@ -669,7 +725,10 @@ pub fn remove_bookmark(url: &str) -> BrowserLibrary {
 
 pub fn record_history(url: &str, title: &str, profile: &str) {
     let clean = url.trim();
-    if clean.is_empty() || clean.starts_with("http://127.0.0.1") && clean.contains("/aither-page/") {
+    if clean.is_empty()
+        || clean.to_ascii_lowercase().starts_with("aither://")
+        || (clean.starts_with("http://127.0.0.1") && clean.contains("/aither-page/"))
+    {
         return;
     }
     let mut lib = load_library();
@@ -712,31 +771,74 @@ pub fn set_default_engine(engine: &str) -> BrowserLibrary {
     lib
 }
 
+pub fn aither_nav_html(active: &str) -> String {
+    let items = [
+        ("start", "/aither-page/start", "Start"),
+        ("bookmarks", "/aither-page/bookmarks", "Bookmarks"),
+        ("history", "/aither-page/history", "History"),
+        ("downloads", "/aither-page/downloads", "Downloads"),
+        ("passwords", "/aither-page/passwords", "Passwords"),
+        ("extensions", "/aither-page/extensions", "Extensions"),
+        ("engines", "/aither-page/engines", "Engines"),
+    ];
+    let mut out = String::from("<div class=\"nav\">\n");
+    for (id, href, label) in items {
+        let cls = if active == id { " class=\"on\"" } else { "" };
+        out.push_str(&format!("  <a href=\"{href}\"{cls}>{label}</a>\n"));
+    }
+    out.push_str("</div>");
+    out
+}
+
 pub fn render_internal_page(section: &str, port: u16) -> String {
-    let tab = match section {
+    let tab = match section.trim().to_ascii_lowercase().as_str() {
+        "" | "start" | "newtab" => "start",
         "bookmarks" => "bookmarks",
         "engines" | "settings" => "engines",
         _ => "history",
+    };
+    let nav = aither_nav_html(tab);
+    let heading = match tab {
+        "start" => "AitherBrowser — Obsidian Start",
+        "bookmarks" => "AitherBrowser — Bookmarks",
+        "engines" => "AitherBrowser — Engines",
+        _ => "AitherBrowser — History",
     };
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AitherBrowser — {tab}</title>
+<title>{heading}</title>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: #07080b; color: #e8edf5; font-family: Inter, "Segoe UI", system-ui, sans-serif;
-    padding: 28px 36px; max-width: 980px; margin: 0 auto;
+    padding: 28px 36px; max-width: 1040px; margin: 0 auto;
   }}
   h1 {{ font-size: 20px; font-weight: 700; color: #f8fafc; margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }}
-  .nav {{ display: flex; gap: 8px; margin-bottom: 22px; border-bottom: 1px solid #1c2538; padding-bottom: 12px; }}
+  h2 {{ font-size: 13px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: #94a3b8; margin: 18px 0 10px; }}
+  .nav {{ display: flex; gap: 8px; margin-bottom: 22px; border-bottom: 1px solid #1c2538; padding-bottom: 12px; flex-wrap: wrap; }}
   .nav a {{
     text-decoration: none; color: #94a3b8; font-size: 13px; font-weight: 600;
     padding: 6px 12px; border-radius: 8px; border: 1px solid #1c2538; background: #0c0e13;
   }}
   .nav a.on {{ color: #00e5ff; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.10); }}
+  .search-box {{
+    display: flex; gap: 8px; margin-bottom: 18px; background: #0c0e13; border: 1px solid #26324a;
+    border-radius: 12px; padding: 10px 12px;
+  }}
+  .search-box input {{
+    flex: 1; background: #07080b; color: #f8fafc; border: 1px solid #1c2538; border-radius: 8px;
+    padding: 10px 14px; font-size: 13.5px; outline: none;
+  }}
+  .search-box input:focus {{ border-color: #00e5ff; }}
+  .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-bottom: 16px; }}
+  .pin-card {{
+    background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 12px 14px;
+    cursor: pointer; display: flex; flex-direction: column; gap: 4px; text-align: left;
+  }}
+  .pin-card:hover {{ border-color: #00e5ff; background: #101520; }}
   .card {{
     background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 14px 16px;
     margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -744,117 +846,367 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
   .meta {{ min-width: 0; flex: 1; }}
   .title {{ font-size: 13.5px; font-weight: 600; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .url {{ font: 11.5px "JetBrains Mono", Consolas, monospace; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px; }}
+  .acts {{ display: flex; gap: 8px; align-items: center; flex-shrink: 0; }}
   button {{
     background: #141925; color: #d8e2f0; border: 1px solid #26324a; border-radius: 6px;
     padding: 6px 11px; font-size: 12px; cursor: pointer;
   }}
   button:hover {{ border-color: #00e5ff; color: #ffffff; }}
-  .badge {{ font: 700 10px "JetBrains Mono", monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #00e5ff; }}
+  .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #00e5ff; }}
   .badge.off {{ color: #94a3b8; }}
-  .badge.agent {{ color: #fbbf24; border-color: rgba(245,158,11,0.5); }}
+  .badge.live {{ color: #22c55e; border-color: rgba(34,197,94,0.45); }}
+  .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; margin-bottom: 10px; }}
 </style>
 </head>
 <body>
-<h1>◈ AitherBrowser</h1>
-<div class="nav">
-  <a href="/aither-page/bookmarks" class="{b_on}">Bookmarks</a>
-  <a href="/aither-page/history" class="{h_on}">History</a>
-  <a href="/aither-page/engines" class="{e_on}">Engines (WebView2 · Chuzz · Obscura)</a>
-</div>
+<h1>◈ {heading}</h1>
+{nav}
 <div id="root">Loading…</div>
 <script>
-const API = "http://127.0.0.1:{port}";
-const TAB = "{tab}";
-async function load() {{
+(() => {{
+  const API = "http://127.0.0.1:{port}";
+  const TAB = "{tab}";
   const root = document.getElementById("root");
-  if (TAB === "engines") {{
-    const eng = await fetch(API + "/api/browser/engines").then(r => r.json());
-    const obs = eng.obscura || {{}};
-    const ch = eng.chuzz || {{}};
-    root.innerHTML = "";
-    const rows = [
-      ["WebView2 (Dual-Profile Human / Agent)", "LIVE", "Active default interactive engine inside awdesk-shell (separate UserDataFolders)", "webview2"],
-      ["Chuzz (Native Rust / Blitz)", ch.installed ? "INSTALLED" : "NOT INSTALLED", ch.binaries?.gui || ch.binaries?.headless || "Install chuzz-gui / chuzz-headless", "chuzz"],
-      ["Obscura (Stealth Agent MCP :3000)", obs.reachable ? ("LIVE · " + (obs.toolsCount || 0) + " tools") : "OFFLINE", obs.url || "http://127.0.0.1:3000", "obscura"],
-    ];
-    for (const [name, status, sub, id] of rows) {{
-      const c = document.createElement("div");
-      c.className = "card";
-      const isDef = eng.defaultEngine === id;
-      c.innerHTML = `<div class="meta"><div class="title">${{name}}</div><div class="url">${{sub}}</div></div>`;
-      const right = document.createElement("div");
-      right.style.display = "flex"; right.style.gap = "8px"; right.style.alignItems = "center";
-      const b = document.createElement("span");
-      b.className = "badge" + (status.includes("OFF") || status.includes("NOT") ? " off" : "");
-      b.textContent = status;
-      const btn = document.createElement("button");
-      btn.textContent = isDef ? "Default ✓" : "Set Default";
-      btn.onclick = async () => {{
-        await fetch(API + "/api/browser/engine", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ engine: id }}) }});
-        load();
-      }};
-      if (id === "obscura" && !obs.reachable && obs.installed) {{
-        const startBtn = document.createElement("button");
-        startBtn.textContent = "Start Stealth MCP";
-        startBtn.onclick = async () => {{
-          await fetch(API + "/obscura/start", {{ method: "POST" }});
-          setTimeout(load, 1500);
-        }};
-        right.append(startBtn);
-      }}
-      right.append(b, btn);
-      c.append(right);
-      root.append(c);
+
+  function clearNode(el) {{
+    while (el.firstChild) el.removeChild(el.firstChild);
+  }}
+
+  function resolveSearchTarget(raw) {{
+    const q = String(raw || "").trim();
+    if (!q) return "";
+    if (/^aither:\/\//i.test(q)) {{
+      const p = q.slice(9).toLowerCase().replace(/^\/+/, "");
+      if (p.startsWith("bookmarks")) return API + "/aither-page/bookmarks";
+      if (p.startsWith("history")) return API + "/aither-page/history";
+      if (p.startsWith("downloads")) return API + "/aither-page/downloads";
+      if (p.startsWith("passwords")) return API + "/aither-page/passwords";
+      if (p.startsWith("extensions")) return API + "/aither-page/extensions";
+      if (p.startsWith("engines") || p.startsWith("settings")) return API + "/aither-page/engines";
+      if (p.startsWith("start") || p.startsWith("newtab")) return API + "/aither-page/start";
+      if (p.startsWith("mission")) return "http://127.0.0.1:9446";
+      if (p.startsWith("one")) return "https://app.aitherium.com/one";
+      if (p.startsWith("studio")) return "https://app.aitherium.com/studio?mode=media";
+      return API + "/aither-page/start";
     }}
-    return;
+    if (/^https?:\/\//i.test(q)) return q;
+    if (q.includes(".") && !q.includes(" ")) return "https://" + q;
+    return "https://duckduckgo.com/?q=" + encodeURIComponent(q);
   }}
-  const lib = await fetch(API + "/api/browser/library").then(r => r.json());
-  const list = TAB === "bookmarks" ? (lib.bookmarks || []) : (lib.history || []);
-  root.innerHTML = "";
-  if (TAB === "history" && list.length) {{
-    const clr = document.createElement("button");
-    clr.textContent = "Clear History";
-    clr.style.marginBottom = "12px";
-    clr.onclick = async () => {{ await fetch(API + "/api/browser/history/clear", {{ method: "POST" }}); load(); }};
-    root.append(clr);
-  }}
-  if (!list.length) {{
-    root.textContent = TAB === "bookmarks" ? "No bookmarks saved yet." : "No browsing history yet.";
-    return;
-  }}
-  for (const item of list) {{
-    const c = document.createElement("div");
-    c.className = "card";
+
+  function makeCard(titleText, subText, actions) {{
+    const card = document.createElement("div");
+    card.className = "card";
     const meta = document.createElement("div");
     meta.className = "meta";
-    const t = document.createElement("div"); t.className = "title"; t.textContent = item.title || item.url;
-    const u = document.createElement("div"); u.className = "url"; u.textContent = item.url;
-    meta.append(t, u);
-    const acts = document.createElement("div");
-    acts.style.display = "flex"; acts.style.gap = "8px";
-    const openBtn = document.createElement("button");
-    openBtn.textContent = "Open";
-    openBtn.onclick = () => {{ window.location.href = item.url; }};
-    acts.append(openBtn);
-    if (TAB === "bookmarks") {{
-      const rm = document.createElement("button");
-      rm.textContent = "Remove";
-      rm.onclick = async () => {{
-        await fetch(API + "/api/browser/bookmarks/remove", {{ method: "POST", headers: {{"Content-Type":"application/json"}}, body: JSON.stringify({{ url: item.url }}) }});
-        load();
-      }};
-      acts.append(rm);
-    }}
-    c.append(meta, acts);
-    root.append(c);
+    const title = document.createElement("div");
+    title.className = "title";
+    title.textContent = titleText;
+    const sub = document.createElement("div");
+    sub.className = "url";
+    sub.textContent = subText;
+    meta.append(title, sub);
+    const right = document.createElement("div");
+    right.className = "acts";
+    for (const a of actions) right.appendChild(a);
+    card.append(meta, right);
+    return card;
   }}
-}}
-load();
+
+  function makeBadge(label, cls) {{
+    const b = document.createElement("span");
+    b.className = "badge" + (cls ? (" " + cls) : "");
+    b.textContent = label;
+    return b;
+  }}
+
+  function buildEngineRows(eng, awc) {{
+    const obs = (eng && eng.obscura) || {{}};
+    const ch = (eng && eng.chuzz) || {{}};
+    const rows = [
+      {{
+        id: "webview2",
+        name: "WebView2 (Human / Agent / InPrivate)",
+        status: "LIVE",
+        badgeCls: "live",
+        sub: "Active daily-driver engine inside awdesk-shell with isolated WebContexts",
+        extra: []
+      }},
+      {{
+        id: "chuzz",
+        name: "Chuzz (Native Rust / Blitz)",
+        status: ch.installed ? (ch.running ? "RUNNING" : "INSTALLED") : "NOT INSTALLED",
+        badgeCls: ch.installed ? "live" : "off",
+        sub: (ch.binaries && (ch.binaries.gui || ch.binaries.headless)) || "Install C:\\AitherOS-Data\\chuzz\\chuzz-gui.exe",
+        extra: ch.installed ? [() => {{
+          const openBtn = document.createElement("button");
+          openBtn.textContent = "Launch Chuzz";
+          openBtn.addEventListener("click", async () => {{
+            await fetch(API + "/chuzz/open", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ url: "https://app.aitherium.com/one" }})
+            }});
+            setTimeout(load, 900);
+          }});
+          return openBtn;
+        }}] : []
+      }},
+      {{
+        id: "obscura",
+        name: "Obscura (Stealth Agent MCP :3000)",
+        status: obs.reachable ? ("LIVE · " + (obs.toolsCount || 0) + " tools") : (obs.installed ? "OFFLINE" : "NOT INSTALLED"),
+        badgeCls: obs.reachable ? "live" : "off",
+        sub: obs.url || "http://127.0.0.1:3000",
+        extra: (!obs.reachable && obs.installed) ? [() => {{
+          const startBtn = document.createElement("button");
+          startBtn.textContent = "Start Stealth MCP";
+          startBtn.addEventListener("click", async () => {{
+            await fetch(API + "/obscura/start", {{ method: "POST" }});
+            setTimeout(load, 1500);
+          }});
+          return startBtn;
+        }}] : []
+      }}
+    ];
+
+    const frag = document.createDocumentFragment();
+    for (const row of rows) {{
+      const acts = [];
+      for (const mk of row.extra) acts.push(mk());
+      acts.push(makeBadge(row.status, row.badgeCls));
+      const isDef = eng && eng.defaultEngine === row.id;
+      const btn = document.createElement("button");
+      btn.textContent = isDef ? "Default ✓" : "Set Default";
+      btn.addEventListener("click", async () => {{
+        await fetch(API + "/api/browser/engine", {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ engine: row.id }})
+        }});
+        load();
+      }});
+      acts.push(btn);
+      frag.appendChild(makeCard(row.name, row.sub, acts));
+    }}
+
+    if (awc) {{
+      const relay = awc.chromeRelay || {{}};
+      const awcActs = [
+        makeBadge(
+          awc.installed ? (relay.connected ? "RELAY LIVE" : ("v" + (awc.version || "5.2.2"))) : "NOT FOUND",
+          awc.installed ? "live" : "off"
+        )
+      ];
+      const extBtn = document.createElement("button");
+      extBtn.textContent = "Manage";
+      extBtn.addEventListener("click", () => {{ window.location.href = API + "/aither-page/extensions"; }});
+      awcActs.push(extBtn);
+      frag.appendChild(makeCard(
+        "awconnect Companion Extension",
+        awc.path || "C:\\Users\\wzns\\.aither\\awconnect\\current",
+        awcActs
+      ));
+    }}
+    return frag;
+  }}
+
+  async function renderStart() {{
+    const [eng, lib, awc] = await Promise.all([
+      fetch(API + "/api/browser/engines").then((r) => r.json()).catch(() => ({{}})),
+      fetch(API + "/api/browser/library").then((r) => r.json()).catch(() => ({{ bookmarks: [] }})),
+      fetch(API + "/api/awconnect/status").then((r) => r.json()).catch(() => null)
+    ]);
+    clearNode(root);
+
+    const form = document.createElement("form");
+    form.className = "search-box";
+    form.id = "startSearchForm";
+    const inp = document.createElement("input");
+    inp.id = "startSearchIn";
+    inp.type = "text";
+    inp.placeholder = "Search DuckDuckGo or enter URL / aither://page (bookmarks, history, engines, extensions)...";
+    inp.spellcheck = false;
+    const goBtn = document.createElement("button");
+    goBtn.type = "submit";
+    goBtn.textContent = "Open";
+    form.append(inp, goBtn);
+    form.addEventListener("submit", (e) => {{
+      e.preventDefault();
+      const target = resolveSearchTarget(inp.value);
+      if (target) window.location.href = target;
+    }});
+    root.appendChild(form);
+
+    const hPinned = document.createElement("h2");
+    hPinned.textContent = "Pinned Workspaces";
+    root.appendChild(hPinned);
+
+    const pins = [
+      ["AitherOne", "https://app.aitherium.com/one"],
+      ["openAW", "https://www.openaw.org"],
+      ["Mission Control", "http://127.0.0.1:9446"],
+      ["Aither Studio", "https://app.aitherium.com/studio?mode=media"],
+      ["Extensions & awconnect", API + "/aither-page/extensions"],
+      ["Encrypted Vault", API + "/aither-page/passwords"]
+    ];
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const [label, href] of pins) {{
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = "pin-card";
+      const t = document.createElement("div");
+      t.className = "title";
+      t.textContent = label;
+      const u = document.createElement("div");
+      u.className = "url";
+      u.textContent = href;
+      card.append(t, u);
+      card.addEventListener("click", () => {{ window.location.href = href; }});
+      grid.appendChild(card);
+    }}
+    root.appendChild(grid);
+
+    const hBook = document.createElement("h2");
+    hBook.textContent = "Recent Bookmarks";
+    root.appendChild(hBook);
+    const bookmarks = Array.isArray(lib && lib.bookmarks) ? lib.bookmarks.slice(0, 8) : [];
+    if (!bookmarks.length) {{
+      const empty = document.createElement("div");
+      empty.className = "summary";
+      empty.textContent = "No saved bookmarks yet.";
+      root.appendChild(empty);
+    }} else {{
+      for (const bm of bookmarks) {{
+        const openBtn = document.createElement("button");
+        openBtn.textContent = "Open";
+        openBtn.addEventListener("click", () => {{ window.location.href = bm.url; }});
+        root.appendChild(makeCard(bm.title || bm.url, bm.url || "", [openBtn]));
+      }}
+    }}
+
+    const hEng = document.createElement("h2");
+    hEng.textContent = "Browser Engines & awconnect";
+    root.appendChild(hEng);
+    root.appendChild(buildEngineRows(eng, awc));
+  }}
+
+  async function load() {{
+    try {{
+      if (TAB === "start") {{
+        await renderStart();
+        return;
+      }}
+      if (TAB === "engines") {{
+        const [eng, awc] = await Promise.all([
+          fetch(API + "/api/browser/engines").then((r) => r.json()),
+          fetch(API + "/api/awconnect/status").then((r) => r.json()).catch(() => null)
+        ]);
+        clearNode(root);
+        root.appendChild(buildEngineRows(eng, awc));
+        return;
+      }}
+      const lib = await fetch(API + "/api/browser/library").then((r) => r.json());
+      const list = TAB === "bookmarks" ? (lib.bookmarks || []) : (lib.history || []);
+      clearNode(root);
+      if (TAB === "history" && list.length) {{
+        const clr = document.createElement("button");
+        clr.textContent = "Clear History";
+        clr.style.marginBottom = "12px";
+        clr.addEventListener("click", async () => {{
+          await fetch(API + "/api/browser/history/clear", {{ method: "POST" }});
+          load();
+        }});
+        root.appendChild(clr);
+      }}
+      if (!list.length) {{
+        const empty = document.createElement("div");
+        empty.className = "summary";
+        empty.textContent = TAB === "bookmarks" ? "No bookmarks saved yet." : "No browsing history yet.";
+        root.appendChild(empty);
+        return;
+      }}
+      for (const item of list) {{
+        const acts = [];
+        const openBtn = document.createElement("button");
+        openBtn.textContent = "Open";
+        openBtn.addEventListener("click", () => {{ window.location.href = item.url; }});
+        acts.push(openBtn);
+        if (TAB === "bookmarks") {{
+          const rm = document.createElement("button");
+          rm.textContent = "Remove";
+          rm.addEventListener("click", async () => {{
+            await fetch(API + "/api/browser/bookmarks/remove", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ url: item.url }})
+            }});
+            load();
+          }});
+          acts.push(rm);
+        }}
+        root.appendChild(makeCard(item.title || item.url, item.url || "", acts));
+      }}
+    }} catch (_) {{
+      clearNode(root);
+      const err = document.createElement("div");
+      err.className = "summary";
+      err.textContent = "Failed to load browser page.";
+      root.appendChild(err);
+    }}
+  }}
+  load();
+}})();
 </script>
 </body>
-</html>"#,
-        b_on = if tab == "bookmarks" { "on" } else { "" },
-        h_on = if tab == "history" { "on" } else { "" },
-        e_on = if tab == "engines" { "on" } else { "" },
+</html>"#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn internal_pages_render_obsidian_start_and_zero_innerhtml() {
+        for sec in ["start", "newtab", "bookmarks", "history", "engines"] {
+            let html = render_internal_page(sec, 47931);
+            assert!(!html.contains("innerHTML"), "{sec} page must not use innerHTML");
+            assert!(!html.contains("outerHTML"), "{sec} page must not use outerHTML");
+            assert!(!html.contains("document.write"), "{sec} page must not use document.write");
+            for link in [
+                "/aither-page/start",
+                "/aither-page/bookmarks",
+                "/aither-page/history",
+                "/aither-page/downloads",
+                "/aither-page/passwords",
+                "/aither-page/extensions",
+                "/aither-page/engines",
+            ] {
+                assert!(html.contains(link), "{sec} missing unified nav link {link}");
+            }
+        }
+
+        let start = render_internal_page("start", 47931);
+        assert!(start.contains("Obsidian Start"));
+        assert!(start.contains("startSearchIn"));
+        assert!(start.contains("Pinned Workspaces"));
+        assert!(start.contains("Recent Bookmarks"));
+        assert!(start.contains("WebView2"));
+        assert!(start.contains("Chuzz"));
+        assert!(start.contains("Obscura"));
+        assert!(start.contains("awconnect"));
+    }
+
+    #[test]
+    fn obscura_tcp_preflight_fails_fast_when_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let t0 = std::time::Instant::now();
+        let res = obscura_tcp_preflight(&format!("http://127.0.0.1:{closed_port}"), 250);
+        assert!(res.is_err());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+    }
 }

@@ -2,101 +2,146 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: data:; frame-src file: 'self'; style-src 'self' 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' http://127.0.0.1:* http://localhost:* file: data: blob:; frame-src 'self' http://127.0.0.1:* http://localhost:* file:; connect-src 'self' http://127.0.0.1:* http://localhost:*; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline';" />
 <title>AitherOS Shell Rail</title>
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   * { box-sizing: border-box; }
   html, body {
     margin: 0; width: 100%; height: 100%; overflow: hidden;
-    background: #07080B; color: #E2E8F0; user-select: none;
+    background: #090C12; color: #E2E8F0; user-select: none;
     font: 12px/1.35 var(--font-sans, "Inter", "Segoe UI", system-ui, sans-serif);
   }
   .rail {
     height: 100vh; width: 100%; display: flex; flex-direction: column;
-    padding: 8px 8px 8px; gap: 7px;
+    padding: 6px 8px 8px; gap: 6px; overflow: hidden;
     background: linear-gradient(180deg, #090C12 0%, #06070A 100%);
     border-right: 1px solid #1C2333;
   }
   .card-box {
     background: #0C0F17; border: 1px solid #1B2435; border-radius: 10px;
-    padding: 8px; display: flex; flex-direction: column; gap: 7px;
+    padding: 8px; display: flex; flex-direction: column; gap: 6px; min-width: 0;
   }
-  .av-hdr { display: flex; align-items: center; gap: 6px; }
-  .dot { color: var(--accent-primary, #6ea8fe); font-size: 9px; }
-  .av-title { font-weight: 700; font-size: 12px; color: #F8FAFC; flex: 1; }
-  .av-title span { color: #64748B; font-weight: 500; font-size: 10.5px; margin-left: 3px; }
+  .av-hdr {
+    display: flex; align-items: center; gap: 6px; min-width: 0;
+    cursor: grab; -webkit-app-region: drag;
+  }
+  .av-hdr:active { cursor: grabbing; }
+  .av-hdr button { -webkit-app-region: no-drag; }
+  .status-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: var(--accent-primary, #6ea8fe);
+    box-shadow: 0 0 6px rgba(110, 168, 254, 0.55);
+  }
+  .av-title {
+    font-weight: 700; font-size: 12px; color: #F8FAFC; flex: 1;
+    min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .icon-btn {
-    all: unset; cursor: pointer; padding: 3px 6px; border-radius: 6px;
-    font-size: 11px; color: #94A3B8; background: #101521; border: 1px solid #1E2738;
+    all: unset; box-sizing: border-box; cursor: pointer;
+    width: 22px; height: 22px; padding: 0; border-radius: 6px; flex: 0 0 auto;
+    color: #94A3B8; background: #101521; border: 1px solid #1E2738;
     display: inline-flex; align-items: center; justify-content: center;
+    transition: background 90ms ease, color 90ms ease, border-color 90ms ease;
   }
+  .icon-btn svg { width: 12px; height: 12px; display: block; flex: none; }
   .icon-btn:hover { color: #F8FAFC; border-color: var(--accent-primary, #6ea8fe); }
-  .icon-btn.active { color: var(--accent-primary, #6ea8fe); border-color: rgba(110, 168, 254, 0.55); background: rgba(110, 168, 254, 0.12); }
+  .icon-btn.active {
+    color: var(--accent-primary, #6ea8fe);
+    border-color: rgba(110, 168, 254, 0.55);
+    background: rgba(110, 168, 254, 0.14);
+  }
   .av-img-wrap {
-    position: relative; width: 100%; height: 156px; border-radius: 8px; overflow: hidden;
-    background: radial-gradient(circle at 50% 35%, rgba(110, 168, 254, 0.16), #111214 72%);
+    position: relative; width: 100%; height: 158px; border-radius: 8px; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, rgba(110, 168, 254, 0.18), #111214 74%);
     border: 1px solid #1A2233; display: flex; align-items: center; justify-content: center;
   }
   .av-img-wrap img.av-portrait {
     position: absolute; inset: 0; z-index: 1;
-    width: 100%; height: 100%; object-fit: cover; object-position: top center; display: block;
+    width: 100%; height: 100%; object-fit: cover; object-position: 50% 8%; display: block;
   }
-  .av-stage {
-    position: absolute; inset: 0; z-index: 2; width: 100%; height: 100%; border: 0; display: block;
-    background: transparent; opacity: 0; pointer-events: none; transition: opacity 240ms ease;
+  .av-fallback {
+    position: relative; z-index: 0; display: flex; flex-direction: column; align-items: center; gap: 6px;
+    color: var(--accent-primary, #6ea8fe); font-size: 11px; font-weight: 600;
   }
-  .av-stage.ready { opacity: 1; pointer-events: auto; }
-  .av-fallback { position: relative; z-index: 0; font-size: 34px; color: var(--accent-primary, #6ea8fe); }
-  .btn-row { display: flex; gap: 6px; }
+  .av-bottom-bar {
+    position: absolute; left: 0; right: 0; bottom: 0; height: 26px; z-index: 4;
+    padding: 0 7px; display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    background: rgba(9, 12, 18, 0.88);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .av-status-pill {
+    color: #E2E8F0; font: 600 10px/1 var(--font-mono, "JetBrains Mono", monospace);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  }
+  .av-drawer-btn {
+    all: unset; box-sizing: border-box; cursor: pointer;
+    height: 18px; padding: 0 6px; border-radius: 4px;
+    font-size: 10px; font-weight: 600; white-space: nowrap; flex: none;
+    color: #E2E8F0; background: #141B29; border: 1px solid #26324A;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .av-drawer-btn svg { width: 10px; height: 10px; display: block; flex: none; }
+  .av-drawer-btn:hover { color: #FFF; border-color: var(--accent-primary, #6ea8fe); background: #1B2436; }
+  .btn-row { display: flex; gap: 5px; }
+  .btn-row-3 { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) auto; gap: 5px; }
+  .pill-cyan, .pill-dim {
+    all: unset; box-sizing: border-box; cursor: pointer; min-width: 0;
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    padding: 5px 6px; border-radius: 7px; font-size: 10.5px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
   .pill-cyan {
-    all: unset; box-sizing: border-box; cursor: pointer; flex: 1;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    padding: 6px 8px; border-radius: 7px; font-weight: 700; font-size: 11px;
-    color: var(--accent-primary, #6ea8fe); background: rgba(110, 168, 254, 0.11); border: 1px solid rgba(110, 168, 254, 0.45);
+    font-weight: 700;
+    color: var(--accent-primary, #6ea8fe);
+    background: rgba(110, 168, 254, 0.11);
+    border: 1px solid rgba(110, 168, 254, 0.45);
   }
-  .pill-cyan:hover { background: rgba(110, 168, 254, 0.2); }
+  .pill-cyan:hover { background: rgba(110, 168, 254, 0.2); color: #FFF; }
   .pill-dim {
-    all: unset; box-sizing: border-box; cursor: pointer; flex: 1;
-    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-    padding: 6px 8px; border-radius: 7px; font-weight: 600; font-size: 11px;
+    font-weight: 600;
     color: #CBD5E1; background: #101521; border: 1px solid #222C40;
   }
-  .pill-dim:hover { color: #FFF; border-color: #38BDF8; }
-  .prof-hdr { display: flex; align-items: center; gap: 5px; }
-  .prof-name { font-weight: 700; font-size: 11.5px; color: #F1F5F9; }
-  .prof-mail { font-size: 9.5px; color: #64748B; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-  .prof-badge {
-    font-size: 9.5px; font-weight: 700; color: #C084FC; padding: 2px 6px; border-radius: 6px;
-    background: rgba(168,85,247,0.12); border: 1px solid rgba(168,85,247,0.38); white-space: nowrap;
+  .pill-dim:hover { color: #FFF; border-color: var(--accent-primary, #6ea8fe); }
+  .pill-dim.has-live {
+    border-color: rgba(110, 168, 254, 0.45); color: #E6E8EC; background: rgba(110, 168, 254, 0.1);
   }
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
   .mini-btn {
-    all: unset; box-sizing: border-box; cursor: pointer;
+    all: unset; box-sizing: border-box; cursor: pointer; flex: 1; min-width: 0;
     display: inline-flex; align-items: center; justify-content: center; gap: 4px;
-    padding: 5px 6px; border-radius: 6px; font-size: 10.5px; font-weight: 600;
+    height: 25px; padding: 0 6px; border-radius: 6px;
+    font-size: 10.5px; font-weight: 600; white-space: nowrap;
     color: #CBD5E1; background: #101521; border: 1px solid #1E2738;
   }
   .mini-btn:hover { color: #FFF; border-color: var(--accent-primary, #6ea8fe); }
+  .mid-card {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 6px; overflow: hidden;
+  }
   .mid-scroll {
-    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 7px;
-    padding-right: 2px;
+    flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
+    display: flex; flex-direction: column; gap: 6px; padding-right: 2px;
+  }
+  .mid-foot {
+    flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px;
+    padding-top: 5px; border-top: 1px solid #151D2E;
   }
   .mid-scroll::-webkit-scrollbar { width: 4px; height: 0; }
   .mid-scroll::-webkit-scrollbar-thumb { background: #1E2738; border-radius: 4px; }
   .todo-in {
-    width: 100%; padding: 6px 8px; border-radius: 7px; margin-top: 4px;
+    width: 100%; height: 28px; padding: 0 8px; border-radius: 7px;
     background: #080B12; border: 1px solid #1C2538; color: #E2E8F0;
-    font: 500 11px var(--font-sans, system-ui); outline: none;
+    font: 500 11px/1 var(--font-sans, system-ui); outline: none;
   }
-  .todo-in:focus { border-color: #38BDF8; }
+  .todo-in:focus { border-color: var(--accent-primary, #6ea8fe); }
   .todo-in::placeholder { color: #64748B; }
   .sec-hdr {
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 10px; font-weight: 800; letter-spacing: 0.7px; color: #94A3B8;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    font-size: 9.5px; font-weight: 800; letter-spacing: 0.6px; color: #94A3B8;
+    white-space: nowrap;
   }
-  .sec-hdr .ok { color: #4ADE80; font-weight: 700; letter-spacing: 0; }
-  .sec-hdr .warn { color: #F59E0B; font-weight: 700; letter-spacing: 0; }
+  .sec-hdr > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sec-hdr .ok { color: #4ADE80; font-weight: 700; letter-spacing: 0; flex: none; white-space: nowrap; }
+  .sec-hdr .warn { color: #F59E0B; font-weight: 700; letter-spacing: 0; flex: none; white-space: nowrap; }
   .d-card {
     background: #0A0D14; border: 1px solid #1A2233; border-radius: 8px;
     padding: 7px 8px; display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow: hidden;
@@ -104,59 +149,54 @@
   .d-card:hover { border-color: #2A3854; }
   .d-title {
     font-size: 11px; font-weight: 700; color: #F1F5F9; line-height: 1.3;
-    display: flex; align-items: flex-start; gap: 5px; min-width: 0;
+    display: flex; align-items: center; gap: 6px; min-width: 0;
   }
   .d-title > span:last-child {
     min-width: 0; flex: 1; overflow: hidden; word-break: break-word;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   }
-  .d-dot { color: #F59E0B; font-size: 9px; margin-top: 2px; flex: none; }
-  .d-dot.exp { color: #22C55E; }
-  .d-dot.cyan { color: var(--accent-primary, #6ea8fe); }
-  .d-dot.amber { color: #F59E0B; }
+  .d-dot {
+    width: 6px; height: 6px; border-radius: 50%; flex: none;
+    background: #F59E0B;
+  }
+  .d-dot.exp { background: #22C55E; }
+  .d-dot.cyan { background: var(--accent-primary, #6ea8fe); }
+  .d-dot.amber { background: #F59E0B; }
   .h-badge {
     display: inline-block; font-size: 9px; font-weight: 700;
     font-family: var(--font-mono, "JetBrains Mono", monospace);
     padding: 0 4px; border-radius: 4px; margin-right: 4px;
-    color: var(--accent-primary, #6ea8fe); background: rgba(110, 168, 254, 0.12); border: 1px solid rgba(110, 168, 254, 0.32);
-    vertical-align: 1px;
+    color: var(--accent-primary, #6ea8fe); background: rgba(110, 168, 254, 0.12);
+    border: 1px solid rgba(110, 168, 254, 0.32); vertical-align: 1px;
   }
   .h-badge.wait {
-    color: #FBBF24; background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.38);
-  }
-  .pill-dim.has-live {
-    border-color: rgba(110, 168, 254, 0.45); color: #e6e8ec; background: rgba(110, 168, 254, 0.1);
+    color: #FBBF24; background: rgba(245, 158, 11, 0.14); border-color: rgba(245, 158, 11, 0.38);
   }
   .d-sum {
     font-size: 10px; color: #8B98B0; line-height: 1.32;
-    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }
-  .d-acts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
-  .d-opt {
-    all: unset; box-sizing: border-box; cursor: pointer; flex: 1 1 auto; min-width: 0;
-    text-align: center; padding: 4px 6px; border-radius: 6px;
-    font-size: 10px; font-weight: 600; color: #E2E8F0;
-    background: #141B29; border: 1px solid #26324A;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
-  .d-opt:hover { border-color: var(--accent-primary, #6ea8fe); color: #FFF; background: #192438; }
-  .d-opt.pri { background: rgba(110, 168, 254, 0.14); border-color: rgba(110, 168, 254, 0.45); color: #e6e8ec; }
-  .d-opt:disabled { opacity: 0.5; cursor: default; }
   .empty-sub { font-size: 10.5px; color: #64748B; padding: 2px 0; }
   .tiles-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; flex: none; }
   .tile {
-    all: unset; box-sizing: border-box; cursor: pointer;
+    all: unset; box-sizing: border-box; cursor: pointer; min-width: 0;
     background: #0C0F17; border: 1px solid #1C2436; border-radius: 9px;
     padding: 7px 9px; display: flex; flex-direction: column; gap: 2px;
   }
   .tile:hover { border-color: var(--accent-primary, #6ea8fe); }
-  .tile .t { font-size: 11px; font-weight: 700; color: #F1F5F9; }
-  .tile .s { font-size: 9.5px; color: #64748B; font-family: var(--font-mono, "JetBrains Mono", monospace); }
+  .tile .t {
+    font-size: 11px; font-weight: 700; color: #F1F5F9;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tile .s {
+    font-size: 9.5px; color: #64748B; font-family: var(--font-mono, "JetBrains Mono", monospace);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
   .tile.active,
-  .tile.minimal { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.14); }
+  .tile.minimal { border-color: rgba(34, 197, 94, 0.55); background: rgba(34, 197, 94, 0.14); }
   .tile.active .t,
   .tile.minimal .t { color: #4ADE80; }
-  .tile.live { border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.08); }
+  .tile.live { border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.08); }
   .tile.live .s { color: #4ADE80; }
   body.minimized .rail { display: none; }
   body.minimized #miniHandle { display: flex; }
@@ -169,58 +209,82 @@
 </style>
 </head>
 <body>
-<div id="miniHandle" title="Expand AitherOS Rail">✦ AITHER</div>
+<div id="miniHandle" title="Expand AitherOS Rail">AITHER</div>
 <div class="rail">
   <div class="card-box">
-    <div class="av-hdr">
-      <span class="dot">●</span>
-      <div class="av-title" id="aitherTitleBtn" data-cmd="app.cmdctr" style="cursor:pointer;" title="Open Aither Mission Control (Right-click: Radial)">Aither <span>Prime</span></div>
-      <button class="icon-btn active" id="modeBtn" title="Push mode: reserves screen space so apps never get covered (click to float over apps)">◧</button>
-      <button class="icon-btn" id="pinBtn" title="Toggle Auto-Hide (hover left edge to slide out)" data-cmd="shell.autohide-left">📌</button>
-      <button class="icon-btn" id="settingsBtn" title="Settings (Click: Workspace Settings · Right-click: awsettings)" data-cmd="settings.open">⚙</button>
-      <button class="icon-btn" title="Minimize Rail to edge handle" data-cmd="shell.minimize-left">—</button>
+    <div class="av-hdr" id="railDragHdr" data-drag-region="1">
+      <span class="status-dot" aria-hidden="true"></span>
+      <div class="av-title" id="aitherTitleBtn" data-cmd="app.cmdctr" style="cursor:grab;" title="Drag rail · Click: Mission Control · Right-click: Radial">Aither</div>
+      <button class="icon-btn" id="modeBtn" data-cmd="shell.left-overlay" title="Toggle float/overlay vs push mode">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+      </button>
+      <button class="icon-btn" id="pinBtn" data-cmd="shell.autohide-left" title="Toggle auto-hide left rail">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 17v5"/><path d="M9 3h6l1 7 2 2v2H6v-2l2-2 1-7Z"/></svg>
+      </button>
+      <button class="icon-btn" id="settingsBtn" data-cmd="settings.open" title="Settings (Click: Workspace Settings, Right-click: awsettings)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+      </button>
+      <button class="icon-btn" id="minBtn" data-cmd="shell.minimize-left" title="Minimize rail to edge handle">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
     </div>
-    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar"><div class="av-fallback">✦</div><button class="icon-btn" id="avDrawerBtn" data-cmd="avatar.drawer.toggle" style="position:absolute;top:5px;right:5px;z-index:4;font-size:10px;padding:2px 6px;" title="Attach / detach Aither from the left-hand side drawer">↗ Detach</button></div>
-    <div class="btn-row">
-      <button class="pill-dim" id="awcopilotBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awcopilot sidecar · Right-click: Open Harness cockpit">✦ awcopilot</button>
-      <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Singular Fairy · Right-click: cycle 3D / Fairy / Both">✦ 3D+Fairy</button>
-      <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">◈ Apps</button>
+    <div class="av-img-wrap" id="avWrap" data-cmd="avatar.toggle" style="cursor:pointer;" title="Click to toggle full 3D Desktop Avatar">
+      <div class="av-fallback">
+        <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="8" r="4"/><path d="M5 20c0-3.8 3.1-6 7-6s7 2.2 7 6"/></svg>
+        <span>Aither 3D</span>
+      </div>
+      <div class="av-bottom-bar">
+        <span class="av-status-pill" id="avStatusPill">3D + Fairy</span>
+        <button class="av-drawer-btn" id="avDrawerBtn" data-cmd="avatar.drawer.toggle" title="Attach or detach Aither from the left-hand drawer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+          <span id="avDrawerTxt">Detach</span>
+        </button>
+      </div>
+    </div>
+    <div class="btn-row btn-row-3">
+      <button class="pill-dim" id="awconnectBtn" data-cmd="shell.sidecar" title="Left-click: Toggle awconnect sidecar, Right-click: Open Harness cockpit">awconnect</button>
+      <button class="pill-cyan" id="avatarModeBtn" data-cmd="display.mode.both" title="Left-click: 3D Avatar + Fairy, Right-click: cycle 3D / Fairy / Both">3D+Fairy</button>
+      <button class="pill-cyan" data-cmd="rolodex.open" title="Open cloud-synced Rolodex">Apps</button>
     </div>
   </div>
 
-  <div class="card-box mid-scroll">
-    <div class="sec-hdr">
-      <span>● TODAY · NEEDS YOU</span>
-      <span class="ok" id="todayState">● all clear</span>
-    </div>
-    <div id="todayList" style="display:flex;flex-direction:column;gap:6px;">
-      <div class="empty-sub">No pending decisions. Fleet nominal.</div>
+  <div class="card-box mid-card">
+    <div class="mid-scroll">
+      <div class="sec-hdr">
+        <span>TODAY · NEEDS YOU</span>
+        <span class="ok" id="todayState">all clear</span>
+      </div>
+      <div id="todayList" style="display:flex;flex-direction:column;gap:6px;">
+        <div class="empty-sub">No pending decisions. Fleet nominal.</div>
+      </div>
+
+      <div class="sec-hdr" style="margin-top:4px;padding-top:6px;border-top:1px solid #182032;cursor:pointer;" data-cmd="app.expeditions" title="Open all Expeditions">
+        <span>EXPEDITIONS · RUNS</span>
+        <span class="ok" id="expCount">idle</span>
+      </div>
+      <div id="expList" style="display:flex;flex-direction:column;gap:5px;">
+        <div class="empty-sub">Approved runs and sessions track here.</div>
+      </div>
     </div>
 
-    <div class="sec-hdr" style="margin-top:4px;padding-top:6px;border-top:1px solid #182032;cursor:pointer;" data-cmd="app.expeditions" title="Open all Expeditions in Atlas PM">
-      <span>✦ EXPEDITIONS · RUNS ↗</span>
-      <span class="ok" id="expCount">idle</span>
+    <div class="mid-foot">
+      <div class="btn-row">
+        <button class="mini-btn" data-cmd="read.aloud" title="Read top card or highlighted text aloud">Read</button>
+        <button class="mini-btn" data-cmd="inbox.open">Cards</button>
+        <button class="mini-btn" data-cmd="app.mail">Mail</button>
+      </div>
+      <input class="todo-in" id="quickTodo" placeholder="+ Quick to-do... (Enter)" />
     </div>
-    <div id="expList" style="display:flex;flex-direction:column;gap:5px;">
-      <div class="empty-sub">Approved runs &amp; sessions track here.</div>
-    </div>
-
-    <div class="btn-row" style="margin-top:auto;padding-top:4px;">
-      <button class="mini-btn" style="flex:1" data-cmd="read.aloud" title="Read top card or highlighted text aloud">Read</button>
-      <button class="mini-btn" style="flex:1" data-cmd="inbox.open">✓ Cards</button>
-      <button class="mini-btn" style="flex:1" data-cmd="app.mail">Mail</button>
-    </div>
-    <input class="todo-in" id="quickTodo" placeholder="+ Quick to-do… (Enter)" />
   </div>
 
   <div class="tiles-2">
-    <button class="tile" id="awshTileBtn" data-cmd="shell.harness" title="Left-click: Open awcopilot Harness cockpit · Right-click: Open awsh terminal">
-      <div class="t">● awsh</div>
+    <button class="tile" id="awshTileBtn" data-cmd="shell.harness" title="Left-click: Open awconnect Harness cockpit, Right-click: Open awsh terminal">
+      <div class="t">awsh</div>
       <div class="s" id="tAwsh">Ready</div>
     </button>
-    <button class="tile" id="zenTileBtn" data-cmd="shell.layout-toggle" title="Toggle Zen Mode (full-bleed apps, keeps top bar — Super+Shift+A)">
-      <div class="t">✦ Zen Mode</div>
-      <div class="s" id="tZenSub">Minimal · Zen</div>
+    <button class="tile" id="zenTileBtn" data-cmd="shell.layout-toggle" title="Toggle Zen Mode (full-bleed apps, keeps top bar)">
+      <div class="t">Zen Mode</div>
+      <div class="s" id="tZenSub">Minimal</div>
     </button>
   </div>
 </div>
@@ -228,11 +292,44 @@
 (() => {
   const api = window.aitherShell || {};
   document.querySelectorAll("[data-cmd]").forEach((el) => {
+    if (el.id === "aitherTitleBtn" || el.classList.contains("av-title")) return;
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       api.run?.(el.getAttribute("data-cmd"));
     });
   });
+
+  // Draggable rail header via native Win32 drag_window(); open Command Center on clean <4px click on #aitherTitleBtn
+  const dragHdr = document.getElementById("railDragHdr");
+  const titleBtn = document.getElementById("aitherTitleBtn");
+  let titleDown = null;
+  if (dragHdr) {
+    dragHdr.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest("button")) return;
+      if (titleBtn && (e.target === titleBtn || titleBtn.contains(e.target))) {
+        titleDown = { x: e.screenX, y: e.screenY };
+      } else {
+        titleDown = null;
+      }
+      try {
+        window.ipc?.postMessage?.(JSON.stringify({ type: "panel:drag-start", role: "left" }));
+      } catch {}
+    });
+  }
+  if (titleBtn) {
+    titleBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (!titleDown) return;
+      const dx = e.screenX - titleDown.x;
+      const dy = e.screenY - titleDown.y;
+      titleDown = null;
+      if (Math.hypot(dx, dy) < 4) {
+        api.run?.(titleBtn.getAttribute("data-cmd") || "app.cmdctr");
+      }
+    });
+  }
+
   (() => {
     const avWrap = document.getElementById("avWrap");
     if (!avWrap) return;
@@ -252,6 +349,7 @@
     });
     window.addEventListener("mouseup", () => { dragStart = null; });
   })();
+
   document.getElementById("aitherTitleBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("radial.open");
@@ -260,7 +358,7 @@
     e.preventDefault();
     api.run?.("app.awsettings");
   });
-  document.getElementById("awcopilotBtn")?.addEventListener("contextmenu", (e) => {
+  document.getElementById("awconnectBtn")?.addEventListener("contextmenu", (e) => {
     e.preventDefault();
     api.run?.("shell.harness");
   });
@@ -277,8 +375,8 @@
     try {
       const prev = String((await api.loadNotes?.()) || "");
       await api.saveNotes?.((prev ? prev.trimEnd() + "\n" : "") + "- [ ] " + val);
-      inp.placeholder = "✓ Added to notes";
-      setTimeout(() => { inp.placeholder = "+ Quick to-do… (Enter)"; }, 1800);
+      inp.placeholder = "Added to notes";
+      setTimeout(() => { inp.placeholder = "+ Quick to-do... (Enter)"; }, 1800);
     } catch {}
   });
   document.getElementById("miniHandle")?.addEventListener("click", () => api.run?.("shell.minimize-left"));
@@ -286,6 +384,7 @@
     if (tab === "__left_min") document.body.classList.add("minimized");
     else if (tab === "__left_max") document.body.classList.remove("minimized");
   });
+
   function mountPortraitBase(wrap) {
     if (!wrap || wrap.querySelector("img.av-portrait")) return;
     const attach = (url, allowFallback = true) => {
@@ -300,40 +399,17 @@
       };
       img.onerror = () => {
         img.remove();
-        if (allowFallback) attach("../characters/aither-v2/preview.png", false);
+        if (allowFallback) attach("/api/avatar/preview", false);
       };
     };
     Promise.resolve(api.getAvatarUrl?.())
-      .then((url) => attach(url || "../characters/aither-v2/preview.png", Boolean(url)))
-      .catch(() => attach("../characters/aither-v2/preview.png", false));
+      .then((url) => attach(url || "/api/avatar/preview", Boolean(url && url !== "/api/avatar/preview")))
+      .catch(() => attach("/api/avatar/preview", false));
   }
 
-  function hasWebGL() {
-    try {
-      const c = document.createElement("canvas");
-      return Boolean(c.getContext("webgl2") || c.getContext("webgl"));
-    } catch {
-      return false;
-    }
-  }
-
-  function frameHasLiveCanvas(frame) {
-    try {
-      const doc = frame.contentDocument;
-      if (!doc) return false;
-      const cvs = doc.querySelector("canvas");
-      return Boolean(cvs && cvs.width >= 16 && cvs.height >= 16);
-    } catch {
-      return false;
-    }
-  }
-
-  (async () => {
+  (() => {
     const wrap = document.getElementById("avWrap");
-    if (!wrap) return;
-    // Always mount the crisp Aither V2 portrait directly — do NOT mount a file:// iframe
-    // (Chromium blocks file:// VRM fetches via CORS and paints a solid black canvas over the portrait).
-    mountPortraitBase(wrap);
+    if (wrap) mountPortraitBase(wrap);
   })();
 
   function normalizeSessionState(s) {
@@ -356,7 +432,159 @@
     return 2;
   }
 
-  async function refresh() {
+  let latestLiveSessions = [];
+  let latestExpArr = [];
+
+  function formatExpeditionTitle(raw, fallbackId) {
+    let s = String(raw || fallbackId || "Run").replace(/\s+/g, " ").trim();
+    s = s.replace(/^(?:atlas:)?task_[a-z0-9_-]+(?::run_[a-z0-9_-]+)?\s*[-:—|]*\s*/i, "");
+    s = s.replace(/^\[awrise:[^\]]+\]\s*/i, "");
+    s = s.replace(/^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*/i, "");
+    s = s.replace(/^\s*[-:—|]+\s*/, "").trim();
+    return s || String(fallbackId || raw || "Run").trim();
+  }
+
+  function renderInbox(inbRaw) {
+    const inb = Array.isArray(inbRaw)
+      ? inbRaw
+      : (Array.isArray(inbRaw?.decisions) ? inbRaw.decisions : []);
+    const stEl = document.getElementById("todayState");
+    const list = document.getElementById("todayList");
+    if (!stEl || !list) return;
+    if (inb.length > 0) {
+      stEl.className = "warn";
+      stEl.textContent = `${inb.length} waiting`;
+      list.innerHTML = "";
+      const compactSummary = document.createElement("div");
+      compactSummary.className = "d-card";
+      compactSummary.style.cursor = "pointer";
+      compactSummary.title = "Open interactive Decision Cards in awconnect";
+      const hdr = document.createElement("div");
+      hdr.className = "d-title";
+      const dot = document.createElement("span");
+      dot.className = "d-dot cyan";
+      const lbl = document.createElement("span");
+      lbl.textContent = "Action Desk: awconnect";
+      hdr.append(dot, lbl);
+      compactSummary.appendChild(hdr);
+      for (const item of inb.slice(0, 4)) {
+        const line = document.createElement("div");
+        line.className = "d-sum";
+        line.textContent = String(item.title || item.summary || item.id || "Decision").slice(0, 56);
+        compactSummary.appendChild(line);
+      }
+      compactSummary.addEventListener("click", () => api.run?.("inbox.open"));
+      list.appendChild(compactSummary);
+    } else {
+      stEl.className = "ok";
+      stEl.textContent = "all clear";
+      list.innerHTML = '<div class="empty-sub">No pending decisions. Fleet nominal.</div>';
+    }
+  }
+
+  function renderExpeditions() {
+    const liveSessions = latestLiveSessions;
+    const expArr = latestExpArr;
+    const expEl = document.getElementById("expList");
+    const expCt = document.getElementById("expCount");
+    const hasWaiting = liveSessions.some((s) => isWaitingState(normalizeSessionState(s)));
+
+    if (expEl && (liveSessions.length > 0 || expArr.length > 0)) {
+      if (expCt) {
+        expCt.className = hasWaiting ? "warn" : "ok";
+        if (liveSessions.length > 0 && expArr.length > 0) expCt.textContent = `${liveSessions.length} live · ${expArr.length} exp`;
+        else if (liveSessions.length > 0) expCt.textContent = `${liveSessions.length} live`;
+        else expCt.textContent = `${expArr.length} tracked`;
+      }
+      expEl.innerHTML = "";
+
+      const topHarness = liveSessions.slice(0, 4);
+      for (const sess of topHarness) {
+        const st = normalizeSessionState(sess);
+        const waiting = isWaitingState(st);
+        const working = isWorkingState(st);
+        const rawHarness = String(sess.harness || sess.kind || sess.source || "").toLowerCase();
+        const badgeKind = rawHarness.includes("awsh") ? "awsh" : "awdk";
+        const sid = String(sess.session_id || sess.harness_session_id || sess.id || "");
+        const rawTitle = String(
+          sess.focus?.latest || sess.focus?.goal || sess.title || sess.name || sess.task || sess.prompt || sess.project || sess.cwd || sid || "Session"
+        );
+        const cleanTitle = formatExpeditionTitle(rawTitle, sid || badgeKind);
+
+        const card = document.createElement("div");
+        card.className = "d-card";
+        card.style.cursor = "pointer";
+        card.title = `[${badgeKind}] ${cleanTitle}${sid ? ` (${sid})` : ""} — Click to open Harness cockpit`;
+        const title = document.createElement("div");
+        title.className = "d-title";
+        const dot = document.createElement("span");
+        dot.className = "d-dot " + (waiting ? "amber" : (working ? "cyan" : "exp"));
+        const tt = document.createElement("span");
+        const badge = document.createElement("span");
+        badge.className = "h-badge" + (waiting ? " wait" : "");
+        badge.textContent = `[${badgeKind}]`;
+        tt.append(badge, document.createTextNode(cleanTitle));
+        title.append(dot, tt);
+        const sub = document.createElement("div");
+        sub.className = "d-sum";
+        sub.textContent = `${st || "live"}${sid ? " · " + sid.slice(0, 12) : ""}`;
+        card.append(title, sub);
+        card.addEventListener("click", () => {
+          api.run?.("shell.harness");
+        });
+        expEl.appendChild(card);
+      }
+
+      const remainingSlots = Math.max(2, 6 - topHarness.length);
+      for (const item of expArr.slice(0, remainingSlots)) {
+        const card = document.createElement("div");
+        card.className = "d-card";
+        card.style.cursor = "pointer";
+        const rawTitle = String(item.title || item.id || "Run");
+        const cleanTitle = formatExpeditionTitle(rawTitle, item.id);
+        card.title = `${cleanTitle}${item.id ? ` (${item.id})` : ""}`;
+        const title = document.createElement("div");
+        title.className = "d-title";
+        const dot = document.createElement("span");
+        dot.className = "d-dot" + (item.pending_gates > 0 ? " amber" : " exp");
+        const tt = document.createElement("span");
+        tt.textContent = cleanTitle;
+        title.append(dot, tt);
+        const sub = document.createElement("div");
+        sub.className = "d-sum";
+        sub.textContent = `${item.status || "active"}${item.id ? " · " + String(item.id).slice(0, 12) : ""}`;
+        card.append(title, sub);
+        card.addEventListener("click", () => {
+          if (item.fullId || item.kind === "expedition") api.run?.("expedition.open", item.fullId || item.id || "");
+          else if (item.kind === "run") api.run?.("terminal.open");
+          else api.run?.("inbox.open");
+        });
+        expEl.appendChild(card);
+      }
+    } else if (expEl) {
+      if (expCt) { expCt.className = "ok"; expCt.textContent = "idle"; }
+      expEl.innerHTML = '<div class="empty-sub">Approved runs and sessions track here.</div>';
+    }
+  }
+
+  function refreshInboxAndExpeditions() {
+    Promise.resolve()
+      .then(() => api.getInbox?.())
+      .then((inbRaw) => { if (inbRaw !== undefined) renderInbox(inbRaw); })
+      .catch(() => {});
+
+    Promise.resolve()
+      .then(() => api.getExpeditions?.())
+      .then((expsRaw) => {
+        latestExpArr = Array.isArray(expsRaw)
+          ? expsRaw
+          : (Array.isArray(expsRaw?.expeditions) ? expsRaw.expeditions : []);
+        renderExpeditions();
+      })
+      .catch(() => {});
+  }
+
+  async function refreshTelemetryAndHarness() {
     try {
       const [t, harnessHealth, harnessSessRes] = await Promise.all([
         Promise.resolve().then(() => api.getTelemetry?.()).catch(() => null),
@@ -367,17 +595,19 @@
       const rawSessions = Array.isArray(harnessSessRes)
         ? harnessSessRes
         : (Array.isArray(harnessSessRes?.sessions) ? harnessSessRes.sessions : []);
-      const liveSessions = rawSessions
+      latestLiveSessions = rawSessions
         .filter((s) => s && isLiveState(normalizeSessionState(s)))
         .sort((a, b) => sessionPriority(normalizeSessionState(a)) - sessionPriority(normalizeSessionState(b)));
-      const workingCount = liveSessions.filter((s) => {
+      const workingCount = latestLiveSessions.filter((s) => {
         const st = normalizeSessionState(s);
         return isWorkingState(st) || isWaitingState(st);
       }).length;
       const healthSessCount = typeof harnessHealth?.sessions === "number"
         ? harnessHealth.sessions
         : Number(harnessHealth?.sessions?.live ?? harnessHealth?.sessions?.active ?? 0);
-      const liveCount = liveSessions.length > 0 ? liveSessions.length : (Number.isFinite(healthSessCount) && healthSessCount > 0 ? healthSessCount : 0);
+      const liveCount = latestLiveSessions.length > 0
+        ? latestLiveSessions.length
+        : (Number.isFinite(healthSessCount) && healthSessCount > 0 ? healthSessCount : 0);
       const daemonUp = Boolean(harnessHealth?.ok || t?.awshOk);
 
       const tAwshEl = document.getElementById("tAwsh");
@@ -388,152 +618,35 @@
       if (awshTileBtn) {
         awshTileBtn.classList.toggle("live", daemonUp && liveCount > 0);
       }
-      const awcopilotBtn = document.getElementById("awcopilotBtn");
-      if (awcopilotBtn) {
-        awcopilotBtn.textContent = workingCount > 0 ? `✦ awcopilot · ${workingCount}` : "✦ awcopilot";
-        awcopilotBtn.classList.toggle("has-live", workingCount > 0);
+      const awconnectBtn = document.getElementById("awconnectBtn");
+      if (awconnectBtn) {
+        awconnectBtn.textContent = workingCount > 0 ? `awconnect · ${workingCount}` : "awconnect";
+        awconnectBtn.classList.toggle("has-live", workingCount > 0);
       }
-
-      const inb = await api.getInbox?.();
-      const stEl = document.getElementById("todayState");
-      const list = document.getElementById("todayList");
-      if (Array.isArray(inb) && inb.length > 0) {
-        stEl.className = "warn";
-        stEl.textContent = `● ${inb.length} waiting`;
-        list.innerHTML = "";
-        // Deduplication: render compact summary jump-card when awcopilot owns the interactive Decision Desk
-        const compactSummary = document.createElement("div");
-        compactSummary.className = "d-card";
-        compactSummary.style.cursor = "pointer";
-        compactSummary.title = "Open interactive Decision Cards & Brier Ledger in awcopilot";
-        const hdr = document.createElement("div");
-        hdr.className = "d-title";
-        hdr.innerHTML = `<span class="d-dot" style="color:#38BDF8">✦</span><span>Action Desk: awcopilot</span>`;
-        compactSummary.appendChild(hdr);
-        for (const item of inb.slice(0, 4)) {
-          const line = document.createElement("div");
-          line.className = "d-sum";
-          line.textContent = `● ${String(item.title || item.summary || item.id || "Decision").slice(0, 56)}`;
-          compactSummary.appendChild(line);
-        }
-        compactSummary.addEventListener("click", () => api.run?.("inbox.open"));
-        list.appendChild(compactSummary);
-      } else {
-        stEl.className = "ok";
-        stEl.textContent = "● all clear";
-        list.innerHTML = `<div class="empty-sub">No pending decisions. Fleet nominal.</div>`;
-      }
-
-      function formatExpeditionTitle(raw, fallbackId) {
-        let s = String(raw || fallbackId || "Run").replace(/\s+/g, " ").trim();
-        s = s.replace(/^(?:atlas:)?task_[a-z0-9_-]+(?::run_[a-z0-9_-]+)?\s*[-:—|]*\s*/i, "");
-        s = s.replace(/^\[awrise:[^\]]+\]\s*/i, "");
-        s = s.replace(/^Investigate:\s*[-—]*\s*(?:NEW|FIXED|ALERT|WARN)?\s*:?\s*/i, "");
-        s = s.replace(/^\s*[-:—|]+\s*/, "").trim();
-        return s || String(fallbackId || raw || "Run").trim();
-      }
-
-      const exps = await Promise.resolve().then(() => api.getExpeditions?.()).catch(() => []);
-      const expArr = Array.isArray(exps) ? exps : [];
-      const expEl = document.getElementById("expList");
-      const expCt = document.getElementById("expCount");
-      const hasWaiting = liveSessions.some((s) => isWaitingState(normalizeSessionState(s)));
-
-      if (expEl && (liveSessions.length > 0 || expArr.length > 0)) {
-        if (expCt) {
-          expCt.className = hasWaiting ? "warn" : "ok";
-          if (liveSessions.length > 0 && expArr.length > 0) expCt.textContent = `${liveSessions.length} live · ${expArr.length} exp`;
-          else if (liveSessions.length > 0) expCt.textContent = `${liveSessions.length} live`;
-          else expCt.textContent = `${expArr.length} tracked`;
-        }
-        expEl.innerHTML = "";
-
-        const topHarness = liveSessions.slice(0, 4);
-        for (const sess of topHarness) {
-          const st = normalizeSessionState(sess);
-          const waiting = isWaitingState(st);
-          const working = isWorkingState(st);
-          const rawHarness = String(sess.harness || sess.kind || sess.source || "").toLowerCase();
-          const badgeKind = rawHarness.includes("awsh") ? "awsh" : "awdk";
-          const sid = String(sess.session_id || sess.harness_session_id || sess.id || "");
-          const rawTitle = String(
-            sess.focus?.latest || sess.focus?.goal || sess.title || sess.name || sess.task || sess.prompt || sess.project || sess.cwd || sid || "Session"
-          );
-          const cleanTitle = formatExpeditionTitle(rawTitle, sid || badgeKind);
-
-          const card = document.createElement("div");
-          card.className = "d-card";
-          card.style.cursor = "pointer";
-          card.title = `[${badgeKind}] ${cleanTitle}${sid ? ` (${sid})` : ""} — Click to open Harness cockpit`;
-          const title = document.createElement("div");
-          title.className = "d-title";
-          const dot = document.createElement("span");
-          dot.className = "d-dot " + (waiting ? "amber" : (working ? "cyan" : "exp"));
-          dot.textContent = "●";
-          const tt = document.createElement("span");
-          const badge = document.createElement("span");
-          badge.className = "h-badge" + (waiting ? " wait" : "");
-          badge.textContent = `[${badgeKind}]`;
-          tt.append(badge, document.createTextNode(cleanTitle));
-          title.append(dot, tt);
-          const sub = document.createElement("div");
-          sub.className = "d-sum";
-          sub.textContent = `${st || "live"}${sid ? " · " + sid.slice(0, 12) : ""}`;
-          card.append(title, sub);
-          card.addEventListener("click", () => {
-            api.run?.("shell.harness");
-          });
-          expEl.appendChild(card);
-        }
-
-        const remainingSlots = Math.max(2, 6 - topHarness.length);
-        for (const item of expArr.slice(0, remainingSlots)) {
-          const card = document.createElement("div");
-          card.className = "d-card";
-          card.style.cursor = "pointer";
-          const rawTitle = String(item.title || item.id || "Run");
-          const cleanTitle = formatExpeditionTitle(rawTitle, item.id);
-          card.title = `${cleanTitle}${item.id ? ` (${item.id})` : ""}`;
-          const title = document.createElement("div");
-          title.className = "d-title";
-          const dot = document.createElement("span");
-          dot.className = "d-dot" + (item.pending_gates > 0 ? "" : " exp");
-          dot.textContent = "●";
-          const tt = document.createElement("span");
-          tt.textContent = cleanTitle;
-          title.append(dot, tt);
-          const sub = document.createElement("div");
-          sub.className = "d-sum";
-          sub.textContent = `${item.status || "active"}${item.id ? " · " + String(item.id).slice(0, 12) : ""}`;
-          card.append(title, sub);
-          card.addEventListener("click", () => {
-            if (item.fullId || item.kind === "expedition") api.run?.("expedition.open", item.fullId || item.id || "");
-            else if (item.kind === "run") api.run?.("terminal.open");
-            else api.run?.("inbox.open");
-          });
-          expEl.appendChild(card);
-        }
-      } else if (expEl) {
-        if (expCt) { expCt.className = "ok"; expCt.textContent = "idle"; }
-        expEl.innerHTML = `<div class="empty-sub">Approved runs &amp; sessions track here.</div>`;
-      }
+      renderExpeditions();
     } catch {}
   }
+
+  function refresh() {
+    refreshInboxAndExpeditions();
+    refreshTelemetryAndHarness();
+  }
+
   const modeBtn = document.getElementById("modeBtn");
   const pinBtn = document.getElementById("pinBtn");
   function syncLeftModeUi(st) {
     if (!st || typeof st !== "object") return;
     const isOverlay = Boolean(st.leftOverlay);
+    const isAutoHide = Boolean(st.autoHideLeft);
     if (modeBtn) {
-      modeBtn.textContent = isOverlay ? "❐" : "◧";
-      modeBtn.classList.toggle("active", !isOverlay);
+      modeBtn.classList.toggle("active", isOverlay);
       modeBtn.title = isOverlay
-        ? "Float/Overlay mode: draws over apps without reflowing (click to push apps aside)"
-        : "Push mode: reserves screen space so apps never get covered (click to float over apps)";
+        ? "Float/Overlay mode active (draws over apps — click to push apps aside)"
+        : "Push mode active (reserves screen space — click to float over apps)";
     }
     if (pinBtn) {
-      pinBtn.classList.toggle("active", !st.autoHideLeft);
-      pinBtn.title = st.autoHideLeft
+      pinBtn.classList.toggle("active", isAutoHide);
+      pinBtn.title = isAutoHide
         ? "Auto-Hide ON (hover left edge to slide out — click to pin)"
         : "Pinned ON (click to auto-hide on edge hover)";
     }
@@ -544,22 +657,24 @@
       zenBtn.classList.toggle("active", isZen);
       zenBtn.classList.toggle("minimal", isZen);
     }
-    if (zenSub) zenSub.textContent = isZen ? "Active · Exit" : "Minimal · Zen";
-  }
-  modeBtn?.addEventListener("click", async () => {
-    try {
-      const next = await api.toggleLeftOverlay?.();
-      if (next) syncLeftModeUi(next);
-      else api.run?.("shell.left-overlay");
-    } catch {
-      api.run?.("shell.left-overlay");
+    if (zenSub) zenSub.textContent = isZen ? "Active · Exit" : "Minimal";
+    const avStatusPill = document.getElementById("avStatusPill");
+    const avDrawerTxt = document.getElementById("avDrawerTxt");
+    const avMode = String(st.avatarMode || st.avatar_mode || "both").toLowerCase();
+    const avDocked = Boolean(st.avatarDocked ?? st.avatar_docked);
+    if (avStatusPill) {
+      const mLabel = avMode === "avatar" ? "3D VRM" : (avMode === "fairy" ? "Fairy" : (avMode === "swarm" ? "Swarm" : "3D + Fairy"));
+      avStatusPill.textContent = `${mLabel}${avDocked ? " · Docked" : ""}`;
     }
-  });
+    if (avDrawerTxt) {
+      avDrawerTxt.textContent = avDocked ? "Docked" : "Detach";
+    }
+  }
   api.onShellState?.((st) => syncLeftModeUi(st));
   api.getShellState?.().then((st) => syncLeftModeUi(st)).catch(() => {});
 
   const modeCycle = ["both", "avatar", "fairy"];
-  const modeLabels = { both: "✦ 3D+Fairy", avatar: "✦ 3D Only", fairy: "✦ Fairy" };
+  const modeLabels = { both: "3D+Fairy", avatar: "3D Only", fairy: "Fairy" };
   let modeIdx = 0;
   const avBtn = document.getElementById("avatarModeBtn");
   avBtn?.addEventListener("contextmenu", (e) => {
@@ -569,6 +684,14 @@
     avBtn.textContent = modeLabels[m];
     api.run?.(`display.mode.${m}`);
   });
+
+  try {
+    if (typeof EventSource !== "undefined") {
+      const es = new EventSource("/events");
+      es.addEventListener("decision", () => { refreshInboxAndExpeditions(); });
+      es.addEventListener("ready", () => { refreshInboxAndExpeditions(); });
+    }
+  } catch {}
 
   refresh();
   setInterval(refresh, 5000);

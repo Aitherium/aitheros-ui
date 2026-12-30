@@ -15,6 +15,10 @@ mod daemon;
 mod win32_ops;
 mod workspace_tools;
 #[cfg(any(windows, feature = "linux-webview"))]
+mod ui_avatar_fairy;
+#[cfg(any(windows, feature = "linux-webview"))]
+mod ui_browser;
+#[cfg(any(windows, feature = "linux-webview"))]
 mod ui_gui;
 
 use std::fs::OpenOptions;

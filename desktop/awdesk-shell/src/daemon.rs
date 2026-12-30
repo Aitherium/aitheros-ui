@@ -17,12 +17,12 @@ use crate::win32_ops;
 use crate::workspace_tools;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -180,6 +180,7 @@ pub struct BrowserApiState {
     pub active_tab_id: u64,
     pub sidecar_open: bool,
     pub pending_cmds: Vec<Value>,
+    pub sidecar_cap: String,
 }
 
 struct CachedValue {
@@ -203,6 +204,7 @@ pub struct AwdeskDaemonHandle {
     pub port: u16,
     pub owns_47931: bool,
     pub ui_dir: PathBuf,
+    pub sidecar_cap: String,
     pub state: Arc<Mutex<ShellState>>,
     pub decisions: Arc<Mutex<Vec<DecisionCard>>>,
     pub cache: Arc<Mutex<TelemetryCache>>,
@@ -210,6 +212,86 @@ pub struct AwdeskDaemonHandle {
     pub control_plane: ControlPlaneState,
     pub page_context: browser_parity::SharedPageContext,
     pub recorder: workspace_tools::RecorderState,
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_sidecar_cap_fallback(bytes: &mut [u8; 32]) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let pid = std::process::id() as u64;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    for (idx, chunk) in bytes.chunks_mut(8).enumerate() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(pid);
+        h.write_u64(nanos);
+        h.write_usize(idx);
+        let val = h.finish().to_le_bytes();
+        chunk.copy_from_slice(&val[..chunk.len()]);
+    }
+}
+
+fn generate_sidecar_cap() -> String {
+    let mut buf = [0u8; 32];
+    let mut ok = false;
+
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                ok = true;
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                hAlgorithm: *mut core::ffi::c_void,
+                pbBuffer: *mut u8,
+                cbBuffer: u32,
+                dwFlags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x00000002;
+        // SAFETY: `buf` is a valid 32-byte writable stack buffer; `hAlgorithm` is null with system RNG flag.
+        let status = unsafe {
+            BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            ok = true;
+        }
+    }
+
+    if !ok {
+        generate_sidecar_cap_fallback(&mut buf);
+    }
+
+    let mut out = String::with_capacity(64);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 pub fn now_unix() -> u64 {
@@ -283,6 +365,87 @@ pub fn resolve_user_label() -> String {
         .unwrap_or_else(|_| "Hub".to_string())
 }
 
+fn read_awconnect_local_session_in(auth_path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(auth_path).ok()?;
+    let v = serde_json::from_str::<Value>(&raw).ok()?;
+    let active_profile = v
+        .get("active_profile")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let extract_token = |obj: &Value| -> Option<String> {
+        for k in ["user_bearer", "access_token", "token"] {
+            if let Some(s) = obj.get(k).and_then(|x| x.as_str()) {
+                let clean = s.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    let (chosen_profile, prof_val) = if let Some(profs) = v.get("profiles").and_then(|x| x.as_object()) {
+        if let Some(ap) = active_profile.as_deref() {
+            if let Some(p) = profs.get(ap).filter(|p| extract_token(p).is_some()) {
+                (Some(ap.to_string()), p.clone())
+            } else if let Some((k, p)) = profs.iter().find(|(_k, p)| extract_token(p).is_some()) {
+                (Some(k.clone()), p.clone())
+            } else {
+                return None;
+            }
+        } else if let Some((k, p)) = profs.iter().find(|(_k, p)| extract_token(p).is_some()) {
+            (Some(k.clone()), p.clone())
+        } else {
+            return None;
+        }
+    } else if extract_token(&v).is_some() {
+        (active_profile.clone(), v.clone())
+    } else {
+        return None;
+    };
+
+    let bearer = extract_token(&prof_val)?;
+    let mut rec = serde_json::Map::new();
+    rec.insert("user_bearer".to_string(), Value::String(bearer.clone()));
+    rec.insert("access_token".to_string(), Value::String(bearer));
+    if let Some(ap) = chosen_profile.or(active_profile) {
+        rec.insert("active_profile".to_string(), Value::String(ap));
+    }
+    if let Some(at) = v.get("active_tenant_id").filter(|x| !x.is_null()) {
+        rec.insert("active_tenant_id".to_string(), at.clone());
+    }
+    for k in [
+        "token_type",
+        "tenant_id",
+        "tenant_slug",
+        "workspace_id",
+        "workspace_slug",
+        "username",
+        "email",
+        "user",
+        "api_url",
+        "base_url",
+        "mcp_url",
+        "identity_url",
+        "gateway_inference_url",
+        "genesis_url",
+        "endpoint",
+        "issuer",
+        "issued_at",
+        "expires_at",
+        "account_tier",
+        "account_tier_label",
+        "scopes",
+    ] {
+        if let Some(val) = prof_val.get(k).filter(|x| !x.is_null()) {
+            rec.insert(k.to_string(), val.clone());
+        }
+    }
+    Some(Value::Object(rec))
+}
+
 fn resolve_harness_token() -> String {
     if let Ok(t) = std::env::var("AITHER_HARNESS_TOKEN") {
         let s = t.trim().to_string();
@@ -302,10 +465,12 @@ fn resolve_harness_token() -> String {
     String::new()
 }
 
-pub fn load_persisted_state() -> ShellState {
+static PERSISTED_STATE_IO_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn load_persisted_state_from(path: &Path) -> ShellState {
     let mut st = ShellState::default();
-    let p = aither_home().join("encasing-shell-state.json");
-    if let Ok(raw) = fs::read_to_string(&p) {
+    let _guard = PERSISTED_STATE_IO_LOCK.lock().ok();
+    if let Ok(raw) = fs::read_to_string(path) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(lm) = v.get("layout_mode").or_else(|| v.get("layoutMode")).and_then(|x| x.as_str()) {
                 st.layout_mode = lm.to_string();
@@ -334,15 +499,28 @@ pub fn load_persisted_state() -> ShellState {
             if let Some(b) = v.get("active").and_then(|x| x.as_bool()) {
                 st.active = b;
             }
+            if let Some(am) = v.get("avatarMode").or_else(|| v.get("avatar_mode")).and_then(|x| x.as_str()) {
+                let low = am.trim().to_ascii_lowercase();
+                if matches!(low.as_str(), "avatar" | "fairy" | "both" | "swarm") {
+                    st.avatar_mode = low;
+                }
+            }
+            if let Some(b) = v.get("avatarDocked").or_else(|| v.get("avatar_docked")).and_then(|x| x.as_bool()) {
+                st.avatar_docked = b;
+            }
         }
     }
     st.house = resolve_house_name();
     st
 }
 
-pub fn save_persisted_state(st: &ShellState) {
-    let p = aither_home().join("encasing-shell-state.json");
-    let mut doc = fs::read_to_string(&p)
+pub fn load_persisted_state() -> ShellState {
+    load_persisted_state_from(&aither_home().join("encasing-shell-state.json"))
+}
+
+pub fn save_persisted_state_to(path: &Path, st: &ShellState) {
+    let _guard = PERSISTED_STATE_IO_LOCK.lock().ok();
+    let mut doc = fs::read_to_string(path)
         .ok()
         .and_then(|r| serde_json::from_str::<Value>(&r).ok())
         .unwrap_or_else(|| json!({}));
@@ -356,10 +534,16 @@ pub fn save_persisted_state(st: &ShellState) {
         obj.insert("rightOpen".into(), json!(st.right_open));
         obj.insert("hotbarOpen".into(), json!(st.hotbar_open));
         obj.insert("winStripOpen".into(), json!(st.win_strip_open));
+        obj.insert("avatarMode".into(), json!(st.avatar_mode));
+        obj.insert("avatarDocked".into(), json!(st.avatar_docked));
     }
     if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
-        let _ = fs::write(&p, pretty);
+        let _ = fs::write(path, pretty);
     }
+}
+
+pub fn save_persisted_state(st: &ShellState) {
+    save_persisted_state_to(&aither_home().join("encasing-shell-state.json"), st);
 }
 
 pub fn load_theme() -> Value {
@@ -813,63 +997,846 @@ pub fn fetch_harness_sessions_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Valu
     val
 }
 
-pub fn fetch_waiting_inbox(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> Vec<Value> {
-    if !owns_47931 {
-        if let Some(v) = http_get_json("http://127.0.0.1:47931/decisions", "", 1000) {
-            if let Some(arr) = v.get("decisions").and_then(|x| x.as_array()) {
-                return arr
-                    .iter()
-                    .map(|c| {
-                        let summary = c.get("summary").and_then(|x| x.as_str()).unwrap_or("");
-                        let title = c
-                            .get("title")
-                            .and_then(|x| x.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(summary);
-                        json!({
-                            "id": c.get("id").and_then(|x| x.as_str()).unwrap_or(""),
-                            "title": title,
-                            "summary": summary,
-                            "agent": c.get("agent").and_then(|x| x.as_str()).unwrap_or("aither"),
-                            "status": c.get("status").and_then(|x| x.as_str()).unwrap_or("waiting"),
-                            "urgent": c.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false),
-                            "facts": c.get("facts").cloned().unwrap_or_else(|| json!([])),
-                            "options": c.get("options").cloned().unwrap_or_else(|| json!([])),
-                            "recommend": c.get("recommend").and_then(|x| x.as_str()).unwrap_or(""),
-                            "defaultKey": c.get("defaultKey").and_then(|x| x.as_str()).unwrap_or(""),
-                        })
-                    })
-                    .collect();
+fn normalize_decision_card_value(c: &Value) -> Option<Value> {
+    let id = c.get("id").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    if id.is_empty() {
+        return None;
+    }
+    let status = c
+        .get("status")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(status.as_str(), "open" | "pending" | "waiting") {
+        return None;
+    }
+    let summary = c.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let title = c
+        .get("title")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(summary);
+    let agent = c
+        .get("agent")
+        .and_then(|x| x.as_str())
+        .or_else(|| c.pointer("/source/agent").and_then(|x| x.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("aither");
+    let urgency = c
+        .get("urgency")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let urgent = c.get("urgent").and_then(|x| x.as_bool()).unwrap_or_else(|| {
+        matches!(urgency.as_str(), "high" | "critical" | "urgent")
+    });
+    let recommend = c.get("recommend").and_then(|x| x.as_str()).unwrap_or("");
+    let default_key = c
+        .get("defaultKey")
+        .or_else(|| c.get("default_key"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("");
+    let created_at = c
+        .get("created_at")
+        .and_then(|x| x.as_f64().or_else(|| x.as_u64().map(|u| u as f64)))
+        .unwrap_or(0.0);
+
+    Some(json!({
+        "id": id,
+        "title": title,
+        "summary": if summary.is_empty() { title } else { summary },
+        "agent": agent,
+        "status": status,
+        "state": status,
+        "urgent": urgent,
+        "urgency": if urgency.is_empty() { if urgent { "high" } else { "normal" } } else { urgency.as_str() },
+        "facts": c.get("facts").cloned().unwrap_or_else(|| json!([])),
+        "options": c.get("options").cloned().unwrap_or_else(|| json!([])),
+        "recommend": recommend,
+        "defaultKey": default_key,
+        "created_at": created_at,
+    }))
+}
+
+pub fn read_disk_decision_cards_in(dir: &Path) -> Vec<Value> {
+    let mut cards: Vec<(bool, f64, Value)> = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || !fname.ends_with(".json") || !p.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(norm) = normalize_decision_card_value(&v) {
+            let urg = norm.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ts = norm.get("created_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            cards.push((urg, ts, norm));
+        }
+    }
+    cards.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    cards.into_iter().map(|(_, _, v)| v).collect()
+}
+
+pub fn read_disk_decision_cards() -> Vec<Value> {
+    read_disk_decision_cards_in(&aither_home().join("decisions"))
+}
+
+pub fn answer_disk_decision_in(dir: &Path, id: &str, key: &str) -> bool {
+    let clean = id.trim();
+    if clean.is_empty()
+        || clean.contains('/')
+        || clean.contains('\\')
+        || clean.contains("..")
+        || clean.contains('\0')
+        || clean.contains(':')
+    {
+        return false;
+    }
+    let candidate = dir.join(format!("{clean}.json"));
+    if !candidate.is_file() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&candidate) else {
+        return false;
+    };
+    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert("status".to_string(), json!("answered"));
+        obj.insert("answer".to_string(), json!(key));
+        obj.insert("answer_key".to_string(), json!(key));
+        obj.insert("answered_at".to_string(), json!(now_unix()));
+        obj.insert("answered_via".to_string(), json!("awdesk-shell"));
+    }
+    if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
+        return fs::write(&candidate, pretty).is_ok();
+    }
+    false
+}
+
+pub fn fetch_waiting_inbox_with_timeout(
+    owns_47931: bool,
+    local: &Arc<Mutex<Vec<DecisionCard>>>,
+    remote_timeout_ms: u64,
+) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut answered_ids: HashSet<String> = HashSet::new();
+
+    if let Ok(list) = local.lock() {
+        for d in list.iter() {
+            let st = d.status.trim().to_ascii_lowercase();
+            if matches!(st.as_str(), "waiting" | "open" | "pending") {
+                if !d.id.is_empty() && seen.insert(d.id.clone()) {
+                    out.push(serde_json::to_value(d).unwrap_or_else(|_| json!({})));
+                }
+            } else if !d.id.is_empty() {
+                answered_ids.insert(d.id.clone());
             }
         }
     }
-    if let Ok(list) = local.lock() {
-        return list
-            .iter()
-            .filter(|d| d.status == "waiting")
-            .map(|c| serde_json::to_value(c).unwrap_or_else(|_| json!({})))
-            .collect();
+
+    if !owns_47931 && remote_timeout_ms > 0 {
+        if let Some(v) = http_get_json("http://127.0.0.1:47931/decisions", "", remote_timeout_ms) {
+            if let Some(arr) = v.get("decisions").and_then(|x| x.as_array()) {
+                for c in arr {
+                    if let Some(norm) = normalize_decision_card_value(c) {
+                        let cid = norm.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if !cid.is_empty() && !answered_ids.contains(&cid) && seen.insert(cid) {
+                            out.push(norm);
+                        }
+                    }
+                }
+            }
+        }
     }
-    Vec::new()
+
+    for disk_card in read_disk_decision_cards() {
+        let cid = disk_card
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !cid.is_empty() && !answered_ids.contains(&cid) && seen.insert(cid) {
+            out.push(disk_card);
+        }
+    }
+
+    out
 }
 
-pub fn fetch_waiting_count(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> usize {
-    fetch_waiting_inbox(owns_47931, local).len()
+pub fn fetch_waiting_inbox(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> Vec<Value> {
+    fetch_waiting_inbox_with_timeout(owns_47931, local, 1000)
+}
+
+pub fn fetch_waiting_count_fast(owns_47931: bool, local: &Arc<Mutex<Vec<DecisionCard>>>) -> usize {
+    fetch_waiting_inbox_with_timeout(owns_47931, local, 150).len()
 }
 
 fn fetch_mc_snapshot() -> Value {
     if let Some(v) = http_get_json("http://127.0.0.1:9446/api/snapshot", "", 1500) {
         return v;
     }
+    let awsh_up = tcp_alive("127.0.0.1:8362", 120) || tcp_alive("127.0.0.1:8363", 120);
+    let mc_up = tcp_alive("127.0.0.1:9446", 120);
+    let gpu_up = tcp_alive("127.0.0.1:8126", 120) || tcp_alive("127.0.0.1:10000", 120);
+    let voice_up = tcp_alive("127.0.0.1:8084", 120);
+    let router_up = tcp_alive("127.0.0.1:8150", 120);
+    let one_up = tcp_alive("127.0.0.1:8224", 120);
+    let strata_up = tcp_alive("127.0.0.1:9445", 120);
+    let nexus_up = tcp_alive("127.0.0.1:8225", 120);
+    let flags = [awsh_up, mc_up, gpu_up, voice_up, router_up, one_up, strata_up, nexus_up];
+    let services_up = flags.iter().filter(|&&b| b).count();
     json!({
         "ok": true,
         "house": resolve_house_name(),
+        "servicesUp": services_up,
+        "servicesTotal": flags.len(),
         "services": {
-            "awsh": tcp_alive("127.0.0.1:8362", 150) || tcp_alive("127.0.0.1:8363", 150),
-            "missionControl": tcp_alive("127.0.0.1:9446", 150),
-            "localGpu": tcp_alive("127.0.0.1:8126", 150) || tcp_alive("127.0.0.1:10000", 150)
+            "awsh": awsh_up,
+            "missionControl": mc_up,
+            "localGpu": gpu_up,
+            "aitherVoice": voice_up,
+            "router": router_up,
+            "aitherOne": one_up,
+            "strata": strata_up,
+            "nexus": nexus_up
         }
     })
+}
+
+fn load_expeditions_list(cache: &Arc<Mutex<TelemetryCache>>) -> Vec<Value> {
+    let mut items: Vec<Value> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    if let Some(v) = http_get_json("http://127.0.0.1:9446/api/expeditions", "", 1200) {
+        let arr = v
+            .as_array()
+            .cloned()
+            .or_else(|| v.get("expeditions").and_then(|x| x.as_array()).cloned())
+            .unwrap_or_default();
+        for it in arr {
+            let id = it
+                .get("fullId")
+                .or_else(|| it.get("id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if id.is_empty() || seen_ids.insert(id) {
+                items.push(it);
+            }
+        }
+    }
+
+    if items.is_empty() {
+        let p = aither_home().join("expeditions.json");
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let arr = v
+                    .as_array()
+                    .cloned()
+                    .or_else(|| v.get("expeditions").and_then(|x| x.as_array()).cloned())
+                    .unwrap_or_default();
+                for mut it in arr {
+                    if let Some(obj) = it.as_object_mut() {
+                        obj.entry("kind").or_insert_with(|| json!("expedition"));
+                    }
+                    let id = it
+                        .get("fullId")
+                        .or_else(|| it.get("id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if id.is_empty() || seen_ids.insert(id) {
+                        items.push(it);
+                    }
+                }
+            }
+        }
+    }
+
+    let sess_res = fetch_harness_sessions_cached(cache);
+    if let Some(arr) = sess_res.get("sessions").and_then(|x| x.as_array()) {
+        for s in arr.iter().take(6) {
+            let sid = s
+                .get("session_id")
+                .or_else(|| s.get("id"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !sid.is_empty() && seen_ids.contains(&sid) {
+                continue;
+            }
+            let st = s
+                .get("status")
+                .or_else(|| s.get("state"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("active");
+            if matches!(
+                st.to_ascii_lowercase().as_str(),
+                "ended" | "stopped" | "exited" | "closed" | "dead"
+            ) {
+                continue;
+            }
+            let title = s
+                .get("title")
+                .or_else(|| s.pointer("/focus/latest"))
+                .or_else(|| s.pointer("/focus/goal"))
+                .or_else(|| s.get("cwd"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("awsh run");
+            if !sid.is_empty() {
+                seen_ids.insert(sid.clone());
+            }
+            items.push(json!({
+                "id": sid,
+                "title": title,
+                "status": st,
+                "kind": "run",
+                "pending_gates": 0
+            }));
+        }
+    }
+
+    items
+}
+
+fn load_mc_mdm_state() -> Value {
+    let p = aither_home().join("mc-mdm.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.entry("meshTarget").or_insert_with(|| json!({ "target": "auto", "posture": "fleet-multi" }));
+                obj.entry("workerLending").or_insert_with(|| json!({
+                    "worker_on": false, "kv_lending": false, "only_charging": true, "only_wifi": true, "parallel": 1
+                }));
+                obj.entry("hearthConsent").or_insert_with(|| json!({
+                    "calendar_read_only": false, "mail_read_only": false, "continuous_voice": false, "wear_style": "aither"
+                }));
+                obj.entry("devicePolicy").or_insert_with(|| json!({ "profile_kind": "owner", "child_restricted": false }));
+            }
+            return v;
+        }
+    }
+    json!({
+        "meshTarget": { "target": "auto", "posture": "fleet-multi" },
+        "workerLending": { "worker_on": false, "kv_lending": false, "only_charging": true, "only_wifi": true, "parallel": 1 },
+        "hearthConsent": { "calendar_read_only": false, "mail_read_only": false, "continuous_voice": false, "wear_style": "aither" },
+        "devicePolicy": { "profile_kind": "owner", "child_restricted": false }
+    })
+}
+
+fn save_mc_mdm_state(v: &Value) {
+    let p = aither_home().join("mc-mdm.json");
+    if let Ok(raw) = serde_json::to_string_pretty(v) {
+        let _ = fs::write(p, raw);
+    }
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn local_mc_exec_fallback(
+    cmd: &str,
+    cache: &Arc<Mutex<TelemetryCache>>,
+) -> Value {
+    let clean = cmd.trim();
+    let low = clean.to_ascii_lowercase();
+    if low == "awsh status" || low == "status" {
+        let hh = fetch_harness_health_cached(cache);
+        let hs = fetch_harness_sessions_cached(cache);
+        let ok = hh.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        let count = hs.get("count").and_then(|x| x.as_u64()).unwrap_or(0);
+        let daemons = hh
+            .get("daemons")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|d| {
+                        format!(
+                            "  {} ({}) : {}",
+                            d.get("lane").and_then(|x| x.as_str()).unwrap_or("?"),
+                            d.get("url").and_then(|x| x.as_str()).unwrap_or(""),
+                            if d.get("ok").and_then(|x| x.as_bool()).unwrap_or(false) { "UP" } else { "OFF" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        return json!({
+            "ok": true,
+            "localFallback": true,
+            "output": format!("awsh daemon: {}\nlive sessions: {}\n{}", if ok { "ONLINE" } else { "OFFLINE" }, count, daemons)
+        });
+    }
+    if low == "gpu" {
+        let tel = fetch_host_telemetry_cached(cache, true);
+        let gpu_name = tel.get("gpuName").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or("No GPU detected");
+        let used_mib = tel.get("vramUsed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let tot_mib = tel.get("vramTot").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let util = tel.get("gpuUtil").and_then(|x| x.as_u64()).unwrap_or(0);
+        let temp = tel.get("gpuTemp").and_then(|x| x.as_u64()).unwrap_or(0);
+        let ram_u = tel.get("ramUsedGb").and_then(|x| x.as_str()).unwrap_or("?");
+        let ram_t = tel.get("ramTotGb").and_then(|x| x.as_str()).unwrap_or("?");
+        let ram_p = tel.get("ramPct").and_then(|x| x.as_u64()).unwrap_or(0);
+        return json!({
+            "ok": true,
+            "localFallback": true,
+            "output": format!(
+                "GPU: {} | VRAM: {:.2}/{:.2} GiB ({:.0}/{:.0} MiB) | Util: {}% | Temp: {}C\nHost RAM: {}/{} GB ({}%)",
+                gpu_name, used_mib / 1024.0, tot_mib / 1024.0, used_mib, tot_mib, util, temp, ram_u, ram_t, ram_p
+            )
+        });
+    }
+    if low == "adk doctor" || low == "doctor" {
+        let checks = [
+            ("awdesk-shell :47931", tcp_alive("127.0.0.1:47931", 120)),
+            ("awsh-wsl     :8362", tcp_alive("127.0.0.1:8362", 120)),
+            ("awsh-win     :8363", tcp_alive("127.0.0.1:8363", 120)),
+            ("awzeal-35b   :8126", tcp_alive("127.0.0.1:8126", 120)),
+            ("router       :8150", tcp_alive("127.0.0.1:8150", 120)),
+            ("aither-voice :8084", tcp_alive("127.0.0.1:8084", 120)),
+            ("mission-ctrl :9446", tcp_alive("127.0.0.1:9446", 120)),
+            ("obscura-mcp  :3000", tcp_alive("127.0.0.1:3000", 120)),
+            ("aitherone    :8224", tcp_alive("127.0.0.1:8224", 120)),
+            ("strata       :9445", tcp_alive("127.0.0.1:9445", 120)),
+        ];
+        let lines: Vec<String> = checks
+            .iter()
+            .map(|(lbl, up)| format!("  [{}] {}", if *up { "OK" } else { "--" }, lbl))
+            .collect();
+        return json!({
+            "ok": true,
+            "localFallback": true,
+            "output": format!("adk doctor (local probe):\n{}", lines.join("\n"))
+        });
+    }
+    if low == "fleet" {
+        let pulse = fetch_pulse_cached(cache);
+        let mesh = fetch_mesh_cached(cache, false);
+        let host_lines: Vec<String> = pulse
+            .get("hosts")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|h| {
+                        format!(
+                            "  {} {}/{} up (stale={})",
+                            h.get("host").and_then(|x| x.as_str()).unwrap_or("?"),
+                            h.get("units_active").and_then(|x| x.as_u64()).unwrap_or(0),
+                            h.get("units_total").and_then(|x| x.as_u64()).unwrap_or(0),
+                            h.get("stale").and_then(|x| x.as_bool()).unwrap_or(false),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let peer_lines: Vec<String> = mesh
+            .get("peers")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .take(8)
+                    .map(|p| {
+                        format!(
+                            "  {} {} ({})",
+                            p.get("hostname").and_then(|x| x.as_str()).unwrap_or("?"),
+                            p.get("ip4").and_then(|x| x.as_str()).unwrap_or(""),
+                            if p.get("online").and_then(|x| x.as_bool()).unwrap_or(false) { "online" } else { "offline" }
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return json!({
+            "ok": true,
+            "localFallback": true,
+            "output": format!(
+                "Pulse hosts ({}):\n{}\nMesh peers ({}):\n{}",
+                host_lines.len(),
+                if host_lines.is_empty() { "  (none)".to_string() } else { host_lines.join("\n") },
+                peer_lines.len(),
+                if peer_lines.is_empty() { "  (none)".to_string() } else { peer_lines.join("\n") }
+            )
+        });
+    }
+    if let Some(rest) = clean.strip_prefix("mesh.target ") {
+        let mut mdm = load_mc_mdm_state();
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if let Some(target) = parts.first() {
+            mdm["meshTarget"]["target"] = json!(target);
+        }
+        if let Some(posture) = parts.get(1) {
+            mdm["meshTarget"]["posture"] = json!(posture);
+        }
+        save_mc_mdm_state(&mdm);
+        return json!({ "ok": true, "localFallback": true, "output": format!("mesh.target updated: {}", rest.trim()) });
+    }
+    if let Some(rest) = clean.strip_prefix("worker.set ") {
+        let mut mdm = load_mc_mdm_state();
+        let restricted = mdm.pointer("/devicePolicy/child_restricted").and_then(|x| x.as_bool()).unwrap_or(false);
+        if restricted {
+            return json!({ "ok": false, "error": "child_restricted" });
+        }
+        let r = rest.trim();
+        if let Ok(obj) = serde_json::from_str::<Value>(r) {
+            if let (Some(dst), Some(src)) = (mdm.get_mut("workerLending").and_then(|x| x.as_object_mut()), obj.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        } else if let Some((k, v)) = r.split_once('=') {
+            if let Some(dst) = mdm.get_mut("workerLending").and_then(|x| x.as_object_mut()) {
+                if let Some(b) = parse_bool_str(v) {
+                    dst.insert(k.trim().to_string(), json!(b));
+                } else if let Ok(n) = v.trim().parse::<u64>() {
+                    dst.insert(k.trim().to_string(), json!(n));
+                } else {
+                    dst.insert(k.trim().to_string(), json!(v.trim()));
+                }
+            }
+        }
+        save_mc_mdm_state(&mdm);
+        return json!({ "ok": true, "localFallback": true, "output": format!("worker.set updated: {r}") });
+    }
+    if let Some(rest) = clean.strip_prefix("hearth.consent ") {
+        let mut mdm = load_mc_mdm_state();
+        let r = rest.trim();
+        if let Ok(obj) = serde_json::from_str::<Value>(r) {
+            if let (Some(dst), Some(src)) = (mdm.get_mut("hearthConsent").and_then(|x| x.as_object_mut()), obj.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        } else if let Some((k, v)) = r.split_once('=') {
+            if let Some(dst) = mdm.get_mut("hearthConsent").and_then(|x| x.as_object_mut()) {
+                if let Some(b) = parse_bool_str(v) {
+                    dst.insert(k.trim().to_string(), json!(b));
+                } else {
+                    dst.insert(k.trim().to_string(), json!(v.trim()));
+                }
+            }
+        }
+        save_mc_mdm_state(&mdm);
+        return json!({ "ok": true, "localFallback": true, "output": format!("hearth.consent updated: {r}") });
+    }
+    if let Some(rest) = clean.strip_prefix("pair.code ") {
+        let code = rest.trim();
+        if code.len() < 4 {
+            return json!({ "ok": false, "error": "Invalid pair code" });
+        }
+        return json!({
+            "ok": false,
+            "error": "Mission Control (:9446) offline for cloud pair code exchange"
+        });
+    }
+    json!({
+        "ok": false,
+        "error": format!("Mission Control (:9446) offline; local commands: awsh status, gpu, adk doctor, fleet (got: {clean})")
+    })
+}
+
+fn load_model_route_state() -> Value {
+    let p = aither_home().join("model-route.json");
+    if let Ok(raw) = fs::read_to_string(&p) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            return v;
+        }
+    }
+    json!({
+        "routing_mode": "local_first",
+        "fusion_preset": "sovereign"
+    })
+}
+
+fn save_model_route_state(v: &Value) {
+    let p = aither_home().join("model-route.json");
+    if let Ok(raw) = serde_json::to_string_pretty(v) {
+        let _ = fs::write(p, raw);
+    }
+}
+
+fn probe_http_ema_ms(url: &str) -> (bool, Option<u128>) {
+    let t0 = Instant::now();
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_millis(450))
+        .build();
+    match agent.get(url).call() {
+        Ok(resp) if resp.status() < 500 => (true, Some(t0.elapsed().as_millis())),
+        _ => (false, None),
+    }
+}
+
+fn build_model_route_snapshot() -> Value {
+    let st = load_model_route_state();
+    let routing_mode = st
+        .get("routing_mode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("local_first");
+    let fusion_preset = st
+        .get("fusion_preset")
+        .and_then(|x| x.as_str())
+        .unwrap_or("sovereign");
+
+    let (zeal_up, zeal_ms) = probe_http_ema_ms("http://127.0.0.1:8126/health");
+    let (router_up, router_ms) = probe_http_ema_ms("http://127.0.0.1:8150/health");
+    let (orch_up, orch_ms) = probe_http_ema_ms("http://127.0.0.1:10000/health");
+
+    let (selected_model, selected_endpoint) = if zeal_up {
+        ("aitherzeal-35b", "http://127.0.0.1:8126")
+    } else if router_up {
+        ("aither-router", "http://127.0.0.1:8150")
+    } else if orch_up {
+        ("aither-orchestrator", "http://127.0.0.1:10000")
+    } else {
+        ("aitherzeal-35b (offline)", "http://127.0.0.1:8126")
+    };
+
+    json!({
+        "ok": true,
+        "routing_mode": routing_mode,
+        "fusion_preset": fusion_preset,
+        "route": {
+            "selected_model": selected_model,
+            "selected_endpoint": selected_endpoint,
+            "task_class": "desktop_copilot"
+        },
+        "health": {
+            "5090:8126": { "inCooldown": !zeal_up, "emaMs": zeal_ms },
+            "router:8150": { "inCooldown": !router_up, "emaMs": router_ms },
+            "local:10000": { "inCooldown": !orch_up, "emaMs": orch_ms }
+        }
+    })
+}
+
+fn build_quota_snapshot() -> Value {
+    if let Some(v) = http_get_json("http://127.0.0.1:8150/usage", "", 800) {
+        if v.get("local").is_some() {
+            return v;
+        }
+    }
+    let st = load_model_route_state();
+    let mode = st.get("routing_mode").and_then(|x| x.as_str()).unwrap_or("local_first");
+    let local_up = tcp_alive("127.0.0.1:8126", 120) || tcp_alive("127.0.0.1:8150", 120);
+    json!({
+        "ok": true,
+        "local": {
+            "requests": 0,
+            "tokens": 0,
+            "rate_tps": if local_up { 0.0 } else { 0.0 },
+            "quota_remaining": Value::Null,
+            "online": local_up
+        },
+        "cloud": {
+            "ok": false,
+            "total_usd": 0.0,
+            "requests": 0,
+            "reason": if mode == "local_only" { "local_only policy ($0.00)" } else { "sovereign $0.00 local-first" }
+        }
+    })
+}
+
+fn build_edge_status() -> Value {
+    let st = load_model_route_state();
+    let routing_mode = st
+        .get("routing_mode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("local_first");
+    if routing_mode == "local_only" {
+        return json!({
+            "ok": true,
+            "routing_mode": "local_only",
+            "workers": [
+                { "id": "awzeal-swarm10k", "label": "Swarm10K", "ok": false, "status": "blocked", "reason": "routing_mode=local_only" },
+                { "id": "awzeal-swarm100k", "label": "Swarm100K", "ok": false, "status": "blocked", "reason": "routing_mode=local_only" },
+                { "id": "aitheros-gateway", "label": "Gateway", "ok": false, "status": "blocked", "reason": "routing_mode=local_only" }
+            ]
+        });
+    }
+    let router_up = tcp_alive("127.0.0.1:8150", 120);
+    let gw_up = tcp_alive("127.0.0.1:8182", 120);
+    json!({
+        "ok": true,
+        "routing_mode": routing_mode,
+        "workers": [
+            {
+                "id": "awzeal-swarm10k",
+                "label": "Swarm10K",
+                "ok": router_up,
+                "status": if router_up { "ready" } else { "offline" },
+                "reason": if router_up { "" } else { "Router :8150 offline" }
+            },
+            {
+                "id": "awzeal-swarm100k",
+                "label": "Swarm100K",
+                "ok": router_up,
+                "status": if router_up { "ready" } else { "offline" },
+                "reason": if router_up { "" } else { "Router :8150 offline" }
+            },
+            {
+                "id": "aitheros-gateway",
+                "label": "Gateway",
+                "ok": gw_up,
+                "status": if gw_up { "ready" } else { "offline" },
+                "reason": if gw_up { "" } else { "Gateway :8182 offline" }
+            }
+        ]
+    })
+}
+
+fn run_edge_triage(body: &Value) -> Value {
+    let worker = body
+        .get("worker")
+        .and_then(|x| x.as_str())
+        .unwrap_or("awzeal-swarm10k");
+    let target = body
+        .get("target")
+        .and_then(|x| x.as_str())
+        .unwrap_or("desk-c2");
+    let st = load_model_route_state();
+    let mode = st.get("routing_mode").and_then(|x| x.as_str()).unwrap_or("local_first");
+    if mode == "local_only" {
+        return json!({
+            "ok": false,
+            "worker": worker,
+            "target": target,
+            "status": "blocked",
+            "reason": "Blocked by local_only routing posture"
+        });
+    }
+    let t0 = Instant::now();
+    if let Some(v) = http_post_json("http://127.0.0.1:8150/edge/triage", "", body, 1500) {
+        return v;
+    }
+    let latency = t0.elapsed().as_millis();
+    json!({
+        "ok": false,
+        "worker": worker,
+        "target": target,
+        "latency_ms": latency,
+        "status": "offline",
+        "reason": "Edge router (:8150) unreachable"
+    })
+}
+
+fn build_swarm_telemetry() -> Value {
+    let awsh_up = tcp_alive("127.0.0.1:8362", 120) || tcp_alive("127.0.0.1:8363", 120);
+    let fusion_up = tcp_alive("127.0.0.1:8150", 120);
+    let microsec_up = tcp_alive("127.0.0.1:8240", 120);
+    let awdive_up = tcp_alive("127.0.0.1:9452", 120);
+    json!({
+        "ok": true,
+        "lanes": {
+            "awsh": { "lane": "awsh", "ok": awsh_up, "status": if awsh_up { "online" } else { "offline" }, "reason": if awsh_up { "" } else { ":8362/:8363 offline" } },
+            "fusion": { "lane": "fusion", "ok": fusion_up, "status": if fusion_up { "online" } else { "offline" }, "reason": if fusion_up { "" } else { ":8150 offline" } },
+            "microsec": { "lane": "microsec", "ok": microsec_up, "status": if microsec_up { "online" } else { "offline" }, "reason": if microsec_up { "" } else { ":8240 offline" } },
+            "awdive": { "lane": "awdive", "ok": awdive_up, "status": if awdive_up { "online" } else { "offline" }, "reason": if awdive_up { "" } else { ":9452 offline" } }
+        }
+    })
+}
+
+fn dispatch_swarm_task(body: &Value) -> Value {
+    let lane = body.get("lane").and_then(|x| x.as_str()).unwrap_or("awsh");
+    let goal = body.get("goal").and_then(|x| x.as_str()).unwrap_or("").trim();
+    if goal.is_empty() {
+        return json!({ "ok": false, "lane": lane, "status": "invalid", "error": "goal is required" });
+    }
+    let tok = resolve_harness_token();
+    match lane {
+        "awsh" => {
+            let payload = json!({ "harness": "awdk", "prompt": goal, "title": goal.chars().take(48).collect::<String>() });
+            if let Some(v) = http_post_json("http://127.0.0.1:8362/sessions", &tok, &payload, 3000)
+                .or_else(|| http_post_json("http://127.0.0.1:8363/sessions", &tok, &payload, 3000))
+            {
+                return v;
+            }
+            json!({ "ok": false, "lane": lane, "status": "offline", "reason": "awsh (:8362/:8363) offline" })
+        }
+        "fusion" => {
+            if let Some(v) = http_post_json("http://127.0.0.1:8150/fusion/run", "", &json!({ "goal": goal, "preset": "sovereign" }), 3000) {
+                return v;
+            }
+            json!({ "ok": false, "lane": lane, "status": "offline", "reason": "Fusion (:8150) offline" })
+        }
+        "microsec" => {
+            if let Some(v) = http_post_json("http://127.0.0.1:8240/triage", "", &json!({ "target": goal }), 2500) {
+                return v;
+            }
+            json!({ "ok": false, "lane": lane, "status": "offline", "reason": "MicroSec (:8240) offline" })
+        }
+        _ => json!({ "ok": false, "lane": lane, "status": "offline", "reason": format!("{lane} lane offline") }),
+    }
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)? as u8;
+            let lo = (bytes[i + 2] as char).to_digit(16)? as u8;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn resolve_safe_static_file(base: &Path, clean_rel: &str) -> Option<PathBuf> {
+    if clean_rel.is_empty()
+        || clean_rel.contains("..")
+        || clean_rel.contains('\\')
+        || clean_rel.contains('\0')
+        || clean_rel.contains(':')
+    {
+        return None;
+    }
+    let decoded = percent_decode_path(clean_rel)?;
+    let trimmed = decoded.trim_start_matches('/');
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let root_canon = fs::canonicalize(base).ok()?;
+    let target_canon = fs::canonicalize(root_canon.join(trimmed)).ok()?;
+    if target_canon.starts_with(&root_canon) && target_canon.is_file() {
+        Some(target_canon)
+    } else {
+        None
+    }
 }
 
 fn ask_local_agent(prompt: &str) -> Value {
@@ -1070,10 +2037,32 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     if (!item) return;
     if (item.id.startsWith("page:")) {
       page = Number(item.id.split(":")[1]) || 0;
+      hotIdx = 0;
       render();
       return;
     }
     post("radial:run", { cmd: item.id });
+  }
+  let hotIdx = -1;
+  function setHot(idx) {
+    const p = PAGES[page] || PAGES[0];
+    if (!nodes.length) return;
+    hotIdx = ((idx % nodes.length) + nodes.length) % nodes.length;
+    nodes.forEach((n, i) => n.classList.toggle("hot", i === hotIdx));
+    const it = p.items[hotIdx];
+    const step = 360 / p.items.length;
+    const ang = -90 + hotIdx * step;
+    beam.style.transform = `rotate(${ang + 90}deg)`;
+    beam.classList.add("on");
+    hg.textContent = it.g;
+    ht.textContent = it.l;
+  }
+  function clearHot() {
+    hotIdx = -1;
+    nodes.forEach((n) => n.classList.remove("hot"));
+    beam.classList.remove("on");
+    hg.textContent = "✦";
+    ht.textContent = "Aither";
   }
   function render() {
     for (const n of nodes) n.remove();
@@ -1082,14 +2071,15 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     pageTag.textContent = `${p.label} ${page + 1}/${PAGES.length}`;
     const cx = window.innerWidth / 2;
     const cy = window.innerHeight / 2;
-    const r = 142;
+    const maxR = Math.max(96, Math.min(142, Math.floor(Math.min(window.innerWidth, window.innerHeight) / 2) - 48));
+    const r = maxR;
     const step = 360 / p.items.length;
     p.items.forEach((it, idx) => {
       const ang = -90 + idx * step;
       const rad = (ang * Math.PI) / 180;
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "slice";
+      btn.className = "slice" + (idx === hotIdx ? " hot" : "");
       btn.style.left = `${cx + r * Math.cos(rad)}px`;
       btn.style.top = `${cy + r * Math.sin(rad)}px`;
       const kSpan = document.createElement("span");
@@ -1102,35 +2092,56 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
       lSpan.className = "l";
       lSpan.textContent = it.l;
       btn.append(kSpan, gSpan, lSpan);
-      btn.addEventListener("mouseenter", () => {
-        beam.style.transform = `rotate(${ang + 90}deg)`;
-        beam.classList.add("on");
-        hg.textContent = it.g;
-        ht.textContent = it.l;
-      });
-      btn.addEventListener("mouseleave", () => {
-        beam.classList.remove("on");
-        hg.textContent = "✦";
-        ht.textContent = "Aither";
-      });
+      btn.addEventListener("mouseenter", () => setHot(idx));
+      btn.addEventListener("mouseleave", () => clearHot());
       btn.addEventListener("click", (e) => { e.stopPropagation(); pick(it); });
       stage.appendChild(btn);
       nodes.push(btn);
     });
+    if (hotIdx >= 0 && hotIdx < nodes.length) setHot(hotIdx);
   }
   document.getElementById("hub").addEventListener("click", (e) => { e.stopPropagation(); close(); });
   stage.addEventListener("click", () => close());
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") return close();
-    const n = Number(e.key);
     const p = PAGES[page] || PAGES[0];
+    if (e.key === "Tab") {
+      e.preventDefault();
+      page = (page + 1) % PAGES.length;
+      hotIdx = 0;
+      render();
+      return;
+    }
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      e.preventDefault();
+      setHot(hotIdx < 0 ? 0 : hotIdx + 1);
+      return;
+    }
+    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setHot(hotIdx < 0 ? p.items.length - 1 : hotIdx - 1);
+      return;
+    }
+    if (e.key === "Enter" && hotIdx >= 0 && hotIdx < p.items.length) {
+      e.preventDefault();
+      return pick(p.items[hotIdx]);
+    }
+    if (e.key === "0" && p.items.length >= 10) {
+      return pick(p.items[9]);
+    }
+    const n = Number(e.key);
     if (n >= 1 && n <= p.items.length) pick(p.items[n - 1]);
   });
   window.addEventListener("resize", render);
+  window.__setRadialPage = (p) => {
+    page = Math.max(0, Math.min(PAGES.length - 1, Number(p) || 0));
+    hotIdx = -1;
+    clearHot();
+    render();
+  };
   window.__aitherDispatch = (ch, payload) => {
     if (ch === "radial:state" && payload && typeof payload.page === "number") {
-      page = Math.max(0, Math.min(PAGES.length - 1, payload.page));
-      render();
+      window.__setRadialPage(payload.page);
     }
   };
   render();
@@ -1153,6 +2164,9 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff") => "font/woff",
         Some("woff2") => "font/woff2",
         Some("vrm") | Some("vrma") | Some("glb") => "model/gltf-binary",
         Some("gltf") => "model/gltf+json",
@@ -1186,10 +2200,21 @@ fn is_sensitive_local_route(path: &str) -> bool {
         || path == "/api/browser/launch-chromium-ext"
         || path.starts_with("/api/clipboard")
         || path.starts_with("/api/recording")
-        || path == "/api/voice/command"
+        || path.starts_with("/api/voice/")
         || path.starts_with("/api/pins")
         || path.starts_with("/api/boards")
         || path.starts_with("/api/oobe")
+        || path.starts_with("/api/capture/")
+        || path.starts_with("/chrome/")
+        || path.starts_with("/obscura/")
+        || path == "/terminal/open"
+        || path == "/commands/run"
+        || path == "/cmd"
+        || path == "/os/control"
+        || path == "/mcp"
+        || path == "/api/awconnect/local-session"
+        || path == "/api/debug/webview-metrics"
+        || path == "/api/mc/exec"
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -1278,6 +2303,22 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
                         .replace(
                             "default-src 'self'",
                             "default-src 'self' http://127.0.0.1:* http://localhost:* https: data: blob:",
+                        )
+                        .replace(
+                            "img-src file: data:",
+                            "img-src 'self' http://127.0.0.1:* http://localhost:* file: data: blob:",
+                        )
+                        .replace(
+                            "img-src data: file:",
+                            "img-src 'self' http://127.0.0.1:* http://localhost:* file: data: blob:",
+                        )
+                        .replace(
+                            "frame-src file: 'self'",
+                            "frame-src 'self' http://127.0.0.1:* http://localhost:* file:",
+                        )
+                        .replace(
+                            "connect-src 'self'",
+                            "connect-src 'self' http://127.0.0.1:* http://localhost:*",
                         );
                     data = relaxed.into_bytes();
                 }
@@ -1323,8 +2364,16 @@ const DEFAULT_MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 const CAPTURE_MAX_BODY_BYTES: u64 = 24 * 1024 * 1024;
 
 fn read_body_json_capped(req: &mut tiny_http::Request, max_bytes: u64) -> Value {
+    if matches!(req.method(), Method::Get | Method::Head | Method::Options)
+        || req.body_length() == Some(0)
+    {
+        return json!({});
+    }
     let mut raw = String::new();
     let _ = req.as_reader().take(max_bytes).read_to_string(&mut raw);
+    if raw.trim().is_empty() {
+        return json!({});
+    }
     serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
 }
 
@@ -1459,13 +2508,19 @@ pub fn start_awdesk_daemon(
         .map(|a| a.port())
         .ok_or_else(|| "Unable to determine bound port".to_string())?;
 
+    let sidecar_cap = generate_sidecar_cap();
     let state = Arc::new(Mutex::new(load_persisted_state()));
     let decisions = Arc::new(Mutex::new(Vec::<DecisionCard>::new()));
     let cache = Arc::new(Mutex::new(TelemetryCache::default()));
-    let browser_state = Arc::new(Mutex::new(BrowserApiState::default()));
+    let browser_state = Arc::new(Mutex::new(BrowserApiState {
+        sidecar_cap: sidecar_cap.clone(),
+        ..BrowserApiState::default()
+    }));
     let control_plane = ControlPlaneState::new();
     let page_context = browser_parity::new_page_context_store();
     let recorder = workspace_tools::new_recorder_state();
+    let latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+    let webview_metrics: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
 
     control_plane.push_event(
         "ready",
@@ -1477,62 +2532,68 @@ pub fn start_awdesk_daemon(
         }),
     );
 
-    let ui_clone = ui_dir.clone();
-    let state_clone = state.clone();
-    let dec_clone = decisions.clone();
-    let cache_clone = cache.clone();
-    let browser_clone = browser_state.clone();
-    let cp_clone = control_plane.clone();
-    let page_ctx_clone = page_context.clone();
-    let rec_clone = recorder.clone();
+    let ctx = Arc::new(DaemonCtx {
+        port,
+        owns_47931,
+        ui_dir: ui_dir.clone(),
+        sidecar_cap: sidecar_cap.clone(),
+        state: state.clone(),
+        decisions: decisions.clone(),
+        cache: cache.clone(),
+        browser_state: browser_state.clone(),
+        control_plane: control_plane.clone(),
+        page_context: page_context.clone(),
+        recorder: recorder.clone(),
+        latest_voice_audio: latest_voice_audio.clone(),
+        webview_metrics: webview_metrics.clone(),
+    });
 
+    let (fast_tx, fast_rx) = mpsc::channel::<tiny_http::Request>();
+    let fast_rx = Arc::new(Mutex::new(fast_rx));
+    for _ in 0..4 {
+        let rx_w = fast_rx.clone();
+        let ctx_w = ctx.clone();
+        thread::spawn(move || loop {
+            let req = {
+                let Ok(guard) = rx_w.lock() else {
+                    break;
+                };
+                guard.recv()
+            };
+            match req {
+                Ok(r) => handle_http_request(r, &ctx_w),
+                Err(_) => break,
+            }
+        });
+    }
+
+    let (work_tx, work_rx) = mpsc::channel::<tiny_http::Request>();
+    let work_rx = Arc::new(Mutex::new(work_rx));
+    for _ in 0..16 {
+        let rx_w = work_rx.clone();
+        let ctx_w = ctx.clone();
+        thread::spawn(move || loop {
+            let req = {
+                let Ok(guard) = rx_w.lock() else {
+                    break;
+                };
+                guard.recv()
+            };
+            match req {
+                Ok(r) => handle_http_request(r, &ctx_w),
+                Err(_) => break,
+            }
+        });
+    }
+
+    let cp_accept = control_plane.clone();
     thread::spawn(move || {
-        for mut req in server.incoming_requests() {
+        for req in server.incoming_requests() {
             let method = req.method().clone();
             let raw_url = req.url().to_string();
             let path_only = raw_url.split('?').next().unwrap_or("/");
-            let req_origin: Option<String> = req
-                .headers()
-                .iter()
-                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Origin"))
-                .map(|h| h.value.as_str().trim().to_string());
-            let sensitive_route = is_sensitive_local_route(path_only);
 
-            if sensitive_route {
-                if let Some(ref orig) = req_origin {
-                    if !is_loopback_origin(orig) {
-                        let _ = req.respond(json_resp_private(
-                            403,
-                            &json!({ "ok": false, "error": "cross_origin_forbidden" }),
-                            None,
-                        ));
-                        continue;
-                    }
-                }
-            }
-
-            if method == Method::Options {
-                let mut r = Response::from_string("")
-                    .with_status_code(StatusCode(204))
-                    .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET,POST,OPTIONS").unwrap())
-                    .with_header(Header::from_bytes("Access-Control-Allow-Headers", "Content-Type,Authorization,Last-Event-ID").unwrap());
-                if sensitive_route {
-                    r = r.with_header(Header::from_bytes("Vary", "Origin").unwrap());
-                    if let Some(ref orig) = req_origin {
-                        if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
-                            r = r.with_header(h);
-                        }
-                    }
-                } else {
-                    r = r.with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap());
-                }
-                let _ = req.respond(r);
-                continue;
-            }
-            let valid_loopback_origin = req_origin.as_deref().filter(|o| is_loopback_origin(o));
-            let priv_json = |code: u16, v: &Value| json_resp_private(code, v, valid_loopback_origin);
-
-            // Non-blocking Server-Sent Events stream (`GET /events`)
+            // Non-blocking Server-Sent Events stream (`GET /events`) gets its own dedicated streaming thread.
             if method == Method::Get && path_only == "/events" {
                 let header_last_id = req
                     .headers()
@@ -1544,7 +2605,7 @@ pub fn start_awdesk_daemon(
                     .ok();
                 let last_id = query_since.or(header_last_id).unwrap_or(0);
                 let oneshot = raw_url.contains("oneshot=1");
-                let cp_sse = cp_clone.clone();
+                let cp_sse = cp_accept.clone();
                 thread::spawn(move || {
                     let reader = SseStreamReader::new(cp_sse, last_id, oneshot);
                     let headers = vec![
@@ -1559,13 +2620,154 @@ pub fn start_awdesk_daemon(
                 continue;
             }
 
-            let resp = match (method, path_only) {
+            if is_fast_lane_route(&method, path_only) {
+                if fast_tx.send(req).is_err() {
+                    break;
+                }
+            } else if work_tx.send(req).is_err() {
+                break;
+            }
+        }
+    });
+
+    Ok(AwdeskDaemonHandle {
+        port,
+        owns_47931,
+        ui_dir,
+        sidecar_cap,
+        state,
+        decisions,
+        cache,
+        browser_state,
+        control_plane,
+        page_context,
+        recorder,
+    })
+}
+
+struct DaemonCtx {
+    port: u16,
+    owns_47931: bool,
+    ui_dir: PathBuf,
+    sidecar_cap: String,
+    state: Arc<Mutex<ShellState>>,
+    decisions: Arc<Mutex<Vec<DecisionCard>>>,
+    cache: Arc<Mutex<TelemetryCache>>,
+    browser_state: Arc<Mutex<BrowserApiState>>,
+    control_plane: ControlPlaneState,
+    page_context: browser_parity::SharedPageContext,
+    recorder: workspace_tools::RecorderState,
+    latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>>,
+    webview_metrics: Arc<Mutex<BTreeMap<String, Value>>>,
+}
+
+fn is_fast_lane_route(method: &Method, path_only: &str) -> bool {
+    if *method == Method::Options {
+        return true;
+    }
+    matches!(
+        (method, path_only),
+        (&Method::Get, "/health")
+            | (&Method::Get, "/api/debug/webview-metrics")
+            | (&Method::Post, "/api/debug/webview-metrics")
+            | (&Method::Get, "/api/awconnect/local-session")
+            | (&Method::Get, "/api/browser/tabs")
+            | (&Method::Get, "/api/browser/commands")
+            | (&Method::Post, "/api/browser/open")
+            | (&Method::Post, "/api/browser/agent-open")
+            | (&Method::Post, "/browser/open")
+            | (&Method::Post, "/browser/agent-open")
+            | (&Method::Post, "/api/browser/switch")
+            | (&Method::Post, "/browser/switch")
+            | (&Method::Post, "/api/browser/close")
+            | (&Method::Post, "/browser/close")
+            | (&Method::Post, "/api/browser/split")
+            | (&Method::Post, "/browser/split")
+            | (&Method::Post, "/api/browser/sidecar")
+            | (&Method::Post, "/browser/sidecar")
+    )
+}
+
+fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
+    let port = ctx.port;
+    let owns_47931 = ctx.owns_47931;
+    let ui_clone = &ctx.ui_dir;
+    let state_clone = &ctx.state;
+    let dec_clone = &ctx.decisions;
+    let cache_clone = &ctx.cache;
+    let browser_clone = &ctx.browser_state;
+    let cp_clone = &ctx.control_plane;
+    let page_ctx_clone = &ctx.page_context;
+    let rec_clone = &ctx.recorder;
+    let voice_audio_clone = &ctx.latest_voice_audio;
+    let webview_metrics_clone = &ctx.webview_metrics;
+
+    let method = req.method().clone();
+    let raw_url = req.url().to_string();
+    let path_only = raw_url.split('?').next().unwrap_or("/");
+    let req_origin: Option<String> = req
+        .headers()
+        .iter()
+        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Origin"))
+        .map(|h| h.value.as_str().trim().to_string());
+    let sensitive_route = is_sensitive_local_route(path_only);
+
+    if sensitive_route {
+        if let Some(ref orig) = req_origin {
+            if !is_loopback_origin(orig) {
+                let _ = req.respond(json_resp_private(
+                    403,
+                    &json!({ "ok": false, "error": "cross_origin_forbidden" }),
+                    None,
+                ));
+                return;
+            }
+        }
+    }
+
+    if method == Method::Options {
+        let allow_headers = if path_only == "/api/awconnect/local-session" {
+            "Content-Type,Authorization,Last-Event-ID,X-Aither-Sidecar-Cap"
+        } else {
+            "Content-Type,Authorization,Last-Event-ID"
+        };
+        let mut r = Response::from_string("")
+            .with_status_code(StatusCode(204))
+            .with_header(Header::from_bytes("Access-Control-Allow-Methods", "GET,POST,OPTIONS").unwrap())
+            .with_header(Header::from_bytes("Access-Control-Allow-Headers", allow_headers).unwrap());
+        if path_only == "/api/awconnect/local-session" {
+            r = r.with_header(Header::from_bytes("Vary", "Origin").unwrap());
+            let expected_origin = format!("http://127.0.0.1:{port}");
+            if let Some(ref orig) = req_origin {
+                if orig.trim() == expected_origin {
+                    if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", expected_origin.as_bytes()) {
+                        r = r.with_header(h);
+                    }
+                }
+            }
+        } else if sensitive_route {
+            r = r.with_header(Header::from_bytes("Vary", "Origin").unwrap());
+            if let Some(ref orig) = req_origin {
+                if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
+                    r = r.with_header(h);
+                }
+            }
+        } else {
+            r = r.with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap());
+        }
+        let _ = req.respond(r);
+        return;
+    }
+    let valid_loopback_origin = req_origin.as_deref().filter(|o| is_loopback_origin(o));
+    let priv_json = |code: u16, v: &Value| json_resp_private(code, v, valid_loopback_origin);
+
+    let resp = match (method, path_only) {
                 (Method::Get, "/health") => {
                     let house = state_clone
                         .lock()
                         .map(|s| s.house.clone())
                         .unwrap_or_else(|_| "Aitherium".to_string());
-                    let waiting = fetch_waiting_count(owns_47931, &dec_clone);
+                    let waiting = fetch_waiting_count_fast(owns_47931, dec_clone);
                     json_resp(
                         200,
                         &json!({
@@ -1706,6 +2908,9 @@ pub fn start_awdesk_daemon(
                             }
                         }
                     }
+                    if answer_disk_decision_in(&aither_home().join("decisions"), id, &key) {
+                        answered = true;
+                    }
                     cp_clone.push_event("decision", json!({ "action": "answered", "id": id, "key": key }));
                     json_resp(200, &json!({ "ok": answered, "id": id, "key": key }))
                 }
@@ -1791,29 +2996,152 @@ pub fn start_awdesk_daemon(
                 (Method::Get, "/api/mc/snapshot") => {
                     let mut snap = fetch_mc_snapshot();
                     let tel = fetch_host_telemetry_cached(&cache_clone, false);
-                    let waiting = fetch_waiting_inbox(owns_47931, &dec_clone).len();
+                    let waiting_cards = fetch_waiting_inbox(owns_47931, &dec_clone);
+                    let expeditions = load_expeditions_list(&cache_clone);
+                    let mdm = load_mc_mdm_state();
                     if let Some(obj) = snap.as_object_mut() {
-                        let existing_vram = obj
+                        let gpu_name = tel
+                            .get("gpuName")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let vram_used_mib = tel.get("vramUsed").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let vram_tot_mib = tel.get("vramTot").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let gpu_util = tel.get("gpuUtil").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let gpu_temp = tel.get("gpuTemp").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let vram_used_gib = ((vram_used_mib / 1024.0) * 100.0).round() / 100.0;
+                        let vram_tot_gib = if vram_tot_mib > 0.0 {
+                            ((vram_tot_mib / 1024.0) * 100.0).round() / 100.0
+                        } else {
+                            0.0
+                        };
+
+                        if obj.get("vramUsed").and_then(|x| x.as_f64()).unwrap_or(0.0) <= 0.01 && vram_used_gib > 0.0 {
+                            obj.insert("vramUsed".to_string(), json!(vram_used_gib));
+                        }
+                        if obj.get("vramTotal").and_then(|x| x.as_f64()).unwrap_or(0.0) <= 0.01 && vram_tot_gib > 0.0 {
+                            obj.insert("vramTotal".to_string(), json!(vram_tot_gib));
+                        }
+                        if obj.get("gpuName").and_then(|x| x.as_str()).unwrap_or("").is_empty() && !gpu_name.is_empty() {
+                            obj.insert("gpuName".to_string(), json!(gpu_name));
+                        }
+                        if obj.get("gpuTemp").and_then(|x| x.as_u64()).unwrap_or(0) == 0 && gpu_temp > 0 {
+                            obj.insert("gpuTemp".to_string(), json!(gpu_temp));
+                        }
+                        if obj.get("gpuUtil").and_then(|x| x.as_u64()).unwrap_or(0) == 0 && gpu_util > 0 {
+                            obj.insert("gpuUtil".to_string(), json!(gpu_util));
+                        }
+
+                        let existing_gpu_vram = obj
                             .get("gpu")
                             .and_then(|g| g.get("vram_used_gb"))
                             .and_then(|x| x.as_f64())
                             .unwrap_or(0.0);
-                        if existing_vram <= 0.01 {
-                            if let Some(gpu) = tel.get("gpu") {
-                                obj.insert("gpu".to_string(), gpu.clone());
-                            }
+                        if existing_gpu_vram <= 0.01 && (vram_tot_gib > 0.0 || !gpu_name.is_empty()) {
+                            obj.insert(
+                                "gpu".to_string(),
+                                json!({
+                                    "name": gpu_name,
+                                    "vram_used_gb": vram_used_gib,
+                                    "vram_total_gb": vram_tot_gib,
+                                    "util": gpu_util,
+                                    "temp": gpu_temp,
+                                }),
+                            );
                         }
-                        if obj.get("waiting_decisions").and_then(|x| x.as_u64()).unwrap_or(0) == 0 && waiting > 0 {
-                            obj.insert("waiting_decisions".to_string(), json!(waiting));
+
+                        let has_decisions = obj
+                            .get("decisions")
+                            .and_then(|x| x.as_array())
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
+                        if !has_decisions {
+                            obj.insert("decisions".to_string(), json!(waiting_cards));
+                        }
+                        let dec_len = obj
+                            .get("decisions")
+                            .and_then(|x| x.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(waiting_cards.len());
+                        if obj.get("waiting_decisions").and_then(|x| x.as_u64()).unwrap_or(0) == 0 || dec_len > 0 {
+                            obj.insert("waiting_decisions".to_string(), json!(dec_len));
+                        }
+                        if !obj.contains_key("expeditions") && !expeditions.is_empty() {
+                            obj.insert("expeditions".to_string(), json!(expeditions));
+                        }
+                        if obj.get("updatedLabel").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                            obj.insert("updatedLabel".to_string(), json!("live"));
+                        }
+                        if !obj.contains_key("edgeUp") {
+                            let edge = build_edge_status();
+                            let workers = edge.get("workers").and_then(|x| x.as_array());
+                            let up = workers
+                                .map(|arr| arr.iter().filter(|w| w.get("ok").and_then(|x| x.as_bool()).unwrap_or(false)).count())
+                                .unwrap_or(0);
+                            let tot = workers.map(|arr| arr.len()).unwrap_or(0);
+                            obj.insert("edgeUp".to_string(), json!(up));
+                            obj.insert("edgeTotal".to_string(), json!(tot));
+                        }
+                        for key in ["meshTarget", "workerLending", "hearthConsent", "devicePolicy"] {
+                            if !obj.contains_key(key) {
+                                if let Some(val) = mdm.get(key) {
+                                    obj.insert(key.to_string(), val.clone());
+                                }
+                            }
                         }
                     }
                     json_resp(200, &snap)
                 }
                 (Method::Post, "/api/mc/exec") => {
                     let body = read_body_json(&mut req);
+                    let cmd_str = body.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
                     let v = http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000)
-                        .unwrap_or_else(|| json!({ "ok": false, "error": "Mission Control (:9446) offline" }));
-                    json_resp(200, &v)
+                        .unwrap_or_else(|| local_mc_exec_fallback(cmd_str, &cache_clone));
+                    priv_json(200, &v)
+                }
+                (Method::Get, "/api/expeditions") => {
+                    let list = load_expeditions_list(&cache_clone);
+                    json_resp(200, &json!({ "ok": true, "count": list.len(), "expeditions": list }))
+                }
+                (Method::Get, "/api/model-route") => json_resp(200, &build_model_route_snapshot()),
+                (Method::Post, "/api/model-route") => {
+                    let body = read_body_json(&mut req);
+                    let mut st = load_model_route_state();
+                    if let Some(rm) = body
+                        .get("routingMode")
+                        .or_else(|| body.get("routing_mode"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let low = rm.trim().to_ascii_lowercase();
+                        if matches!(low.as_str(), "local_only" | "local_first" | "hybrid_fusion" | "cloud_primary") {
+                            st["routing_mode"] = json!(low);
+                        }
+                    }
+                    if let Some(fp) = body
+                        .get("fusionPreset")
+                        .or_else(|| body.get("fusion_preset"))
+                        .and_then(|x| x.as_str())
+                    {
+                        let low = fp.trim().to_ascii_lowercase();
+                        if matches!(low.as_str(), "sovereign" | "balanced" | "max") {
+                            st["fusion_preset"] = json!(low);
+                        }
+                    }
+                    save_model_route_state(&st);
+                    let _ = http_post_json("http://127.0.0.1:8150/policy", "", &st, 600);
+                    json_resp(200, &build_model_route_snapshot())
+                }
+                (Method::Get, "/api/quota") => json_resp(200, &build_quota_snapshot()),
+                (Method::Get, "/api/edge/status") => json_resp(200, &build_edge_status()),
+                (Method::Post, "/api/edge/triage") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(200, &run_edge_triage(&body))
+                }
+                (Method::Get, "/api/swarm/telemetry") => json_resp(200, &build_swarm_telemetry()),
+                (Method::Post, "/api/swarm/dispatch") => {
+                    let body = read_body_json(&mut req);
+                    json_resp(200, &dispatch_swarm_task(&body))
                 }
                 (Method::Get, "/api/mesh/status") => {
                     let force = raw_url.contains("force=1");
@@ -1965,6 +3293,15 @@ pub fn start_awdesk_daemon(
                         if let Some(b) = body.get("winStripOpen").and_then(|x| x.as_bool()) {
                             st.win_strip_open = b;
                         }
+                        if let Some(am) = body.get("avatarMode").or_else(|| body.get("avatar_mode")).and_then(|x| x.as_str()) {
+                            let low = am.trim().to_ascii_lowercase();
+                            if matches!(low.as_str(), "avatar" | "fairy" | "both" | "swarm") {
+                                st.avatar_mode = low;
+                            }
+                        }
+                        if let Some(b) = body.get("avatarDocked").or_else(|| body.get("avatar_docked")).and_then(|x| x.as_bool()) {
+                            st.avatar_docked = b;
+                        }
                         save_persisted_state(&st);
                         st.to_electron_json()
                     } else {
@@ -2004,7 +3341,7 @@ pub fn start_awdesk_daemon(
                 // -----------------------------------------------------------
                 (Method::Post, "/mcp") => {
                     let body = read_body_json(&mut req);
-                    json_resp(
+                    priv_json(
                         200,
                         &control_plane::handle_mcp_rpc(
                             &cp_clone,
@@ -2018,7 +3355,7 @@ pub fn start_awdesk_daemon(
                 (Method::Get, "/commands") => json_resp(200, &control_plane::list_commands()),
                 (Method::Post, "/commands/run") | (Method::Post, "/cmd") => {
                     let body = read_body_json(&mut req);
-                    json_resp(
+                    priv_json(
                         200,
                         &control_plane::handle_command_run(&cp_clone, &browser_clone, &body),
                     )
@@ -2028,7 +3365,7 @@ pub fn start_awdesk_daemon(
                 }
                 (Method::Post, "/os/control") => {
                     let body = read_body_json(&mut req);
-                    json_resp(
+                    priv_json(
                         200,
                         &control_plane::handle_os_control(&cp_clone, &state_clone, &body),
                     )
@@ -2040,18 +3377,18 @@ pub fn start_awdesk_daemon(
                     json_resp(200, &control_plane::orb_context(&cp_clone))
                 }
                 (Method::Get, "/chrome/status") => {
-                    json_resp(200, &control_plane::chrome_status(&cp_clone))
+                    priv_json(200, &control_plane::chrome_status(&cp_clone))
                 }
                 (Method::Get, "/chrome/next") | (Method::Post, "/chrome/next") => {
-                    json_resp(200, &control_plane::chrome_next(&cp_clone))
+                    priv_json(200, &control_plane::chrome_next(&cp_clone))
                 }
                 (Method::Post, "/chrome/result") => {
                     let body = read_body_json(&mut req);
-                    json_resp(200, &control_plane::chrome_result(&cp_clone, &body))
+                    priv_json(200, &control_plane::chrome_result(&cp_clone, &body))
                 }
                 (Method::Post, "/obscura/sync-from-chrome") => {
                     let body = read_body_json(&mut req);
-                    json_resp(200, &control_plane::obscura_sync_from_chrome(&body))
+                    priv_json(200, &control_plane::obscura_sync_from_chrome(&body))
                 }
 
                 // -----------------------------------------------------------
@@ -2098,7 +3435,7 @@ pub fn start_awdesk_daemon(
                         .and_then(|x| x.as_str())
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("https://app.aitherium.com/one");
+                        .unwrap_or("aither://start");
                     let url_lower = url.to_ascii_lowercase();
                     let valid_url = url.len() <= 2048
                         && !url.chars().any(|c| c.is_control())
@@ -2139,6 +3476,12 @@ pub fn start_awdesk_daemon(
                         b.pending_cmds.push(json!({ "action": "toggle-sidecar" }));
                     }
                     json_resp(200, &json!({ "ok": true }))
+                }
+                (Method::Post, "/api/browser/split") | (Method::Post, "/browser/split") => {
+                    if let Ok(mut b) = browser_clone.lock() {
+                        b.pending_cmds.push(json!({ "action": "toggle-split" }));
+                    }
+                    json_resp(200, &json!({ "ok": true, "queued": true, "action": "toggle-split" }))
                 }
                 (Method::Get, "/api/browser/adblock") => {
                     let cfg = browser_parity::load_adblock();
@@ -2365,7 +3708,39 @@ pub fn start_awdesk_daemon(
                         .unwrap_or_else(|_| ("both".to_string(), false));
                     json_resp(200, &avatar_stage::avatar_stage_state_json(&mode, docked))
                 }
-                (Method::Get, "/api/voice/status") => json_resp(200, &avatar_stage::voice_status()),
+                (Method::Get, "/api/avatar/preview") => {
+                    if let Some(bytes) = avatar_stage::avatar_preview_png() {
+                        Response::from_data(bytes)
+                            .with_status_code(StatusCode(200))
+                            .with_header(Header::from_bytes("Content-Type", "image/png").unwrap())
+                            .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
+                            .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+                    } else {
+                        json_resp(404, &json!({ "ok": false, "error": "preview_not_found" }))
+                    }
+                }
+                (Method::Get, "/api/voice/status") => priv_json(200, &avatar_stage::voice_status()),
+                (Method::Get, "/api/voice/audio/latest") => {
+                    if let Ok(guard) = voice_audio_clone.lock() {
+                        if let Some((ref ct, ref bytes)) = *guard {
+                            let mut resp = Response::from_data(bytes.clone())
+                                .with_status_code(StatusCode(200))
+                                .with_header(Header::from_bytes("Content-Type", ct.as_bytes()).unwrap())
+                                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+                                .with_header(Header::from_bytes("Vary", "Origin").unwrap());
+                            if let Some(orig) = valid_loopback_origin {
+                                if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
+                                    resp = resp.with_header(h);
+                                }
+                            }
+                            resp
+                        } else {
+                            priv_json(404, &json!({ "ok": false, "error": "no_voice_audio" }))
+                        }
+                    } else {
+                        priv_json(500, &json!({ "ok": false, "error": "audio_lock_error" }))
+                    }
+                }
                 (Method::Post, "/api/voice/speak") => {
                     let body = read_body_json(&mut req);
                     let text = body
@@ -2374,20 +3749,87 @@ pub fn start_awdesk_daemon(
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
                     let voice = body.get("voice").and_then(|x| x.as_str());
-                    let res = avatar_stage::speak_aither(text, voice);
-                    if !text.trim().is_empty() {
+                    let mut res = avatar_stage::speak_aither(text, voice);
+                    let clean_text = text.trim().to_string();
+                    if !clean_text.is_empty() {
+                        let mut audio_url: Option<String> = res
+                            .pointer("/data/audio_url")
+                            .or_else(|| res.pointer("/data/audioUrl"))
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string());
+                        if let Some(b64) = res.get("audioBase64").and_then(|x| x.as_str()) {
+                            if let Ok(bytes) = avatar_stage::decode_base64_strict(b64, avatar_stage::MAX_VOICE_AUDIO_BYTES) {
+                                let ct = res
+                                    .get("contentType")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("audio/wav")
+                                    .to_string();
+                                if let Ok(mut guard) = voice_audio_clone.lock() {
+                                    *guard = Some((ct, bytes));
+                                }
+                                audio_url = Some("/api/voice/audio/latest".to_string());
+                                if let Some(obj) = res.as_object_mut() {
+                                    obj.insert("audioUrl".to_string(), json!("/api/voice/audio/latest"));
+                                }
+                            }
+                        }
+                        let voice_name = res
+                            .get("voice")
+                            .cloned()
+                            .unwrap_or_else(|| json!("chatterbox:aither"));
+                        let ok_flag = res.get("ok").cloned().unwrap_or_else(|| json!(false));
                         cp_clone.push_event(
                             "voice",
                             json!({
                                 "speaking": true,
-                                "text": text.trim(),
-                                "spokenReply": text.trim(),
-                                "voice": res.get("voice").cloned().unwrap_or_else(|| json!("chatterbox:aither")),
-                                "ok": res.get("ok").cloned().unwrap_or_else(|| json!(false)),
+                                "viseme": "aa",
+                                "amplitude": 0.78,
+                                "audioUrl": audio_url,
+                                "audioBase64": res.get("audioBase64").cloned().unwrap_or(Value::Null),
+                                "text": clean_text,
+                                "spokenReply": clean_text,
+                                "voice": voice_name,
+                                "ok": ok_flag,
                             }),
                         );
+                        let cp_timer = cp_clone.clone();
+                        let v_name_bg = voice_name.clone();
+                        let word_count = clean_text.split_whitespace().count().clamp(2, 16);
+                        thread::spawn(move || {
+                            const VISEMES: &[(&str, f64)] = &[
+                                ("oh", 0.85),
+                                ("ee", 0.62),
+                                ("aa", 0.92),
+                                ("ou", 0.54),
+                            ];
+                            let steps = word_count.min(8);
+                            for idx in 0..steps {
+                                thread::sleep(Duration::from_millis(140));
+                                let (viseme, amp) = VISEMES[idx % VISEMES.len()];
+                                cp_timer.push_event(
+                                    "voice",
+                                    json!({
+                                        "speaking": true,
+                                        "viseme": viseme,
+                                        "amplitude": amp,
+                                        "voice": v_name_bg,
+                                    }),
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(140));
+                            cp_timer.push_event(
+                                "voice",
+                                json!({
+                                    "speaking": false,
+                                    "viseme": "sil",
+                                    "amplitude": 0.0,
+                                    "voice": v_name_bg,
+                                }),
+                            );
+                        });
                     }
-                    json_resp(200, &res)
+                    priv_json(200, &res)
                 }
                 (Method::Post, "/api/voice/command") => {
                     let body = read_body_json(&mut req);
@@ -2478,20 +3920,20 @@ pub fn start_awdesk_daemon(
                         .or_else(|| body.get("base64"))
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
-                    json_resp(200, &avatar_stage::save_capture_png(raw_png))
+                    priv_json(200, &avatar_stage::save_capture_png(raw_png))
                 }
 
-                (Method::Get, "/obscura/status") => json_resp(200, &browser_engines::obscura_status()),
-                (Method::Post, "/obscura/start") => json_resp(200, &browser_engines::obscura_start()),
+                (Method::Get, "/obscura/status") => priv_json(200, &browser_engines::obscura_status()),
+                (Method::Post, "/obscura/start") => priv_json(200, &browser_engines::obscura_start()),
                 (Method::Post, "/obscura/call") => {
                     let body = read_body_json(&mut req);
                     let tool = body.get("tool").and_then(|x| x.as_str()).unwrap_or("");
                     let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
-                    json_resp(200, &browser_engines::obscura_call(tool, args))
+                    priv_json(200, &browser_engines::obscura_call(tool, args))
                 }
                 (Method::Post, "/obscura/sync-session") => {
                     let body = read_body_json(&mut req);
-                    json_resp(200, &browser_engines::obscura_sync_session(body))
+                    priv_json(200, &browser_engines::obscura_sync_session(body))
                 }
                 (Method::Get, "/chuzz/status") => json_resp(200, &browser_engines::chuzz_status()),
                 (Method::Post, "/chuzz/open") => {
@@ -2575,6 +4017,88 @@ pub fn start_awdesk_daemon(
                     }
                     json_resp(200, &st)
                 }
+                (Method::Get, "/api/awconnect/local-session") => {
+                    let expected_origin = format!("http://127.0.0.1:{port}");
+                    let origin_ok = match req_origin.as_deref() {
+                        Some(orig) => orig.trim() == expected_origin,
+                        None => true,
+                    };
+                    if !origin_ok {
+                        json_resp_private(
+                            403,
+                            &json!({ "ok": false, "error": "sidecar_origin_forbidden" }),
+                            None,
+                        )
+                    } else {
+                        let supplied_cap = req
+                            .headers()
+                            .iter()
+                            .find(|h| {
+                                h.field
+                                    .as_str()
+                                    .as_str()
+                                    .eq_ignore_ascii_case("X-Aither-Sidecar-Cap")
+                            })
+                            .map(|h| h.value.as_str().trim())
+                            .unwrap_or("");
+                        let exact_origin = req_origin
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|o| *o == expected_origin);
+                        if supplied_cap.is_empty()
+                            || !ct_eq_bytes(supplied_cap.as_bytes(), ctx.sidecar_cap.as_bytes())
+                        {
+                            json_resp_private(
+                                403,
+                                &json!({ "ok": false, "error": "sidecar_capability_required" }),
+                                exact_origin,
+                            )
+                        } else {
+                            match read_awconnect_local_session_in(&aither_home().join("auth.json")) {
+                                Some(record) => json_resp_private(
+                                    200,
+                                    &json!({ "ok": true, "record": record }),
+                                    exact_origin,
+                                ),
+                                None => json_resp_private(
+                                    200,
+                                    &json!({ "ok": false, "error": "no_local_session", "record": null }),
+                                    exact_origin,
+                                ),
+                            }
+                        }
+                    }
+                }
+                (Method::Get, "/api/debug/webview-metrics") => {
+                    let metrics = webview_metrics_clone
+                        .lock()
+                        .map(|m| m.clone())
+                        .unwrap_or_default();
+                    priv_json(200, &json!({ "ok": true, "metrics": metrics }))
+                }
+                (Method::Post, "/api/debug/webview-metrics") => {
+                    let body = read_body_json(&mut req);
+                    let role = body
+                        .get("role")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(|c| c.is_control()))
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let entry = json!({
+                        "role": role,
+                        "innerWidth": body.get("innerWidth").cloned().unwrap_or(Value::Null),
+                        "innerHeight": body.get("innerHeight").cloned().unwrap_or(Value::Null),
+                        "devicePixelRatio": body.get("devicePixelRatio").cloned().unwrap_or(Value::Null),
+                        "ts": now_unix(),
+                    });
+                    if let Ok(mut map) = webview_metrics_clone.lock() {
+                        if map.len() < 64 || map.contains_key(&role) {
+                            map.insert(role.clone(), entry.clone());
+                        }
+                    }
+                    priv_json(200, &json!({ "ok": true, "role": role, "metric": entry }))
+                }
                 (Method::Post, "/terminal/open") => {
                     let body = read_body_json(&mut req);
                     let title = body
@@ -2583,26 +4107,41 @@ pub fn start_awdesk_daemon(
                         .map(|s| s.trim())
                         .filter(|s| !s.is_empty() && s.len() <= 80 && !s.chars().any(|c| c.is_control()));
                     win32_ops::open_terminal(false, title);
-                    json_resp(200, &json!({ "ok": true, "opened": true }))
+                    priv_json(200, &json!({ "ok": true, "opened": true }))
                 }
                 (Method::Get, "/browser-chrome") => html_resp(browser_parity::AITHER_BROWSER_CHROME_V2_HTML),
                 (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
                 (Method::Get, "/fairy") => html_resp(avatar_stage::AITHER_FAIRY_ORB_HTML),
                 (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),
+                (Method::Get, p) if p == "/awconnect-ext" || p.starts_with("/awconnect-ext/") => {
+                    let ext_root = aither_home().join("awconnect").join("current");
+                    if ext_root.is_dir() {
+                        let rel = p.trim_start_matches("/awconnect-ext").trim_start_matches('/');
+                        let rel = if rel.is_empty() { "sidepanel.html" } else { rel };
+                        if let Some(target_canon) = resolve_safe_static_file(&ext_root, rel) {
+                            serve_file(&target_canon)
+                        } else if rel.contains("..")
+                            || rel.contains('\\')
+                            || rel.contains('\0')
+                            || rel.to_ascii_lowercase().contains("%2e")
+                        {
+                            Response::from_string("Forbidden").with_status_code(StatusCode(403))
+                        } else {
+                            Response::from_string("Not Found").with_status_code(StatusCode(404))
+                        }
+                    } else {
+                        Response::from_string("awconnect extension directory not found")
+                            .with_status_code(StatusCode(404))
+                    }
+                }
                 (Method::Get, p) if p == "/desk-vrm" || p.starts_with("/desk-vrm/") => {
                     if let Some(dist_root) = resolve_desk_dist_dir() {
                         let rel = p.trim_start_matches("/desk-vrm").trim_start_matches('/');
                         let rel = if rel.is_empty() { "index.html" } else { rel };
-                        if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+                        if let Some(target_canon) = resolve_safe_static_file(&dist_root, rel) {
+                            serve_file(&target_canon)
+                        } else if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
                             Response::from_string("Forbidden").with_status_code(StatusCode(403))
-                        } else if let (Ok(root_canon), Ok(target_canon)) =
-                            (fs::canonicalize(&dist_root), fs::canonicalize(dist_root.join(rel)))
-                        {
-                            if target_canon.starts_with(&root_canon) && target_canon.is_file() {
-                                serve_file(&target_canon)
-                            } else {
-                                Response::from_string("Not Found").with_status_code(StatusCode(404))
-                            }
                         } else {
                             Response::from_string("Not Found").with_status_code(StatusCode(404))
                         }
@@ -2633,46 +4172,29 @@ pub fn start_awdesk_daemon(
                 (Method::Get, "/osd") => serve_file(&resolve_html(&ui_clone, "encasing-shell-osd.html")),
                 (Method::Get, "/beadspace") => serve_file(&resolve_html(&ui_clone, "aither-beadspace.html")),
                 (Method::Get, "/dictate") => serve_file(&resolve_html(&ui_clone, "encasing-shell-dictate.html")),
+                (Method::Get, "/expedition") => serve_file(&resolve_html(&ui_clone, "encasing-shell-expedition.html")),
                 (Method::Get, "/stratagem") => serve_file(&resolve_html(&ui_clone, "encasing-shell-stratagem.html")),
+                (Method::Get, "/gargbot") => serve_file(&resolve_html(&ui_clone, "gargbot-shell.html")),
                 (Method::Get, p) => {
                     let clean = p.trim_start_matches('/');
-                    if clean.contains("..") || clean.contains('\\') || clean.contains('\0') {
+                    if let Some(safe) = resolve_safe_static_file(&ui_clone, clean) {
+                        serve_file(&safe)
+                    } else if clean.contains("..")
+                        || clean.contains('\\')
+                        || clean.contains('\0')
+                        || clean.to_ascii_lowercase().contains("%2e")
+                        || clean.to_ascii_lowercase().contains("%5c")
+                        || clean.to_ascii_lowercase().contains("%00")
+                    {
                         Response::from_string("Forbidden").with_status_code(StatusCode(403))
                     } else {
-                        let candidate = ui_clone.join(clean);
-                        if candidate.is_file() {
-                            serve_file(&candidate)
-                        } else if let Some(parent) = ui_clone.parent() {
-                            let p2 = parent.join(clean);
-                            if p2.is_file() {
-                                serve_file(&p2)
-                            } else {
-                                Response::from_string("Not Found").with_status_code(StatusCode(404))
-                            }
-                        } else {
-                            Response::from_string("Not Found").with_status_code(StatusCode(404))
-                        }
+                        Response::from_string("Not Found").with_status_code(StatusCode(404))
                     }
                 }
                 _ => json_resp(404, &json!({ "ok": false, "error": "not_found", "path": path_only })),
             };
 
-            let _ = req.respond(resp);
-        }
-    });
-
-    Ok(AwdeskDaemonHandle {
-        port,
-        owns_47931,
-        ui_dir,
-        state,
-        decisions,
-        cache,
-        browser_state,
-        control_plane,
-        page_context,
-        recorder,
-    })
+    let _ = req.respond(resp);
 }
 
 #[cfg(test)]
@@ -3002,5 +4524,354 @@ mod tests {
         assert_eq!(opt_ok.status(), 204);
         assert_eq!(opt_ok.header("Access-Control-Allow-Origin"), Some("http://localhost:47931"));
         assert_eq!(opt_ok.header("Vary"), Some("Origin"));
+
+        // 4. Expanded R5 sensitive routes reject untrusted Origins with 403
+        for (method, path) in [
+            ("GET", "/api/voice/status"),
+            ("POST", "/api/voice/speak"),
+            ("POST", "/api/capture/save"),
+            ("GET", "/chrome/status"),
+            ("GET", "/obscura/status"),
+            ("POST", "/terminal/open"),
+            ("POST", "/commands/run"),
+            ("POST", "/cmd"),
+            ("POST", "/os/control"),
+            ("POST", "/mcp"),
+            ("POST", "/api/mc/exec"),
+        ] {
+            let req = if method == "POST" {
+                ureq::post(&format!("{base}{path}")).set("Origin", "https://evil.example")
+            } else {
+                ureq::get(&format!("{base}{path}")).set("Origin", "https://evil.example")
+            };
+            let res = if method == "POST" {
+                req.send_json(json!({ "cmd": "gpu" }))
+            } else {
+                req.call()
+            };
+            match res {
+                Err(ureq::Error::Status(code, resp)) => {
+                    assert_eq!(code, 403, "expected 403 on {method} {path}");
+                    assert!(resp.header("Access-Control-Allow-Origin").is_none());
+                }
+                other => panic!("expected 403 for {method} {path}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_r4_r5_telemetry_routes_expeditions_and_static_traversal_guard() {
+        // Isolated disk persistence roundtrip (never races with parallel tests on ~/.aither/)
+        let tmp_state_path = std::env::temp_dir().join(format!(
+            "awdesk-shell-state-test-{}-{}.json",
+            std::process::id(),
+            now_unix()
+        ));
+        let mut custom_st = ShellState::default();
+        custom_st.avatar_mode = "swarm".to_string();
+        custom_st.avatar_docked = true;
+        save_persisted_state_to(&tmp_state_path, &custom_st);
+        let reloaded = load_persisted_state_from(&tmp_state_path);
+        let _ = fs::remove_file(&tmp_state_path);
+        assert_eq!(reloaded.avatar_mode, "swarm");
+        assert!(reloaded.avatar_docked);
+
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        // State HTTP endpoint updates avatarMode + avatarDocked cleanly
+        let saved: Value = ureq::post(&format!("{base}/api/shell/state"))
+            .send_json(json!({ "avatarMode": "swarm", "avatarDocked": true }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(saved["avatarMode"], "swarm");
+        assert_eq!(saved["avatarDocked"], true);
+        let fetched: Value = ureq::get(&format!("{base}/api/shell/state")).call().unwrap().into_json().unwrap();
+        assert_eq!(fetched["avatarMode"], "swarm");
+        assert_eq!(fetched["avatarDocked"], true);
+
+        // /api/mc/snapshot + /api/mc/exec fallbacks
+        let snap: Value = ureq::get(&format!("{base}/api/mc/snapshot")).call().unwrap().into_json().unwrap();
+        assert_eq!(snap["ok"], true);
+        assert!(snap["decisions"].is_array());
+        assert!(snap["servicesTotal"].as_u64().unwrap_or(0) >= 1);
+
+        let gpu_exec: Value = ureq::post(&format!("{base}/api/mc/exec"))
+            .send_json(json!({ "cmd": "gpu" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(gpu_exec["ok"], true);
+        assert!(gpu_exec["output"].as_str().unwrap_or("").contains("VRAM:"));
+
+        // /api/expeditions & Right Rail routes
+        let exps: Value = ureq::get(&format!("{base}/api/expeditions")).call().unwrap().into_json().unwrap();
+        assert_eq!(exps["ok"], true);
+        assert!(exps["expeditions"].is_array());
+
+        let mr: Value = ureq::get(&format!("{base}/api/model-route")).call().unwrap().into_json().unwrap();
+        assert_eq!(mr["ok"], true);
+        assert!(mr["routing_mode"].is_string());
+
+        let quota: Value = ureq::get(&format!("{base}/api/quota")).call().unwrap().into_json().unwrap();
+        assert_eq!(quota["ok"], true);
+        assert!(quota["local"].is_object());
+
+        let edge: Value = ureq::get(&format!("{base}/api/edge/status")).call().unwrap().into_json().unwrap();
+        assert_eq!(edge["ok"], true);
+        assert!(edge["workers"].is_array());
+
+        let swarm: Value = ureq::get(&format!("{base}/api/swarm/telemetry")).call().unwrap().into_json().unwrap();
+        assert_eq!(swarm["ok"], true);
+        assert!(swarm["lanes"].is_object());
+
+        // Static traversal guard (including percent-encoded ..)
+        for bad in ["/%2e%2e/Cargo.toml", "/../../etc/passwd", "/shared/..%5cCargo.toml"] {
+            match ureq::get(&format!("{base}{bad}")).call() {
+                Err(ureq::Error::Status(code, _)) => assert!(code == 403 || code == 404, "bad status {code} for {bad}"),
+                Ok(r) => panic!("expected traversal error for {bad}, got {}", r.status()),
+                Err(_) => {}
+            }
+        }
+
+        // Empty-URL default fallback for /api/browser/open must be aither://start
+        let default_open: Value = ureq::post(&format!("{base}/api/browser/open"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(default_open["ok"], true);
+        assert_eq!(default_open["url"], "aither://start");
+
+        // /api/browser/split queues toggle-split
+        let split_res: Value = ureq::post(&format!("{base}/api/browser/split"))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(split_res["ok"], true);
+        assert_eq!(split_res["action"], "toggle-split");
+
+        // Disk decision cards scanner + answer roundtrip in isolated temp dir
+        let dec_dir = std::env::temp_dir().join(format!("awdesk-dec-test-{}-{}", std::process::id(), now_unix()));
+        let _ = fs::create_dir_all(&dec_dir);
+        fs::write(
+            dec_dir.join("d-open1.json"),
+            r#"{"id":"d-open1","title":"Test Open Card","summary":"Needs approval","urgency":"critical","status":"open","source":{"agent":"atlas"}}"#,
+        ).unwrap();
+        fs::write(
+            dec_dir.join("d-done1.json"),
+            r#"{"id":"d-done1","title":"Answered Card","status":"answered"}"#,
+        ).unwrap();
+        fs::write(
+            dec_dir.join("channels.json"),
+            r#"{"discord":{"enabled":true}}"#,
+        ).unwrap();
+        let disk_cards = read_disk_decision_cards_in(&dec_dir);
+        assert_eq!(disk_cards.len(), 1);
+        assert_eq!(disk_cards[0]["id"], "d-open1");
+        assert_eq!(disk_cards[0]["urgent"], true);
+        assert_eq!(disk_cards[0]["agent"], "atlas");
+        assert!(answer_disk_decision_in(&dec_dir, "d-open1", "approve"));
+        assert_eq!(read_disk_decision_cards_in(&dec_dir).len(), 0);
+        assert!(!answer_disk_decision_in(&dec_dir, "../evil", "approve"));
+        let _ = fs::remove_dir_all(&dec_dir);
+
+        // /awconnect-ext traversal guard
+        for bad in ["/awconnect-ext/%2e%2e/auth.json", "/awconnect-ext/../../etc/passwd"] {
+            match ureq::get(&format!("{base}{bad}")).call() {
+                Err(ureq::Error::Status(code, _)) => assert!(code == 403 || code == 404),
+                Ok(r) => panic!("expected 403/404 for {bad}, got {}", r.status()),
+                Err(_) => {}
+            }
+        }
+
+        // /api/debug/webview-metrics roundtrip + loopback-only Origin enforcement
+        let post_m: Value = ureq::post(&format!("{base}/api/debug/webview-metrics"))
+            .set("Origin", "http://127.0.0.1:47931")
+            .send_json(json!({
+                "role": "left",
+                "innerWidth": 300,
+                "innerHeight": 1408,
+                "devicePixelRatio": 1.5
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(post_m["ok"], true);
+        assert_eq!(post_m["metric"]["innerWidth"], 300);
+        let get_m: Value = ureq::get(&format!("{base}/api/debug/webview-metrics"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(get_m["metrics"]["left"]["devicePixelRatio"], 1.5);
+        match ureq::get(&format!("{base}/api/debug/webview-metrics"))
+            .set("Origin", "https://evil.example")
+            .call()
+        {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected 403 for cross-origin webview-metrics, got {other:?}"),
+        }
+
+        // /api/awconnect/local-session capability + exact-origin + Cache-Control hardening
+        assert_eq!(handle.sidecar_cap.len(), 64);
+        assert!(handle.sidecar_cap.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert_eq!(
+            handle.browser_state.lock().unwrap().sidecar_cap,
+            handle.sidecar_cap
+        );
+        let auth_tmp = std::env::temp_dir().join(format!("awdesk-auth-test-{}.json", std::process::id()));
+        fs::write(
+            &auth_tmp,
+            r#"{"active_profile":"api.aitherium.com::tnt_aitherium","profiles":{"api.aitherium.com::tnt_aitherium":{"access_token":"tok_test_123","tenant_slug":"aitherium","username":"wzns"}}}"#,
+        ).unwrap();
+        let rec = read_awconnect_local_session_in(&auth_tmp).unwrap();
+        assert_eq!(rec["user_bearer"], "tok_test_123");
+        assert_eq!(rec["tenant_slug"], "aitherium");
+        let _ = fs::remove_file(&auth_tmp);
+        // 1. Missing X-Aither-Sidecar-Cap -> 403
+        match ureq::get(&format!("{base}/api/awconnect/local-session")).call() {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected 403 without sidecar cap, got {other:?}"),
+        }
+        // 2. Wrong X-Aither-Sidecar-Cap -> 403
+        match ureq::get(&format!("{base}/api/awconnect/local-session"))
+            .set("X-Aither-Sidecar-Cap", "0000")
+            .call()
+        {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected 403 with wrong sidecar cap, got {other:?}"),
+        }
+        // 3. Valid cap + localhost origin -> 403 (exact 127.0.0.1:{port} only)
+        match ureq::get(&format!("{base}/api/awconnect/local-session"))
+            .set("X-Aither-Sidecar-Cap", &handle.sidecar_cap)
+            .set("Origin", "http://localhost:3000")
+            .call()
+        {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected 403 for localhost origin on local-session, got {other:?}"),
+        }
+        // 4. Valid cap + non-daemon port origin -> 403
+        let wrong_port_origin = format!("http://127.0.0.1:{}", if handle.port == 47931 { 47932 } else { 47931 });
+        match ureq::get(&format!("{base}/api/awconnect/local-session"))
+            .set("X-Aither-Sidecar-Cap", &handle.sidecar_cap)
+            .set("Origin", &wrong_port_origin)
+            .call()
+        {
+            Err(ureq::Error::Status(403, _)) => {}
+            other => panic!("expected 403 for wrong-port origin on local-session, got {other:?}"),
+        }
+        // 5. Valid cap + no Origin -> 200 + Cache-Control: no-store
+        let ok_no_orig = ureq::get(&format!("{base}/api/awconnect/local-session"))
+            .set("X-Aither-Sidecar-Cap", &handle.sidecar_cap)
+            .call()
+            .unwrap();
+        assert_eq!(ok_no_orig.status(), 200);
+        assert_eq!(ok_no_orig.header("Cache-Control"), Some("no-store"));
+        // 6. Valid cap + exact http://127.0.0.1:{port} Origin -> 200 + exact ACAO
+        let ok_exact = ureq::get(&format!("{base}/api/awconnect/local-session"))
+            .set("X-Aither-Sidecar-Cap", &handle.sidecar_cap)
+            .set("Origin", &base)
+            .call()
+            .unwrap();
+        assert_eq!(ok_exact.status(), 200);
+        assert_eq!(ok_exact.header("Access-Control-Allow-Origin"), Some(base.as_str()));
+        assert_eq!(ok_exact.header("Cache-Control"), Some("no-store"));
+
+        // webview_metrics caps at 64 entries max
+        for idx in 0..70 {
+            let _: Value = ureq::post(&format!("{base}/api/debug/webview-metrics"))
+                .send_json(json!({ "role": format!("role-{idx}"), "innerWidth": 300 }))
+                .unwrap()
+                .into_json()
+                .unwrap();
+        }
+        let capped_m: Value = ureq::get(&format!("{base}/api/debug/webview-metrics"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(capped_m["metrics"].as_object().unwrap().len(), 64);
+
+        // Radial Page 1 global switcher exposed
+        assert!(AITHER_QUICK_RADIAL_HTML.contains("window.__setRadialPage"));
+    }
+
+    #[test]
+    fn concurrent_health_and_browser_routes_never_stall_behind_slow_telemetry() {
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        // Fire slow/heavy endpoints concurrently in background threads
+        let mut slow_handles = Vec::new();
+        for ep in ["/api/mc/snapshot", "/api/pulse", "/api/telemetry", "/api/expeditions"] {
+            let url = format!("{base}{ep}");
+            slow_handles.push(thread::spawn(move || {
+                let _ = ureq::get(&url).timeout(Duration::from_secs(5)).call();
+            }));
+        }
+
+        // Fast-lane /health, /api/debug/webview-metrics, and browser control routes must respond immediately
+        let t0 = Instant::now();
+        let health: Value = ureq::get(&format!("{base}/health"))
+            .timeout(Duration::from_millis(800))
+            .call()
+            .expect("/health must not stall behind heavy routes")
+            .into_json()
+            .unwrap();
+        assert_eq!(health["ok"], true);
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "/health took {:?} while slow routes ran concurrently",
+            t0.elapsed()
+        );
+
+        let open_r: Value = ureq::post(&format!("{base}/api/browser/open"))
+            .timeout(Duration::from_millis(800))
+            .send_json(json!({ "url": "aither://engines" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(open_r["ok"], true);
+
+        let sw_r: Value = ureq::post(&format!("{base}/api/browser/switch"))
+            .timeout(Duration::from_millis(800))
+            .send_json(json!({ "id": 1 }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(sw_r["ok"], true);
+
+        let cl_r: Value = ureq::post(&format!("{base}/api/browser/close"))
+            .timeout(Duration::from_millis(800))
+            .send_json(json!({ "id": 1 }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(cl_r["ok"], true);
+
+        let sp_r: Value = ureq::post(&format!("{base}/api/browser/split"))
+            .timeout(Duration::from_millis(800))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(sp_r["ok"], true);
+
+        let sc_r: Value = ureq::post(&format!("{base}/api/browser/sidecar"))
+            .timeout(Duration::from_millis(800))
+            .send_json(json!({}))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(sc_r["ok"], true);
+
+        for h in slow_handles {
+            let _ = h.join();
+        }
     }
 }

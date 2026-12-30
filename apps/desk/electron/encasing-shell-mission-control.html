@@ -71,6 +71,7 @@
     background: #0D121D; border: 1px solid #1A253A; border-radius: 10px;
     padding: 8px 10px; display: flex; align-items: center; gap: 10px;
     cursor: pointer; transition: border-color 100ms ease, background 100ms ease;
+    min-width: 0; overflow: hidden;
   }
   .gauge:hover { border-color: rgba(110, 168, 254, 0.45); background: #101828; }
   .gauge-ring { width: 38px; height: 38px; flex: none; }
@@ -91,7 +92,7 @@
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     padding: 8px; position: relative; overflow: hidden;
   }
-  .radial-svg { width: 280px; height: 280px; overflow: visible; }
+  .radial-svg { width: 280px; height: 280px; max-width: 100%; max-height: 100%; overflow: visible; }
   .wedge {
     fill: rgba(14, 20, 34, 0.9); stroke: #1E2C46; stroke-width: 1.2;
     cursor: pointer; transition: fill 110ms ease, stroke 110ms ease, transform 110ms ease;
@@ -232,6 +233,13 @@
     flex: 1; background: transparent; border: 0; outline: none; color: #F1F5F9;
     font: 11.5px/1 "JetBrains Mono", Consolas, monospace;
   }
+  @media (max-height: 820px) {
+    .gauges { padding: 6px 12px; gap: 6px; }
+    .gauge { padding: 6px 8px; }
+    .main { padding: 8px 12px; gap: 10px; }
+    .radial-svg { width: 248px; height: 248px; }
+    .term-dock { height: 132px; }
+  }
 </style>
 </head>
 <body>
@@ -303,7 +311,7 @@
   <!-- Combined Radial (Alt+Space) + Square (Super+Space) Center -->
   <div class="main">
     <div class="radial-pane">
-      <svg class="radial-svg" id="radialSvg" viewBox="-140 -140 280 280"></svg>
+      <svg class="radial-svg" id="radialSvg" viewBox="-148 -148 296 296"></svg>
       <div class="radial-hint" id="radialHint">Click a wedge to inspect or launch · Esc closes</div>
     </div>
 
@@ -748,22 +756,25 @@
 
   function applySnapshot(s) {
     snap = s || {};
-    const vramUsed = Number(snap.vramUsed || 0);
-    const vramTotal = Number(snap.vramTotal || 32);
+    const vramUsed = Number(snap.vramUsed ?? snap.gpu?.vram_used_gb ?? 0);
+    const vramTotal = Number(snap.vramTotal ?? snap.gpu?.vram_total_gb ?? 0);
+    const gpuName = snap.gpuName || snap.gpu?.name || "";
+    const gpuTemp = snap.gpuTemp ?? snap.gpu?.temp ?? 0;
     const vramPct = vramTotal > 0 ? vramUsed / vramTotal : 0;
-    document.getElementById("gGpuVal").textContent = vramTotal ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GiB` : "Local GPU";
+    document.getElementById("gGpuVal").textContent = vramTotal > 0 ? `${vramUsed.toFixed(1)} / ${vramTotal.toFixed(1)} GiB` : "Local GPU";
     const gGpuLbl = document.getElementById("gGpuLbl");
-    if (gGpuLbl && snap.gpuName) gGpuLbl.textContent = `${snap.gpuName} VRAM`;
-    document.getElementById("gGpuSub").textContent = `${snap.gpuName || "Local GPU"} · ${snap.gpuTemp ? snap.gpuTemp + "°C" : snap.posture || "active"}`;
+    if (gGpuLbl && gpuName) gGpuLbl.textContent = `${gpuName} VRAM`;
+    document.getElementById("gGpuSub").textContent = `${gpuName || "Local GPU"} · ${gpuTemp ? gpuTemp + "°C" : snap.posture || "active"}`;
     setArc("gGpuArc", vramPct, vramPct > 0.9 ? "#FB7185" : vramPct > 0.72 ? "#FBBF24" : "#6ea8fe");
-    document.getElementById("pVram").textContent = `GPU: ${vramUsed.toFixed(1)}/${vramTotal.toFixed(0)}G`;
+    document.getElementById("pVram").textContent = vramTotal > 0 ? `GPU: ${vramUsed.toFixed(1)}/${vramTotal.toFixed(0)}G` : "GPU: --";
 
     const svcUp = Number(snap.servicesUp || 0), svcTot = Number(snap.servicesTotal || 0);
     document.getElementById("gSvcVal").textContent = svcTot ? `${svcUp} / ${svcTot}` : (snap.pulseSummary || "online");
     document.getElementById("gSvcSub").textContent = snap.posture ? `posture: ${snap.posture}` : "systemd & podman";
     setArc("gSvcArc", svcTot ? svcUp / svcTot : 0.85, "#34D399");
 
-    const al = Number(snap.alertsCount || 0), dec = (snap.decisions || []).length;
+    const al = Number(snap.alertsCount || 0);
+    const dec = Array.isArray(snap.decisions) ? snap.decisions.length : Number(snap.waiting_decisions || 0);
     document.getElementById("gAlertVal").textContent = `${al} alert${al === 1 ? "" : "s"}`;
     document.getElementById("gAlertSub").textContent = `${dec} waiting decision${dec === 1 ? "" : "s"}`;
     setArc("gAlertArc", al > 0 ? Math.min(1, al / 12) : 0.05, al > 0 ? "#FB7185" : "#34D399");

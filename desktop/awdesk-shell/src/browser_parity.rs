@@ -166,6 +166,7 @@ pub fn extract_host(url_or_host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = extract_host(host);
     let d = extract_host(domain);
@@ -178,6 +179,7 @@ pub fn host_matches_domain(host: &str, domain: &str) -> bool {
     h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.'
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
         || host.ends_with(".localhost")
@@ -210,6 +212,7 @@ fn toggle_site_allow_in(cfg: &mut AdblockConfig, host: &str) -> bool {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn should_block_url(cfg: &AdblockConfig, url: &str, page_host: &str) -> bool {
     if !cfg.enabled {
         return false;
@@ -281,6 +284,7 @@ pub fn adblock_status_json(cfg: &AdblockConfig) -> Value {
 /// Initialization script injected into WebView2 content tabs for cosmetic ad/cookie-wall
 /// hiding and tracker fetch/XHR interception. Respects `window.__aitherAdblock.enabled`
 /// and `window.__aitherAdblock.allowlist` (and never interferes with loopback pages/APIs).
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 pub const ADBLOCK_INIT_SCRIPT: &str = r#"(function(){
   if (window.__aitherAdblockInstalled) return;
   window.__aitherAdblockInstalled = true;
@@ -435,6 +439,7 @@ pub const ADBLOCK_INIT_SCRIPT: &str = r#"(function(){
 })();"#;
 
 /// Builds a hydrated adblock initialization script pre-populated with persisted config and daemon port.
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 pub fn build_adblock_init_script(cfg: &AdblockConfig, port: u16) -> String {
     let seed = json!({
         "enabled": cfg.enabled,
@@ -565,6 +570,7 @@ pub fn clear_downloads() -> Vec<DownloadEntry> {
 }
 
 pub fn render_downloads_page(port: u16) -> String {
+    let nav = browser_engines::aither_nav_html("downloads");
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -575,7 +581,7 @@ pub fn render_downloads_page(port: u16) -> String {
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
     background: #07080b; color: #e8edf5; font-family: Inter, "Segoe UI", system-ui, sans-serif;
-    padding: 28px 36px; max-width: 980px; margin: 0 auto;
+    padding: 28px 36px; max-width: 1040px; margin: 0 auto;
   }}
   h1 {{ font-size: 20px; font-weight: 700; color: #f8fafc; margin-bottom: 14px; display: flex; align-items: center; gap: 10px; }}
   .nav {{ display: flex; gap: 8px; margin-bottom: 22px; border-bottom: 1px solid #1c2538; padding-bottom: 12px; flex-wrap: wrap; }}
@@ -608,12 +614,7 @@ pub fn render_downloads_page(port: u16) -> String {
 </head>
 <body>
 <h1>◈ AitherBrowser — Downloads</h1>
-<div class="nav">
-  <a href="/aither-page/bookmarks">Bookmarks</a>
-  <a href="/aither-page/history">History</a>
-  <a href="/aither-page/downloads" class="on">Downloads</a>
-  <a href="/aither-page/engines">Engines (WebView2 · Chuzz · Obscura)</a>
-</div>
+{nav}
 <div class="toolbar">
   <span class="summary" id="summary">Loading…</span>
   <button id="clearBtn">Clear Downloads</button>
@@ -966,6 +967,7 @@ pub fn get_page_context(store: &SharedPageContext) -> PageContextSnapshot {
 /// Hooks `DOMContentLoaded`, `load`, and debounced `selectionchange` (and runs immediately when
 /// `document.readyState !== "loading"`), posting `{ url, title, selection, text_excerpt }` to
 /// `window.ipc` and/or `http://127.0.0.1:<port>/api/browser/page-context`.
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 pub const THIS_PAGE_EXTRACT_JS: &str = r#"(function(){
   function extractAndPost() {
     try {
@@ -1024,6 +1026,7 @@ pub const THIS_PAGE_EXTRACT_JS: &str = r#"(function(){
 })();"#;
 
 /// Builds `THIS_PAGE_EXTRACT_JS` pinned to a specific loopback daemon port.
+#[cfg_attr(not(any(windows, feature = "linux-webview")), allow(dead_code))]
 pub fn build_this_page_extract_js(port: u16) -> String {
     format!("window.__aitherPort = {port};\n{THIS_PAGE_EXTRACT_JS}")
 }
@@ -1037,6 +1040,7 @@ const AITHER_PROG_ID: &str = "AitherBrowserURL";
 /// Validates a Windows executable path before writing it into HKCU shell open commands.
 /// Rejects empty strings, control chars, shell metacharacters, quotes, trailing backslashes
 /// (which could escape closing quotes in `"{exe}" "%1"`), and non-`.exe` targets.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn validate_windows_exe_path(raw: &str) -> Result<String, String> {
     if raw.chars().any(|c| c.is_control()) {
         return Err("executable path contains control characters".to_string());
@@ -1341,14 +1345,18 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     font-family: Inter, "Segoe UI", system-ui, sans-serif;
     user-select: none;
   }
+  .chrome-root {
+    width: 100%; display: flex; flex-direction: column;
+    background: #07080b; overflow: visible; position: relative;
+  }
   .tabs {
-    height: 34px; display: flex; align-items: center; gap: 4px;
+    height: 38px; display: flex; align-items: flex-end; gap: 4px;
     padding: 4px 8px 0; background: #07080b; border-bottom: 1px solid #161d2d;
-    overflow-x: auto; scrollbar-width: none;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
   }
   .tabs::-webkit-scrollbar { display: none; }
   .tab {
-    height: 29px; max-width: 210px; min-width: 96px; display: flex; align-items: center; gap: 6px;
+    height: 30px; max-width: 210px; min-width: 92px; display: flex; align-items: center; gap: 6px;
     padding: 0 8px 0 10px; border-radius: 7px 7px 0 0; cursor: pointer;
     background: #0d111a; color: #94a3b8; border: 1px solid #182033; border-bottom: none;
     font-size: 11.5px; transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
@@ -1377,27 +1385,18 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   }
   .tab .close:hover { background: rgba(239,68,68,0.22); color: #fca5a5; }
   .tab-add {
-    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    height: 24px; margin-bottom: 3px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
     background: #111622; color: #cbd5e1; border: 1px solid #1e293b; cursor: pointer; flex-shrink: 0;
   }
   .tab-add:hover { border-color: #00e5ff; color: #ffffff; }
+  .tab-add.plus-btn { width: 26px; padding: 0; font-size: 14px; font-weight: 700; }
   .tab-add.agent-btn { color: #fbbf24; border-color: rgba(245,158,11,0.35); }
   .tab-add.agent-btn:hover { border-color: #f59e0b; color: #fef3c7; }
   .tab-add.private-btn { color: #c084fc; border-color: rgba(168,85,247,0.38); }
   .tab-add.private-btn:hover { border-color: #a855f7; color: #f3e8ff; }
-  .bar {
-    height: 42px; display: flex; align-items: center; gap: 5px;
-    padding: 0 8px; background: #0c0e13; border-bottom: 1px solid #1c2538;
-    overflow-x: auto; scrollbar-width: none;
-  }
-  .bar::-webkit-scrollbar { display: none; }
-  .brand {
-    font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em;
-    color: #00e5ff; padding: 4px 8px; border: 1px solid rgba(0,229,255,0.28);
-    border-radius: 6px; background: rgba(0,229,255,0.08); white-space: nowrap; flex-shrink: 0;
-  }
   .profile-pill {
-    font: 700 10px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 7px; border-radius: 999px;
+    margin-left: auto; margin-bottom: 5px;
+    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 8px; border-radius: 999px;
     border: 1px solid rgba(0,229,255,0.32); color: #00e5ff; background: rgba(0,229,255,0.08);
     white-space: nowrap; flex-shrink: 0;
   }
@@ -1407,78 +1406,152 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   .profile-pill.private {
     border-color: rgba(168,85,247,0.58); color: #c084fc; background: rgba(168,85,247,0.14);
   }
+  .bar {
+    height: 46px; display: flex; align-items: center; gap: 6px;
+    padding: 4px 8px; background: #0c0e13; border-bottom: 1px solid #1c2538;
+    overflow: hidden;
+  }
+  .nav-group, .right-group {
+    display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+  }
   button {
+    height: 28px; display: inline-flex; align-items: center; justify-content: center;
     background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
-    border-radius: 6px; padding: 4px 8px; font-size: 11.5px; cursor: pointer;
+    border-radius: 7px; padding: 0 8px; font-size: 11.5px; line-height: 1; cursor: pointer;
     white-space: nowrap; flex-shrink: 0;
   }
   button:hover { border-color: #00e5ff; color: #ffffff; }
   button.active-toggle {
     border-color: #00e5ff; color: #00e5ff; background: rgba(0,229,255,0.12);
   }
-  #urlIn {
-    flex: 1; min-width: 140px; height: 28px; padding: 0 10px; border-radius: 6px;
-    background: #07080b; color: #f1f5f9; border: 1px solid #26324a;
-    font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
+  .nav-btn { width: 28px; padding: 0; font-size: 12.5px; font-weight: 600; }
+  .omnibox {
+    flex: 1 1 auto; min-width: min(320px, 46vw); height: 32px;
+    display: flex; align-items: center; gap: 4px;
+    padding: 0 4px 0 10px; border-radius: 9px;
+    background: #07080b; border: 1px solid #26324a;
   }
-  #urlIn:focus { border-color: #00e5ff; }
-  .pill { font-size: 11px; padding: 4px 7px; color: #94a3b8; }
+  .omnibox:focus-within { border-color: #00e5ff; box-shadow: 0 0 0 1px rgba(0,229,255,0.18); }
+  #urlIn {
+    flex: 1 1 auto; min-width: 120px; height: 28px; border: none; background: transparent;
+    color: #f1f5f9; font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
+  }
+  .omni-btn {
+    height: 24px; padding: 0 7px; border-radius: 6px; font-size: 11px;
+    background: #111622; border-color: #1e293b;
+  }
+  #starBtn { width: 26px; padding: 0; font-size: 13px; }
+  #starBtn.saved { color: #facc15; border-color: rgba(250,204,21,0.55); }
   .shield-btn {
-    font: 600 11px/1 "JetBrains Mono", Consolas, monospace;
-    padding: 4px 8px; display: inline-flex; align-items: center; gap: 4px;
-    color: #94a3b8; border-color: #1c2538;
+    height: 24px; font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace;
+    padding: 0 7px; display: inline-flex; align-items: center; gap: 4px;
+    color: #94a3b8; border-color: #1e293b; border-radius: 6px; background: #111622;
   }
   .shield-btn.on {
     color: #00e5ff; border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.10);
   }
-  .eng-btn { font-size: 11px; padding: 4px 8px; display: inline-flex; align-items: center; gap: 5px; }
-  .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; }
+  .eng-pill {
+    height: 28px; display: inline-flex; align-items: center; gap: 6px;
+    padding: 0 8px; border-radius: 7px; background: #111622; border: 1px solid #1c2538;
+    font-size: 11px; color: #94a3b8; cursor: pointer;
+  }
+  .eng-pill:hover { border-color: #00e5ff; color: #ffffff; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; flex-shrink: 0; }
   .dot.on { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
   .dot.warn { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
-  #findWrap { display: none; align-items: center; gap: 4px; flex-shrink: 0; }
-  #findWrap.open { display: inline-flex; }
+  #menuBtn { width: 30px; padding: 0; font-size: 14px; font-weight: 700; letter-spacing: 1px; }
+  #findWrap {
+    display: none; align-items: center; gap: 6px; height: 38px;
+    padding: 4px 10px; background: #0c0e13; border-bottom: 1px solid #1c2538;
+  }
+  #findWrap.open { display: flex; }
   #findIn {
-    width: 132px; height: 26px; padding: 0 8px; border-radius: 6px;
+    flex: 0 1 240px; height: 26px; padding: 0 9px; border-radius: 6px;
     background: #07080b; color: #f8fafc; border: 1px solid #00e5ff;
     font: 11.5px "JetBrains Mono", Consolas, monospace; outline: none;
   }
-  #starBtn.saved { color: #facc15; border-color: rgba(250,204,21,0.55); }
+  #moreMenu {
+    display: none; position: fixed; top: 86px; right: 8px; width: 256px; z-index: 9999;
+    background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
+    padding: 6px; box-shadow: 0 12px 32px rgba(0,0,0,0.65);
+    flex-direction: column; gap: 3px;
+  }
+  #moreMenu.open { display: flex; }
+  .menu-item {
+    width: 100%; height: 27px; justify-content: space-between; padding: 0 9px;
+    background: transparent; border: 1px solid transparent; border-radius: 6px;
+    font-size: 11.5px; color: #d8e2f0;
+  }
+  .menu-item:hover { background: #141b29; border-color: rgba(0,229,255,0.35); color: #ffffff; }
+  .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; }
+  .menu-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    padding: 2px 4px;
+  }
+  .menu-lbl { font-size: 11px; color: #94a3b8; padding-left: 4px; }
+  .menu-z { height: 24px; padding: 0 8px; font-size: 11px; }
 </style>
 </head>
 <body>
-<div class="tabs" id="tabStrip">
-  <button class="tab-add" id="newHumanTab" title="New Human Tab (Ctrl+T)">+ Tab</button>
-  <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
-  <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
-</div>
-<div class="bar">
-  <span class="brand">AitherBrowser</span>
-  <span class="profile-pill" id="profilePill">HUMAN</span>
-  <button id="backBtn" title="Back">&lt;</button>
-  <button id="fwdBtn" title="Forward">&gt;</button>
-  <button id="relBtn" title="Reload">Reload</button>
-  <input id="urlIn" type="text" value="https://app.aitherium.com/one" spellcheck="false" />
-  <button id="starBtn" title="Bookmark Page">Save</button>
-  <button id="goBtn">Go</button>
+<div class="chrome-root">
+  <div class="tabs" id="tabStrip">
+    <button class="tab-add plus-btn" id="newHumanTab" title="New Human Tab (Ctrl+T)">+</button>
+    <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
+    <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
+    <span class="profile-pill" id="profilePill">HUMAN</span>
+  </div>
+  <div class="bar">
+    <div class="nav-group">
+      <button class="nav-btn" id="backBtn" title="Back">&lt;</button>
+      <button class="nav-btn" id="fwdBtn" title="Forward">&gt;</button>
+      <button class="nav-btn" id="relBtn" title="Reload">↻</button>
+    </div>
+    <div class="omnibox">
+      <input id="urlIn" type="text" value="aither://start" spellcheck="false" />
+      <button class="omni-btn" id="starBtn" title="Bookmark Page">☆</button>
+      <button class="shield-btn on" id="shieldBtn" title="Toggle AitherShield Adblock &amp; Tracker Blocker">Shield <span id="shieldCount">0</span></button>
+      <button class="omni-btn" id="goBtn">Go</button>
+    </div>
+    <div class="right-group">
+      <button id="splitBtn" title="Toggle Split-Pane View">Split</button>
+      <button id="sidecarBtn" title="Toggle awconnect Sidecar">awconnect</button>
+      <button class="eng-pill" id="engPill" title="Browser Engines (Chuzz / Obscura)">
+        <span class="dot" id="chuzzDot"></span>
+        <span class="dot" id="obscuraDot"></span>
+        <span>Engines</span>
+      </button>
+      <button id="menuBtn" title="More Tools &amp; Pages">⋯</button>
+    </div>
+  </div>
   <div id="findWrap">
     <input id="findIn" type="text" placeholder="Find in page..." spellcheck="false" />
     <button id="findPrev" title="Previous">Prev</button>
     <button id="findNext" title="Next">Next</button>
     <button id="findClose" title="Close Find">x</button>
   </div>
-  <button id="findBtn" title="Find in Page (Ctrl+F)">Find</button>
-  <button id="zoomOutBtn" title="Zoom Out">-</button>
-  <button id="zoomInBtn" title="Zoom In">+</button>
-  <button class="pill" data-u="aither://bookmarks" title="Bookmarks">Bookmarks</button>
-  <button class="pill" data-u="aither://history" title="History">History</button>
-  <button class="pill" data-u="aither://downloads" title="Downloads">Downloads</button>
-  <button class="shield-btn on" id="shieldBtn" title="Toggle AitherShield Adblock & Tracker Blocker">Shield <span id="shieldCount">0</span></button>
-  <button class="pill" id="importBtn" title="Import Bookmarks from Edge / Chrome">Import</button>
-  <button class="pill" id="splitBtn" title="Toggle Split-Pane View">Split</button>
-  <button class="pill" id="popoutBtn" title="Pop Out Active Tab">Pop</button>
-  <button class="eng-btn" id="chuzzBtn" title="Open active URL in Chuzz (Native Rust/Blitz)"><span class="dot" id="chuzzDot"></span>Chuzz</button>
-  <button class="eng-btn" id="obscuraBtn" title="Route active URL to Obscura Stealth MCP (:3000)"><span class="dot" id="obscuraDot"></span>Obscura</button>
-  <button id="sidecarBtn" title="Toggle awconnect Sidecar">awconnect</button>
+</div>
+<div id="moreMenu">
+  <button class="menu-item" data-u="aither://start"><span>Obsidian Start</span><span>aither://start</span></button>
+  <button class="menu-item" data-u="aither://bookmarks"><span>Bookmarks</span><span>Ctrl+B</span></button>
+  <button class="menu-item" data-u="aither://history"><span>History</span><span>Ctrl+H</span></button>
+  <button class="menu-item" data-u="aither://downloads"><span>Downloads</span><span>Ctrl+J</span></button>
+  <button class="menu-item" data-u="aither://passwords"><span>Passwords</span><span>Vault</span></button>
+  <button class="menu-item" data-u="aither://extensions"><span>Extensions</span><span>awconnect</span></button>
+  <button class="menu-item" data-u="aither://engines"><span>Engines</span><span>WebView2 / Chuzz / Obscura</span></button>
+  <div class="menu-sep"></div>
+  <button class="menu-item" id="findBtn"><span>Find in Page</span><span>Ctrl+F</span></button>
+  <div class="menu-row">
+    <span class="menu-lbl">Zoom</span>
+    <div class="nav-group">
+      <button class="menu-z" id="zoomOutBtn" title="Zoom Out (Ctrl+-)">-</button>
+      <button class="menu-z" id="zoomResetBtn" title="Reset Zoom (Ctrl+0)">100%</button>
+      <button class="menu-z" id="zoomInBtn" title="Zoom In (Ctrl+=)">+</button>
+    </div>
+  </div>
+  <button class="menu-item" id="importBtn"><span>Import Bookmarks</span><span>Edge / Chrome</span></button>
+  <button class="menu-item" id="popoutBtn"><span>Popout Tab</span><span>New Window</span></button>
+  <button class="menu-item" id="chuzzBtn"><span>Open in Chuzz</span><span>Blitz</span></button>
+  <button class="menu-item" id="obscuraBtn"><span>Open in Obscura</span><span>:3000</span></button>
 </div>
 <script>
 (() => {
@@ -1498,6 +1571,8 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   const starBtn = document.getElementById("starBtn");
   const findWrap = document.getElementById("findWrap");
   const findIn = document.getElementById("findIn");
+  const menuBtn = document.getElementById("menuBtn");
+  const moreMenu = document.getElementById("moreMenu");
   const chuzzDot = document.getElementById("chuzzDot");
   const obscuraDot = document.getElementById("obscuraDot");
   let activeId = 1;
@@ -1509,19 +1584,79 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
     }
   }
+  function postChromeHeight(targetCss) {
+    const height = Math.ceil(Number(targetCss) || 92);
+    if (window.ipc && window.ipc.postMessage) {
+      window.ipc.postMessage(JSON.stringify({
+        type: "browser:chrome-height",
+        height,
+        neededCss: height,
+        innerHeight: window.innerHeight || 0,
+        dpr: Number(window.devicePixelRatio) || 1,
+      }));
+    }
+  }
+  function currentBaseChromeHeight() {
+    return findWrap.classList.contains("open") ? 130 : 92;
+  }
+  function setMenuOpen(open) {
+    const next = Boolean(open);
+    moreMenu.classList.toggle("open", next);
+    menuBtn.classList.toggle("active-toggle", next);
+    if (next) {
+      postChromeHeight(540);
+      requestAnimationFrame(() => {
+        if (!moreMenu.classList.contains("open")) return;
+        const rect = moreMenu.getBoundingClientRect();
+        const needed = Math.max(540, Math.ceil(rect.bottom + 14));
+        postChromeHeight(needed);
+      });
+    } else {
+      postChromeHeight(currentBaseChromeHeight());
+    }
+  }
+  function setFindOpen(open) {
+    const next = Boolean(open);
+    findWrap.classList.toggle("open", next);
+    if (!moreMenu.classList.contains("open")) {
+      postChromeHeight(next ? 130 : 92);
+    }
+    if (next) {
+      findIn.focus();
+      findIn.select();
+    }
+  }
+  function reportWebviewMetrics() {
+    try {
+      fetch(API + "/api/debug/webview-metrics", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          role: "browser-chrome",
+          innerWidth: window.innerWidth || 0,
+          innerHeight: window.innerHeight || 0,
+          devicePixelRatio: Number(window.devicePixelRatio) || 1,
+        }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
   function normUrl(raw) {
     let u = String(raw || "").trim();
     if (!u) return "";
-    if (u.startsWith("aither://")) {
-      const p = u.slice(9).toLowerCase();
+    if (/^aither:\/\//i.test(u)) {
+      const p = u.slice(9).toLowerCase().replace(/^\/+/, "");
       if (p.startsWith("bookmarks")) u = API + "/aither-page/bookmarks";
       else if (p.startsWith("history")) u = API + "/aither-page/history";
       else if (p.startsWith("downloads")) u = API + "/aither-page/downloads";
+      else if (p.startsWith("extensions")) u = API + "/aither-page/extensions";
+      else if (p.startsWith("passwords")) u = API + "/aither-page/passwords";
       else if (p.startsWith("engines") || p.startsWith("settings")) u = API + "/aither-page/engines";
+      else if (p.startsWith("start") || p.startsWith("newtab") || p === "") u = API + "/aither-page/start";
       else if (p.startsWith("one")) u = "https://app.aitherium.com/one";
       else if (p.startsWith("mission")) u = "http://127.0.0.1:9446";
       else if (p.startsWith("studio")) u = "https://app.aitherium.com/studio?mode=media";
-      else u = "https://app.aitherium.com";
+      else u = API + "/aither-page/start";
     } else if (!/^https?:\/\//i.test(u)) {
       u = u.includes(".") && !u.includes(" ") ? "https://" + u : "https://duckduckgo.com/?q=" + encodeURIComponent(u);
     }
@@ -1565,6 +1700,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     if (!u) return;
     inp.value = u;
     refreshStar();
+    setMenuOpen(false);
     send("navigate", { url: u });
   }
   document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
@@ -1572,8 +1708,19 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   document.getElementById("backBtn").addEventListener("click", () => send("back"));
   document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
   document.getElementById("relBtn").addEventListener("click", () => send("reload"));
+  document.getElementById("engPill").addEventListener("click", () => nav("aither://engines"));
   document.getElementById("zoomOutBtn").addEventListener("click", () => send("zoom-out"));
+  document.getElementById("zoomResetBtn").addEventListener("click", () => send("zoom-reset"));
   document.getElementById("zoomInBtn").addEventListener("click", () => send("zoom-in"));
+  menuBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setMenuOpen(!moreMenu.classList.contains("open"));
+  });
+  document.addEventListener("click", (e) => {
+    if (moreMenu.classList.contains("open") && !moreMenu.contains(e.target) && e.target !== menuBtn) {
+      setMenuOpen(false);
+    }
+  });
   starBtn.addEventListener("click", async () => {
     const u = inp.value.trim();
     if (!u) return;
@@ -1601,30 +1748,32 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     } catch {}
   });
   importBtn.addEventListener("click", async () => {
-    importBtn.textContent = "Importing…";
+    const lbl = importBtn.querySelector("span");
+    if (lbl) lbl.textContent = "Importing…";
     try {
       const res = await fetch(API + "/browser/import-chromium", { method: "POST" }).then((r) => r.json());
       const added = Number(res && res.imported) || 0;
-      importBtn.textContent = added > 0 ? ("+" + added) : "Synced";
+      if (lbl) lbl.textContent = added > 0 ? ("Imported +" + added) : "Bookmarks Synced";
       syncEnginesAndLibrary();
     } catch {
-      importBtn.textContent = "Import Err";
+      if (lbl) lbl.textContent = "Import Err";
     }
-    setTimeout(() => { importBtn.textContent = "Import"; }, 2500);
+    setTimeout(() => { if (lbl) lbl.textContent = "Import Bookmarks"; setMenuOpen(false); }, 1800);
   });
   document.getElementById("findBtn").addEventListener("click", () => {
-    findWrap.classList.toggle("open");
-    if (findWrap.classList.contains("open")) { findIn.focus(); findIn.select(); }
+    setMenuOpen(false);
+    setFindOpen(!findWrap.classList.contains("open"));
   });
-  document.getElementById("findClose").addEventListener("click", () => findWrap.classList.remove("open"));
+  document.getElementById("findClose").addEventListener("click", () => setFindOpen(false));
   document.getElementById("findNext").addEventListener("click", () => send("find", { query: findIn.value, backward: false }));
   document.getElementById("findPrev").addEventListener("click", () => send("find", { query: findIn.value, backward: true }));
   findIn.addEventListener("keydown", (e) => {
     if (e.key === "Enter") send("find", { query: findIn.value, backward: e.shiftKey });
-    else if (e.key === "Escape") findWrap.classList.remove("open");
+    else if (e.key === "Escape") setFindOpen(false);
   });
   document.getElementById("chuzzBtn").addEventListener("click", async () => {
     const u = normUrl(inp.value);
+    setMenuOpen(false);
     try {
       const r = await fetch(API + "/chuzz/open", {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: u }),
@@ -1634,6 +1783,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
   });
   document.getElementById("obscuraBtn").addEventListener("click", async () => {
     const u = normUrl(inp.value);
+    setMenuOpen(false);
     try {
       const r = await fetch(API + "/obscura/call", {
         method: "POST", headers: { "Content-Type": "application/json" },
@@ -1642,59 +1792,76 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
       if (!r || !r.ok) nav("aither://engines");
     } catch { nav("aither://engines"); }
   });
-  newHumanBtn.addEventListener("click", () => send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" }));
-  newAgentBtn.addEventListener("click", () => send("new-tab", { profile: "agent", url: "https://www.openaw.org" }));
-  newPrivateBtn.addEventListener("click", () => send("new-tab", { profile: "private", url: "https://duckduckgo.com" }));
+  newHumanBtn.addEventListener("click", () => send("new-tab", { profile: "human", url: "aither://start" }));
+  newAgentBtn.addEventListener("click", () => send("new-tab", { profile: "agent", url: "aither://start" }));
+  newPrivateBtn.addEventListener("click", () => send("new-tab", { profile: "private", url: "aither://start" }));
   splitBtn.addEventListener("click", () => send("toggle-split"));
-  popoutBtn.addEventListener("click", () => send("popout-tab", { id: activeId }));
+  popoutBtn.addEventListener("click", () => { setMenuOpen(false); send("popout-tab", { id: activeId }); });
   sidecarBtn.addEventListener("click", () => send("toggle-sidecar"));
   document.querySelectorAll("[data-u]").forEach((b) => b.addEventListener("click", () => nav(b.dataset.u)));
+  window.__handleBrowserShortcut = (kind) => {
+    if (kind === "focus-url") { setMenuOpen(false); inp.focus(); inp.select(); }
+    else if (kind === "open-find") { setMenuOpen(false); setFindOpen(true); }
+  };
   window.addEventListener("keydown", (e) => {
-    if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "n") {
+    if (e.key === "Escape" && moreMenu.classList.contains("open")) {
       e.preventDefault();
-      send("new-tab", { profile: "private", url: "https://duckduckgo.com" });
-    } else if (e.ctrlKey && e.key.toLowerCase() === "t") {
+      setMenuOpen(false);
+      return;
+    }
+    if (window.__aitherChromeShortcutsInstalled) return;
+    if (!e.ctrlKey) return;
+    const k = String(e.key || "").toLowerCase();
+    if (e.shiftKey && k === "n") {
       e.preventDefault();
-      send("new-tab", { profile: "human", url: "https://app.aitherium.com/one" });
-    } else if (e.ctrlKey && e.key.toLowerCase() === "w") {
+      send("new-tab", { profile: "private", url: "aither://start" });
+    } else if (e.key === "Tab") {
+      e.preventDefault();
+      send(e.shiftKey ? "prev-tab" : "next-tab");
+    } else if (k === "t") {
+      e.preventDefault();
+      send("new-tab", { profile: "human", url: "aither://start" });
+    } else if (k === "w") {
       e.preventDefault();
       send("close-tab", { id: activeId });
-    } else if (e.ctrlKey && e.key.toLowerCase() === "l") {
+    } else if (k === "l") {
       e.preventDefault();
       inp.focus();
       inp.select();
-    } else if (e.ctrlKey && e.key.toLowerCase() === "f") {
+    } else if (k === "f") {
       e.preventDefault();
-      findWrap.classList.add("open");
-      findIn.focus();
-      findIn.select();
+      setFindOpen(true);
+    } else if (k === "=" || k === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+      e.preventDefault();
+      send("zoom-in");
+    } else if (k === "-" || k === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+      e.preventDefault();
+      send("zoom-out");
+    } else if (k === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+      e.preventDefault();
+      send("zoom-reset");
     }
   });
   function reportChromeHeight() {
     try {
-      const tabs = document.getElementById("tabStrip");
-      const bar = document.querySelector(".bar");
-      if (!tabs || !bar) return;
-      const neededCss = Math.ceil(tabs.getBoundingClientRect().height + bar.getBoundingClientRect().height);
-      send("chrome-height", {
-        neededCss,
-        innerHeight: window.innerHeight || 0,
-        dpr: Number(window.devicePixelRatio) || 1,
-      });
+      if (moreMenu.classList.contains("open")) {
+        const rect = moreMenu.getBoundingClientRect();
+        const needed = Math.max(540, Math.ceil(rect.bottom + 14));
+        postChromeHeight(needed);
+      } else {
+        const rootEl = document.querySelector(".chrome-root");
+        const measured = rootEl ? rootEl.getBoundingClientRect().height : 92;
+        postChromeHeight(Math.max(92, Math.ceil(measured || 92)));
+      }
     } catch {}
   }
-  window.addEventListener("resize", () => setTimeout(reportChromeHeight, 30));
-  if (typeof ResizeObserver === "function") {
-    try {
-      const ro = new ResizeObserver(() => reportChromeHeight());
-      const tEl = document.getElementById("tabStrip");
-      const bEl = document.querySelector(".bar");
-      if (tEl) ro.observe(tEl);
-      if (bEl) ro.observe(bEl);
-    } catch {}
-  }
+  window.addEventListener("resize", () => {
+    setTimeout(reportChromeHeight, 30);
+    setTimeout(reportWebviewMetrics, 50);
+  });
   setTimeout(reportChromeHeight, 60);
   setTimeout(reportChromeHeight, 350);
+  setTimeout(reportWebviewMetrics, 120);
   syncEnginesAndLibrary();
   setInterval(syncEnginesAndLibrary, 15000);
 
@@ -1733,7 +1900,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r#"<!doctype html>
     if (activeTab) {
       if (document.activeElement !== inp && activeTab.url) inp.value = String(activeTab.url);
       const prof = String(activeTab.profile || "human").toLowerCase();
-      profilePill.textContent = prof === "agent" ? "AGENT ISOLATED" : (prof === "private" ? "INPRIVATE" : "HUMAN");
+      profilePill.textContent = prof === "agent" ? "AGENT" : (prof === "private" ? "PRIVATE" : "HUMAN");
       profilePill.classList.toggle("agent", prof === "agent");
       profilePill.classList.toggle("private", prof === "private");
       refreshStar();
@@ -1921,6 +2088,9 @@ mod tests {
         assert!(html.contains("/api/browser/downloads"));
         assert!(html.contains("#07080b"));
         assert!(html.contains("#00e5ff"));
+        assert!(html.contains("/aither-page/start"));
+        assert!(html.contains("/aither-page/extensions"));
+        assert!(html.contains("/aither-page/passwords"));
         assert!(!html.contains("innerHTML"));
 
         let _ = fs::remove_dir_all(&dir);
@@ -2087,11 +2257,15 @@ mod tests {
             "obscuraBtn",
             "sidecarBtn",
             "awconnect",
+            "menuBtn",
+            "moreMenu",
+            "omnibox",
+            "/api/debug/webview-metrics",
         ] {
-            assert!(html.contains(needle), "missing v0.6.0 control: {needle}");
+            assert!(html.contains(needle), "missing v0.6.0/R3 control: {needle}");
         }
 
-        // v0.7.0 parity additions
+        // v0.7.0 + R3 parity additions
         for needle in [
             "newPrivateTab",
             "+ Private",
@@ -2100,17 +2274,27 @@ mod tests {
             "Split",
             "toggle-split",
             "popoutBtn",
-            "Pop",
+            "Popout",
             "popout-tab",
             "shieldBtn",
             "shieldCount",
             "/api/browser/adblock",
+            "aither://start",
             "aither://downloads",
+            "aither://extensions",
+            "aither://engines",
+            "zoomResetBtn",
+            "zoom-reset",
+            "next-tab",
+            "prev-tab",
+            "chrome-root",
+            "browser:chrome-height",
+            "__handleBrowserShortcut",
             "importBtn",
-            "Import",
+            "Import Bookmarks",
             "/browser/import-chromium",
         ] {
-            assert!(html.contains(needle), "missing v0.7.0 control: {needle}");
+            assert!(html.contains(needle), "missing v0.7.0/R3 control: {needle}");
         }
 
         // Security: no unescaped innerHTML or document.write

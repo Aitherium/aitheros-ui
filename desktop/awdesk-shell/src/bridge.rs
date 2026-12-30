@@ -2,16 +2,45 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Full Electron-parity WebView2 JS Preload Shim (`window.aitherShell` + `window.aitherRadial`).
+//! Full Electron-parity WebView2 JS Preload Shim (`window.aitherShell`, `window.aitherRadial`, `window.deskBridge`, `window.chrome` MV3 shim, and `aither-host/1`).
 
 #[allow(dead_code)]
 pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
+    build_awdesk_init_script_with_cap(window_role, port, None)
+}
+
+#[allow(dead_code)]
+pub fn build_awdesk_init_script_with_cap(
+    window_role: &str,
+    port: u16,
+    sidecar_cap: Option<&str>,
+) -> String {
+    let cap_lit = if matches!(window_role, "right" | "browser-sidecar") {
+        sidecar_cap.unwrap_or("")
+    } else {
+        ""
+    };
     format!(
-        r#"(function() {{
+        r##"(function() {{
   if (window.__aitherAwdeskRustShim) return;
   window.__aitherAwdeskRustShim = true;
   const BASE = "http://127.0.0.1:{port}";
   const ROLE = {role:?};
+  const SIDECAR_CAP = {cap_lit:?};
+
+  // Must run BEFORE Three.js / R3F creates any WebGL context so gl.readPixels works reliably.
+  if (ROLE === "avatar") {{
+    try {{
+      const origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function(kind, attrs) {{
+        if (kind === "webgl" || kind === "webgl2" || kind === "experimental-webgl") {{
+          const next = Object.assign({{}}, attrs || {{}}, {{ alpha: true, preserveDrawingBuffer: true }});
+          return origGetContext.call(this, kind, next);
+        }}
+        return origGetContext.call(this, kind, attrs);
+      }};
+    }} catch (_e) {{}}
+  }}
 
   const listeners = Object.create(null);
   function addListener(ch, cb) {{
@@ -63,6 +92,57 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
       return fallback;
     }}
   }}
+
+  function isPrivateContext() {{
+    return window.__aitherTabProfile === "private" || window.__aitherPrivate === true;
+  }}
+
+  function isTrustedHostOrigin(originStr) {{
+    try {{
+      if (!originStr || originStr === "null") return false;
+      const u = new URL(String(originStr));
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      const h = (u.hostname || "").toLowerCase();
+      if (h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]") return true;
+      return (
+        h === "aitherium.com" || h.endsWith(".aitherium.com") ||
+        h === "aitherium.io" || h.endsWith(".aitherium.io") ||
+        h === "a30.run" || h.endsWith(".a30.run") ||
+        h === "aith.cloud" || h.endsWith(".aith.cloud")
+      );
+    }} catch (_e) {{
+      return false;
+    }}
+  }}
+
+  window.__aitherHostProtocol = "aither-host/1";
+  window.__aitherIsTrustedHostOrigin = isTrustedHostOrigin;
+
+  // Mathematical DPI & layout telemetry reporter (350ms debounced settle)
+  let _metricsTimer = null;
+  function postWebviewMetrics() {{
+    try {{
+      fetch(BASE + "/api/debug/webview-metrics", {{
+        method: "POST",
+        headers: {{ "Content-Type": "application/json" }},
+        body: JSON.stringify({{
+          role: ROLE,
+          innerWidth: Number(window.innerWidth) || 0,
+          innerHeight: Number(window.innerHeight) || 0,
+          devicePixelRatio: Number(window.devicePixelRatio) || 1
+        }}),
+        keepalive: true
+      }}).catch(() => {{}});
+    }} catch (_e) {{}}
+  }}
+  function scheduleWebviewMetrics() {{
+    if (_metricsTimer) clearTimeout(_metricsTimer);
+    _metricsTimer = setTimeout(postWebviewMetrics, 350);
+  }}
+  window.addEventListener("DOMContentLoaded", scheduleWebviewMetrics);
+  window.addEventListener("load", scheduleWebviewMetrics);
+  window.addEventListener("resize", scheduleWebviewMetrics);
+  scheduleWebviewMetrics();
 
   window.aitherShell = {{
     run: (cmd, arg) => postNative("shell:run", {{ cmd: String(cmd || ""), arg }}),
@@ -146,11 +226,14 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     undoWidget: async () => ({{ ok: true }}),
     onWidgetsChanged: (cb) => addListener("widgets-changed", cb),
 
-    getExpeditions: async () => [],
-    getExpeditionDetail: async () => null,
-    expeditionGateRespond: async () => ({{ ok: false }}),
-    expeditionSteer: async () => ({{ ok: false }}),
-    expeditionAction: async () => ({{ ok: false }}),
+    getExpeditions: async () => {{
+      const r = await apiGet("/api/expeditions", []);
+      return Array.isArray(r) ? r : (Array.isArray(r && r.expeditions) ? r.expeditions : []);
+    }},
+    getExpeditionDetail: (id) => apiGet("/api/expeditions/" + encodeURIComponent(String(id || "")), null),
+    expeditionGateRespond: (id, key, note = "") => apiPost("/api/expeditions/" + encodeURIComponent(String(id || "")) + "/gate", {{ key: String(key || ""), note: String(note || "") }}, {{ ok: false }}),
+    expeditionSteer: (id, text) => apiPost("/api/expeditions/" + encodeURIComponent(String(id || "")) + "/steer", {{ text: String(text || "") }}, {{ ok: false }}),
+    expeditionAction: (id, action) => apiPost("/api/expeditions/" + encodeURIComponent(String(id || "")) + "/action", {{ action: String(action || "") }}, {{ ok: false }}),
     getInstalledApps: () => apiGet("/api/installed-apps", []),
 
     getInputState: () => apiGet("/api/input-state", {{ mouse_mode: "off" }}),
@@ -166,11 +249,19 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     saveNotes: async (text) => (await apiPost("/api/notes", {{ text: String(text || "") }}, {{ ok: false }})).ok,
     getRolodex: () => apiGet("/api/rolodex", []),
     saveRolodex: async (items) => (await apiPost("/api/rolodex", {{ items: Array.isArray(items) ? items : [] }}, {{ ok: false }})).ok,
-    getAvatarUrl: async () => "https://aitherium.com/?app=fairies",
-    getAvatarStageUrl: async () => "https://aitherium.com/?app=fairies",
+    getAvatarUrl: async () => BASE + "/api/avatar/preview",
+    getAvatarStageUrl: async () => {{
+      const st = await apiGet("/api/avatar/state", null);
+      return (st && st.deskVrmAvailable)
+        ? (BASE + "/desk-vrm/index.html?model=" + encodeURIComponent(BASE + "/desk-vrm/assets/model-avreg-aither-v2.vrm"))
+        : (BASE + "/avatar");
+    }},
     getHotbarManifest: () => apiGet("/api/hotbar/manifest", {{ apps: [] }}),
-    getStratagems: async () => [],
-    deployStratagem: async () => ({{ ok: false }}),
+    getStratagems: async () => {{
+      const r = await apiGet("/api/stratagems", []);
+      return Array.isArray(r) ? r : (Array.isArray(r && r.stratagems) ? r.stratagems : []);
+    }},
+    deployStratagem: (id, opts = {{}}) => apiPost("/api/stratagems/deploy", {{ id: String(id || ""), ...(opts && typeof opts === "object" ? opts : {{}}) }}, {{ ok: false }}),
     onStratagemState: (cb) => addListener("stratagem-state", cb),
 
     getTheme: () => apiGet("/api/theme", {{}}),
@@ -194,7 +285,9 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     appWindowControl: async () => ({{ ok: true }}),
 
     searchCommandCenter: (q = "") => apiGet("/api/search?q=" + encodeURIComponent(String(q || "")), {{ ok: true, results: [] }}),
-    getPageContext: () => apiGet("/api/browser/page-context", {{ ok: true, url: "", title: "", selection: "", text_excerpt: "" }}),
+    getPageContext: () => isPrivateContext()
+      ? Promise.resolve({{ ok: true, private: true, url: "", title: "", selection: "", text_excerpt: "" }})
+      : apiGet("/api/browser/page-context", {{ ok: true, url: "", title: "", selection: "", text_excerpt: "" }}),
     getAdblockStatus: () => apiGet("/api/browser/adblock", {{ ok: true, enabled: true, blockedCount: 0 }}),
     getVoiceStatus: () => apiGet("/api/voice/status", {{ ok: false, offline: true }}),
     speak: (text, voice = "") => apiPost("/api/voice/speak", {{ text: String(text || ""), voice: voice || undefined }}, {{ ok: false }}),
@@ -204,6 +297,15 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     getBoards: () => apiGet("/api/boards", {{ ok: true, boards: [] }}),
     getOobe: () => apiGet("/api/oobe", {{ ok: true, completed: false }}),
     getAvatarState: () => apiGet("/api/avatar/state", {{ ok: true, mode: "both", docked: false }}),
+
+    // Right Sidecar Model Routing, Quota, Edge Workers & Swarm Dispatch (encasing-shell-right.html)
+    getModelRoute: () => apiGet("/api/model-route", {{ ok: true, routingMode: "auto", fusionPreset: "sovereign", health: {{}} }}),
+    setModelRoute: (opts = {{}}) => apiPost("/api/model-route", opts && typeof opts === "object" ? opts : {{}}, {{ ok: false }}),
+    getQuotaStatus: () => apiGet("/api/quota", {{ ok: true, local: {{ requests: 0, tokens: 0 }}, cloud: {{ ok: false, reason: "sovereign" }} }}),
+    getEdgeStatus: () => apiGet("/api/edge/status", {{ ok: false, workers: [] }}),
+    runEdgeTriage: (opts = {{}}) => apiPost("/api/edge/triage", opts && typeof opts === "object" ? opts : {{}}, {{ ok: false }}),
+    getSwarmTelemetry: () => apiGet("/api/swarm/telemetry", {{ ok: false, lanes: {{}} }}),
+    dispatchSwarm: (opts = {{}}) => apiPost("/api/swarm/dispatch", opts && typeof opts === "object" ? opts : {{}}, {{ ok: false }}),
 
     mcSnapshot: () => apiGet("/api/mc/snapshot", {{ ok: true }}),
     mcExec: (cmd) => apiPost("/api/mc/exec", {{ cmd: String(cmd || "") }}, {{ ok: false }}),
@@ -244,52 +346,596 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
     }}
   }};
 
+  // ── Frameless Window Dragging Everywhere (WebView2 ignores -webkit-app-region: drag) ──
+  if (ROLE !== "avatar" && ROLE !== "fairy") {{
+    const INTERACTIVE_SEL = 'button, a, input, select, textarea, [data-cmd], .icon-btn, .tab, .d-opt, [role="button"], [contenteditable="true"]';
+    let titleDragOrigin = null;
+    document.addEventListener("mousedown", (e) => {{
+      if (e.button !== 0 || !e.target || typeof e.target.closest !== "function") return;
+      const dragRegion = e.target.closest('[data-drag-region], .av-hdr, .hdr, .mc-hdr');
+      if (!dragRegion) return;
+      const hit = e.target.closest(INTERACTIVE_SEL);
+      if (hit && !hit.classList.contains("av-title")) return;
+      if (hit && hit.classList.contains("av-title")) {{
+        titleDragOrigin = {{ x: e.screenX, y: e.screenY }};
+        return;
+      }}
+      e.preventDefault();
+      postNative("panel:drag-start", {{}});
+    }}, true);
+    document.addEventListener("mousemove", (e) => {{
+      if (!titleDragOrigin) return;
+      if ((e.buttons & 1) === 0) {{
+        titleDragOrigin = null;
+        return;
+      }}
+      if (Math.hypot(e.screenX - titleDragOrigin.x, e.screenY - titleDragOrigin.y) >= 4) {{
+        titleDragOrigin = null;
+        postNative("panel:drag-start", {{}});
+      }}
+    }}, true);
+    document.addEventListener("mouseup", () => {{ titleDragOrigin = null; }}, true);
+  }}
+
+  // ── Real awconnect v5.2.2 chrome.* MV3 WebView2 Shim + Host Top Bar ──
+  const isAwconnectExt = (typeof location !== "undefined" && String(location.pathname || "").startsWith("/awconnect-ext/"));
+  if (ROLE === "right" || ROLE === "browser-sidecar" || isAwconnectExt) {{
+    if (!window.chrome || !window.chrome.runtime || !window.chrome.storage) {{
+      const makeEvent = () => {{
+        const subs = new Set();
+        return {{
+          addListener: (fn) => {{ if (typeof fn === "function") subs.add(fn); }},
+          removeListener: (fn) => {{ subs.delete(fn); }},
+          hasListener: (fn) => subs.has(fn),
+          _emit: (...args) => {{
+            for (const fn of [...subs]) {{
+              try {{ fn(...args); }} catch (_e) {{}}
+            }}
+          }}
+        }};
+      }};
+      const mv3Call = (fn, cb) => {{
+        const p = Promise.resolve().then(fn);
+        if (typeof cb === "function") p.then((v) => cb(v)).catch(() => cb(undefined));
+        return p;
+      }};
+      const storageOnChanged = makeEvent();
+      const memLocalStore = Object.create(null);
+      const sessionMap = new Map();
+
+      function makeStorageArea(areaName) {{
+        const isLocal = areaName === "local";
+        const getVal = (k) => (isLocal ? memLocalStore[k] : sessionMap.get(k));
+        const setVal = (k, v) => {{
+          if (isLocal) memLocalStore[k] = v;
+          else sessionMap.set(k, v);
+        }};
+        const delVal = (k) => {{
+          if (isLocal) delete memLocalStore[k];
+          else sessionMap.delete(k);
+        }};
+        return {{
+          get: (keys, cb) => mv3Call(async () => {{
+            if (keys == null) {{
+              if (isLocal) return Object.assign(Object.create(null), memLocalStore);
+              const out = Object.create(null);
+              for (const [k, v] of sessionMap.entries()) out[k] = v;
+              return out;
+            }}
+            const res = Object.create(null);
+            if (typeof keys === "string") {{
+              const v = getVal(keys);
+              if (v !== undefined) res[keys] = v;
+            }} else if (Array.isArray(keys)) {{
+              for (const k of keys) {{
+                const v = getVal(String(k));
+                if (v !== undefined) res[String(k)] = v;
+              }}
+            }} else if (typeof keys === "object") {{
+              for (const [k, def] of Object.entries(keys)) {{
+                const v = getVal(k);
+                res[k] = v !== undefined ? v : def;
+              }}
+            }}
+            return res;
+          }}, cb),
+          set: (items, cb) => mv3Call(async () => {{
+            const changes = Object.create(null);
+            if (items && typeof items === "object") {{
+              for (const [k, v] of Object.entries(items)) {{
+                const oldValue = getVal(k);
+                setVal(k, v);
+                changes[k] = {{ oldValue, newValue: v }};
+              }}
+              if (Object.keys(changes).length) storageOnChanged._emit(changes, areaName);
+            }}
+          }}, cb),
+          remove: (keys, cb) => mv3Call(async () => {{
+            const arr = Array.isArray(keys) ? keys : [keys];
+            const changes = Object.create(null);
+            for (const k of arr) {{
+              const sk = String(k);
+              const oldValue = getVal(sk);
+              delVal(sk);
+              if (oldValue !== undefined) changes[sk] = {{ oldValue }};
+            }}
+            if (Object.keys(changes).length) storageOnChanged._emit(changes, areaName);
+          }}, cb),
+          clear: (cb) => mv3Call(async () => {{
+            if (isLocal) {{
+              for (const k of Object.keys(memLocalStore)) delete memLocalStore[k];
+            }} else {{
+              sessionMap.clear();
+            }}
+          }}, cb)
+        }};
+      }}
+
+      const onMessageEvt = makeEvent();
+      const onAlarmEvt = makeEvent();
+      const alarmsMap = new Map();
+      let cachedLocalSessionRecord = null;
+      let localSessionPromise = null;
+
+      async function refreshLocalSession() {{
+        if (!SIDECAR_CAP || (ROLE !== "right" && ROLE !== "browser-sidecar")) return null;
+        try {{
+          const r = await fetch(BASE + "/api/awconnect/local-session", {{
+            method: "GET",
+            headers: {{ "X-Aither-Sidecar-Cap": SIDECAR_CAP }},
+            cache: "no-store"
+          }});
+          if (!r.ok) return null;
+          const res = await r.json();
+          if (res && res.ok && res.record && typeof res.record === "object") {{
+            const rec = res.record;
+            cachedLocalSessionRecord = rec;
+            const prev = memLocalStore["awc_auth"];
+            memLocalStore["awc_auth"] = rec;
+            storageOnChanged._emit({{ awc_auth: {{ oldValue: prev, newValue: rec }} }}, "local");
+            return rec;
+          }}
+        }} catch (_e) {{}}
+        return null;
+      }}
+
+      if (SIDECAR_CAP && (ROLE === "right" || ROLE === "browser-sidecar")) {{
+        localSessionPromise = refreshLocalSession();
+      }}
+
+      window.chrome = Object.assign(window.chrome || {{}}, {{
+        runtime: {{
+          id: "awconnect-local",
+          lastError: null,
+          getURL: (p = "") => BASE + "/awconnect-ext/" + String(p || "").replace(/^\/+/, ""),
+          getManifest: () => ({{
+            manifest_version: 3,
+            name: "awconnect",
+            version: "5.2.2",
+            permissions: ["storage", "tabs", "scripting", "alarms", "cookies", "identity", "management"]
+          }}),
+          reload: () => location.reload(),
+          onMessage: onMessageEvt,
+          sendMessage: (msg, optsOrCb, maybeCb) => {{
+            const cb = typeof optsOrCb === "function" ? optsOrCb : maybeCb;
+            return mv3Call(async () => {{
+              if (msg && typeof msg === "object") {{
+                const op = msg.op || msg.type || "";
+                if (op === "awcopilot:sso-token") {{
+                  if (!SIDECAR_CAP || (ROLE !== "right" && ROLE !== "browser-sidecar")) {{
+                    return {{ ok: false, token: null, record: null }};
+                  }}
+                  let rec = cachedLocalSessionRecord || memLocalStore["awc_auth"] || null;
+                  if (!rec && localSessionPromise) rec = await localSessionPromise;
+                  const tok = (rec && typeof rec.user_bearer === "string") ? rec.user_bearer : "";
+                  return {{
+                    ok: Boolean(tok),
+                    token: tok || null,
+                    record: rec || null
+                  }};
+                }}
+                if (op === "probe-node") return {{ ok: true, online: true, baseUrl: BASE }};
+                if (op === "identity") {{
+                  const st = await apiGet("/api/awconnect/status", null);
+                  return {{ ok: true, identity: (st && st.sharedAuth && st.sharedAuth.identity) || null }};
+                }}
+                if (op === "token") return {{ ok: true, token: null }};
+                if (op === "thread-get") return {{ ok: true, threadId: "" }};
+                if (op === "get-status" || op === "ping") return await apiGet("/api/awconnect/status", {{ ok: true, online: true }});
+              }}
+              return {{ ok: true }};
+            }}, cb);
+          }}
+        }},
+        storage: {{
+          local: makeStorageArea("local"),
+          session: makeStorageArea("session"),
+          onChanged: storageOnChanged
+        }},
+        tabs: {{
+          query: (_info, cb) => mv3Call(async () => {{
+            const res = await apiGet("/api/browser/tabs", null);
+            const raw = Array.isArray(res) ? res : (Array.isArray(res && res.tabs) ? res.tabs : []);
+            if (!raw.length) {{
+              return [{{ id: 1, url: BASE + "/aither-page/start", title: "AitherBrowser", active: true, windowId: 1, index: 0 }}];
+            }}
+            return raw.map((t, idx) => ({{
+              id: Number(t.id || (idx + 1)),
+              url: String(t.url || ""),
+              title: String(t.title || t.url || "Tab"),
+              active: Boolean(t.active),
+              windowId: 1,
+              index: idx
+            }}));
+          }}, cb),
+          create: (props, cb) => mv3Call(async () => {{
+            const u = String((props && props.url) || "aither://start");
+            const r = await apiPost("/api/browser/open", {{ url: u, profile: "human" }}, {{ ok: true }});
+            return {{ id: Number((r && r.id) || Date.now()), url: u, active: true, windowId: 1 }};
+          }}, cb),
+          remove: (tabIds, cb) => mv3Call(async () => {{
+            const arr = Array.isArray(tabIds) ? tabIds : [tabIds];
+            for (const id of arr) await apiPost("/api/browser/close", {{ id }}, {{ ok: false }});
+          }}, cb),
+          captureVisibleTab: (_winId, _opts, cb) => mv3Call(async () => "", cb),
+          onUpdated: makeEvent(),
+          onActivated: makeEvent(),
+          onRemoved: makeEvent()
+        }},
+        scripting: {{
+          executeScript: (_opts, cb) => mv3Call(async () => [], cb),
+          getRegisteredContentScripts: (_filter, cb) => mv3Call(async () => [], cb),
+          registerContentScripts: (_scripts, cb) => mv3Call(async () => undefined, cb),
+          unregisterContentScripts: (_filter, cb) => mv3Call(async () => undefined, cb)
+        }},
+        windows: {{
+          getCurrent: (_opts, cb) => mv3Call(async () => ({{ id: 1, focused: true, type: "normal" }}), typeof _opts === "function" ? _opts : cb),
+          getLastFocused: (_opts, cb) => mv3Call(async () => ({{ id: 1, focused: true, type: "normal" }}), typeof _opts === "function" ? _opts : cb),
+          getAll: (_opts, cb) => mv3Call(async () => [{{ id: 1, focused: true, type: "normal" }}], typeof _opts === "function" ? _opts : cb),
+          create: (opts, cb) => mv3Call(async () => {{
+            if (opts && opts.url) await apiPost("/api/browser/open", {{ url: String(opts.url), profile: "human" }}, {{}});
+            return {{ id: 1, focused: true }};
+          }}, cb),
+          update: (_id, _info, cb) => mv3Call(async () => ({{ id: 1, focused: true }}), cb),
+          onFocusChanged: makeEvent()
+        }},
+        alarms: {{
+          create: (name, info) => {{
+            const key = String(name || "default");
+            if (alarmsMap.has(key)) clearTimeout(alarmsMap.get(key));
+            const delayMs = Math.max(50, Number((info && info.delayInMinutes) || 1) * 60000);
+            const tid = setTimeout(() => onAlarmEvt._emit({{ name: key, scheduledTime: Date.now() }}), delayMs);
+            alarmsMap.set(key, tid);
+          }},
+          clear: (name, cb) => mv3Call(async () => {{
+            const key = String(name || "default");
+            if (alarmsMap.has(key)) {{ clearTimeout(alarmsMap.get(key)); alarmsMap.delete(key); return true; }}
+            return false;
+          }}, cb),
+          clearAll: (cb) => mv3Call(async () => {{
+            for (const tid of alarmsMap.values()) clearTimeout(tid);
+            alarmsMap.clear();
+            return true;
+          }}, cb),
+          get: (name, cb) => mv3Call(async () => alarmsMap.has(String(name || "default")) ? {{ name: String(name || "default") }} : undefined, cb),
+          getAll: (cb) => mv3Call(async () => [...alarmsMap.keys()].map((name) => ({{ name }})), cb),
+          onAlarm: onAlarmEvt
+        }},
+        cookies: {{
+          get: (_details, cb) => mv3Call(async () => null, cb),
+          getAll: (_details, cb) => mv3Call(async () => [], cb),
+          set: (_details, cb) => mv3Call(async () => null, cb),
+          remove: (_details, cb) => mv3Call(async () => null, cb),
+          onChanged: makeEvent()
+        }},
+        identity: {{
+          getProfileUserInfo: (_opts, cb) => mv3Call(async () => ({{ email: "", id: "" }}), typeof _opts === "function" ? _opts : cb),
+          getAuthToken: (_details, cb) => mv3Call(async () => undefined, cb),
+          aitherDeskSession: () => mv3Call(async () => {{
+            if (!SIDECAR_CAP || (ROLE !== "right" && ROLE !== "browser-sidecar")) {{
+              return {{ token: null }};
+            }}
+            let rec = cachedLocalSessionRecord || memLocalStore["awc_auth"] || null;
+            if (!rec) {{
+              rec = await (localSessionPromise || refreshLocalSession());
+            }}
+            if (!rec || typeof rec !== "object") return {{ token: null }};
+            const tok = (typeof rec.user_bearer === "string" && rec.user_bearer.trim())
+              ? rec.user_bearer
+              : (typeof rec.access_token === "string" ? rec.access_token : "");
+            return tok ? {{ ...rec, token: tok, record: rec }} : {{ token: null }};
+          }})
+        }},
+        management: {{
+          getSelf: (cb) => mv3Call(async () => ({{ id: "awconnect-local", name: "awconnect", version: "5.2.2", enabled: true }}), cb)
+        }},
+        permissions: {{
+          contains: (_perms, cb) => mv3Call(async () => true, cb),
+          request: (_perms, cb) => mv3Call(async () => true, cb),
+          remove: (_perms, cb) => mv3Call(async () => true, cb),
+          getAll: (cb) => mv3Call(async () => ({{ permissions: ["storage", "tabs", "scripting", "alarms"], origins: ["http://127.0.0.1/*"] }}), cb),
+          onAdded: makeEvent(),
+          onRemoved: makeEvent()
+        }}
+      }});
+    }}
+
+    if (isAwconnectExt) {{
+      const mountAwconnectHostBar = () => {{
+        if (!document.body || document.getElementById("aither-awc-hostbar")) return;
+        document.documentElement.style.height = "100%";
+        document.documentElement.style.overflow = "hidden";
+        document.body.style.margin = "0";
+        document.body.style.height = "100vh";
+        document.body.style.display = "flex";
+        document.body.style.flexDirection = "column";
+        document.body.style.overflow = "hidden";
+        document.body.style.background = "#07080B";
+
+        const bar = document.createElement("div");
+        bar.id = "aither-awc-hostbar";
+        bar.setAttribute("data-drag-region", "1");
+        bar.style.cssText = "height:30px;min-height:30px;flex:0 0 30px;display:flex;align-items:center;gap:6px;padding:0 10px;background:#0C0E13;border-bottom:1px solid #1C2333;color:#E2E8F0;font:600 11.5px/1 Inter,'Segoe UI',system-ui,sans-serif;user-select:none;cursor:grab;";
+
+        const dot = document.createElement("span");
+        dot.textContent = "✦";
+        dot.style.cssText = "color:#6ea8fe;font-size:11px;pointer-events:none;";
+
+        const title = document.createElement("span");
+        title.textContent = "awconnect";
+        title.style.cssText = "flex:1;letter-spacing:0.02em;pointer-events:none;";
+
+        const autoBtn = document.createElement("button");
+        autoBtn.type = "button";
+        autoBtn.className = "icon-btn";
+        autoBtn.textContent = "Auto-Hide";
+        autoBtn.title = "Toggle Right Sidecar Auto-Hide";
+        autoBtn.style.cssText = "all:unset;cursor:pointer;height:20px;padding:0 8px;border-radius:6px;font:600 10.5px/20px Inter,'Segoe UI',sans-serif;color:#94A3B8;background:#101521;border:1px solid #1E2738;";
+        autoBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          window.aitherShell.run("shell.autohide-right");
+        }});
+
+        const closeBtn = document.createElement("button");
+        closeBtn.type = "button";
+        closeBtn.className = "icon-btn";
+        closeBtn.textContent = "✕";
+        closeBtn.title = "Close Sidecar";
+        closeBtn.style.cssText = "all:unset;cursor:pointer;width:22px;height:20px;border-radius:6px;text-align:center;font:700 11px/20px Inter,'Segoe UI',sans-serif;color:#94A3B8;background:#101521;border:1px solid #1E2738;";
+        closeBtn.addEventListener("click", (ev) => {{
+          ev.stopPropagation();
+          window.aitherShell.run("shell.sidecar-close");
+        }});
+
+        bar.append(dot, title, autoBtn, closeBtn);
+        document.body.prepend(bar);
+
+        const root = document.getElementById("root");
+        if (root) {{
+          root.style.flex = "1 1 auto";
+          root.style.height = "calc(100vh - 30px)";
+          root.style.maxHeight = "calc(100vh - 30px)";
+          root.style.overflow = "hidden";
+        }}
+      }};
+      if (document.readyState === "loading") {{
+        document.addEventListener("DOMContentLoaded", mountAwconnectHostBar, {{ once: true }});
+      }} else {{
+        mountAwconnectHostBar();
+      }}
+    }}
+  }}
+
+  // ── aither-host/1 Protocol Bridge (trusted Aitherium & loopback surfaces only) ──
+  const HOST_ALLOWED_CMDS = new Set([
+    "awsh.open", "browser.open", "inbox.open", "chat.open",
+    "radial.open", "command-center.open", "mission-control",
+    "settings.open", "terminal.open"
+  ]);
+  const HOST_ALLOWED_DAEMON_PREFIXES = [
+    "/health", "/api/shell/state", "/api/telemetry", "/api/inbox",
+    "/decisions", "/api/harness/", "/api/avatar/", "/api/model-route"
+  ];
+  window.addEventListener("message", async (ev) => {{
+    const msg = ev && ev.data;
+    if (!msg || typeof msg !== "object" || typeof msg.__aither !== "string") return;
+    if (isPrivateContext() || !isTrustedHostOrigin(ev.origin)) return;
+    const replyTarget = ev.source;
+    if (!replyTarget || typeof replyTarget.postMessage !== "function") return;
+    const reply = (payload) => {{
+      try {{ replyTarget.postMessage(payload, ev.origin); }} catch (_e) {{}}
+    }};
+
+    switch (msg.__aither) {{
+      case "os-hello":
+      case "os-ready":
+        reply({{
+          __aither: "host-hello",
+          protocol: "aither-host/1",
+          host: "awdesk-shell",
+          planes: ["handshake", "context", "identity", "token", "node", "daemon", "command", "desk", "thread"],
+          chrome: {{ taskbar: "host" }}
+        }});
+        break;
+      case "os-page-context-request": {{
+        const ctx = await apiGet("/api/browser/page-context", null);
+        reply({{ __aither: "os-page-context", context: ctx }});
+        break;
+      }}
+      case "os-identity-request": {{
+        const awc = await apiGet("/api/awconnect/status", null);
+        const ident = (awc && awc.sharedAuth && awc.sharedAuth.identity) ? awc.sharedAuth.identity : null;
+        reply({{ __aither: "os-identity", identity: ident }});
+        break;
+      }}
+      case "os-token-request":
+        // Never expose raw ~/.aither/auth.json secret tokens across postMessage in awdesk-shell
+        reply({{ __aither: "os-token", token: null }});
+        break;
+      case "os-node-probe":
+        reply({{ __aither: "os-local-node", node: {{ online: true, baseUrl: BASE }} }});
+        break;
+      case "os-daemon-call": {{
+        const reqId = msg.reqId;
+        const p = String(msg.path || "");
+        const method = String(msg.method || "GET").toUpperCase();
+        const allowed = HOST_ALLOWED_DAEMON_PREFIXES.some((pfx) => p.startsWith(pfx)) && !p.includes("..");
+        if (!allowed) {{
+          reply({{ __aither: "os-daemon-result", reqId, ok: false, status: 403, error: "route_not_allowlisted" }});
+          break;
+        }}
+        const data = method === "POST" ? await apiPost(p, msg.body || {{}}, null) : await apiGet(p, null);
+        reply({{ __aither: "os-daemon-result", reqId, ok: Boolean(data), status: data ? 200 : 502, data, baseUrl: BASE }});
+        break;
+      }}
+      case "os-command": {{
+        const id = String(msg.id || "");
+        if (HOST_ALLOWED_CMDS.has(id)) {{
+          postNative("shell:run", {{ cmd: id === "awsh.open" ? "terminal.open" : id, arg: msg.args }});
+        }}
+        break;
+      }}
+    }}
+  }});
+
   if (ROLE === "avatar" && !window.deskBridge) {{
+    const MODEL_URL = BASE + "/desk-vrm/assets/model-avreg-aither-v2.vrm";
     const deskListeners = [];
+    let cachedWaitingCount = 0;
+    let lastDragStartedAt = 0;
+    let lastInteractive = null;
+    let lastBoxesSig = "";
+    let hasAppReportedBoxes = false;
+    let lastAppBoxesAt = 0;
+    let lastValidAppBoxes = [];
+
     const emitDesk = (ev) => {{
       for (const fn of deskListeners.slice()) {{
         try {{ fn(ev); }} catch (_e) {{}}
       }}
     }};
+
+    async function refreshWaitingCount() {{
+      try {{
+        const arr = await apiGet("/api/inbox", []);
+        if (Array.isArray(arr)) cachedWaitingCount = arr.length;
+      }} catch (_e) {{}}
+    }}
+    refreshWaitingCount();
+
     try {{
       const es = new EventSource(BASE + "/events");
       es.addEventListener("voice", (e) => {{
         try {{
           const d = JSON.parse(e.data || "{{}}");
-          emitDesk({{ type: "voice", speaking: Boolean(d.speaking), text: String(d.text || d.spokenReply || "") }});
+          const rawAmp = typeof d.level === "number" ? d.level : (typeof d.amplitude === "number" ? d.amplitude : null);
+          const speaking = d.speaking === false ? false : Boolean(d.speaking || d.active || Number(rawAmp || 0) > 0.05 || (d.text && String(d.text).trim().length > 0));
+          if (d.audioBase64) {{
+            emitDesk({{ type: "speak", slotId: "slot0", audioBase64: d.audioBase64 }});
+          }}
+          if (d.viseme && typeof d.viseme === "object") {{
+            emitDesk({{ type: "viseme", slotId: "slot0", weights: d.viseme, ttlMs: Number(d.ttlMs) || 180 }});
+          }}
+          if (rawAmp !== null) {{
+            emitDesk({{ type: "audio-level", slotId: "slot0", level: rawAmp }});
+          }}
+          if (d.speaking === false) {{
+            emitDesk({{ type: "stop-speech", slotId: "slot0" }});
+          }}
+          emitDesk({{
+            type: "voice",
+            speaking,
+            level: Number(rawAmp !== null ? rawAmp : (speaking ? 0.75 : 0)),
+            audioUrl: d.audioUrl || "",
+            text: String(d.text || d.spokenReply || "")
+          }});
+        }} catch (_e) {{}}
+      }});
+      es.addEventListener("decision", (e) => {{
+        try {{
+          const d = JSON.parse(e.data || "{{}}");
+          if (typeof d.waiting === "number") cachedWaitingCount = d.waiting;
+          else if (typeof d.count === "number") cachedWaitingCount = d.count;
+          else refreshWaitingCount();
+          emitDesk({{ type: "decisions-changed", openCount: cachedWaitingCount }});
+        }} catch (_e) {{
+          refreshWaitingCount();
+        }}
+      }});
+      es.addEventListener("avatar", (e) => {{
+        try {{
+          const d = JSON.parse(e.data || "{{}}");
+          emitDesk({{ type: "avatar", ...d }});
+        }} catch (_e) {{}}
+      }});
+      es.addEventListener("command", (e) => {{
+        try {{
+          const d = JSON.parse(e.data || "{{}}");
+          emitDesk({{ type: "command", ...d }});
         }} catch (_e) {{}}
       }});
     }} catch (_e) {{}}
+
     window.deskBridge = {{
       getSnapshot: async () => ({{
+        type: "state",
+        state: {{
+          phase: "active",
+          activity: "idle",
+          microphoneMuted: false,
+          outputMuted: false,
+          avatar: {{ modelUrl: MODEL_URL, activeCharacter: "aither" }}
+        }},
         ok: true,
         runtime: "rust-wry",
-        modelUrl: BASE + "/desk-vrm/assets/model-avreg-aither-v2.vrm",
+        modelUrl: MODEL_URL,
         activeCharacter: "aither",
-        voice: {{ activity: "idle", phase: "inactive", microphoneMuted: false, outputMuted: false }},
+        voice: {{ activity: "idle", phase: "active", microphoneMuted: false, outputMuted: false }},
         beads: [],
         cards: []
       }}),
-      hide: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
-      minimize: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
-      close: () => postNative("shell:run", {{ cmd: "fairy.toggle" }}),
+      runCommand: async (id, arg) => {{
+        postNative("shell:run", {{ cmd: String(id || ""), arg }});
+        return {{ ok: true }};
+      }},
+      hide: () => postNative("shell:run", {{ cmd: "avatar.toggle" }}),
+      minimize: () => postNative("shell:run", {{ cmd: "avatar.toggle" }}),
+      close: () => postNative("shell:run", {{ cmd: "avatar.toggle" }}),
       avatarContextMenu: () => postNative("radial:open", {{ page: 1 }}),
       openRadialMenu: () => postNative("radial:open", {{ page: 1 }}),
-      startWindowDrag: () => postNative("avatar:drag-start", {{}}),
+      startWindowDrag: (mode = "move") => {{
+        lastDragStartedAt = Date.now();
+        postNative("avatar:drag-start", {{ mode: mode === "resize" ? "resize" : "move" }});
+      }},
       moveWindowDrag: () => {{}},
       endWindowDrag: () => {{}},
       zoomAvatarWindow: (opts) => postNative("avatar:zoom", opts && typeof opts === "object" ? opts : {{}}),
-      reportAvatarBoxes: (boxes) => postNative("avatar:boxes", {{ boxes: Array.isArray(boxes) ? boxes : [] }}),
+      reportAvatarBoxes: (boxes) => {{
+        const arr = Array.isArray(boxes)
+          ? boxes.filter((b) => b && Number(b.w) > 2 && Number(b.h) > 2)
+          : [];
+        if (arr.length > 0) {{
+          hasAppReportedBoxes = true;
+          lastAppBoxesAt = Date.now();
+          lastValidAppBoxes = arr;
+          lastBoxesSig = JSON.stringify(arr);
+          postNative("avatar:boxes", {{ boxes: arr }});
+        }}
+      }},
       drawerAttach: async () => {{ postNative("avatar:dock", {{ docked: true }}); return {{ ok: true }}; }},
-      drawerDetach: async () => {{ postNative("avatar:dock", {{ docked: false }}); return {{ ok: true }}; }},
-      drawerToggle: async () => {{ postNative("shell:toggle-left-overlay", {{}}); return {{ ok: true }}; }},
+      drawerDetach: async () => {{ postNative("avatar:dock", {{ docked: false }}); postNative("shell:run", {{ cmd: "avatar.drawer.detach" }}); return {{ ok: true }}; }},
+      drawerToggle: async () => {{ postNative("shell:run", {{ cmd: "avatar.drawer.toggle" }}); return {{ ok: true }}; }},
       stageDrop: () => {{}},
       bodyBroken: () => {{}},
       stageSync: () => {{}},
       reportPick: () => {{}},
-      // Dynamic Win32 cursor hit-test in ui_gui.rs owns click-through so the window
-      // never locks itself permanently WS_EX_TRANSPARENT without mouse forwarding.
-      setInteractive: () => {{}},
+      setInteractive: (interactive) => {{
+        const flag = Boolean(interactive);
+        if (flag !== lastInteractive) {{
+          lastInteractive = flag;
+          postNative("avatar:interactive", {{ interactive: flag }});
+        }}
+      }},
       reportFrame: () => {{}},
       reportWebglLost: () => {{}},
       subscribe: (cb) => {{
@@ -301,27 +947,342 @@ pub fn build_awdesk_init_script(window_role: &str, port: u16) -> String {
       }},
       getMicDeviceId: async () => "",
       voiceTranscribe: async () => "",
-      voiceHeard: async (text) => apiPost("/api/voice/command", {{ transcript: String(text || "") }}, {{ ok: false }}),
-      voiceListenState: () => {{}},
+      voiceHeard: (text, provenance) => apiPost("/api/voice/command", {{
+        transcript: String(text || ""),
+        provenance: provenance && typeof provenance === "object" ? provenance : null
+      }}, {{ ok: false }}),
+      voiceListenState: (state) => postNative("avatar:voice-listen-state", {{ state: String(state || "") }}),
       deck: {{
-        getState: async () => ({{ cards: [], beads: [] }}),
-        open: () => postNative("radial:open", {{ page: 0 }}),
-        close: () => {{}},
+        getState: async () => {{
+          const cards = await apiGet("/api/inbox", []);
+          const arr = Array.isArray(cards) ? cards : [];
+          cachedWaitingCount = arr.length;
+          return {{ cards: arr, beads: [], openCount: arr.length }};
+        }},
+        open: () => postNative("shell:run", {{ cmd: "inbox.open" }}),
+        close: () => postNative("shell:run", {{ cmd: "bubble.close" }}),
+        answer: (id, choice) => apiPost("/decisions/" + encodeURIComponent(String(id || "")) + "/answer", {{ key: String(choice || "") }}, {{ ok: false }}),
+        credential: (id, value) => apiPost("/decisions/" + encodeURIComponent(String(id || "")) + "/answer", {{ key: "credential", value: String(value || "") }}, {{ ok: false }}),
+        steer: (id, text) => apiPost("/api/ask", {{ prompt: "Steer card " + String(id || "") + ": " + String(text || "") }}, {{ ok: false }}),
+        session: async () => ({{ ok: false }}),
+        sessionAct: async () => ({{ ok: false }}),
+        openUrl: (url) => postNative("shell:open-url", {{ url: String(url || "") }}),
+        openFile: async () => ({{ ok: false }}),
         action: async (name, arg) => {{ postNative("shell:run", {{ cmd: String(name || ""), arg }}); return {{ ok: true }}; }},
         commands: async () => [],
+        marketBrowse: async () => ({{ ok: true, listings: [] }}),
+        marketInstall: async () => ({{ ok: false }}),
+        avatarLibrary: () => apiGet("/api/avatar/list", {{ ok: true, avatars: [] }}),
+        vroidBrowse: async () => ({{ ok: true, items: [] }}),
+        avatarInstall: async () => ({{ ok: false }}),
+        relayThread: async () => ({{ ok: true, messages: [] }}),
+        characterThumb: async () => null,
+        saveCharacterThumb: async () => ({{ ok: true }}),
+        saveCharacterFullBody: async () => ({{ ok: true }}),
+        saveCharacterTurntable: async () => ({{ ok: true }})
       }},
       gallery: {{ call: async () => ({{ ok: false }}) }},
-      space: {{ get: async () => ({{}}), universe: async () => ({{}}), verb: async () => ({{}}), explore: async () => ({{}}) }}
+      space: {{ get: async () => ({{}}), universe: async () => ({{}}), verb: async () => ({{}}), explore: async () => ({{}}) }},
+      system: {{
+        snapshot: () => apiGet("/api/telemetry", {{ ok: false }}),
+        voice: () => apiGet("/api/voice/status", {{ ok: false }}),
+        vision: async () => ({{ ok: true }}),
+        desktop: () => apiGet("/api/shell/state", {{ ok: true }}),
+        connect: () => apiGet("/api/awconnect/status", {{ ok: false }})
+      }},
+      atlas: {{
+        board: async () => ({{ ok: true, cards: [] }}),
+        digest: async () => ({{ ok: false }})
+      }},
+      xr: {{ snapshot: async () => ({{ ok: false }}) }},
+      discuss: async () => ({{ ok: false }}),
+      fileDropped: async () => ({{ ok: false, reason: "unsupported" }}),
+      fileShare: async () => ({{ ok: false, reason: "unsupported" }})
     }};
+
+    // ── Per-pixel WebGL gl.readPixels Hit-Tester, Post-Render rAF 16x24 Silhouette Reporter, Drag, Click & Zoom ──
+    const GRID_COLS = 16;
+    const GRID_ROWS = 24;
+    let glFullBuf = null;
+    const glGridPixel = new Uint8Array(4);
+    let fallbackScanCanvas = null;
+    let fallbackScanCtx = null;
+
+    function findPrimaryCanvas() {{
+      const canvases = document.querySelectorAll("canvas");
+      for (const c of canvases) {{
+        const r = c.getBoundingClientRect();
+        if (r.width >= 32 && r.height >= 32) return c;
+      }}
+      return null;
+    }}
+
+    function isPixelOpaqueAt(clientX, clientY) {{
+      const topEl = document.elementFromPoint(clientX, clientY);
+      if (topEl && topEl.closest && topEl.closest("button, select, input, a, [role='button']")) {{
+        return true;
+      }}
+      const cvs = findPrimaryCanvas();
+      if (!cvs) return false;
+      const r = cvs.getBoundingClientRect();
+      if (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom) return false;
+
+      const gl = cvs.getContext("webgl2") || cvs.getContext("webgl");
+      if (gl) {{
+        const dw = gl.drawingBufferWidth || cvs.width;
+        const dh = gl.drawingBufferHeight || cvs.height;
+        if (dw > 0 && dh > 0) {{
+          let prevFb = null;
+          try {{
+            prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+            if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+            const px = Math.round(((clientX - r.left) / Math.max(1, r.width)) * dw);
+            const py = Math.round(dh - ((clientY - r.top) / Math.max(1, r.height)) * dh);
+            const patch = new Uint8Array(9 * 4);
+            gl.readPixels(
+              Math.min(Math.max(0, dw - 3), Math.max(0, px - 1)),
+              Math.min(Math.max(0, dh - 3), Math.max(0, py - 1)),
+              3, 3, gl.RGBA, gl.UNSIGNED_BYTE, patch
+            );
+            for (let i = 3; i < patch.length; i += 4) {{
+              if (patch[i] > 14) return true;
+            }}
+            return false;
+          }} catch (_e) {{
+          }} finally {{
+            try {{ if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb); }} catch (_e2) {{}}
+          }}
+        }}
+      }}
+      return false;
+    }}
+
+    function scanAndReportAvatarBoxes() {{
+      if (hasAppReportedBoxes && (Date.now() - lastAppBoxesAt < 2000) && lastValidAppBoxes.length > 0) {{
+        return;
+      }}
+      const boxes = [];
+      const cvs = findPrimaryCanvas();
+      if (cvs) {{
+        const r = cvs.getBoundingClientRect();
+        const gl = cvs.getContext("webgl2") || cvs.getContext("webgl");
+        if (gl && r.width > 8 && r.height > 8) {{
+          const dw = gl.drawingBufferWidth || cvs.width;
+          const dh = gl.drawingBufferHeight || cvs.height;
+          if (dw > 0 && dh > 0) {{
+            let prevFb = null;
+            try {{
+              prevFb = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+              if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+              const totalBytes = dw * dh * 4;
+              const useBulk = totalBytes > 0 && totalBytes <= 16777216;
+              if (useBulk) {{
+                if (!glFullBuf || glFullBuf.length !== totalBytes) {{
+                  glFullBuf = new Uint8Array(totalBytes);
+                }}
+                gl.readPixels(0, 0, dw, dh, gl.RGBA, gl.UNSIGNED_BYTE, glFullBuf);
+              }}
+              for (let row = 0; row < GRID_ROWS; row++) {{
+                let minCol = GRID_COLS;
+                let maxCol = -1;
+                const glY = Math.min(dh - 1, Math.max(0, Math.floor((1 - (row + 0.5) / GRID_ROWS) * dh)));
+                for (let col = 0; col < GRID_COLS; col++) {{
+                  const glX = Math.min(dw - 1, Math.max(0, Math.floor(((col + 0.5) / GRID_COLS) * dw)));
+                  let alpha = 0;
+                  if (useBulk) {{
+                    alpha = glFullBuf[(glY * dw + glX) * 4 + 3];
+                  }} else {{
+                    gl.readPixels(glX, glY, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, glGridPixel);
+                    alpha = glGridPixel[3];
+                  }}
+                  if (alpha > 12) {{
+                    if (col < minCol) minCol = col;
+                    if (col > maxCol) maxCol = col;
+                  }}
+                }}
+                if (maxCol >= minCol) {{
+                  boxes.push({{
+                    x: Math.round(r.left + (minCol / GRID_COLS) * r.width),
+                    y: Math.round(r.top + (row / GRID_ROWS) * r.height),
+                    w: Math.max(10, Math.round(((maxCol - minCol + 1) / GRID_COLS) * r.width)),
+                    h: Math.max(10, Math.ceil(r.height / GRID_ROWS))
+                  }});
+                }}
+              }}
+            }} catch (_e) {{
+            }} finally {{
+              try {{ if (prevFb !== null) gl.bindFramebuffer(gl.FRAMEBUFFER, prevFb); }} catch (_e2) {{}}
+            }}
+          }}
+        }}
+        // Fallback ONLY if WebGL gl.readPixels produced 0 silhouette boxes (e.g. MSAA/FBO pipeline)
+        if (boxes.length === 0 && r.width > 8 && r.height > 8 && cvs.width > 0 && cvs.height > 0) {{
+          try {{
+            if (!fallbackScanCanvas) {{
+              fallbackScanCanvas = document.createElement("canvas");
+              fallbackScanCanvas.width = GRID_COLS;
+              fallbackScanCanvas.height = GRID_ROWS;
+              fallbackScanCtx = fallbackScanCanvas.getContext("2d", {{ willReadFrequently: true }});
+            }}
+            if (fallbackScanCtx) {{
+              fallbackScanCtx.clearRect(0, 0, GRID_COLS, GRID_ROWS);
+              fallbackScanCtx.drawImage(cvs, 0, 0, GRID_COLS, GRID_ROWS);
+              const imgData = fallbackScanCtx.getImageData(0, 0, GRID_COLS, GRID_ROWS).data;
+              for (let row = 0; row < GRID_ROWS; row++) {{
+                let minCol = GRID_COLS;
+                let maxCol = -1;
+                for (let col = 0; col < GRID_COLS; col++) {{
+                  if (imgData[(row * GRID_COLS + col) * 4 + 3] > 12) {{
+                    if (col < minCol) minCol = col;
+                    if (col > maxCol) maxCol = col;
+                  }}
+                }}
+                if (maxCol >= minCol) {{
+                  boxes.push({{
+                    x: Math.round(r.left + (minCol / GRID_COLS) * r.width),
+                    y: Math.round(r.top + (row / GRID_ROWS) * r.height),
+                    w: Math.max(10, Math.round(((maxCol - minCol + 1) / GRID_COLS) * r.width)),
+                    h: Math.max(10, Math.ceil(r.height / GRID_ROWS))
+                  }});
+                }}
+              }}
+            }}
+          }} catch (_e) {{}}
+        }}
+      }}
+      // Include visible interactive HUD controls (dock button, model pill, mode chip)
+      document.querySelectorAll("button, select").forEach((el) => {{
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0) return;
+        const br = el.getBoundingClientRect();
+        if (br.width >= 6 && br.height >= 6 && br.width < window.innerWidth * 0.9) {{
+          boxes.push({{ x: Math.round(br.left), y: Math.round(br.top), w: Math.round(br.width), h: Math.round(br.height) }});
+        }}
+      }});
+      if (boxes.length === 0) {{
+        return;
+      }}
+      const sig = JSON.stringify(boxes);
+      if (sig !== lastBoxesSig) {{
+        lastBoxesSig = sig;
+        postNative("avatar:boxes", {{ boxes }});
+      }}
+    }}
+
+    // Wrap requestAnimationFrame so scanAndReportAvatarBoxes runs post-render while the WebGL backbuffer is populated.
+    try {{
+      const origRAF = window.requestAnimationFrame.bind(window);
+      let lastRafScanAt = 0;
+      window.requestAnimationFrame = function(cb) {{
+        return origRAF(function(ts) {{
+          try {{
+            return cb(ts);
+          }} finally {{
+            if (ts - lastRafScanAt >= 160) {{
+              lastRafScanAt = ts;
+              try {{ scanAndReportAvatarBoxes(); }} catch (_e) {{}}
+            }}
+          }}
+        }});
+      }};
+    }} catch (_e) {{}}
+
+    let ptrDown = null;
+    let ptrDragged = false;
+    let rightDown = null;
+
+    window.addEventListener("mousemove", (e) => {{
+      window.deskBridge.setInteractive(isPixelOpaqueAt(e.clientX, e.clientY));
+      if (ptrDown && !ptrDragged && Math.hypot(e.screenX - ptrDown.x, e.screenY - ptrDown.y) > 4) {{
+        ptrDragged = true;
+        ptrDown = null;
+        if (Date.now() - lastDragStartedAt > 200) {{
+          lastDragStartedAt = Date.now();
+          postNative("avatar:drag-start", {{ mode: "move" }});
+        }}
+      }}
+    }}, true);
+
+    const beginPrimaryDown = (e) => {{
+      if (e.button === 0) {{
+        const onControl = e.target && e.target.closest && e.target.closest("button, select, input, a, [role='button']");
+        if (onControl) {{
+          ptrDown = null;
+          ptrDragged = false;
+          return;
+        }}
+        if (isPixelOpaqueAt(e.clientX, e.clientY)) {{
+          ptrDown = {{ x: e.screenX, y: e.screenY }};
+          ptrDragged = false;
+        }} else {{
+          ptrDown = null;
+        }}
+      }} else if (e.button === 2) {{
+        rightDown = {{ x: e.screenX, y: e.screenY }};
+      }}
+    }};
+
+    window.addEventListener("mousedown", beginPrimaryDown, true);
+    window.addEventListener("pointerdown", (e) => {{
+      if (!ptrDown && e.button === 0) beginPrimaryDown(e);
+      if (e.button === 2) rightDown = {{ x: e.screenX, y: e.screenY }};
+    }}, true);
+
+    window.addEventListener("pointermove", (e) => {{
+      if (!ptrDown || ptrDragged) return;
+      if (Math.hypot(e.screenX - ptrDown.x, e.screenY - ptrDown.y) > 4) {{
+        ptrDragged = true;
+        ptrDown = null;
+        if (Date.now() - lastDragStartedAt > 200) {{
+          lastDragStartedAt = Date.now();
+          postNative("avatar:drag-start", {{ mode: "move" }});
+        }}
+      }}
+    }}, true);
+
+    const finishPrimaryUp = (e) => {{
+      if (e.button === 0 && ptrDown) {{
+        const wasDrag = ptrDragged || (Date.now() - lastDragStartedAt < 450);
+        ptrDown = null;
+        ptrDragged = false;
+        if (!wasDrag && isPixelOpaqueAt(e.clientX, e.clientY)) {{
+          postNative("shell:run", {{ cmd: cachedWaitingCount > 0 ? "inbox.open" : "chat.open" }});
+        }}
+      }}
+      if (e.button === 0) {{
+        ptrDown = null;
+        ptrDragged = false;
+      }}
+    }};
+    window.addEventListener("mouseup", finishPrimaryUp, true);
+    window.addEventListener("pointerup", finishPrimaryUp, true);
+
+    window.addEventListener("pointercancel", () => {{ ptrDown = null; ptrDragged = false; }}, true);
+    window.addEventListener("blur", () => {{ ptrDown = null; ptrDragged = false; rightDown = null; }});
+
+    window.addEventListener("wheel", (e) => {{
+      if (isPixelOpaqueAt(e.clientX, e.clientY) || e.ctrlKey) {{
+        if (e.ctrlKey) e.preventDefault();
+        postNative("avatar:zoom", {{ delta: -Number(e.deltaY || 0), deltaY: Number(e.deltaY || 0), pinch: Boolean(e.ctrlKey) }});
+      }}
+    }}, {{ capture: false, passive: false }});
+
     window.addEventListener("contextmenu", (e) => {{
       e.preventDefault();
-      postNative("radial:open", {{ page: 1 }});
+      const moved = rightDown
+        ? Math.hypot(e.screenX - rightDown.x, e.screenY - rightDown.y)
+        : 0;
+      rightDown = null;
+      if (moved < 6) {{
+        postNative("radial:open", {{ page: 1 }});
+      }}
     }}, true);
   }}
 }})();
-"#,
+"##,
         port = port,
         role = window_role,
+        cap_lit = cap_lit,
     )
 }
 
@@ -344,8 +1305,118 @@ mod tests {
             "wakeHost",
             "onBubble",
             "onOsd",
+            "getModelRoute",
+            "setModelRoute",
+            "getQuotaStatus",
+            "getEdgeStatus",
+            "runEdgeTriage",
+            "getSwarmTelemetry",
+            "dispatchSwarm",
+            "getExpeditions",
+            "/api/avatar/preview",
+            "/api/debug/webview-metrics",
+            "devicePixelRatio",
+            "panel:drag-start",
+            "data-drag-region",
+            "aither-host/1",
+            "host-hello",
+            "os-hello",
+            "isPrivateContext",
+            "isTrustedHostOrigin",
         ] {
             assert!(js.contains(needle), "missing {needle}");
+        }
+    }
+
+    #[test]
+    fn awdesk_right_sidecar_exposes_mv3_chrome_shim_and_hostbar() {
+        let js_right = build_awdesk_init_script_with_cap("right", 47931, Some("testcap123"));
+        let js_browser_sidecar =
+            build_awdesk_init_script_with_cap("browser-sidecar", 47931, Some("testcap123"));
+        for js in [&js_right, &js_browser_sidecar] {
+            for needle in [
+                "window.chrome",
+                "awconnect-local",
+                "/awconnect-ext/",
+                "/api/awconnect/local-session",
+                "X-Aither-Sidecar-Cap",
+                "memLocalStore",
+                "aitherDeskSession",
+                "testcap123",
+                "storage: {",
+                "tabs: {",
+                "scripting: {",
+                "alarms: {",
+                "cookies: {",
+                "identity: {",
+                "permissions: {",
+                "aither-awc-hostbar",
+                "shell.autohide-right",
+                "shell.sidecar-close",
+            ] {
+                assert!(js.contains(needle), "missing right chrome shim token: {needle}");
+            }
+        }
+
+        // Capability token MUST NEVER be injected into non-sidecar roles or when None
+        for other_role in ["topbar", "left", "avatar", "browser-chrome", "browser-tab"] {
+            let js_other =
+                build_awdesk_init_script_with_cap(other_role, 47931, Some("testcap123"));
+            assert!(
+                !js_other.contains("testcap123"),
+                "sidecar cap leaked into role {other_role}"
+            );
+            assert!(js_other.contains("const SIDECAR_CAP = \"\";"));
+        }
+        let js_none = build_awdesk_init_script("right", 47931);
+        assert!(js_none.contains("const SIDECAR_CAP = \"\";"));
+
+        // OPSEC: zero token persistence in localStorage or BroadcastChannel
+        for all_js in [js_right, js_browser_sidecar, js_none] {
+            for forbidden in [
+                "BroadcastChannel",
+                "localStorage.setItem(\"aither_auth_token\"",
+                "awcopilot:awc_auth",
+                "__awc_mv3_local_",
+            ] {
+                assert!(
+                    !all_js.contains(forbidden),
+                    "forbidden OPSEC pattern present: {forbidden}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn awdesk_avatar_init_script_exposes_desk_bridge_and_pixel_hit_test() {
+        let js = build_awdesk_init_script("avatar", 47931);
+        for needle in [
+            "window.deskBridge",
+            "preserveDrawingBuffer: true",
+            "requestAnimationFrame",
+            "gl.readPixels",
+            "GRID_COLS = 16",
+            "GRID_ROWS = 24",
+            "getSnapshot",
+            "runCommand",
+            "reportAvatarBoxes",
+            "avatar:boxes",
+            "avatar:interactive",
+            "avatar:zoom",
+            "avatar:drag-start",
+            "radial:open",
+            "inbox.open",
+            "chat.open",
+            "setInteractive",
+            "voiceListenState",
+            "voiceHeard",
+            "isPixelOpaqueAt",
+            "scanAndReportAvatarBoxes",
+            "hasAppReportedBoxes",
+            "lastValidAppBoxes",
+            "deltaY",
+        ] {
+            assert!(js.contains(needle), "missing avatar bridge token: {needle}");
         }
     }
 }

@@ -53,12 +53,13 @@ fn user_home_dir() -> PathBuf {
 }
 
 fn default_avatar_scan_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(5);
+    let mut roots = Vec::with_capacity(7);
     roots.push(user_home_dir().join(".aither").join("avatars"));
 
     #[cfg(windows)]
     {
         roots.push(PathBuf::from(r"C:\AitherOS-Data\avatars"));
+        roots.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\dist\assets"));
         roots.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\public\assets"));
     }
 
@@ -66,8 +67,12 @@ fn default_avatar_scan_roots() -> Vec<PathBuf> {
     {
         roots.push(PathBuf::from(r"C:\AitherOS-Data\avatars"));
         roots.push(PathBuf::from("/var/mnt/c/AitherOS-Data/avatars"));
+        roots.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\dist\assets"));
+        roots.push(PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/dist/assets"));
+        roots.push(PathBuf::from("/mnt/d/aitheros-ui/apps/desk/dist/assets"));
         roots.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\public\assets"));
         roots.push(PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/public/assets"));
+        roots.push(PathBuf::from("/mnt/d/aitheros-ui/apps/desk/public/assets"));
     }
 
     roots
@@ -290,12 +295,127 @@ pub fn resolve_avatar_file(id_or_name: &str) -> Option<PathBuf> {
     resolve_avatar_file_in(id_or_name, &assets)
 }
 
-/// Safe MIME type for serving `.vrm` and `.glb` models.
+/// Safe MIME type for serving `.vrm`, `.vrma`, and `.glb` models.
 #[allow(dead_code)]
 pub fn content_type_for_avatar(path: &Path) -> &'static str {
-    match avatar_kind_for_path(path) {
-        Some("vrm") | Some("glb") => "model/gltf-binary",
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("vrm") | Some("vrma") | Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
         _ => "application/octet-stream",
+    }
+}
+
+/// Safe MIME type for all `/desk-vrm/` static bundle files (Three.js, `.vrm`, `.vrma`, `.wasm`, `.css`, `.js`).
+#[allow(dead_code)]
+pub fn content_type_for_desk_vrm(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("woff2") => "font/woff2",
+        Some("vrm") | Some("vrma") | Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Safely resolves a relative path inside `/desk-vrm/` against `dist_root`, rejecting traversal (`..`, `\`, `\0`).
+#[allow(dead_code)]
+pub fn resolve_desk_vrm_asset(rel: &str, dist_root: &Path) -> Option<PathBuf> {
+    let clean = rel.trim().trim_start_matches('/');
+    let rel_path = if clean.is_empty() { "index.html" } else { clean };
+    if rel_path.contains("..")
+        || rel_path.contains('\\')
+        || rel_path.contains('\0')
+        || rel_path.contains(':')
+    {
+        return None;
+    }
+    let root_canon = fs::canonicalize(dist_root).ok()?;
+    let target_canon = fs::canonicalize(root_canon.join(rel_path)).ok()?;
+    if target_canon.starts_with(&root_canon) && target_canon.is_file() {
+        Some(target_canon)
+    } else {
+        None
+    }
+}
+
+/// Lists available `.vrma` motion-capture files inside `dist_root/assets/animations/`.
+#[allow(dead_code)]
+pub fn list_desk_vrm_animations(dist_root: &Path) -> Vec<String> {
+    let anim_dir = dist_root.join("assets").join("animations");
+    let Ok(root_canon) = fs::canonicalize(&anim_dir) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&root_canon) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .map(|x| x.eq_ignore_ascii_case("vrma"))
+                    .unwrap_or(false)
+            {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Resolves the local Aither V2 portrait PNG for `/api/avatar/preview` (used by Left Rail `#avWrap`).
+#[allow(dead_code)]
+pub fn resolve_avatar_preview_path() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("characters").join("aither-v2").join("preview.png"));
+            candidates.push(dir.join("ui").join("aither-v2-preview.png"));
+        }
+    }
+    let home = user_home_dir();
+    candidates.push(home.join(".aither").join("avatars").join("aither-v2").join("preview.png"));
+    candidates.push(PathBuf::from(r"C:\AitherOS-Data\avatars\aither-v2\preview.png"));
+    candidates.push(PathBuf::from(r"D:\aitheros-ui\apps\desk\characters\aither-v2\preview.png"));
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/characters/aither-v2/preview.png"));
+        candidates.push(PathBuf::from("/mnt/d/aitheros-ui/apps/desk/characters/aither-v2/preview.png"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Returns validated PNG bytes for `GET /api/avatar/preview` (real Aither V2 portrait if on disk).
+#[allow(dead_code)]
+pub fn avatar_preview_png() -> Option<Vec<u8>> {
+    let path = resolve_avatar_preview_path()?;
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() >= PNG_SIGNATURE.len() && bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE {
+        Some(bytes)
+    } else {
+        None
     }
 }
 
@@ -633,10 +753,18 @@ pub fn avatar_stage_state_json(mode: &str, docked: bool) -> Value {
     let normalized_mode = normalize_avatar_mode(mode);
     let avatars = list_local_avatars();
     let voice = voice_status();
+    let desk_dist = crate::daemon::resolve_desk_dist_dir();
+    let animations = desk_dist
+        .as_deref()
+        .map(list_desk_vrm_animations)
+        .unwrap_or_default();
     json!({
         "ok": true,
         "mode": normalized_mode,
         "docked": docked,
+        "deskVrmAvailable": desk_dist.is_some(),
+        "previewAvailable": resolve_avatar_preview_path().is_some(),
+        "animations": animations,
         "avatars": avatars,
         "voice": voice,
     })
@@ -1169,16 +1297,75 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     }, 1750);
   }
 
+  let activeAudioCtx = null;
+  let activeAudioSrc = null;
+
+  function playVoiceAudio(p) {
+    const b64 = typeof p.audioBase64 === "string" ? p.audioBase64.trim() : "";
+    const audioUrl = typeof p.audioUrl === "string" ? p.audioUrl.trim() : "";
+    if (!b64 && !audioUrl) return;
+    try {
+      if (activeAudioSrc) {
+        try { activeAudioSrc.stop(); } catch (_) {}
+        activeAudioSrc = null;
+      }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!activeAudioCtx) activeAudioCtx = new AC();
+      if (activeAudioCtx.state === "suspended") activeAudioCtx.resume().catch(() => {});
+      const decodeAndPlay = (buf) => {
+        activeAudioCtx.decodeAudioData(buf).then((decoded) => {
+          const src = activeAudioCtx.createBufferSource();
+          src.buffer = decoded;
+          const analyser = activeAudioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          src.connect(analyser);
+          analyser.connect(activeAudioCtx.destination);
+          activeAudioSrc = src;
+          const data = new Uint8Array(analyser.frequencyBinCount);
+          anim.speaking = true;
+          stage.classList.add("speaking");
+          const pump = () => {
+            if (activeAudioSrc !== src) return;
+            analyser.getByteFrequencyData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) sum += data[i];
+            const lvl = Math.min(1, (sum / Math.max(1, data.length)) / 72);
+            anim.voiceTarget = Math.max(0.18, lvl);
+            requestAnimationFrame(pump);
+          };
+          src.onended = () => {
+            if (activeAudioSrc === src) activeAudioSrc = null;
+            anim.speaking = false;
+            anim.voiceTarget = 0;
+            stage.classList.remove("speaking");
+          };
+          src.start(0);
+          requestAnimationFrame(pump);
+        }).catch(() => {});
+      };
+      if (b64) {
+        const raw = atob(b64);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        decodeAndPlay(bytes.buffer);
+      } else if (audioUrl) {
+        fetch(audioUrl).then((r) => r.arrayBuffer()).then(decodeAndPlay).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
   function applyVoicePulse(payload) {
     const p = payload || {};
     const spokenText = typeof p.text === "string"
       ? p.text
       : (typeof p.spokenReply === "string" ? p.spokenReply : "");
-    const active = Boolean(
-      p.speaking || p.active || Number(p.level || 0) > 0.05 || spokenText.trim().length > 0
-    );
-    const level = typeof p.level === "number"
-      ? Math.max(0, Math.min(1, p.level))
+    const rawLevel = typeof p.level === "number" ? p.level : (typeof p.amplitude === "number" ? p.amplitude : null);
+    const active = p.speaking === false
+      ? false
+      : Boolean(p.speaking || p.active || Number(rawLevel || 0) > 0.05 || spokenText.trim().length > 0);
+    const level = rawLevel !== null
+      ? Math.max(0, Math.min(1, rawLevel))
       : (active ? 0.78 : 0);
 
     anim.speaking = active;
@@ -1186,6 +1373,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     stage.classList.toggle("speaking", active);
 
     if (active) {
+      playVoiceAudio(p);
       voiceRing.style.borderWidth = (1.5 + level * 2.0).toFixed(1) + "px";
       if (voiceClearTimer) clearTimeout(voiceClearTimer);
       const estimatedMs = spokenText ? Math.max(1400, Math.min(9000, spokenText.length * 65)) : 3200;
@@ -1991,6 +2179,18 @@ void main() {
   discoverLocalModels();
   refreshDecisionBadge();
   connectEventStream();
+
+  // Report tight stage silhouette box for dynamic Win32 click-through when /avatar is mounted directly
+  function reportStageBox() {
+    try {
+      const r = stage.getBoundingClientRect();
+      if (r.width > 4 && r.height > 4) {
+        post("avatar:boxes", { boxes: [{ x: r.left, y: r.top, w: r.width, h: r.height }] });
+      }
+    } catch (_) {}
+  }
+  reportStageBox();
+  window.addEventListener("resize", reportStageBox);
 })();
 </script>
 </body>
@@ -2477,34 +2677,49 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
     user-select: none;
     font-family: Inter, "Segoe UI", system-ui, sans-serif;
   }
+  body.rest #orb, body.rest #orb .halo, body.rest #orb .wing, body.rest #orb .spark {
+    animation-play-state: paused;
+  }
+  #stage {
+    position: relative; width: 100%; height: 100%; cursor: grab;
+  }
+  #stage:active { cursor: grabbing; }
+  #orbBtn {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    border: none; background: transparent; padding: 0; margin: 0;
+    cursor: inherit; outline: none; z-index: 1;
+  }
   #orb {
     position: absolute; left: 50%; top: 52%; width: 58px; height: 58px;
-    margin: -29px 0 0 -29px; border-radius: 50%; cursor: grab; background: transparent;
-    will-change: transform; animation: bob 3.2s ease-in-out infinite;
+    margin: -29px 0 0 -29px; border-radius: 50%; pointer-events: none; background: transparent;
+    will-change: transform; transform: translateZ(0);
+    animation: bob 3.2s ease-in-out infinite; z-index: 2;
   }
-  #orb:active { cursor: grabbing; }
   #orb .halo {
-    position: absolute; inset: -6px; border-radius: 50%; pointer-events: none;
+    position: absolute; inset: -4px; border-radius: 50%; pointer-events: none;
+    will-change: transform, opacity;
     background: radial-gradient(circle,
-      rgba(255,255,255,0.78) 0%,
-      rgba(255,224,150,0.44) 20%,
-      rgba(255,200,87,0.22) 38%,
-      rgba(56,189,248,0.08) 54%,
-      rgba(255,255,255,0) 68%);
+      rgba(255,255,255,0.74) 0%,
+      rgba(255,224,150,0.44) 18%,
+      rgba(255,200,87,0.22) 36%,
+      rgba(56,189,248,0.08) 50%,
+      rgba(255,255,255,0) 64%);
     animation: pulse 2.6s ease-in-out infinite;
   }
   #orb .core {
     position: absolute; left: 50%; top: 50%; width: 16px; height: 16px; margin: -8px 0 0 -8px;
     border-radius: 50%; pointer-events: none;
     background: radial-gradient(circle at 45% 40%, #fff 0%, #fff6dc 46%, rgba(255,236,186,0.92) 72%, rgba(255,255,255,0) 100%);
-    box-shadow: 0 0 6px 2px rgba(255,255,255,0.96), 0 0 11px 4px rgba(255,200,87,0.65);
+    box-shadow: 0 0 6px 2px rgba(255,255,255,0.96), 0 0 11px 4px rgba(255,200,87,0.64);
     filter: drop-shadow(0 0 1px rgba(8,12,20,0.55));
     transition: transform 140ms ease;
   }
   #orb:hover .core { transform: scale(1.18); }
+  #orb:hover .halo { transform: scale(1.06); opacity: 1; }
   #orb .wing {
     position: absolute; left: 50%; top: 50%; border-radius: 82% 18% 82% 18%; pointer-events: none;
-    background: radial-gradient(ellipse at 25% 50%, rgba(255,255,255,0.9), rgba(186,232,255,0.42) 68%, rgba(255,255,255,0.08));
+    will-change: transform;
+    background: radial-gradient(ellipse at 25% 50%, rgba(255,255,255,0.90), rgba(186,232,255,0.42) 68%, rgba(255,255,255,0.08));
     border: 1px solid rgba(255,255,255,0.82); transform-origin: 0 50%;
     animation: flap 0.42s ease-in-out infinite alternate;
   }
@@ -2530,39 +2745,60 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   @keyframes twinkle { 0%, 70%, 100% { opacity: 0; transform: scale(0.4); } 80% { opacity: 1; transform: scale(1); } }
 
   #badge {
-    position: absolute; top: 4px; right: 4px; min-width: 34px; height: 19px; padding: 0 6px;
+    position: absolute; top: 4px; right: 4px; z-index: 5; min-width: 34px; height: 19px; padding: 0 6px;
     border-radius: 999px; border: none; cursor: pointer; display: none;
     background: #8fb8ff; color: #06101f;
     font: 700 11px/19px Inter, system-ui, sans-serif; text-align: center;
     box-shadow: 0 0 0 1px rgba(255,255,255,0.65), 0 2px 8px rgba(0,0,0,0.55);
-    transition: transform 120ms ease, filter 120ms ease;
+    transition: transform 120ms ease, filter 120ms ease, box-shadow 120ms ease;
   }
   #badge.on { display: block; }
-  #badge.on::after { content: " >"; font-weight: 800; opacity: 0.88; }
-  #badge.on::before {
-    content: "WAITING"; position: absolute; left: 0; right: 0; top: 100%; margin-top: 2px;
+  #badge .badge-chev { font-weight: 800; opacity: 0.88; }
+  #badge .badge-wait {
+    position: absolute; left: 0; right: 0; top: 100%; margin-top: 2px;
     font: 700 7px/1 Inter, system-ui, sans-serif; letter-spacing: 0.04em;
-    color: #fff; text-align: center; text-shadow: 0 1px 2px rgba(0,0,0,0.9);
+    text-transform: uppercase; color: #fff; text-align: center;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.9); pointer-events: none;
   }
-  #badge:hover { filter: brightness(1.14); transform: translateY(-1px) scale(1.05); }
+  #badge:hover {
+    filter: brightness(1.16); transform: translateY(-1px) scale(1.06);
+    box-shadow: 0 0 0 2px #fff, 0 3px 10px rgba(0,0,0,0.6);
+  }
 </style>
 </head>
 <body>
-<div id="orb" title="Aither Fairy - click: ask | drag: move | right-click: radial">
-  <i class="halo"></i>
-  <i class="wing l up"></i><i class="wing r up"></i>
-  <i class="wing l lo"></i><i class="wing r lo"></i>
-  <i class="core"></i>
-  <i class="spark a"></i><i class="spark b"></i><i class="spark c"></i>
+<div id="stage">
+  <button id="orbBtn" type="button" title="Aither Fairy - click: ask | drag: move | right-click: radial" aria-label="Aither Fairy"></button>
+  <div id="orb" aria-hidden="true">
+    <i class="halo"></i>
+    <i class="wing l up"></i><i class="wing r up"></i>
+    <i class="wing l lo"></i><i class="wing r lo"></i>
+    <i class="core"></i>
+    <i class="spark a"></i><i class="spark b"></i><i class="spark c"></i>
+  </div>
+  <button id="badge" type="button" title="0 waiting"><span id="badgeNum"></span><span class="badge-chev"> &gt;</span><span class="badge-wait"> waiting</span></button>
 </div>
-<button id="badge" type="button" title="Decisions waiting - click to open Inbox">0</button>
 <script>
 (() => {
   const BASE = window.location.origin;
+  const stage = document.getElementById("stage");
+  const orbBtn = document.getElementById("orbBtn");
   const orb = document.getElementById("orb");
   const badge = document.getElementById("badge");
+  const badgeNum = document.getElementById("badgeNum");
   let downPos = null;
   let dragged = false;
+  let dragAt = 0;
+  let restTimer = null;
+  let busyTimer = null;
+
+  function wake() {
+    document.body.classList.remove("rest");
+    if (restTimer) clearTimeout(restTimer);
+    restTimer = setTimeout(() => {
+      if (!orb.classList.contains("busy")) document.body.classList.add("rest");
+    }, 20000);
+  }
 
   function post(type, payload) {
     try {
@@ -2573,67 +2809,114 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   }
 
   function setWaiting(n) {
-    const count = Number(n) || 0;
-    badge.textContent = String(count);
+    const count = Math.max(0, Number(n) || 0);
+    badgeNum.textContent = count > 0 ? String(count) : "";
     badge.classList.toggle("on", count > 0);
+    badge.dataset.waiting = String(count);
+    const label = count + " waiting";
+    badge.title = count > 0 ? (label + " - click to open Inbox") : "0 waiting";
+    badge.setAttribute("aria-label", label);
   }
 
   async function refresh() {
     try {
       const r = await fetch(BASE + "/api/inbox", { cache: "no-store" });
       if (r.ok) {
-        const arr = await r.json();
-        if (Array.isArray(arr)) setWaiting(arr.length);
+        const data = await r.json();
+        const count = Array.isArray(data)
+          ? data.length
+          : (typeof data?.count === "number" ? data.count : (Array.isArray(data?.decisions) ? data.decisions.length : 0));
+        setWaiting(count);
+        return;
+      }
+    } catch (_) {}
+    try {
+      const r = await fetch(BASE + "/decisions", { cache: "no-store" });
+      if (r.ok) {
+        const data = await r.json();
+        const count = typeof data?.count === "number"
+          ? data.count
+          : (Array.isArray(data?.decisions) ? data.decisions.length : 0);
+        setWaiting(count);
       }
     } catch (_) {}
   }
 
-  orb.addEventListener("pointerdown", (e) => {
+  stage.addEventListener("mousedown", (e) => {
+    wake();
     if (e.button !== 0) return;
+    if (e.target && e.target.closest && e.target.closest("#badge")) return;
     downPos = { x: e.screenX, y: e.screenY };
     dragged = false;
-  });
+  }, true);
 
-  orb.addEventListener("pointermove", (e) => {
+  window.addEventListener("mousemove", (e) => {
+    wake();
     if (!downPos || dragged) return;
     const dx = Math.abs(e.screenX - downPos.x);
     const dy = Math.abs(e.screenY - downPos.y);
     if (dx > 4 || dy > 4) {
       dragged = true;
+      dragAt = Date.now();
       downPos = null;
       post("fairy:drag-start", {});
     }
-  });
+  }, true);
 
-  orb.addEventListener("pointerup", (e) => {
+  window.addEventListener("mouseup", (e) => {
     if (e.button !== 0) return;
-    const wasDrag = dragged;
     downPos = null;
+  }, true);
+
+  orbBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    wake();
+    const recentlyDragged = dragged || (Date.now() - dragAt < 450);
     dragged = false;
-    if (!wasDrag) {
+    if (!recentlyDragged) {
       post("shell:run", { cmd: "chat.open" });
     }
   });
 
+  window.addEventListener("blur", () => { downPos = null; dragged = false; });
+
+  badge.addEventListener("mousedown", (e) => { e.stopPropagation(); }, true);
   badge.addEventListener("click", (e) => {
     e.stopPropagation();
+    wake();
     post("shell:run", { cmd: "inbox.open" });
   });
 
+  // Right-click ALWAYS opens the single unified Alt+Space Radial on Page 1
   window.addEventListener("contextmenu", (e) => {
     e.preventDefault();
+    wake();
     post("radial:open", { page: 1 });
   });
 
   try {
     const es = new EventSource(BASE + "/events");
-    es.addEventListener("decision", () => refresh());
-    es.addEventListener("voice", (ev) => {
+    es.addEventListener("decision", (ev) => {
+      wake();
       try {
         const d = JSON.parse(ev.data || "{}");
-        if (d.speaking) {
+        if (typeof d.waiting === "number") setWaiting(d.waiting);
+        else if (typeof d.count === "number") setWaiting(d.count);
+        else refresh();
+      } catch (_) {
+        refresh();
+      }
+    });
+    es.addEventListener("voice", (ev) => {
+      wake();
+      try {
+        const d = JSON.parse(ev.data || "{}");
+        if (busyTimer) clearTimeout(busyTimer);
+        if (d.speaking === false) {
+          orb.classList.remove("busy");
+        } else if (d.speaking || Number(d.level || d.amplitude || 0) > 0.05) {
           orb.classList.add("busy");
-          setTimeout(() => orb.classList.remove("busy"), 2600);
+          busyTimer = setTimeout(() => orb.classList.remove("busy"), 3500);
         }
       } catch (_) {}
     });
@@ -2642,11 +2925,15 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   window.__aitherDispatch = (ch, payload) => {
     if (ch === "avatar:badge" && payload && typeof payload.waiting === "number") {
       setWaiting(payload.waiting);
+    } else if (ch === "avatar:voice" && payload) {
+      wake();
+      orb.classList.toggle("busy", Boolean(payload.speaking));
     }
   };
 
+  wake();
   refresh();
-  setInterval(refresh, 5000);
+  setInterval(refresh, 3000);
 })();
 </script>
 </body>
@@ -2986,5 +3273,59 @@ mod tests {
         assert_eq!(fallback["ok"], json!(true));
         assert_eq!(fallback["mode"], json!("both"));
         assert_eq!(fallback["docked"], json!(false));
+    }
+
+    #[test]
+    fn desk_vrm_asset_resolver_and_fairy_html_invariants() {
+        let root = make_temp_dir("desk-vrm");
+        let assets = root.join("assets");
+        let anims = assets.join("animations");
+        fs::create_dir_all(&anims).unwrap();
+        fs::write(root.join("index.html"), b"<html></html>").unwrap();
+        fs::write(assets.join("model-avreg-aither-v2.vrm"), b"glTF").unwrap();
+        fs::write(anims.join("idle.vrma"), b"glTF").unwrap();
+
+        assert!(resolve_desk_vrm_asset("", &root).is_some());
+        assert!(resolve_desk_vrm_asset("assets/model-avreg-aither-v2.vrm", &root).is_some());
+        assert!(resolve_desk_vrm_asset("assets/animations/idle.vrma", &root).is_some());
+        assert!(resolve_desk_vrm_asset("../secret.txt", &root).is_none());
+        assert!(resolve_desk_vrm_asset("assets\\idle.vrma", &root).is_none());
+        assert_eq!(
+            content_type_for_desk_vrm(Path::new("idle.vrma")),
+            "model/gltf-binary"
+        );
+        assert_eq!(
+            content_type_for_desk_vrm(Path::new("three.wasm")),
+            "application/wasm"
+        );
+        assert_eq!(list_desk_vrm_animations(&root), vec!["idle.vrma".to_string()]);
+
+        // Fairy orb invariants: white-gold fairy, waiting badge, radial:open page 1, no innerHTML, no hardcoded 0 badge
+        for required in [
+            "fairy:drag-start",
+            "chat.open",
+            "inbox.open",
+            "radial:open",
+            "page: 1",
+            "/api/inbox",
+            "addEventListener(\"decision\"",
+            "addEventListener(\"voice\"",
+            "waiting",
+            "id=\"orbBtn\"",
+            "addEventListener(\"mousedown\"",
+        ] {
+            assert!(
+                AITHER_FAIRY_ORB_HTML.contains(required),
+                "AITHER_FAIRY_ORB_HTML missing {required}"
+            );
+        }
+        for forbidden in ["innerHTML", "outerHTML", "document.write", "orb-radial-menu"] {
+            assert!(
+                !AITHER_FAIRY_ORB_HTML.contains(forbidden),
+                "AITHER_FAIRY_ORB_HTML must not contain {forbidden}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

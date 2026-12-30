@@ -48,15 +48,97 @@ pub fn spawn_detached(bin: &str, args: &[&str]) {
 }
 
 #[allow(dead_code)]
+pub fn is_safe_open_target(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 1024 {
+        return false;
+    }
+    if s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '^' | '>' | '<' | '`' | '$' | '"' | '%' | '\''
+            )
+    }) {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ms-settings:")
+        || lower.starts_with("ms-screenclip:")
+    {
+        if s.chars().any(|c| c.is_whitespace()) {
+            return false;
+        }
+        if let Some(rest) = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")) {
+            return !rest.is_empty() && !rest.starts_with('/');
+        }
+        return true;
+    }
+    // Preserve Start Menu .lnk shortcuts and local app targets for app.launch without cmd.exe
+    if s.contains("..") {
+        return false;
+    }
+    let p = Path::new(s);
+    let is_shortcut = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("exe"))
+        .unwrap_or(false);
+    let is_win_abs = s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/');
+    is_shortcut && (p.is_absolute() || is_win_abs)
+}
+
+#[allow(dead_code)]
 pub fn open_url(url: &str) {
     let clean = url.trim();
-    if clean.is_empty() {
+    if !is_safe_open_target(clean) {
         return;
     }
     #[cfg(windows)]
-    spawn_detached("cmd.exe", &["/C", "start", "", clean]);
+    unsafe {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let _ = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let mut target_w: Vec<u16> = clean.encode_utf16().collect();
+        target_w.push(0);
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
     #[cfg(not(windows))]
     spawn_detached("xdg-open", &[clean]);
+}
+
+#[allow(dead_code)]
+pub fn get_work_area(
+    fallback_x: i32,
+    fallback_y: i32,
+    fallback_w: i32,
+    fallback_h: i32,
+) -> (i32, i32, i32, i32) {
+    #[cfg(windows)]
+    if let Some(wa) = appbar::get_work_area() {
+        return wa;
+    }
+    (fallback_x, fallback_y, fallback_w, fallback_h)
 }
 
 #[allow(dead_code)]
@@ -90,6 +172,33 @@ pub fn open_terminal(pwsh_only: bool, title: Option<&str>) {
     {
         let _ = (pwsh_only, title);
         spawn_detached("foot", &[]);
+    }
+}
+
+#[allow(dead_code)]
+pub fn open_osk() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let _ = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let tgt_w: Vec<u16> = "osk.exe\0".encode_utf16().collect();
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            tgt_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -611,6 +720,29 @@ pub fn read_host_telemetry(awsh_ok: bool) -> Value {
     })
 }
 
+/// Read Windows Accessibility `TextScaleFactor` (`HKCU\Software\Microsoft\Accessibility\TextScaleFactor`),
+/// returned as a multiplier in `[1.0, 2.5]` (e.g., `160` -> `1.60`, default `1.0`).
+/// WebView2 multiplies display scale by `TextScaleFactor`, so awdesk-shell compensates via
+/// `webview.zoom(1.0 / read_windows_text_scale_factor())`.
+pub fn read_windows_text_scale_factor() -> f64 {
+    #[cfg(windows)]
+    {
+        if let Some(bytes) = reg_read_bytes(r"Software\Microsoft\Accessibility", "TextScaleFactor") {
+            if bytes.len() >= 4 {
+                let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if raw >= 100 {
+                    return (raw as f64 / 100.0).clamp(1.0, 2.5);
+                }
+            }
+        }
+        1.0
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Native Windows 11 Virtual Desktops (Registry GUIDs + Win+Ctrl+Arrow SendInput)
 // ---------------------------------------------------------------------------
@@ -808,6 +940,64 @@ pub fn new_virtual_desktop() -> Value {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     read_virtual_desktops()
+}
+
+pub fn send_input_key(name: &str) -> bool {
+    let clean = name.trim().to_ascii_lowercase();
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT,
+            VK_MEDIA_PLAY_PAUSE, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+        };
+        match clean.as_str() {
+            "backspace" => send_key_chord(&[VK_BACK]),
+            "copy" => send_key_chord(&[VK_CONTROL, b'C' as u16]),
+            "cut" => send_key_chord(&[VK_CONTROL, b'X' as u16]),
+            "paste" => send_key_chord(&[VK_CONTROL, b'V' as u16]),
+            "select_all" => send_key_chord(&[VK_CONTROL, b'A' as u16]),
+            "undo" => send_key_chord(&[VK_CONTROL, b'Z' as u16]),
+            "down" => send_key_chord(&[VK_DOWN]),
+            "up" => send_key_chord(&[VK_UP]),
+            "left" => send_key_chord(&[VK_LEFT]),
+            "right" => send_key_chord(&[VK_RIGHT]),
+            "home" => send_key_chord(&[VK_HOME]),
+            "end" => send_key_chord(&[VK_END]),
+            "enter" => send_key_chord(&[VK_RETURN]),
+            "escape" => send_key_chord(&[VK_ESCAPE]),
+            "space" => send_key_chord(&[VK_SPACE]),
+            "tab" => send_key_chord(&[VK_TAB]),
+            "f11" => send_key_chord(&[VK_F11]),
+            "media.playpause" | "playpause" => send_key_chord(&[VK_MEDIA_PLAY_PAUSE]),
+            _ => return false,
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(
+            clean.as_str(),
+            "backspace"
+                | "copy"
+                | "cut"
+                | "paste"
+                | "select_all"
+                | "undo"
+                | "down"
+                | "up"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "enter"
+                | "escape"
+                | "space"
+                | "tab"
+                | "f11"
+                | "media.playpause"
+                | "playpause"
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,10 +1217,10 @@ pub mod appbar {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-        GetWindowRect, IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, MSG,
-        MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, IsZoomed, SetWindowLongPtrW,
+        SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, GWL_EXSTYLE, HWND_TOPMOST, MSG,
+        MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        WH_MOUSE_LL, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
 
@@ -1042,6 +1232,21 @@ pub mod appbar {
 
     fn reg_set() -> &'static Mutex<HashSet<isize>> {
         REGISTERED.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub fn get_work_area() -> Option<(i32, i32, i32, i32)> {
+        unsafe {
+            let mut wa: RECT = std::mem::zeroed();
+            if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut RECT as *mut c_void, 0) != 0
+            {
+                let w = wa.right - wa.left;
+                let h = wa.bottom - wa.top;
+                if w >= 320 && h >= 240 {
+                    return Some((wa.left, wa.top, w, h));
+                }
+            }
+            None
+        }
     }
 
     pub fn get_cursor_pos() -> Option<(i32, i32)> {
@@ -1192,7 +1397,10 @@ pub mod appbar {
             }
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             match u_edge {
-                ABE_TOP => abd.rc.bottom = abd.rc.top + (bottom - top),
+                ABE_TOP => {
+                    abd.rc.top = top;
+                    abd.rc.bottom = top + (bottom - top);
+                }
                 ABE_BOTTOM => abd.rc.top = abd.rc.bottom - (bottom - top),
                 ABE_LEFT => abd.rc.right = abd.rc.left + (right - left),
                 ABE_RIGHT => abd.rc.left = abd.rc.right - (right - left),
@@ -1202,11 +1410,11 @@ pub mod appbar {
             SetWindowPos(
                 h,
                 HWND_TOPMOST,
-                abd.rc.left,
-                abd.rc.top,
-                (abd.rc.right - abd.rc.left).max(1),
-                (abd.rc.bottom - abd.rc.top).max(1),
-                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                left,
+                top,
+                (right - left).max(1),
+                (bottom - top).max(1),
+                SWP_NOACTIVATE,
             );
         }
     }
@@ -1215,10 +1423,16 @@ pub mod appbar {
         struct Ctx<'a> {
             wa: RECT,
             skip: &'a [isize],
+            self_pid: u32,
         }
         unsafe extern "system" fn enum_proc(h: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &*(lparam as *const Ctx<'_>);
             if IsWindowVisible(h) == 0 {
+                return 1;
+            }
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(h, &mut win_pid);
+            if win_pid == ctx.self_pid {
                 return 1;
             }
             let hv = h as isize;
@@ -1317,6 +1531,7 @@ pub mod appbar {
             let ctx = Ctx {
                 wa,
                 skip: skip_hwnds,
+                self_pid: std::process::id(),
             };
             EnumWindows(Some(enum_proc), &ctx as *const Ctx<'_> as LPARAM);
         }
@@ -1359,6 +1574,29 @@ pub mod appbar {
 // ---------------------------------------------------------------------------
 // Native Win32 Window List & Control (EnumWindows + DwmGetWindowAttribute)
 // ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub fn is_window_or_child_focused(hwnd: isize) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsChild};
+        let h = hwnd as HWND;
+        if h.is_null() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        fg == h || IsChild(h, fg) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
+    }
+}
 
 pub fn list_open_windows() -> Value {
     #[cfg(windows)]
@@ -1463,5 +1701,65 @@ pub fn control_window(hwnd_str: &str, action: &str) -> bool {
     {
         let _ = (hwnd_str, action);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_target_validation_rejects_injection_and_preserves_lnk() {
+        assert!(is_safe_open_target("https://app.aitherium.com/one"));
+        assert!(is_safe_open_target("http://127.0.0.1:9446/status"));
+        assert!(is_safe_open_target("ms-settings:network"));
+        assert!(is_safe_open_target("ms-screenclip:"));
+        assert!(is_safe_open_target(
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Git Bash.lnk"
+        ));
+        assert!(is_safe_open_target("/usr/share/applications/aither.lnk"));
+
+        assert!(!is_safe_open_target(""));
+        assert!(!is_safe_open_target("https://example.com/a\"b"));
+        assert!(!is_safe_open_target("https://example.com/%COMSPEC%"));
+        assert!(!is_safe_open_target("https://example.com/foo bar"));
+        assert!(!is_safe_open_target("https://example.com/\nfoo"));
+        assert!(!is_safe_open_target("https://example.com/&calc"));
+        assert!(!is_safe_open_target(r"C:\Users\wzns\..\..\Windows\System32\cmd.exe"));
+        assert!(!is_safe_open_target("javascript:alert(1)"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn send_input_key_covers_hotbar_keys_and_rejects_unknown() {
+        for k in [
+            "backspace",
+            "copy",
+            "cut",
+            "down",
+            "end",
+            "enter",
+            "escape",
+            "home",
+            "left",
+            "paste",
+            "right",
+            "select_all",
+            "space",
+            "tab",
+            "undo",
+            "up",
+            "f11",
+            "media.playpause",
+        ] {
+            assert!(send_input_key(k), "expected {k} to be supported");
+        }
+        assert!(!send_input_key("invalid_key_name"));
+    }
+
+    #[test]
+    fn text_scale_factor_is_within_safe_bounds() {
+        let f = read_windows_text_scale_factor();
+        assert!((1.0..=2.5).contains(&f), "unexpected text scale factor: {f}");
     }
 }
