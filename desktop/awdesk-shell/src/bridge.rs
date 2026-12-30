@@ -157,7 +157,14 @@ pub fn build_awdesk_init_script_with_cap(
   scheduleWebviewMetrics();
 
   window.aitherShell = {{
-    run: (cmd, arg) => postNative("shell:run", {{ cmd: String(cmd || ""), arg }}),
+    run: (cmd, arg) => {{
+      const c = String(cmd || "");
+      if (window.ipc && typeof window.ipc.postMessage === "function") {{
+        postNative("shell:run", {{ cmd: c, arg }});
+      }} else {{
+        void apiPost("/commands/run", {{ cmd: c, arg }}, {{ ok: false }});
+      }}
+    }},
     ask: (prompt, speak, opts) => apiPost("/api/ask", {{
       prompt: String(prompt || ""),
       speak: Boolean(speak),

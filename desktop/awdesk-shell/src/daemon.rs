@@ -3526,8 +3526,20 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                 (Method::Post, "/api/mc/exec") => {
                     let body = read_body_json(&mut req);
                     let cmd_str = body.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
-                    let v = http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000)
-                        .unwrap_or_else(|| local_mc_exec_fallback(cmd_str, &cache_clone));
+                    let v = if matches!(cmd_str, "brain.warm_kv" | "brain.compact" | "brain.prune_stale") {
+                        let action = cmd_str.trim_start_matches("brain.");
+                        http_post_json(
+                            "http://127.0.0.1:9446/api/cognitive/curate",
+                            "",
+                            &json!({ "action": action }),
+                            4000,
+                        )
+                        .or_else(|| http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000))
+                        .unwrap_or_else(|| local_mc_exec_fallback(cmd_str, &cache_clone))
+                    } else {
+                        http_post_json("http://127.0.0.1:9446/api/exec", "", &body, 4000)
+                            .unwrap_or_else(|| local_mc_exec_fallback(cmd_str, &cache_clone))
+                    };
                     priv_json(200, &v)
                 }
                 (Method::Get, "/api/expeditions") => {

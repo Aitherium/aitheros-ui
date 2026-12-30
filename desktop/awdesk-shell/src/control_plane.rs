@@ -455,7 +455,7 @@ fn normalize_command_id(raw: &str) -> &str {
     match raw.trim() {
         "shell.off" => "shell.standard",
         "capture.markup" | "shell.capture-markup" => "capture.studio",
-        "input.dictate" | "shell.voice-route" | "voice.route" => "voice.talk",
+        "shell.voice-route" | "voice.route" => "voice.talk",
         "app.cmdctr" | "mission-control" => "settings.open",
         "rolodex.open" | "app.rolodex" | "search.universal" => "launcher.open",
         "mesh" => "mesh.open",
@@ -667,8 +667,17 @@ pub fn handle_command_run(
         | "bubble.snooze"
         | "expedition.open"
         | "expedition.close"
+        | "stratagem.toggle"
+        | "stratagem.open"
         | "stratagem.close"
+        | "input.dictate"
+        | "input.dictate-loop"
         | "input.dictate-close"
+        | "input.qwerty"
+        | "agent.do"
+        | "orb.ask-screen"
+        | "media.playpause"
+        | "note.new"
         | "shell.zen"
         | "shell.command"
         | "shell.standard"
@@ -700,12 +709,98 @@ pub fn handle_command_run(
         | "power.sleep"
         | "power.hibernate"
         | "power.settings"
+        | "app.awgit"
+        | "app.strata"
+        | "app.nexus"
+        | "app.lockbox"
+        | "app.secrets"
+        | "app.artcraft"
+        | "app.business"
+        | "app.ops"
+        | "app.cmdctr"
+        | "app.cmdctr.web"
+        | "app.ctrlctr"
+        | "app.pulse"
+        | "app.pulse.web"
+        | "app.expeditions"
+        | "app.mail"
+        | "app.dreams"
+        | "app.fusion"
+        | "app.mediaforge"
+        | "app.iris"
+        | "app.studio"
+        | "app.aither-studio"
+        | "app.eusyra"
+        | "app.darkmatters"
+        | "app.openaw"
+        | "app.tenant"
+        | "app.gargbot"
+        | "app.gargtracker"
+        | "app.obsidian"
+        | "app.rolodex"
+        | "app.rolodex.web"
+        | "app.notes"
+        | "app.audio"
+        | "app.draw"
+        | "app.clip"
+        | "app.tasks"
+        | "app.pillars"
+        | "app.brain"
+        | "app.flamegraph"
+        | "app.neurons"
+        | "app.skills"
+        | "app.shop"
+        | "app.magnify"
+        | "app.agy"
+        | "app.music"
+        | "app.saga"
+        | "app.awxr-studio"
+        | "app.aitherone"
+        | "app.calendar.web"
+        | "shell.xr"
+        | "shell.handcam"
+        | "shell.user-hub"
+        | "stage.open"
+        | "brain.warm_kv"
+        | "brain.compact"
+        | "brain.prune_stale"
+        | "spirit.aither"
+        | "spirit.atlas"
+        | "spirit.demiurge"
+        | "spirit.lyra"
+        | "spirit.iris"
+        | "spirit.vera"
+        | "spirit.saga"
+        | "spirit.hera"
+        | "spirit.athena"
+        | "spirit.apollo"
+        | "spirit.chaos"
+        | "spirit.prometheus"
+        | "spirit.genesis"
+        | "spirit.scribe"
+        | "spirit.terra"
+        | "spirit.ignis"
+        | "spirit.hydra"
+        | "spirit.aeros"
         | "quit" => {
             let safe_arg = sanitize_ui_command_arg(cmd, &arg, body);
             cp.enqueue_cmd(cmd, safe_arg.clone());
             json!({
                 "ok": true,
                 "id": cmd,
+                "queued": true,
+                "arg": safe_arg,
+            })
+        }
+        c if c.starts_with("input.key.")
+            && c.len() <= 32
+            && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_') =>
+        {
+            let safe_arg = sanitize_ui_command_arg(c, &arg, body);
+            cp.enqueue_cmd(c, safe_arg.clone());
+            json!({
+                "ok": true,
+                "id": c,
                 "queued": true,
                 "arg": safe_arg,
             })

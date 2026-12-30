@@ -368,6 +368,163 @@ pub(crate) fn spawn_surface_with_options(
     Ok(ManagedSurface { window, webview })
 }
 
+/// Spawn a clean, standalone native desktop application window (decorated dark titlebar,
+/// taskbar/Alt+Tab visible, slim Back/Forward/Reload/Home nav bar, zero browser tab clutter)
+/// hosting a real local or dedicated AitherOS app URL directly inside WebView2.
+pub(crate) fn spawn_native_app_window(
+    event_loop: &EventLoopWindowTarget<UserEvent>,
+    proxy: EventLoopProxy<UserEvent>,
+    port: u16,
+    role: &str,
+    title: &str,
+    url: &str,
+    x_phys: i32,
+    y_phys: i32,
+    w_phys: i32,
+    h_phys: i32,
+) -> Result<ManagedSurface, String> {
+    let wb = WindowBuilder::new()
+        .with_title(title)
+        .with_decorations(true)
+        .with_transparent(false)
+        .with_always_on_top(false)
+        .with_resizable(true)
+        .with_visible(true)
+        .with_window_icon(build_aither_window_icon())
+        .with_inner_size(PhysicalSize::new(w_phys.max(360) as u32, h_phys.max(240) as u32))
+        .with_position(PhysicalPosition::new(x_phys, y_phys));
+    let window = wb
+        .build(event_loop)
+        .map_err(|e| format!("Failed to build native app window {role}: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        win32_ops::appbar::set_dark_window_backdrop(window.hwnd());
+    }
+
+    let mut init_js = build_awdesk_init_script_with_cap(role, port, None);
+    let home_url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"http://127.0.0.1:9446/\"".to_string());
+    init_js.push_str(&format!(
+        r##"
+(function() {{
+  if (window !== window.top || window.__aitherNativeNavInstalled) return;
+  window.__aitherNativeNavInstalled = true;
+  const HOME_URL = {home_url_json};
+  function sendIpc(obj) {{
+    try {{ window.ipc && window.ipc.postMessage(JSON.stringify(obj)); }} catch {{}}
+  }}
+  function injectNav() {{
+    if (!document.body || document.getElementById("__aither_native_nav")) return;
+    const style = document.createElement("style");
+    style.textContent = [
+      "#__aither_native_nav{{position:sticky;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:6px;padding:0 10px;background:#090B10;border-bottom:1px solid rgba(148,163,184,0.18);font:600 11.5px/1 'Inter','Segoe UI',system-ui,sans-serif;color:#CBD5E1;user-select:none;}}",
+      "#__aither_native_nav button{{all:unset;cursor:pointer;padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.18);background:#121620;color:#CBD5E1;font:700 12px/1 'JetBrains Mono',monospace;}}",
+      "#__aither_native_nav button:hover{{border-color:#22D3EE;color:#FFF;background:rgba(34,211,238,0.14);}}",
+      "#__aither_native_nav .nav-loc{{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11px/1.2 'JetBrains Mono',monospace;color:#94A3B8;padding:0 6px;}}",
+      ".win-controls, #btn-win-min, #btn-win-max, #btn-win-close{{display:none !important;}}",
+      ".topbar{{top:30px !important;}}",
+      ".__aither_nav_fit{{height:calc(100vh - 30px) !important;max-height:calc(100vh - 30px) !important;min-height:0 !important;}}",
+    ].join("");
+    (document.head || document.documentElement).appendChild(style);
+    const bar = document.createElement("div");
+    bar.id = "__aither_native_nav";
+    function mkBtn(txt, title, fn) {{
+      const b = document.createElement("button");
+      b.type = "button"; b.textContent = txt; b.title = title;
+      b.addEventListener("click", fn);
+      return b;
+    }}
+    bar.appendChild(mkBtn("←", "Back (Alt+Left)", () => history.back()));
+    bar.appendChild(mkBtn("→", "Forward (Alt+Right)", () => history.forward()));
+    bar.appendChild(mkBtn("↻", "Reload (F5)", () => location.reload()));
+    bar.appendChild(mkBtn("⌂", "App Home", () => {{ location.href = HOME_URL; }}));
+    const loc = document.createElement("div");
+    loc.className = "nav-loc";
+    bar.appendChild(loc);
+    bar.appendChild(mkBtn("↗", "Open in AitherBrowser", () => sendIpc({{ type: "app:open-in-browser", url: location.href }})));
+    document.body.insertBefore(bar, document.body.firstChild);
+    function fitViewportContainers() {{
+      const vh = window.innerHeight || 0;
+      if (vh < 200) return;
+      for (const el of Array.from(document.body.children)) {{
+        if (!el || el.id === "__aither_native_nav" || el.tagName === "SCRIPT" || el.tagName === "STYLE") continue;
+        const cs = window.getComputedStyle(el);
+        const h = parseFloat(cs.height || "0");
+        if (Math.abs(h - vh) <= 4 && (cs.display === "grid" || cs.display === "flex" || cs.overflow === "hidden" || cs.overflowY === "hidden")) {{
+          el.classList.add("__aither_nav_fit");
+        }}
+      }}
+    }}
+    fitViewportContainers();
+    setTimeout(fitViewportContainers, 250);
+    window.addEventListener("resize", fitViewportContainers);
+    function syncMeta() {{
+      const t = (document.title || "").trim();
+      loc.textContent = (t ? t + "  ·  " : "") + location.host + location.pathname + location.search;
+      if (t) sendIpc({{ type: "app:title", title: t }});
+    }}
+    syncMeta();
+    const mo = new MutationObserver(syncMeta);
+    const tEl = document.querySelector("title");
+    if (tEl) mo.observe(tEl, {{ childList: true, subtree: true, characterData: true }});
+    window.addEventListener("popstate", syncMeta);
+    window.addEventListener("hashchange", syncMeta);
+  }}
+  window.addEventListener("keydown", (e) => {{
+    if (e.altKey && e.key === "ArrowLeft") {{ e.preventDefault(); history.back(); }}
+    else if (e.altKey && e.key === "ArrowRight") {{ e.preventDefault(); history.forward(); }}
+    else if (e.key === "F5") {{ e.preventDefault(); location.reload(); }}
+  }}, true);
+  if (document.readyState === "loading") {{
+    document.addEventListener("DOMContentLoaded", injectNav, {{ once: true }});
+  }} else {{
+    injectNav();
+  }}
+}})();
+"##
+    ));
+    let sender_wid = window.id();
+    let proxy_ipc = proxy.clone();
+    let proxy_popup = proxy.clone();
+    let webview = build_window_webview(
+        WebViewBuilder::new()
+            .with_url(url)
+            .with_transparent(false)
+            .with_background_color((7, 8, 11, 255))
+            .with_initialization_script(&init_js)
+            .with_ipc_handler(move |req| {
+                let _ = proxy_ipc.send_event(UserEvent::WindowIpc(sender_wid, req.body().to_string()));
+            })
+            .with_new_window_req_handler(move |target_url| {
+                let low = target_url.trim().to_ascii_lowercase();
+                if low.starts_with("http://127.0.0.1:") || low.starts_with("http://localhost:") {
+                    let _ = proxy_popup.send_event(UserEvent::WindowIpc(
+                        sender_wid,
+                        json!({ "type": "app:navigate-local", "url": target_url }).to_string(),
+                    ));
+                } else if low.starts_with("http://") || low.starts_with("https://") {
+                    let _ = proxy_popup.send_event(UserEvent::WindowIpc(
+                        sender_wid,
+                        json!({ "type": "app:open-in-browser", "url": target_url }).to_string(),
+                    ));
+                }
+                false
+            }),
+        &window,
+    )
+    .map_err(|e| format!("Failed to build native app webview {role}: {e}"))?;
+
+    window.set_outer_position(PhysicalPosition::new(x_phys, y_phys));
+    window.set_inner_size(PhysicalSize::new(
+        w_phys.max(360) as u32,
+        h_phys.max(240) as u32,
+    ));
+    let _ = webview.zoom(base_webview_zoom());
+
+    Ok(ManagedSurface { window, webview })
+}
+
 fn resolve_surface_role(
     v: &Value,
     sender_wid: Option<WindowId>,
@@ -745,7 +902,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         hb_y_phys,
         hb_w_phys,
         hotbar_h_phys_init,
-        true,
+        false,
         true,
         show_hotbar_initial,
         false,
@@ -1106,6 +1263,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut bubble_snoozed_until: Option<Instant> = None;
     let mut last_bubble_payload: Option<Value> = None;
     let mut native_browser: Option<NativeBrowserWindow> = None;
+    let mut native_app_urls: HashMap<String, String> = HashMap::new();
     let mut last_avatar_alive = Instant::now();
     let mut last_avatar_reload = Instant::now();
 
@@ -1209,6 +1367,65 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             ) {
                 wmap.insert(surf.window.id(), role.to_string());
                 surfs.insert(role.to_string(), surf);
+            }
+        };
+
+        let open_native_app = |surfs: &mut HashMap<String, ManagedSurface>,
+                               wmap: &mut HashMap<WindowId, String>,
+                               urls: &mut HashMap<String, String>,
+                               role: &str,
+                               title: &str,
+                               url: &str,
+                               w_dip: f64,
+                               h_dip: f64| {
+            if let Some(existing) = surfs.get(role) {
+                existing.window.set_minimized(false);
+                existing.set_visible(true);
+                existing.window.set_title(title);
+                if urls.get(role).map(|u| u.as_str()) != Some(url) {
+                    let _ = existing.webview.load_url(url);
+                    urls.insert(role.to_string(), url.to_string());
+                }
+                existing.window.set_focus();
+                #[cfg(windows)]
+                {
+                    use tao::platform::windows::WindowExtWindows;
+                    let _ = win32_ops::control_window(&existing.window.hwnd().to_string(), "focus");
+                }
+                return;
+            }
+            let cur_rail_y = rail_y_phys.get();
+            let max_w = ((wa_w_phys as f64) * 0.92).round() as i32;
+            let max_h = (((work_bottom_phys.get() - cur_rail_y) as f64) * 0.92).round() as i32;
+            let pw = ((w_dip * scale).round() as i32).min(max_w).max(560);
+            let ph = ((h_dip * scale).round() as i32).min(max_h).max(400);
+            let x = wa_x_phys + ((wa_w_phys - pw) / 2).max(16);
+            let y = cur_rail_y + (((work_bottom_phys.get() - cur_rail_y) - ph) / 2).max(12);
+            match spawn_native_app_window(
+                elwt,
+                proxy.clone(),
+                port,
+                role,
+                title,
+                url,
+                x,
+                y,
+                pw,
+                ph,
+            ) {
+                Ok(surf) => {
+                    #[cfg(windows)]
+                    {
+                        use tao::platform::windows::WindowExtWindows;
+                        let _ = win32_ops::control_window(&surf.window.hwnd().to_string(), "focus");
+                    }
+                    wmap.insert(surf.window.id(), role.to_string());
+                    urls.insert(role.to_string(), url.to_string());
+                    surfs.insert(role.to_string(), surf);
+                }
+                Err(e) => {
+                    crate::log_startup(&format!("open_native_app({role}) failed: {e}"));
+                }
             }
         };
 
@@ -1887,14 +2104,90 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             }
                         }
                     }
-                    "app.strata" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=strata", "human", left_visible),
-                    "app.nexus" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=nexus", "human", left_visible),
-                    "app.lockbox" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=lockbox", "human", left_visible),
-                    "app.artcraft" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=artcraft", "human", left_visible),
-                    "app.business" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=business", "human", left_visible),
-                    "app.pulse" | "app.pulse.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=pulse", "human", left_visible),
-                    "app.cmdctr.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=mission-control", "human", left_visible),
-                    "app.expeditions" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=expeditions", "human", left_visible),
+                    "app.awgit" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:demi",
+                        "Demi · Code Architect & Forge Studio",
+                        "http://127.0.0.1:9446/apps/demi/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.strata" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:strata",
+                        "AitherStrata Files",
+                        "http://127.0.0.1:9445/",
+                        1360.0,
+                        880.0,
+                    ),
+                    "app.nexus" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:nexus",
+                        "AitherNexus",
+                        "http://127.0.0.1:8225/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.lockbox" | "app.secrets" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:security",
+                        "MicroSec Shield & Patches",
+                        "http://127.0.0.1:9446/security",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.artcraft" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:artcraft",
+                        "ArtCraft · Image Studio",
+                        "http://127.0.0.1:9446/studio?tab=craft",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.business" | "app.cmdctr.web" | "app.ops" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:ops",
+                        "Mission Control · Ops",
+                        "http://127.0.0.1:9446/ops",
+                        1360.0,
+                        880.0,
+                    ),
+                    "app.pulse" | "app.pulse.web" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "mission-control",
+                            "AitherOS Mission Control",
+                            "/mission-control",
+                            1540.0,
+                            960.0,
+                            false,
+                        );
+                    }
+                    "app.expeditions" => {
+                        open_panel(
+                            &mut surfaces,
+                            &mut win_to_role,
+                            "expedition",
+                            "AitherOS Expeditions",
+                            "/expedition",
+                            760.0,
+                            580.0,
+                            false,
+                        );
+                    }
                     "expedition.open" => {
                         open_panel(
                             &mut surfaces,
@@ -1934,32 +2227,137 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             );
                         }
                     }
-                    "app.mail" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=mail", "human", left_visible),
-                    "app.dreams" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=dreams", "human", left_visible),
-                    "app.fusion" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=fusion", "human", left_visible),
-                    "app.mediaforge" => open_browser(&mut native_browser, "https://app.aitherium.com/studio?mode=media", "human", left_visible),
-                    "app.darkmatters" => open_browser(&mut native_browser, "https://aitherium.com/?app=darkmatters", "human", left_visible),
-                    "app.openaw" => open_browser(&mut native_browser, "https://www.openaw.org", "human", left_visible),
-                    "app.tenant" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=tenant", "human", left_visible),
-                    "app.gargbot" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=gargbot", "human", left_visible),
-                    "app.gargtracker" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=gargtracker", "human", left_visible),
-                    "app.obsidian" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=obsidian", "human", left_visible),
-                    "app.rolodex.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=rolodex", "human", left_visible),
-                    "app.ctrlctr" => {
+                    "app.mail" => {
+                        let wins = win32_ops::list_open_windows();
+                        let mail_hwnd = wins
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|w| {
+                                    let t = w.get("title").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                                    let p = w.get("proc").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                                    (t.contains("proton mail") && !t.contains("bridge"))
+                                        || p.contains("proton mail")
+                                        || p.contains("protonmail")
+                                })
+                            })
+                            .and_then(|w| w.get("hwnd").and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        if !mail_hwnd.is_empty() {
+                            let _ = win32_ops::control_window(&mail_hwnd, "focus");
+                        } else {
+                            open_native_app(
+                                &mut surfaces,
+                                &mut win_to_role,
+                                &mut native_app_urls,
+                                "app:mail",
+                                "Proton Mail",
+                                "https://mail.proton.me/",
+                                1280.0,
+                                840.0,
+                            );
+                        }
+                    }
+                    "app.dreams" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:dreams",
+                        "Aither Dreams",
+                        "http://127.0.0.1:9446/dreams",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.fusion" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:fusion",
+                        "Aither Fusion Center",
+                        "http://127.0.0.1:9446/fusion",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.iris" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:iris",
+                        "Iris · Visual Artisan & Media Director",
+                        "http://127.0.0.1:9446/apps/iris/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.mediaforge" | "app.studio" | "app.aither-studio" | "app.eusyra" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:eusyra-studio",
+                        "Eusyra Studio · Film, Sound DAW & Cast Stage",
+                        "http://127.0.0.1:9446/apps/eusyra-studio/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.darkmatters" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:dark-matters",
+                        "Dark Matters · The Lattice Realm",
+                        "http://127.0.0.1:9446/apps/dark-matters/",
+                        1400.0,
+                        900.0,
+                    ),
+                    "app.openaw" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:openaw",
+                        "openAW",
+                        "https://www.openaw.org/",
+                        1280.0,
+                        840.0,
+                    ),
+                    "app.tenant" | "app.gargbot" => {
+                        dispatch_queue.push(("tenant.show".to_string(), None));
+                    }
+                    "app.gargtracker" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:gargtracker",
+                        "GargTracker & Resume Forge",
+                        "http://127.0.0.1:8792/",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.obsidian" => {
+                        win32_ops::open_url("obsidian://open");
+                    }
+                    "app.rolodex.web" => {
                         open_panel(
                             &mut surfaces,
                             &mut win_to_role,
-                            "mission-control",
-                            "AitherOS Mission Control",
-                            "/mission-control",
-                            1540.0,
-                            960.0,
+                            "launcher",
+                            "AitherOS App Launcher",
+                            "/launcher",
+                            760.0,
+                            600.0,
                             false,
                         );
                     }
+                    "app.ctrlctr" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:settings",
+                        "AitherOS Settings",
+                        "http://127.0.0.1:9446/settings",
+                        1200.0,
+                        820.0,
+                    ),
                     "app.notes" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("notes")),
                     "app.audio" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect")),
-                    "app.secrets" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=lockbox", "human", left_visible),
                     "app.draw" | "app.clip" => {
                         open_panel(
                             &mut surfaces,
@@ -1972,45 +2370,192 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             false,
                         );
                     }
-                    "app.tasks" => {
-                        open_panel(
-                            &mut surfaces,
-                            &mut win_to_role,
-                            "expedition",
-                            "AitherOS Expeditions",
-                            "/expedition",
-                            760.0,
-                            580.0,
-                            false,
-                        );
+                    "app.tasks" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:tasks",
+                        "AitherOS Tasks",
+                        "http://127.0.0.1:9446/tasks",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.pillars" | "app.brain" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:pillars",
+                        "Six Pillars Cognitive Spine",
+                        "http://127.0.0.1:9446/brain",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.flamegraph" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:pillars",
+                        "Six Pillars · FlameGraph",
+                        "http://127.0.0.1:9446/brain#flame",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.neurons" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:pillars",
+                        "Six Pillars · Neurons",
+                        "http://127.0.0.1:9446/brain#neurons",
+                        1380.0,
+                        880.0,
+                    ),
+                    "app.skills" | "app.shop" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:skills",
+                        "Aither SkillHub",
+                        "http://127.0.0.1:9446/skills",
+                        1320.0,
+                        860.0,
+                    ),
+                    "app.magnify" => {
+                        win32_ops::open_magnify();
                     }
-                    "app.eusyra" | "app.iris" => open_browser(&mut native_browser, "https://app.aitherium.com/studio?mode=media", "human", left_visible),
-                    "app.saga"
-                    | "app.music"
-                    | "app.wallets"
-                    | "app.aither-aac"
-                    | "app.aither-studio"
-                    | "app.awxr-studio"
-                    | "app.agy"
-                    | "app.flamegraph"
-                    | "app.magnify"
-                    | "app.neurons"
-                    | "app.pillars"
-                    | "app.skills"
-                    | "app.shop" => {
-                        let slug = cmd.trim_start_matches("app.");
-                        open_browser(&mut native_browser, &format!("https://app.aitherium.com/solo?app={slug}"), "human", left_visible);
+                    "app.agy" => {
+                        let wins = win32_ops::list_open_windows();
+                        let agy_hwnd = wins
+                            .as_array()
+                            .and_then(|arr| {
+                                arr.iter().find(|w| {
+                                    let t = w.get("title").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                                    let p = w.get("proc").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
+                                    t.contains("antigravity") || p.contains("antigravity")
+                                })
+                            })
+                            .and_then(|w| w.get("hwnd").and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        if !agy_hwnd.is_empty() {
+                            let _ = win32_ops::control_window(&agy_hwnd, "focus");
+                        } else {
+                            open_panel(
+                                &mut surfaces,
+                                &mut win_to_role,
+                                "launcher",
+                                "AitherOS App Launcher",
+                                "/launcher",
+                                760.0,
+                                600.0,
+                                false,
+                            );
+                        }
                     }
-                    "a2ui.salescompel" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=salescompel", "human", left_visible),
-                    "a2ui.zeroauthy" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=zeroauthy", "human", left_visible),
-                    "spirit.atlas" | "spirit.demiurge" | "spirit.lyra" | "spirit.saga" => {
-                        let sp = cmd.trim_start_matches("spirit.");
-                        open_browser(&mut native_browser, &format!("https://app.aitherium.com/solo?app={sp}"), "human", left_visible);
-                    }
+                    "app.music" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:music",
+                        "Aither Music",
+                        "https://music.youtube.com/",
+                        1180.0,
+                        800.0,
+                    ),
+                    "app.saga" | "spirit.saga" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:saga",
+                        "Saga · World Builder & Story Studio",
+                        "http://127.0.0.1:9446/apps/saga/",
+                        1360.0,
+                        880.0,
+                    ),
+                    "app.awxr-studio" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:xr",
+                        "AWXR Spatial Studio",
+                        "http://127.0.0.1:9446/studio?tab=xr",
+                        1360.0,
+                        860.0,
+                    ),
+                    "app.wallets" | "app.aither-aac" | "a2ui.salescompel" | "a2ui.zeroauthy" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:ops",
+                        "AitherOS Local Suite",
+                        "http://127.0.0.1:9446/ops",
+                        1360.0,
+                        880.0,
+                    ),
+                    "spirit.aither" => open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("connect")),
+                    "spirit.atlas" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:atlas",
+                        "Atlas · Fleet & Project Orchestrator",
+                        "http://127.0.0.1:9446/apps/atlas/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "spirit.demiurge" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:demi",
+                        "Demi · Code Architect & Forge Studio",
+                        "http://127.0.0.1:9446/apps/demi/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "spirit.iris" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:iris",
+                        "Iris · Visual Artisan & Media Director",
+                        "http://127.0.0.1:9446/apps/iris/",
+                        1380.0,
+                        880.0,
+                    ),
+                    "spirit.vera" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:vera",
+                        "Vera · The Herald (Editorial & Spec Studio)",
+                        "http://127.0.0.1:9446/apps/vera/",
+                        1360.0,
+                        880.0,
+                    ),
+                    "spirit.hera" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:hera",
+                        "Hera · The Wire (Newsroom & Growth Ops)",
+                        "http://127.0.0.1:9446/apps/hera/",
+                        1360.0,
+                        880.0,
+                    ),
                     c if c.starts_with("spirit.") => {
-                        let sp = c.trim_start_matches("spirit.").trim();
+                        let sp = c.trim_start_matches("spirit.").trim().to_ascii_lowercase();
                         if !sp.is_empty() && sp.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
-                            open_browser(&mut native_browser, &format!("https://app.aitherium.com/solo?app={sp}"), "human", left_visible);
+                            open_native_app(
+                                &mut surfaces,
+                                &mut win_to_role,
+                                &mut native_app_urls,
+                                "app:command-center",
+                                "Aither Command Center",
+                                &format!("http://127.0.0.1:9446/?spirit={sp}"),
+                                1380.0,
+                                880.0,
+                            );
                             if let Some(s) = surfaces.get("right") {
                                 s.dispatch_js("spirit-focus", &json!({ "spirit": sp }));
                             }
@@ -2300,8 +2845,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     "note.new" => {
                         open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("notes"));
                     }
-                    "shell.xr" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr", "human", left_visible),
-                    "shell.handcam" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=xr&mode=handcam", "human", left_visible),
+                    "shell.xr" | "shell.handcam" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:xr",
+                        "AWXR Spatial Studio",
+                        "http://127.0.0.1:9446/studio?tab=xr",
+                        1360.0,
+                        860.0,
+                    ),
                     "shell.system" | "shell.model-posture" => {
                         open_right_tab(&surfaces, &mut avatar_fairy, left_visible, &mut right_visible, hotbar_visible, winstrip_visible, Some("system"));
                     }
@@ -2718,7 +3271,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     "shell.mouse-cycle" => cycle_mouse_mode(&surfaces, &mut osd_hide_at),
                     "app.calendar" => set_calendar_open(&surfaces, !calendar_open, &mut calendar_open, &mut calendar_opened_at),
                     "calendar.close" => set_calendar_open(&surfaces, false, &mut calendar_open, &mut calendar_opened_at),
-                    "app.calendar.web" => open_browser(&mut native_browser, "https://app.aitherium.com/solo?app=calendar", "human", left_visible),
+                    "app.calendar.web" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:calendar",
+                        "AitherOS Calendar",
+                        "http://127.0.0.1:9446/calendar",
+                        1280.0,
+                        840.0,
+                    ),
                     "bubble.open" | "bubble.toggle" => {
                         let currently_vis = surfaces
                             .get("bubble")
@@ -2827,9 +3389,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             }
                         }
                     }
-                    "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => {
-                        open_browser(&mut native_browser, "https://app.aitherium.com/one", "human", left_visible);
-                    }
+                    "shell.user-hub" | "app.profile" | "app.aitherone" | "console.open" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:aitherone",
+                        "AitherOne",
+                        "http://127.0.0.1:8224/",
+                        1440.0,
+                        920.0,
+                    ),
                     "settings.open" | "app.cmdctr" | "mission-control" | "app.awsettings" => {
                         open_panel(
                             &mut surfaces,
@@ -3104,9 +3673,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             );
                         }
                     }
-                    "stage.open" => {
-                        open_browser(&mut native_browser, "https://aitherium.com/?app=darkmatters", "human", left_visible);
-                    }
+                    "stage.open" => open_native_app(
+                        &mut surfaces,
+                        &mut win_to_role,
+                        &mut native_app_urls,
+                        "app:dark-matters",
+                        "Dark Matters · The Lattice Realm",
+                        "http://127.0.0.1:9446/apps/dark-matters/",
+                        1400.0,
+                        900.0,
+                    ),
                     "rooms.toggle" | "osapp.spaces" => {
                         set_workspace_menu_open(
                             &surfaces,
@@ -4721,6 +5297,35 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             if let Some(ws) = v.get("workspace") {
                                 for s in surfaces.values() {
                                     s.dispatch_js("workspace-changed", ws);
+                                }
+                            }
+                        }
+                        "app:title" => {
+                            if let Some(t) = v.get("title").and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                                if let Some(role) = resolve_surface_role(&v, sender_wid, &surfaces, &win_to_role) {
+                                    if let Some(s) = surfaces.get(&role) {
+                                        s.window.set_title(t);
+                                    }
+                                }
+                            }
+                        }
+                        "app:navigate-local" => {
+                            if let Some(u) = v.get("url").and_then(|x| x.as_str()).map(|s| s.trim()) {
+                                if let Some(role) = resolve_surface_role(&v, sender_wid, &surfaces, &win_to_role) {
+                                    if let Some(s) = surfaces.get(&role) {
+                                        let _ = s.webview.load_url(u);
+                                        native_app_urls.insert(role, u.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        "app:open-in-browser" => {
+                            if let Some(u) = v.get("url").and_then(|x| x.as_str()).map(|s| s.trim()) {
+                                let low = u.to_ascii_lowercase();
+                                if is_safe_launch_target(u)
+                                    && (low.starts_with("http://") || low.starts_with("https://"))
+                                {
+                                    open_browser(&mut native_browser, u, "human", left_visible);
                                 }
                             }
                         }

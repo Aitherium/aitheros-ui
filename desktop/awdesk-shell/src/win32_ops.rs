@@ -215,6 +215,37 @@ pub fn open_osk() {
 }
 
 #[allow(dead_code)]
+pub fn open_magnify() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let _ = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let op_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let tgt_w: Vec<u16> = "Magnify.exe\0".encode_utf16().collect();
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op_w.as_ptr(),
+            tgt_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_detached("awnix-magnify", &["toggle"]);
+    }
+}
+
+#[allow(dead_code)]
 pub fn open_snip() {
     #[cfg(windows)]
     open_url("ms-screenclip:");
