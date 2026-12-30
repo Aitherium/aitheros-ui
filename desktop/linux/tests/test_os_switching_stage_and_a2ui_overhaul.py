@@ -822,3 +822,11 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     for hv in ("family-hearth", "personal-mail", "notes-calendar", "files-homestead", "media-sound"):
         assert f'data-homeos-view="{hv}"' in idx
         assert f'"{hv}"' in hjs
+
+    # 7. Life Verbs & Keyword Intent Engine owned exclusively by HomeOS (shell=hearth), NEVER AitherOS
+    assert 'id="home-verbs-bar"' in idx and 'data-tier-scope="hearth-only"' in idx
+    for lv in ("home", "shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"):
+        assert f'data-home-verb="{lv}"' in idx
+    assert 'body[data-shell="hearth"] .home-verbs-bar[data-tier-scope="hearth-only"]' in hcss
+    assert "scrollbar-width: none" in hcss and ".home-verbs-bar::-webkit-scrollbar" in hcss
+    assert "detectHomeVerbFromText" in hjs and "activateHomeVerb" in hjs

@@ -6280,6 +6280,12 @@
       }
       return;
     }
+    const homeVerbBtn = e.target.closest("[data-home-verb]");
+    if (homeVerbBtn) {
+      togglePopover(false);
+      activateHomeVerb(homeVerbBtn.dataset.homeVerb || "home");
+      return;
+    }
     const homeosViewBtn = e.target.closest("[data-homeos-view]");
     if (homeosViewBtn) {
       togglePopover(false);
@@ -6464,6 +6470,15 @@
     "files-homestead": { title: "Files & Homestead Vault",     shell: "hearth",   badge: "HOMEOS · VAULT",   nativeApp: "files" },
     "media-sound":     { title: "Media, Photos & Sound",       shell: "hearth",   badge: "HOMEOS · MEDIA",   nativeApp: "photos" },
     "browser":         { title: "HomeOS Web Reader",           shell: "hearth",   badge: "HOMEOS · WEB",     nativeApp: "browser" },
+    "verb-shop":       { title: "HomeOS · Shop & Compare",     shell: "hearth",   badge: "LIFE · SHOP",      nativeApp: "browser" },
+    "verb-create":     { title: "HomeOS · Create Studio",      shell: "hearth",   badge: "LIFE · CREATE",    nativeApp: "artcraft" },
+    "verb-research":   { title: "HomeOS · Deep Research",      shell: "hearth",   badge: "LIFE · RESEARCH",  nativeApp: "browser" },
+    "verb-news":       { title: "HomeOS · News Briefing",      shell: "hearth",   badge: "LIFE · NEWS",      nativeApp: "browser" },
+    "verb-watch":      { title: "HomeOS · Watch & Guides",     shell: "hearth",   badge: "LIFE · WATCH",     nativeApp: "photos" },
+    "verb-read":       { title: "HomeOS · Reading Room",       shell: "hearth",   badge: "LIFE · READ",      nativeApp: "browser" },
+    "verb-fix":        { title: "HomeOS · Fix & Troubleshoot", shell: "hearth",   badge: "LIFE · FIX",       nativeApp: "gobbonet" },
+    "verb-locate":     { title: "HomeOS · Locate & Weather",   shell: "hearth",   badge: "LIFE · LOCATE",    nativeApp: "browser" },
+    "verb-finance":    { title: "HomeOS · Finance & Budget",   shell: "hearth",   badge: "LIFE · FINANCE",   nativeApp: "aitherone" },
     // AitherOS Dev & Platform Windows
     "opencopilot":     { title: "OpenCopilot & ForgeIDE",      shell: "aitheros", badge: "IDE · FUSION",     nativeApp: "opencopilot" },
     "terminal":        { title: "AitherShell & awnix",         shell: "aitheros", badge: "SHELL · AWSH",     nativeApp: "terminal" },
@@ -6503,6 +6518,65 @@
     if (a === "mission-control") return openInOsWindow("router", { subtab: "fleet" });
     if (a === "expeditions" || a === "decisions") return openInOsWindow("opencopilot");
     return openInOsWindow("opencopilot");
+  }
+
+  const HOME_VERB_META = {
+    home:     { label: "Home",     placeholder: "What would you like to do at home today?" },
+    shop:     { label: "Shop",     placeholder: "Compare products, specs, prices, or gift ideas…" },
+    create:   { label: "Create",   placeholder: "Describe a story, flyer, checklist, or page to create…" },
+    research: { label: "Research", placeholder: "Ask a deep research question with sources…" },
+    news:     { label: "News",     placeholder: "News topic or press Go for today's briefing…" },
+    watch:    { label: "Watch",    placeholder: "Find talks, tutorials, documentaries, or films…" },
+    listen:   { label: "Listen",   placeholder: "Play ambient sound or find podcasts & music…" },
+    read:     { label: "Read",     placeholder: "Topic, book summary, or article to read calmly…" },
+    fix:      { label: "Fix",      placeholder: "Describe a household, tech, or device issue to fix…" },
+    locate:   { label: "Locate",   placeholder: "Search weather, places, directions, or local services…" },
+    social:   { label: "Social",   placeholder: "Explore OpenAW Spaces & community chat…" },
+    finance:  { label: "Finance",  placeholder: "Track budget items or ask a finance question…" },
+  };
+
+  function detectHomeVerbFromText(raw) {
+    const t = String(raw || "").trim();
+    if (!t) return "";
+    if (/\b(shop|buy|price|deal|deals|compare\s+products?|gift|cart|purchase)\b/i.test(t)) return "shop";
+    if (/\b(create|draw|design|write|draft|sketch|compose|make\s+a)\b/i.test(t)) return "create";
+    if (/\b(research|study|compare|analyze|deep\s+dive|citations?)\b/i.test(t)) return "research";
+    if (/\b(news|headline|headlines|today|briefing|breaking|world\s+update)\b/i.test(t)) return "news";
+    if (/\b(watch|movie|movies|video|videos|stream|tv|film|trailer)\b/i.test(t)) return "watch";
+    if (/\b(listen|music|audio|podcast|podcasts|rain|soundscape|song|playlist)\b/i.test(t)) return "listen";
+    if (/\b(read|article|articles|book|books|digest|essay|paper)\b/i.test(t)) return "read";
+    if (/\b(fix|repair|debug|troubleshoot|broken|solve|won'?t\s+start|isn'?t\s+working)\b/i.test(t)) return "fix";
+    if (/\b(locate|map|maps|place|places|near\s+me|weather|directions|forecast)\b/i.test(t)) return "locate";
+    if (/\b(social|friends|community|feed|spaces|hangout)\b/i.test(t)) return "social";
+    if (/\b(finance|budget|money|stock|stocks|tax|taxes|savings|mortgage|expense)\b/i.test(t)) return "finance";
+    return "";
+  }
+
+  function setActiveHomeVerbPill(verb) {
+    const v = HOME_VERB_META[verb] ? verb : "home";
+    document.querySelectorAll(".home-verb-btn[data-home-verb]").forEach((btn) => {
+      const active = btn.dataset.homeVerb === v;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  async function activateHomeVerb(verbName, initialQuery = "") {
+    const v = HOME_VERB_META[String(verbName || "").toLowerCase()] ? String(verbName).toLowerCase() : "home";
+    setActiveHomeVerbPill(v);
+    if (v === "home") {
+      if (inOsWmState.activeId) minimizeInOsWindow(inOsWmState.activeId);
+      setScene(state.cards && state.cards.length ? "cards" : "seed");
+      if (dom.promptInput) dom.promptInput.placeholder = COMPOSER_MODES.grow.homePlaceholder;
+      return;
+    }
+    if (v === "listen") {
+      return openInOsWindow("media-sound", { subtab: "sound", initialQuery });
+    }
+    if (v === "social") {
+      return openInOsWindow("family-hearth", { subtab: initialQuery ? "spaces" : "feed", initialQuery });
+    }
+    return openInOsWindow(`verb-${v}`, { verb: v, initialQuery });
   }
 
   async function openHomeOsView(viewName, initialQuery = "") {
@@ -7113,6 +7187,11 @@
             </div>
             <label class="win-row"><span>Volume</span><input type="range" min="1" max="100" value="30" data-sound-vol /></label>
             <div class="win-list-item" data-sound-status>Idle · Click a soundscape to play gently right inside HomeOS.</div>
+            <form class="win-row" data-listen-form autocomplete="off">
+              <input class="win-input" style="flex:1 1 auto" data-listen-q value="${escapeHtml(opts.initialQuery || "")}" placeholder="Search podcasts, albums, or calm audio topics…" />
+              <button type="submit" class="win-btn">Find Audio</button>
+            </form>
+            <div class="win-list" data-listen-results></div>
           </div>
         `;
         const stopSound = () => {
@@ -7158,6 +7237,23 @@
             inOsWmState.activeAudio.gain.gain.value = Number(ev.target.value) / 400;
           }
         });
+        const runAudioFind = async (qTxt) => {
+          const q = String(qTxt || "").trim();
+          const rEl = pane.querySelector("[data-listen-results]");
+          if (!q || !rEl) return;
+          rEl.innerHTML = `<div class="win-list-item"><span>Finding audio for "${escapeHtml(q)}"…</span></div>`;
+          let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: `Recommend music, podcasts, or audio for: ${q}` }) });
+          if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(`Recommend music, podcasts, or audio for: ${q}`, { mode: "listen", needWebSearch: true });
+          const rows = [];
+          if (res && res.answer) rows.push(`<div class="win-list-item"><strong>🎵 Audio Picks</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+          (res && Array.isArray(res.results) ? res.results : []).forEach((it) => rows.push(`<div class="win-list-item"><strong>${escapeHtml(it.title || it.url || "Audio")}</strong><span>${escapeHtml(it.snippet || "")}</span></div>`));
+          rEl.innerHTML = rows.join("") || `<div class="win-list-item"><span>No matches found.</span></div>`;
+        };
+        pane.querySelector("[data-listen-form]").addEventListener("submit", (ev) => {
+          ev.preventDefault();
+          runAudioFind(pane.querySelector("[data-listen-q]").value);
+        });
+        if (opts.initialQuery) runAudioFind(opts.initialQuery);
       } else {
         pane.innerHTML = `
           <div class="win-pane">
@@ -7180,6 +7276,142 @@
           }
         });
       }
+      return;
+    }
+
+    // ─── HomeOS: Life Verb Workspaces (Shop, Create, Research, News, Watch, Read, Fix, Locate, Finance) ───
+    if (winId.startsWith("verb-")) {
+      const verb = winId.slice(5);
+      const vMeta = HOME_VERB_META[verb] || HOME_VERB_META.research;
+      const defaultQueries = {
+        news: "Today's top world, science, and technology headlines",
+        watch: "Top recommended talks, science explainers, and documentaries",
+        locate: "Check local weather forecast or search a place",
+      };
+      const isCreate = verb === "create";
+      const isFinance = verb === "finance";
+      bodyEl.innerHTML = `
+        <form class="win-row" data-hv-form autocomplete="off">
+          <input class="win-input" style="flex:1 1 auto" data-hv-input value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(vMeta.placeholder)}" />
+          <button type="submit" class="win-btn">${isCreate ? "Create" : isFinance ? "Ask / Analyze" : "Go"}</button>
+        </form>
+        ${isFinance ? `
+          <div class="win-pane">
+            <strong>Monthly Budget &amp; Expense Tracker (Saved in HomeOS)</strong>
+            <div class="win-row">
+              <input class="win-input" style="flex:2 1 160px" data-fin-label placeholder="Item (e.g. Groceries, Electric)" />
+              <input class="win-input" style="flex:1 1 90px" type="number" step="0.01" data-fin-amt placeholder="Amount ($)" />
+              <button type="button" class="win-btn" data-fin-add>+ Add</button>
+            </div>
+            <div class="win-list" data-fin-list></div>
+          </div>
+        ` : ""}
+        ${isCreate ? `
+          <div class="win-pane">
+            <strong>Draft &amp; Save to Homestead Vault</strong>
+            <input class="win-input" data-cr-name placeholder="creation.md" />
+            <textarea class="win-textarea" rows="5" data-cr-body placeholder="Generated draft appears here — edit freely and save…"></textarea>
+            <div class="win-row"><button type="button" class="win-btn" data-cr-save>Save to Homestead Files</button></div>
+          </div>
+        ` : ""}
+        <div class="win-list" data-hv-results></div>
+      `;
+      const resEl = bodyEl.querySelector("[data-hv-results]");
+      const inpEl = bodyEl.querySelector("[data-hv-input]");
+
+      if (isFinance) {
+        const renderBudget = () => {
+          const rows = lsGetJson("hearth.homeos.budget", []);
+          const total = rows.reduce((acc, r) => acc + Number(r.amount || 0), 0);
+          const listEl = bodyEl.querySelector("[data-fin-list]");
+          listEl.innerHTML = `<div class="win-list-item"><strong>Total Tracked: $${total.toFixed(2)}</strong></div>` + rows.map((r, idx) => `
+            <div class="win-list-item">
+              <div class="win-row" style="justify-content:space-between">
+                <span>${escapeHtml(r.label)} — <strong>$${Number(r.amount || 0).toFixed(2)}</strong></span>
+                <button type="button" class="win-ctl-btn" data-fin-del="${idx}">✕</button>
+              </div>
+            </div>
+          `).join("");
+          listEl.querySelectorAll("[data-fin-del]").forEach((b) => b.addEventListener("click", () => {
+            const cur = lsGetJson("hearth.homeos.budget", []);
+            cur.splice(Number(b.dataset.finDel), 1);
+            lsSetJson("hearth.homeos.budget", cur);
+            renderBudget();
+          }));
+        };
+        bodyEl.querySelector("[data-fin-add]").addEventListener("click", () => {
+          const lbl = bodyEl.querySelector("[data-fin-label]").value.trim();
+          const amt = parseFloat(bodyEl.querySelector("[data-fin-amt]").value);
+          if (!lbl || Number.isNaN(amt)) return;
+          const cur = lsGetJson("hearth.homeos.budget", []);
+          cur.unshift({ label: lbl, amount: amt });
+          lsSetJson("hearth.homeos.budget", cur.slice(0, 50));
+          bodyEl.querySelector("[data-fin-label]").value = "";
+          bodyEl.querySelector("[data-fin-amt]").value = "";
+          renderBudget();
+        });
+        renderBudget();
+      }
+
+      if (isCreate) {
+        bodyEl.querySelector("[data-cr-save]").addEventListener("click", async () => {
+          const name = bodyEl.querySelector("[data-cr-name]").value.trim() || `creation-${Date.now()}.md`;
+          const content = bodyEl.querySelector("[data-cr-body]").value;
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/files", { method: "POST", body: JSON.stringify({ name, content }) });
+          } else {
+            const files = lsGetJson("hearth.homeos.files", []).filter((x) => x.name !== name);
+            files.unshift({ name, content, size_bytes: content.length, location: "Homestead" });
+            lsSetJson("hearth.homeos.files", files.slice(0, 40));
+          }
+          showHearthToast(`Saved ${name} to Homestead Vault`);
+        });
+      }
+
+      const runVerbQuery = async (rawQ) => {
+        const q = String(rawQ || "").trim() || defaultQueries[verb] || "";
+        if (!q) {
+          resEl.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(vMeta.label)}</strong><span>${escapeHtml(vMeta.placeholder)}</span></div>`;
+          return;
+        }
+        resEl.innerHTML = `<div class="win-list-item"><span>Working on ${escapeHtml(vMeta.label)}: "${escapeHtml(q)}"…</span></div>`;
+        const verbPromptMap = {
+          shop: `Compare top options, pros/cons, and typical prices for: ${q}`,
+          create: `Create a clean, well-structured draft for: ${q}`,
+          research: `Provide a thorough research synthesis with key facts for: ${q}`,
+          news: `Summarize key verified developments and headlines for: ${q}`,
+          watch: `Recommend specific high-quality talks, guides, or films with summaries for: ${q}`,
+          read: `Provide a clear, engaging long-form summary and reading picks for: ${q}`,
+          fix: `Give clear, safe step-by-step troubleshooting steps to fix: ${q}`,
+          locate: `Provide clear location, weather, or place information for: ${q}`,
+          finance: `Answer clearly with practical financial breakdown for: ${q}`,
+        };
+        const promptToSend = verbPromptMap[verb] || q;
+        let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: promptToSend }) });
+        if (!res || res.offline || res.ok === false) {
+          res = await askRemoteOrParentAi(promptToSend, { mode: verb, needWebSearch: verb !== "create" });
+        }
+        if (isCreate && res && res.answer) {
+          const crBody = bodyEl.querySelector("[data-cr-body]");
+          const crName = bodyEl.querySelector("[data-cr-name]");
+          if (crBody) crBody.value = res.answer;
+          if (crName && !crName.value) crName.value = `${q.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 36) || "draft"}.md`;
+        }
+        const blocks = [];
+        if (res && res.answer) {
+          blocks.push(`<div class="win-list-item"><strong>✦ ${escapeHtml(vMeta.label)} Result</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+        }
+        (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
+          blocks.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || r.url || "Source")}</strong><small>${escapeHtml(r.url || "")}</small><span>${escapeHtml(r.snippet || "")}</span></div>`);
+        });
+        resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>No results returned right now — try refining your query above.</span></div>`;
+      };
+
+      bodyEl.querySelector("[data-hv-form]").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        runVerbQuery(inpEl ? inpEl.value : "");
+      });
+      await runVerbQuery(opts.initialQuery || "");
       return;
     }
 
@@ -7404,7 +7636,7 @@
             appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
           } else if (head === "mcp" || head === "tasks" || head === "docs") {
             const slug = await resolveActiveWorkspaceSlug();
-            if (!slug) { appendLog("No active OpenAW workspace selected (sign in to openaw.org or run locally on awnix0)."); return; }
+            if (!slug) { appendLog("No active OpenAW workspace selected (sign in to openaw.org or run locally)."); return; }
             const ep = head === "mcp" ? `/api/workspaces/${encodeURIComponent(slug)}/mcp-servers` : `/api/projects/${encodeURIComponent(slug)}/${head}`;
             const r = await workspaceFetch(ep);
             appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
@@ -7559,7 +7791,7 @@
       } else {
         pane.innerHTML = `<div class="win-list">
           <div class="win-list-item"><strong>RTX 5090 (awzeal CUDA · batch=1)</strong><span>174.4 tok/s decode · AitherZeal-35B QAT</span></div>
-          <div class="win-list-item"><strong>DGX Spark (AitherMesh 100.64.0.1 · batch=1)</strong><span>121.1 tok/s decode · AitherZeal-35B-Engineer / AitherApex-284B</span></div>
+          <div class="win-list-item"><strong>DGX Spark (Cluster Mesh · batch=1)</strong><span>121.1 tok/s decode · AitherZeal-35B-Engineer / AitherApex-284B</span></div>
           <div class="win-list-item"><strong>2× H100 Fleet Node (batch=1)</strong><span>68.9 tok/s decode · 1.04M ctx 3FS Tiered KV (7.76×)</span></div>
         </div>`;
       }
@@ -7733,6 +7965,13 @@
     } else if (String(state.activeTheme || "").toLowerCase() === "fairies") {
       dispatchFairiesLocalAction("conductor_dispatch", { goal: val });
     } else {
+      if (String(state.activeTheme || "").toLowerCase() === "hearth") {
+        const matchedVerb = detectHomeVerbFromText(val);
+        if (matchedVerb && matchedVerb !== "home") {
+          activateHomeVerb(matchedVerb, val);
+          return;
+        }
+      }
       growFromPrompt(val);
     }
   });
