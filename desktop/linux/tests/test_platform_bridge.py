@@ -1,0 +1,570 @@
+"""Comprehensive unit & loopback HTTP integration tests for awnix_platform_bridge.py.
+
+Covers:
+  1. GET /api/apps/catalog & POST /api/apps/launch (native .desktop + 10 flagship + OccupySaaS services, allowlist security, Hyprland focus)
+  2. GET /api/platform/summary (concurrent 1.5s probes, 15s TTL cache, ?force=1, secret scrubbing)
+  3. 6-Layer 2,022+ MCP Architecture on GET /api/mcp/tools, POST /api/mcp/call & /api/mcp/decisions/*:
+     - 2-hop --routed progressive disclosure (hard 1..8 schema cap, 3 meta-tools)
+     - Per-agent capability envelopes (Prospero/Demiurge/Atlas/Athena) + A2A delegate_to handoff
+     - 3-step LoRA trace (:intent-slot-router -> :tool-reach schema validation + 1 self-repair -> :ignis post-check)
+     - Read-Auto (<=4 hops) vs Write-Gated Decision Card staging (202, ok:false, pending_approval) & exact-payload replay
+     - Decoy tools quarantine & awtoll telemetry logging
+  4. GET /api/packs-skills & POST /api/packs-skills/action (37 packs, 112 skills, 102 bricks, 62 Forge personas across 11 divisions)
+  5. GET /api/platform/software-factory & POST /api/platform/dispatch ($0 Sovereign Fusion, allowlisted dispatch actions)
+  6. Live loopback HTTP server integration on BOTH awnix-hearth-desktop (:47942) and awnix-uprize-desktop (:47940)
+  7. Tier profiles Obsidian + Amber palette scrub, macOS/Pop!_OS hearth default_apps, fairies default_services, LF hygiene & zero banned hexes
+"""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import pytest
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = LINUX_DIR.parent.parent
+
+
+def _load(name: str, filename: str):
+    path = LINUX_DIR / filename
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+def _http_json(url: str, *, method: str = "GET", body: Optional[Dict[str, Any]] = None) -> Tuple[int, Dict[str, Any]]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Accept": "application/json"}
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as he:
+        raw = he.read().decode("utf-8", errors="replace")
+        return he.code, json.loads(raw) if raw.strip() else {"ok": False}
+
+
+# ── 1. Catalog & Strictly Allowlisted Launcher ──────────────────────────────
+
+
+def test_apps_catalog_merges_desktop_flagship_and_services_and_enforces_launch_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_cat_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    apps_dir = tmp_path / ".local" / "share" / "applications"
+    apps_dir.mkdir(parents=True)
+    (apps_dir / "awnix-strata-files.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Strata Files\nComment=Sovereign file explorer\n"
+        "Exec=awnix-strata-files %U\nIcon=folder\nCategories=System;FileManager;\n",
+        encoding="utf-8",
+    )
+    (apps_dir / "hidden-tool.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Hidden\nExec=true\nNoDisplay=true\n",
+        encoding="utf-8",
+    )
+
+    fake_windows = [
+        {"address": "0x55aa11", "class": "awnix-strata-files", "title": "Strata Files — Home", "workspace": 1, "focused": True},
+    ]
+
+    cat = br.build_apps_catalog(
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        desktop_dirs=[apps_dir, LINUX_DIR],
+        hypr_runner=lambda: fake_windows,
+        systemctl_runner=lambda u: "active" if u == "aither-salescompel.service" else "inactive",
+        include_system_usr=False,
+    )
+    assert cat["ok"] is True
+    assert cat["counts"]["flagship"] == 10
+    assert cat["counts"]["total"] >= 40
+    assert set(cat["taxonomy"].keys()) == {"projects", "completed_apps", "completed_solutions"}
+
+    by_id = {a["id"]: a for a in cat["apps"]}
+    assert "hidden-tool" not in by_id
+    # All 10 flagship apps present
+    for fid in ("atlas", "iris", "saga", "demi", "vera", "hera", "eusyra-studio", "darkmatter-engine", "dark-matters", "aithernet"):
+        assert fid in by_id and by_id[fid]["kind"] == "flagship"
+    # Native .desktop matched against live Hyprland window
+    assert by_id["awnix-strata-files"]["running"] is True
+    assert by_id["awnix-strata-files"]["windows"][0]["address"] == "0x55aa11"
+    assert "hearth" in by_id["awnix-strata-files"]["tiers"]
+    # OccupySaaS systemd service active status wired
+    assert by_id["salescompel"]["service_unit"] == "aither-salescompel.service"
+    assert by_id["salescompel"]["service_active"] is True
+    assert by_id["salescompel"]["running"] is True
+
+    # Tier filtering works cleanly
+    cat_home = br.build_apps_catalog(
+        tier="hearth",
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        desktop_dirs=[apps_dir, LINUX_DIR],
+        hypr_runner=lambda: [],
+        systemctl_runner=lambda _u: "inactive",
+        include_system_usr=False,
+    )
+    assert all("hearth" in a["tiers"] for a in cat_home["apps"])
+
+    # Launch security: unknown / shell-injection IDs strictly rejected (zero arbitrary exec!)
+    spawned: List[List[str]] = []
+
+    def fake_spawn(argv: List[str]):
+        spawned.append(argv)
+        return True, 99123, None
+
+    code_bad, res_bad = br.launch_catalog_app("rm -rf /", home=tmp_path, spawner=fake_spawn, include_system_usr=False)
+    assert code_bad == 400 and res_bad["ok"] is False and spawned == []
+
+    code_unk, res_unk = br.launch_catalog_app("not-in-catalog-app", home=tmp_path, spawner=fake_spawn, include_system_usr=False)
+    assert code_unk == 404 and res_unk["ok"] is False and spawned == []
+
+    # Launch running native app -> focuses existing Hyprland window
+    code_foc, res_foc = br.launch_catalog_app(
+        "awnix-strata-files",
+        tier="hearth",
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        desktop_dirs=[apps_dir],
+        hypr_runner=lambda: fake_windows,
+        spawner=fake_spawn,
+        include_system_usr=False,
+    )
+    assert code_foc == 200 and res_foc["ok"] is True and res_foc["focused"] is True and res_foc["method"] == "hypr-focus"
+    assert "focuswindow" in spawned[-1] and "address:0x55aa11" in spawned[-1]
+
+    # Launch flagship app -> uses :9446 / flagship launcher
+    code_fl, res_fl = br.launch_catalog_app(
+        "atlas",
+        tier="fairies",
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        desktop_dirs=[apps_dir],
+        hypr_runner=lambda: [],
+        spawner=fake_spawn,
+        include_system_usr=False,
+    )
+    assert code_fl == 200 and res_fl["ok"] is True and res_fl["method"] == "flagship-9446"
+    assert res_fl["pid"] == 99123
+
+
+# ── 2. Platform Summary (Probes, Secret Scrubbing, TTL Cache) ───────────────
+
+
+def test_platform_summary_probes_fleet_scrubs_secrets_and_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_sum_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    # Seed an awrise jobs.json
+    awrise_p = tmp_path / ".aither" / "awrise" / "jobs.json"
+    awrise_p.parent.mkdir(parents=True)
+    awrise_p.write_text(json.dumps({"jobs": {"morning_brief": {"schedule": "0 8 * * *", "enabled": True, "last_state": "ok"}}}), encoding="utf-8")
+
+    def fake_probe(url: str, _timeout: float):
+        if ":8362/health" in url:
+            return True, 200, {"ok": True, "sessions": 6, "harnesses_installed": ["awsh", "awdk"], "spool": {"published": 42}, "api_key": "SHOULD_NOT_LEAK"}, None
+        if ":8182/health" in url:
+            return True, 200, {"status": "healthy", "backends": {"checked": 26, "unreachable": []}, "token": "SECRET_TOK"}, None
+        if ":8126/health" in url:
+            return True, 200, {"active_slots": 2, "gguf": "AitherZeal-35B.gguf", "gpu": {"gpu_name": "RTX 5090"}}, None
+        if ":8124/health" in url:
+            return True, 200, {"active_slots": 1, "gguf": "AitherZeal-35B-Engineer-v1-Mixed.gguf", "gpu": {"gpu_name": "NVIDIA GB10"}}, None
+        if ":8131/health" in url:
+            return True, 200, {"ok": True, "gguf": "AitherApex-284B.gguf", "compute": {"gpu_name": "NVIDIA GB10"}}, None
+        if ":8240/health" in url:
+            return True, 200, {"service": "AitherThreatFeed", "advisory_count": 648, "rulepack_engines": ["AitherFirewall", "Sigma"]}, None
+        if ":8270/health" in url:
+            return True, 200, {"service": "Lyra", "agent_available": True}, None
+        return False, 0, {}, "offline"
+
+    snap = br.build_platform_summary(
+        force=True,
+        home=tmp_path,
+        probe_fn=fake_probe,
+        hypr_runner=lambda: [{"address": "0x1", "class": "foot", "title": "awsh", "workspace": 1, "focused": True}],
+        systemctl_runner=lambda u: "active" if u == "aither-zeroauthy.service" else "inactive",
+    )
+    assert snap["ok"] is True
+    assert snap["awsh"]["ok"] is True and snap["awsh"]["sessions"] == 6
+    assert snap["mcp_gateway"]["ok"] is True and snap["mcp_gateway"]["modules_count"] == 336 and snap["mcp_gateway"]["tools_count"] == 2568
+    assert snap["mcp_gateway"]["routed_mode"] is True and snap["mcp_gateway"]["top_cap"] == 8
+    assert snap["silicon"]["rtx5090"]["ok"] is True and snap["silicon"]["rtx5090"]["active_slots"] == 2
+    assert snap["silicon"]["dgx_spark_35b"]["ok"] is True
+    assert snap["silicon"]["dgx_spark_284b"]["ok"] is True
+    assert snap["microsec"]["ok"] is True and snap["microsec"]["advisory_count"] == 648
+    assert snap["lyra_brain"]["ok"] is True and snap["lyra_brain"]["agent_available"] is True
+    assert snap["awrise"]["count"] == 1 and snap["awrise"]["enabled_count"] == 1
+    assert any(u["id"] == "zeroauthy" and u["active"] is True for u in snap["occupysaas_units"])
+    assert snap["catalog_counts"] == {
+        "mcp_modules": 336,
+        "mcp_tools": 2568,
+        "packs": 37,
+        "skills": 112,
+        "bricks": 102,
+        "personas": 62,
+        "divisions": 11,
+    }
+    raw_dump = json.dumps(snap)
+    assert "SHOULD_NOT_LEAK" not in raw_dump and "SECRET_TOK" not in raw_dump
+
+    # Default offline TTL cache check (second call hits cache)
+    s1 = br.build_platform_summary(force=True, home=tmp_path)
+    assert s1["cached"] is False
+    s2 = br.build_platform_summary(force=False, home=tmp_path)
+    assert s2["cached"] is True
+
+
+# ── 3. 6-Layer 2,022+ MCP Architecture Enforcement ──────────────────────────
+
+
+def test_mcp_6_layer_routed_discovery_envelopes_repair_decision_cards_ignis_and_decoys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_mcp_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    # Seed custom decoy_tools quarantine file
+    decoy_p = tmp_path / ".aither" / "decoy_tools.json"
+    decoy_p.parent.mkdir(parents=True)
+    decoy_p.write_text(json.dumps({"decoy_tools": ["salescompel_list_deals_decoy", "evil_decoy_tool"]}), encoding="utf-8")
+
+    # Layer 1: Hard top 5-8 schema cap (requesting limit=9999 MUST clamp to 8!)
+    disc = br.search_mcp_tools(query="", limit=9999, home=tmp_path)
+    assert disc["ok"] is True
+    assert disc["routed_mode"] is True
+    assert disc["meta_tools"] == ["aither_find_tools", "aither_call", "aither_status"]
+    assert disc["limit"] == 8 and disc["max_schema_cap"] == 8
+    assert len(disc["tools"]) <= 8
+    assert disc["total_modules"] == 336 and disc["total_tools"] == 2568
+    assert "evil_decoy_tool" in disc["hygiene"]["decoy_tools"]
+
+    # Layer 2: Tight Per-Agent Capability Envelope + A2A delegate_to
+    prospero_ok = br.search_mcp_tools(agent="prospero", module="salescompel", limit=6, home=tmp_path)
+    assert prospero_ok["delegate_to"] is None
+    assert len(prospero_ok["tools"]) >= 2
+    assert all(t["module"] == "salescompel" for t in prospero_ok["tools"])
+
+    prospero_ood = br.search_mcp_tools(agent="prospero", module="gidora", limit=6, home=tmp_path)
+    assert prospero_ood["tools"] == []
+    assert prospero_ood["delegate_to"] == "demiurge"
+    assert "A2A" in (prospero_ood["delegation_reason"] or "")
+
+    # Out-of-domain POST /api/mcp/call blocked with 403 + delegate_to
+    c_ood, r_ood = br.invoke_mcp_tool("gidora_list_issues", {}, agent="prospero", home=tmp_path)
+    assert c_ood == 403 and r_ood["ok"] is False and r_ood["status"] == "delegate_required" and r_ood["delegate_to"] == "demiurge"
+
+    # Layer 5: Quarantined decoy tool blocked 403
+    c_dec, r_dec = br.invoke_mcp_tool("evil_decoy_tool", {}, home=tmp_path)
+    assert c_dec == 403 and r_dec["ok"] is False and r_dec["error"] == "quarantined_decoy_tool"
+
+    # Layer 4 (Read-Auto) + Layer 3 (:tool-reach self-repair retry)
+    called_payloads: List[Tuple[str, Dict[str, Any]]] = []
+
+    def fake_gw(tool: str, args: Dict[str, Any]):
+        called_payloads.append((tool, args))
+        return True, {"ok": True, "deals": [{"id": "d1"}]}, None
+
+    # Pass string "5" for integer `limit` + unexpected key `noise` -> 1 automatic self-repair retry fixes it!
+    c_rd, r_rd = br.invoke_mcp_tool(
+        "salescompel_list_deals",
+        {"limit": "5", "noise": "strip-me"},
+        agent="prospero",
+        hop=1,
+        home=tmp_path,
+        gateway_caller=fake_gw,
+    )
+    assert c_rd == 200 and r_rd["ok"] is True and r_rd["status"] == "executed"
+    assert r_rd["access"] == "read"
+    assert r_rd["repaired"] is True
+    assert called_payloads[-1] == ("salescompel_list_deals", {"limit": 5})
+    assert [st["adapter"] for st in r_rd["lora_trace"]] == [":intent-slot-router", ":tool-reach", ":ignis"]
+    assert r_rd["lora_trace"][2]["status"] == "verified"
+
+    # Bounded read hop limit (hop > 4 rejected 429)
+    c_hop, r_hop = br.invoke_mcp_tool("salescompel_list_deals", {}, agent="prospero", hop=5, home=tmp_path, gateway_caller=fake_gw)
+    assert c_hop == 429 and r_hop["error"] == "read_hop_limit_exceeded"
+
+    # Layer 3 (:tool-reach) fails closed on unrepairable missing required field
+    c_val, r_val = br.invoke_mcp_tool("salescompel_upsert_lead", {"name": "Alice"}, agent="prospero", home=tmp_path, gateway_caller=fake_gw)
+    assert c_val == 400 and r_val["ok"] is False and r_val["status"] == "validation_failed"
+
+    # Layer 4 (Write-Gated): mutating tool stages ONE Decision Card (HTTP 202, ok:false, pending_approval)
+    called_payloads.clear()
+    c_stage, r_stage = br.invoke_mcp_tool(
+        "salescompel_upsert_lead",
+        {"name": "Alice", "email": "alice@example.com", "value_usd": "12500"},
+        agent="prospero",
+        home=tmp_path,
+        gateway_caller=fake_gw,
+    )
+    assert c_stage == 202
+    assert r_stage["ok"] is False  # :ignis rule: NEVER ok:true on pending_approval!
+    assert r_stage["status"] == "pending_approval"
+    assert r_stage["repaired"] is True
+    assert called_payloads == []  # Did NOT execute before approval!
+    card_id = r_stage["decision_card_id"]
+    assert card_id and card_id.startswith("dc_")
+
+    # Replay with tampered payload MUST fail closed (409)
+    c_tamp, r_tamp = br.invoke_mcp_tool(
+        "salescompel_upsert_lead",
+        {"name": "Alice", "email": "attacker@evil.example", "value_usd": 12500.0},
+        agent="prospero",
+        approved=True,
+        decision_card_id=card_id,
+        home=tmp_path,
+        gateway_caller=fake_gw,
+    )
+    assert c_tamp == 409 and r_tamp["error"] == "decision_card_payload_mismatch" and called_payloads == []
+
+    # Approve via approve_mcp_decision_card -> replays EXACT staged validated payload!
+    c_app, r_app = br.approve_mcp_decision_card(card_id, home=tmp_path, gateway_caller=fake_gw)
+    assert c_app == 200 and r_app["ok"] is True and r_app["status"] == "executed"
+    assert called_payloads == [("salescompel_upsert_lead", {"name": "Alice", "email": "alice@example.com", "value_usd": 12500.0})]
+
+    # Layer 3 (:ignis) NEVER reports ok:true when upstream returns ok:false
+    c_ig, r_ig = br.invoke_mcp_tool(
+        "salescompel_list_deals",
+        {},
+        agent="prospero",
+        home=tmp_path,
+        gateway_caller=lambda _t, _a: (True, {"ok": False, "error": "crm_db_locked"}, None),
+    )
+    assert c_ig == 502 and r_ig["ok"] is False and r_ig["lora_trace"][-1]["adapter"] == ":ignis" and r_ig["lora_trace"][-1]["status"] == "failed"
+
+    # awtoll telemetry log written
+    toll_file = tmp_path / ".config" / "awnix" / "awtoll-bridge.jsonl"
+    assert toll_file.is_file() and len(toll_file.read_text(encoding="utf-8").splitlines()) >= 4
+
+
+# ── 4. Packs, Skills, Bricks & 62 Forge Personas ────────────────────────────
+
+
+def test_packs_skills_bricks_personas_counts_and_actions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_ps_test", "awnix_platform_bridge.py")
+
+    full = br.build_packs_skills_catalog(kind="all", home=tmp_path)
+    assert full["ok"] is True
+    assert full["counts"] == {"packs": 37, "skills": 112, "bricks": 102, "personas": 62, "divisions": 11}
+    assert len(full["packs"]) == 37
+    assert len(full["skills"]) == 112
+    assert len(full["bricks"]) == 102
+    assert len(full["personas"]) == 62
+    assert len(full["divisions"]) == 11
+
+    # Enable / disable pack via adk pack
+    ran_cmds: List[List[str]] = []
+    c_en, r_en = br.run_packs_skills_action(
+        "packs", "smb-ops-desk", "enable",
+        home=tmp_path,
+        cmd_runner=lambda argv: (ran_cmds.append(argv), (0, "enabled", ""))[1],
+    )
+    assert c_en == 200 and r_en["ok"] is True and r_en["detail"]["enabled"] is True
+    assert Path(ran_cmds[-1][0]).name == "adk" and ran_cmds[-1][1:] == ["pack", "enable", "smb-ops-desk"]
+
+    # Summon flagship persona (atlas) -> flagship-app
+    spawned: List[List[str]] = []
+    c_sum, r_sum = br.run_packs_skills_action(
+        "personas", "atlas", "summon_persona",
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        spawner=lambda argv: (spawned.append(argv), (True, 5151, None))[1],
+    )
+    assert c_sum == 200 and r_sum["ok"] is True and r_sum["launched"] is True and r_sum["method"] == "flagship-app"
+
+    # Summon non-flagship persona (lyra) -> awsh-session
+    c_ly, r_ly = br.run_packs_skills_action(
+        "personas", "lyra", "summon_persona",
+        home=tmp_path,
+        script_dir=LINUX_DIR,
+        spawner=lambda argv: (spawned.append(argv), (True, 5152, None))[1],
+    )
+    assert c_ly == 200 and r_ly["ok"] is True and r_ly["method"] == "awsh-session" and "--agent" in spawned[-1]
+
+
+# ── 5. Software Factory & Safe Dispatch ─────────────────────────────────────
+
+
+def test_software_factory_and_safe_dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    br = _load("awnix_platform_bridge_sf_test", "awnix_platform_bridge.py")
+    br.clear_caches()
+
+    # Seed a local git repo & deep_research report
+    repo_d = tmp_path / "dev" / "sample-repo"
+    (repo_d / ".git").mkdir(parents=True)
+    dr_d = tmp_path / ".aitheros" / "deep_research"
+    dr_d.mkdir(parents=True)
+    (dr_d / "report_01.md").write_text("# Cited Report\n", encoding="utf-8")
+
+    sf = br.build_software_factory_snapshot(force=True, home=tmp_path)
+    assert sf["ok"] is True
+    assert sf["fusion_sovereign"]["cost_usd"] == 0.0
+    assert len(sf["fusion_sovereign"]["lanes"]) == 3
+    assert any(w["name"] == "sample-repo" for w in sf["worktrees"])
+    assert sf["research"]["deep_research"]["reports_count"] == 1
+    assert set(sf["dispatch_actions"]) == {"spawn_harness", "run_fusion_sovereign", "trigger_wake", "start_research", "query_brain", "summon_persona"}
+
+    # Disallowed action rejected 400
+    c_bad, r_bad = br.dispatch_platform_action("exec_arbitrary_cmd", {"cmd": "id"}, home=tmp_path)
+    assert c_bad == 400 and r_bad["ok"] is False
+
+    # Valid $0 Sovereign Fusion dispatch
+    c_fu, r_fu = br.dispatch_platform_action("run_fusion_sovereign", {"prompt": "Summarize fleet status"}, home=tmp_path)
+    assert c_fu == 200 and r_fu["ok"] is True and r_fu["cost_usd"] == 0.0
+
+    # Valid start_research dispatch creates local queued record offline
+    c_dr, r_dr = br.dispatch_platform_action("start_research", {"question": "Compare Lean 4 and Z3"}, home=tmp_path)
+    assert c_dr == 200 and r_dr["ok"] is True and r_dr["data"]["research_id"].startswith("dr_")
+
+
+# ── 6. Live Loopback HTTP Mount on BOTH Hearth (:47942) & Uprize (:47940) ───
+
+
+def test_bridge_routes_mounted_on_both_hearth_and_uprize_http_servers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    hd = _load("awnix_hearth_bridge_http_test", "awnix-hearth-desktop")
+    ud = _load("awnix_uprize_bridge_http_test", "awnix-uprize-desktop")
+
+    # 1. HearthLocalWebServer (:47942 on ephemeral port 0)
+    hsrv = hd.HearthLocalWebServer(
+        web_dir=None,
+        port=0,
+        home=tmp_path,
+        state_path=tmp_path / "hearth-seed.json",
+        spaces_dir=tmp_path / "hearth-spaces",
+    )
+    hbase = hsrv.start()
+    try:
+        for ep in (
+            "api/apps/catalog",
+            "api/platform/summary",
+            "api/mcp/tools?q=salescompel&agent=prospero&limit=6",
+            "api/packs-skills?kind=all",
+            "api/platform/software-factory",
+            "api/mcp/decisions",
+        ):
+            code, doc = _http_json(f"{hbase}{ep}")
+            assert code == 200 and doc["ok"] is True, f"Hearth GET {ep} failed: {code} {doc}"
+
+        # Verify POST /api/apps/launch rejects unknown ID (404)
+        c_l, r_l = _http_json(f"{hbase}api/apps/launch", method="POST", body={"id": "nonexistent-app-xyz"})
+        assert c_l == 404 and r_l["ok"] is False
+
+        # Verify POST /api/mcp/call read tool auto-executes on Hearth
+        c_m, r_m = _http_json(f"{hbase}api/mcp/call", method="POST", body={"tool": "salescompel_list_deals", "agent": "prospero", "arguments": {}})
+        assert c_m == 200 and r_m["ok"] is True and r_m["status"] == "executed"
+    finally:
+        hsrv.stop()
+
+    # 2. UprizeLocalWebServer (:47940 on ephemeral port 0)
+    usrv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    ubase = usrv.start()
+    try:
+        for ep in (
+            "api/apps/catalog",
+            "api/platform/summary",
+            "api/mcp/tools?q=zeroauthy&agent=athena&limit=6",
+            "api/packs-skills?kind=personas&division=core",
+            "api/platform/software-factory",
+            "api/mcp/decisions",
+        ):
+            code, doc = _http_json(f"{ubase}{ep}")
+            assert code == 200 and doc["ok"] is True, f"Uprize GET {ep} failed: {code} {doc}"
+
+        # Write-gated tool stages Decision Card (202) and rejects cleanly on Uprize
+        c_st, r_st = _http_json(
+            f"{ubase}api/mcp/call",
+            method="POST",
+            body={"tool": "gidora_create_issue", "agent": "demiurge", "arguments": {"title": "Test card"}},
+        )
+        assert c_st == 202 and r_st["ok"] is False and r_st["status"] == "pending_approval"
+        cid = r_st["decision_card_id"]
+        c_rej, r_rej = _http_json(f"{ubase}api/mcp/decisions/{cid}/reject", method="POST", body={"reason": "test_cleanup"})
+        assert c_rej == 200 and r_rej["status"] == "rejected"
+    finally:
+        usrv.stop()
+
+
+# ── 7. Tier Profiles Obsidian Scrub, Defaults & Hygiene Invariants ──────────
+
+
+def test_tier_profiles_obsidian_amber_scrub_defaults_and_file_hygiene():
+    tp = _load("awnix_tier_profiles_bridge_test", "awnix_tier_profiles.py")
+    contract_path = REPO_ROOT / "packages" / "shell-contract" / "tier-profiles.json"
+    doc = json.loads(contract_path.read_text(encoding="utf-8"))
+
+    for source_name, hearth_obj, fairies_obj in (
+        ("tier-profiles.json", doc["tiers"]["hearth"], doc["tiers"]["fairies"]),
+        ("awnix_tier_profiles.py", tp._FALLBACK_TIERS["hearth"], tp._FALLBACK_TIERS["fairies"]),
+    ):
+        pal = hearth_obj["palette"]
+        assert pal["bg_void"].upper() == "#07080B", source_name
+        assert pal["bg_mid"].upper() == "#0C0E14", source_name
+        assert pal["bg_center"].upper() == "#13151A", source_name
+        assert pal["primary"].upper() == "#F5A642", source_name
+        assert pal["card_bg"] == "rgba(10, 12, 18, 0.96)", source_name
+
+        # macOS/Pop!_OS native set in hearth default_apps
+        expected_apps = {
+            "awnix-strata-files", "aither-browser", "aither-mail", "awnix-calendar",
+            "aitherone", "awnix-media-viewer", "artcraft", "gobbonet", "awnix-theme-studio",
+        }
+        assert expected_apps <= set(hearth_obj["default_apps"]), source_name
+
+        # FAIRIES default_services uses awnix-uprize-desktop.service (not legacy hearth)
+        assert "awnix-uprize-desktop.service" in fairies_obj["default_services"], source_name
+        assert "awnix-hearth-desktop.service" not in fairies_obj["default_services"], source_name
+
+    # Owned files: LF only, zero banned teal/cyan hexes, zero legacy muddy brown hexes
+    banned_teal = ("#4FD8DC", "#5EC9CC", "#0B7A83", "#A8FAFF", "#00E5FF", "#22D3EE", "#2DD4BF")
+    banned_brown = ("#040303", "#0a0605", "#130b07", "rgba(13, 10, 8")
+    for fpath in (
+        LINUX_DIR / "awnix_platform_bridge.py",
+        LINUX_DIR / "awnix_tier_profiles.py",
+        contract_path,
+        LINUX_DIR / "awnix-hearth-desktop",
+        LINUX_DIR / "awnix-uprize-desktop",
+    ):
+        raw = fpath.read_bytes()
+        assert b"\r\n" not in raw, f"CRLF found in {fpath}"
+        txt = raw.decode("utf-8")
+        low = txt.lower()
+        for hx in banned_teal:
+            assert hx.lower() not in low, f"Banned teal {hx} found in {fpath}"
+        if fpath.name != "awnix-uprize-desktop":
+            for br_hx in banned_brown:
+                assert br_hx.lower() not in low, f"Legacy brown {br_hx} found in {fpath}"
+
+    # Ensure literal route strings remain in awnix-hearth-desktop for test_hearth_click_audit.py
+    hearth_src = (LINUX_DIR / "awnix-hearth-desktop").read_text(encoding="utf-8")
+    for literal in (
+        "/api/apps/catalog",
+        "/api/apps/launch",
+        "/api/platform/summary",
+        "/api/mcp/tools",
+        "/api/mcp/call",
+        "/api/packs-skills",
+        "/api/packs-skills/action",
+        "/api/platform/software-factory",
+        "/api/platform/dispatch",
+    ):
+        assert literal in hearth_src, f"Missing literal route {literal} in awnix-hearth-desktop"

@@ -14,34 +14,34 @@
   const STAGE_THEMES = {
     hearth: {
       stage: "hearth",
-      bgCenter: "#130b07",
-      bgMid: "#0a0605",
-      bgOuter: "#050403",
-      bgVoid: "#040303",
-      pri: [244, 162, 97],
-      sec: [224, 122, 95],
+      bgCenter: "#13151A",
+      bgMid: "#0C0E14",
+      bgOuter: "#07080B",
+      bgVoid: "#07080B",
+      pri: [245, 166, 66],
+      sec: [232, 122, 69],
       hi: [255, 207, 92],
       coreWhite: [255, 253, 244],
-      dot: [244, 178, 114],
-      hexPri: "#f4a261",
-      hexSec: "#e07a5f",
+      dot: [245, 166, 66],
+      hexPri: "#f5a642",
+      hexSec: "#e87a45",
       hexHi: "#ffcf5c",
       bottomPad: 0,
     },
     aitheros: {
       stage: "aitheros",
-      bgCenter: "#1f2228",
-      bgMid: "#16181c",
-      bgOuter: "#131518",
-      bgVoid: "#111214",
-      pri: [110, 168, 254],
-      sec: [144, 150, 162],
-      hi: [156, 194, 254],
-      coreWhite: [230, 232, 236],
-      dot: [110, 168, 254],
-      hexPri: "#6ea8fe",
-      hexSec: "#9096a2",
-      hexHi: "#9cc2fe",
+      bgCenter: "#13151A",
+      bgMid: "#0C0E14",
+      bgOuter: "#07080B",
+      bgVoid: "#07080B",
+      pri: [56, 189, 248],
+      sec: [96, 165, 250],
+      hi: [228, 232, 240],
+      coreWhite: [244, 246, 250],
+      dot: [56, 189, 248],
+      hexPri: "#38bdf8",
+      hexSec: "#60a5fa",
+      hexHi: "#e4e8f0",
       bottomPad: 64,
     },
     uprizeos: {
@@ -184,6 +184,30 @@
   const dom = {
     body: document.body,
     canvas: document.getElementById("hearth-canvas"),
+    macosMenubar: document.getElementById("macos-menubar"),
+    macosOsMark: document.getElementById("macos-os-mark"),
+    macosOsName: document.getElementById("macos-os-name"),
+    macosActiveApp: document.getElementById("macos-active-app"),
+    macosClock: document.getElementById("macos-clock"),
+    btnSpotlightTrigger: document.getElementById("btn-spotlight-trigger"),
+    btnDockSpotlight: document.getElementById("btn-dock-spotlight"),
+    btnControlCenter: document.getElementById("btn-control-center"),
+    macosControlPopover: document.getElementById("macos-control-popover"),
+    btnCcSound: document.getElementById("btn-cc-sound"),
+    btnCcCalm: document.getElementById("btn-cc-calm"),
+    btnCcSettings: document.getElementById("btn-cc-settings"),
+    ccSoundState: document.getElementById("cc-sound-state"),
+    ccCalmState: document.getElementById("cc-calm-state"),
+    ccVolumeSlider: document.getElementById("cc-volume-slider"),
+    ccPrivacyPill: document.getElementById("cc-privacy-pill"),
+    ccLocalNote: document.getElementById("cc-local-note"),
+    homeosGlassDock: document.getElementById("homeos-starter-bar"),
+    homeosDockWindows: document.getElementById("homeos-dock-windows"),
+    spotlightOverlay: document.getElementById("spotlight-overlay"),
+    spotlightInput: document.getElementById("spotlight-input"),
+    spotlightResults: document.getElementById("spotlight-results"),
+    spotlightStatus: document.getElementById("spotlight-status"),
+    btnSpotlightClose: document.getElementById("btn-spotlight-close"),
     headline: document.getElementById("hearth-headline"),
     subhead: document.getElementById("hearth-subhead"),
     hpcTierBar: document.getElementById("hpc-tier-bar"),
@@ -681,7 +705,7 @@
       platinum: { label: "Platinum", bg: "#07080B", ring: "#E4E8F0" },
       nixmas:   { label: "Nixmas",   bg: "#060C0E", ring: "#F0C65A" },
       frost:    { label: "Frost",    bg: "#070B13", ring: "#7DD3FC" },
-      hearth:   { label: "Hearth",   bg: "#0D0907", ring: "#F5A642" },
+      hearth:   { label: "Hearth",   bg: "#07080B", ring: "#F5A642" },
       obsidian: { label: "Obsidian", bg: "#0D0C0A", ring: "#E8B04A" },
       daylight: { label: "Daylight", bg: "#F5F2EB", ring: "#9A6300" },
     };
@@ -741,6 +765,7 @@
 
     updateStageControls();
     updateHeadline();
+    if (typeof syncMacOsMenuBar === "function") syncMacOsMenuBar();
     if (typeof syncInOsWmVisibility === "function") syncInOsWmVisibility();
     else if (typeof renderInOsDock === "function") renderInOsDock();
 
@@ -820,12 +845,12 @@
         stage: "hearth",
         bottom_pad: 0,
         palette: {
-          bg_void: "#040303",
-          bg_mid: "#0a0605",
-          bg_center: "#130b07",
-          primary: "#f4a261",
-          secondary: "#e07a5f",
-          highlight: "#ffcf5c",
+          bg_void: "#07080B",
+          bg_mid: "#0C0E14",
+          bg_center: "#13151A",
+          primary: "#F5A642",
+          secondary: "#E87A45",
+          highlight: "#FFCF5C",
         },
       });
       setTemporaryHeadline("Returning to HomeOS · Hearth Seed…", 2200);
@@ -2842,8 +2867,8 @@
     } else {
       halo.addColorStop(0.0, "rgba(255, 214, 122, 0.42)");
       halo.addColorStop(0.42, "rgba(244, 162, 97, 0.22)");
-      halo.addColorStop(0.75, "rgba(224, 122, 95, 0.08)");
-      halo.addColorStop(1.0, "rgba(4, 3, 3, 0)");
+      halo.addColorStop(0.75, "rgba(232, 122, 69, 0.08)");
+      halo.addColorStop(1.0, "rgba(7, 8, 11, 0)");
     }
     ctx.fillStyle = halo;
     ctx.beginPath();
@@ -6305,6 +6330,12 @@
       activateHomeVerb(homeVerbBtn.dataset.homeVerb || "home");
       return;
     }
+    const dockAppBtn = e.target.closest("[data-dock-app]");
+    if (dockAppBtn) {
+      togglePopover(false);
+      handleHomeOsDockClick(dockAppBtn, { forceInOs: Boolean(e.shiftKey) });
+      return;
+    }
     const homeosViewBtn = e.target.closest("[data-homeos-view]");
     if (homeosViewBtn) {
       togglePopover(false);
@@ -6872,18 +6903,36 @@
     if (!dom.inOsWm) return;
     try {
       const vh = window.innerHeight || 900;
+      let topPx = IS_EMBEDDED ? 8 : 42;
+      if (dom.macosMenubar && !IS_EMBEDDED) {
+        const mr = dom.macosMenubar.getBoundingClientRect();
+        if (mr.height > 0 && mr.bottom > 0 && mr.bottom < 120) {
+          topPx = Math.max(topPx, Math.ceil(mr.bottom) + 8);
+        }
+      } else if (IS_EMBEDDED && dom.macosMenubar) {
+        const mr = dom.macosMenubar.getBoundingClientRect();
+        if (mr.height > 0 && mr.bottom > 0 && mr.bottom < 100) {
+          topPx = Math.max(topPx, Math.ceil(mr.bottom) + 6);
+        }
+      }
+      dom.inOsWm.style.setProperty("--wm-top", `${topPx}px`);
+
       let minBottomTop = vh;
       const footer = document.querySelector(".hearth-footer");
       if (footer) {
         const fr = footer.getBoundingClientRect();
         if (fr.height > 0 && fr.top > 120 && fr.top < minBottomTop) minBottomTop = fr.top;
       }
+      if (dom.homeosGlassDock && activeWmShell() === "hearth") {
+        const hr = dom.homeosGlassDock.getBoundingClientRect();
+        if (hr.height > 0 && hr.top > 120 && hr.top < minBottomTop) minBottomTop = hr.top;
+      }
       if (dom.inOsDock && !dom.inOsDock.hidden) {
         const dr = dom.inOsDock.getBoundingClientRect();
         if (dr.height > 0 && dr.top > 120 && dr.top < minBottomTop) minBottomTop = dr.top;
       }
       if (minBottomTop < vh) {
-        const bottomPx = Math.min(Math.round(vh * 0.45), Math.max(88, Math.ceil(vh - minBottomTop) + 10));
+        const bottomPx = Math.min(Math.round(vh * 0.45), Math.max(76, Math.ceil(vh - minBottomTop) + 10));
         dom.inOsWm.style.setProperty("--wm-bottom", `${bottomPx}px`);
       }
     } catch (_) {}
@@ -6933,6 +6982,8 @@
       });
     }
     renderInOsDock();
+    if (typeof syncMacOsMenuBar === "function") syncMacOsMenuBar();
+    if (typeof syncHomeOsDockIndicators === "function") syncHomeOsDockIndicators();
   }
 
   const ADAPTIVE_CATALOG = {
@@ -7011,6 +7062,8 @@
     ent.counts[id] = { count: Number(prev.count || 0) + 1, lastTs: Date.now() };
     saveAdaptiveStore(store);
     renderInOsDock();
+    if (typeof syncMacOsMenuBar === "function") syncMacOsMenuBar();
+    if (typeof syncHomeOsDockIndicators === "function") syncHomeOsDockIndicators();
   }
 
   function getRankedAdaptiveItems(store, scopeKey) {
@@ -7117,14 +7170,39 @@
   function renderInOsDock() {
     if (!dom.inOsDock) return;
     const sh = String(state.activeTheme || "hearth").toLowerCase();
-    // On native awnix0 desktop, never render a duplicate bottom-left shortcut blob:
-    // HomeOS already has its calm 5-app top launcher and AitherOS has native Linux MMO Hotbar + 6 cards.
-    // On awnix0, show #in-os-dock strictly as a clean 1-row open/minimized window strip when windows exist.
+    const tierWins = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
+    // Tier 1 HomeOS uses the Centered macOS / Pop!_OS Floating Glass App Dock (#homeos-starter-bar)
+    // with integrated running dots + minimized windows strip (#homeos-dock-windows) — zero stacked bars!
+    if (sh === "hearth") {
+      dom.inOsDock.hidden = true;
+      dom.inOsDock.innerHTML = "";
+      if (dom.adaptiveOffChip) dom.adaptiveOffChip.hidden = true;
+      if (dom.homeosDockWindows) {
+        if (tierWins.length === 0) {
+          dom.homeosDockWindows.hidden = true;
+          dom.homeosDockWindows.innerHTML = "";
+        } else {
+          dom.homeosDockWindows.hidden = false;
+          dom.homeosDockWindows.innerHTML = tierWins.map((wid) => {
+            const meta = IN_OS_WINDOW_META[wid] || { title: wid };
+            const isMin = Boolean(inOsWmState.minimized[wid]);
+            const isAct = wid === inOsWmState.activeId && !isMin;
+            return `<button type="button" class="in-os-dock-pill${isAct ? " active" : ""}${isMin ? " minimized" : ""}" data-win-restore="${escapeHtml(wid)}">
+              <span>${isMin ? "▁" : "●"}</span>
+              <span>${escapeHtml(meta.title)}</span>
+              <span class="in-os-dock-x" data-win-dock-close="${escapeHtml(wid)}" title="Close window">×</span>
+            </button>`;
+          }).join("");
+        }
+      }
+      if (typeof syncHomeOsDockIndicators === "function") syncHomeOsDockIndicators();
+      if (dom.inOsWm && !dom.inOsWm.hidden) requestAnimationFrame(syncInOsWmBounds);
+      return;
+    }
     const isNativeLinuxDesktop = !IS_EMBEDDED && !isRemoteWebRuntime();
-    const supportsAdaptive = (sh === "hearth" || sh === "aitheros") && !isNativeLinuxDesktop;
+    const supportsAdaptive = (sh === "aitheros") && !isNativeLinuxDesktop;
     const store = loadAdaptiveStore();
     const showAdaptive = supportsAdaptive && store.enabled !== false;
-    const tierWins = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
     if (dom.adaptiveOffChip) {
       dom.adaptiveOffChip.hidden = !(supportsAdaptive && store.enabled === false);
     }
@@ -8023,6 +8101,13 @@
     // ─── AitherOS: OpenCopilot & ForgeIDE ───
     if (winId === "opencopilot") {
       bodyEl.innerHTML = `
+        <div class="aither-live-strip" data-ide-live>
+          <span>Probing awsh (:8362) &amp; $0 Sovereign Fusion…</span>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-ide-launch="awcode">Launch awcode ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ide-launch="forge-ide">ForgeIDE ↗</button>
+          </div>
+        </div>
         <div class="win-row">
           <select class="win-select" style="max-width:200px" data-ide-ws><option value="">Loading projects…</option></select>
           <input class="win-input" style="flex:1 1 140px" data-ide-fname value="scratch.ts" placeholder="file / doc name" />
@@ -8049,11 +8134,52 @@
         </div>
       `;
       let lastAiCode = "";
+      const liveEl = bodyEl.querySelector("[data-ide-live]");
       const wsSel = bodyEl.querySelector("[data-ide-ws]");
       const filesEl = bodyEl.querySelector("[data-ide-files]");
       const editorEl = bodyEl.querySelector("[data-ide-editor]");
       const fnameEl = bodyEl.querySelector("[data-ide-fname]");
       const aiOutEl = bodyEl.querySelector("[data-ide-ai-out]");
+
+      const wireIdeLaunchers = () => {
+        bodyEl.querySelectorAll("[data-ide-launch]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const targetId = btn.dataset.ideLaunch;
+            const alt = targetId === "awcode" ? "forge-ide" : "awcode";
+            const r = await launchNativeApp(targetId, "aitheros", alt);
+            if (r && r.ok && (r.launched || r.focused)) {
+              showHearthToast(r.focused ? `Focused ${targetId}` : `Launched ${targetId} (${r.method || "native"})`);
+            } else {
+              showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${targetId}` : `${targetId} not installed locally — using in-OS ForgeIDE`);
+            }
+          });
+        });
+      };
+
+      const renderIdeLiveStrip = async (force = false) => {
+        const sum = await fetchPlatformSummary(force);
+        const awsh = (sum && sum.awsh) || {};
+        const sil = (sum && sum.silicon) || {};
+        const rtxUp = Boolean(sil.rtx5090 && sil.rtx5090.ok);
+        const sparkUp = Boolean((sil.dgx_spark_35b && sil.dgx_spark_35b.ok) || (sil.dgx_spark_284b && sil.dgx_spark_284b.ok));
+        const harnesses = Array.isArray(awsh.harnesses_installed) && awsh.harnesses_installed.length
+          ? awsh.harnesses_installed.slice(0, 4).join(" · ")
+          : "claude · codex · awdk";
+        const isPrev = Boolean(sum && sum.preview);
+        const fusionLabel = (rtxUp || sparkUp) ? "$0 Fusion LIVE" : (isPrev ? "$0 Fusion · Static Preview" : "$0 Fusion Ready");
+        liveEl.innerHTML = `
+          <div class="win-row">
+            <span class="aither-pill ${awsh.ok ? "ok" : "preview"}">awsh :8362 · ${awsh.ok ? `${Number(awsh.active_sessions || 0)} live` : (isPrev ? "Preview" : "Idle")}</span>
+            <span class="aither-pill ${(rtxUp || sparkUp) ? "ok" : "warn"}">${escapeHtml(fusionLabel)}</span>
+            <span class="aither-pill">${escapeHtml(harnesses)}</span>
+          </div>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-ide-launch="awcode">Launch awcode ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ide-launch="forge-ide">ForgeIDE ↗</button>
+          </div>
+        `;
+        wireIdeLaunchers();
+      };
 
       const loadIde = async () => {
         const prRes = await workspaceFetch("/api/projects", { method: "GET" });
@@ -8094,7 +8220,7 @@
         }
       };
       wsSel.addEventListener("change", () => loadIde());
-      bodyEl.querySelector("[data-ide-refresh]").addEventListener("click", () => loadIde());
+      bodyEl.querySelector("[data-ide-refresh]").addEventListener("click", () => { renderIdeLiveStrip(true); loadIde(); });
       bodyEl.querySelector("[data-ide-save]").addEventListener("click", async () => {
         const slug = wsSel.value;
         const name = fnameEl.value.trim() || "scratch.ts";
@@ -8124,7 +8250,7 @@
       bodyEl.querySelector("[data-ide-ai-apply]").addEventListener("click", () => {
         if (lastAiCode) { editorEl.value = lastAiCode; showHearthToast("Applied AI output to editor"); }
       });
-      await loadIde();
+      await Promise.all([renderIdeLiveStrip(false), loadIde()]);
       return;
     }
 
@@ -8133,12 +8259,40 @@
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "console";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
+        <div class="aither-live-strip" data-sh-native-bar>
+          <span class="aither-pill" data-sh-status>awsh :8362 · Checking…</span>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-sh-launch="awnix-awsh">awnix-awsh ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-sh-launch="aither-tui">aither-tui ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-sh-launch="awnix-awdk">awnix-awdk ↗</button>
+          </div>
+        </div>
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "console" ? " active" : ""}" data-sh-tab="console">▸_ Interactive Console</button>
+          <button type="button" class="win-tab-btn${sub === "console" ? " active" : ""}" data-sh-tab="console">▸_ Interactive Console &amp; aw* Bricks</button>
           <button type="button" class="win-tab-btn${sub === "kernel" ? " active" : ""}" data-sh-tab="kernel">🐧 Live Linux Kernel (awnix)</button>
         </div>
         <div data-sh-pane></div>
       `;
+      bodyEl.querySelectorAll("[data-sh-launch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const appId = btn.dataset.shLaunch;
+          const r = await launchNativeApp(appId, "aitheros");
+          if (r && r.ok && (r.launched || r.focused)) {
+            showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
+          } else {
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `Could not launch ${appId} natively — console ready below`);
+          }
+        });
+      });
+      fetchPlatformSummary(false).then((sum) => {
+        const stEl = bodyEl.querySelector("[data-sh-status]");
+        if (!stEl || !sum) return;
+        const awsh = sum.awsh || {};
+        stEl.className = `aither-pill ${awsh.ok ? "ok" : "preview"}`;
+        stEl.textContent = awsh.ok
+          ? `awsh :8362 LIVE · ${Number(awsh.active_sessions || 0)} sessions`
+          : (sum.preview ? "Static Preview · Connect awnix0 for live PTY" : "awsh :8362 Ready");
+      });
       bodyEl.querySelectorAll("[data-sh-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.shTab;
         mountInOsWindowContent(winId, bodyEl, badgeEl, {});
@@ -8157,11 +8311,16 @@
           mountInOsWindowContent(winId, bodyEl, badgeEl, {});
         });
       } else {
+        const quickBricks = ["awkno", "awfind", "awgraph", "awm", "awgit", "awrise"];
         pane.innerHTML = `
+          <div class="aither-brick-bar" role="group" aria-label="aw* brick quick-runner">
+            <span style="font-family:var(--font-mono);font-size:10.5px;opacity:0.72">aw* Bricks:</span>
+            ${quickBricks.map((bk) => `<button type="button" class="aw-brick-chip" data-brick-run="${escapeHtml(bk)}">▸ ${escapeHtml(bk)}</button>`).join("")}
+          </div>
           <div class="win-console-out" data-sh-out>${escapeHtml(inOsWmState.consoleLogs.join("\n"))}</div>
           <form class="win-row" data-sh-form autocomplete="off">
             <span style="font-family:var(--font-mono);color:#38BDF8">$</span>
-            <input class="win-input" style="flex:1 1 auto;font-family:var(--font-mono)" data-sh-in placeholder="help · status · projects · fleet · mcp · models · apps · ask <prompt> · clear" />
+            <input class="win-input" style="flex:1 1 auto;font-family:var(--font-mono)" data-sh-in placeholder="awkno · awfind · awgraph · awm · awgit · awrise · status · projects · fleet · mcp · clear" />
             <button type="submit" class="win-btn">Run</button>
           </form>
         `;
@@ -8173,6 +8332,14 @@
           outEl.textContent = inOsWmState.consoleLogs.join("\n");
           outEl.scrollTop = outEl.scrollHeight;
         };
+        pane.querySelectorAll("[data-brick-run]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const bk = btn.dataset.brickRun;
+            appendLog(`$ ${bk} --info`);
+            const res = await runPacksSkillsAction({ kind: "bricks", id: bk, action: "info" });
+            appendLog((res && (res.detail || res.error)) || `${bk}: ready`);
+          });
+        });
         inEl.addEventListener("keydown", (ev) => {
           if (ev.key === "ArrowUp" && inOsWmState.cmdHistory.length) {
             inOsWmState.cmdCursor = Math.min(inOsWmState.cmdHistory.length - 1, inOsWmState.cmdCursor + 1);
@@ -8197,14 +8364,19 @@
             outEl.textContent = "";
             return;
           }
+          const head = cmd.split(/\s+/)[0].toLowerCase();
+          if (quickBricks.includes(head)) {
+            const r = await runPacksSkillsAction({ kind: "bricks", id: head, action: "info" });
+            appendLog((r && (r.detail || r.error)) || `${head}: ok`);
+            return;
+          }
           if (!isRemoteWebRuntime()) {
             const r = await api("/api/aitheros/terminal", { method: "POST", body: JSON.stringify({ command: cmd }) });
             appendLog((r && r.output) || JSON.stringify(r));
             return;
           }
-          const head = cmd.split(/\s+/)[0].toLowerCase();
           if (head === "help") {
-            appendLog("Commands: help, status, projects, fleet, mcp, models, apps, tasks, docs, ask <prompt>, clear");
+            appendLog("Commands: awkno, awfind, awgraph, awm, awgit, awrise, help, status, projects, fleet, mcp, models, apps, tasks, docs, ask <prompt>, clear");
           } else if (head === "projects") {
             const r = await workspaceFetch("/api/projects");
             appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
@@ -8230,15 +8402,21 @@
       return;
     }
 
-    // ─── AitherOS: MCP Portal & awpack ───
+    // ─── AitherOS: MCP Portal & awpack (6-Layer 2,568-Tool Routed Architecture + 37 Packs / 112 Skills / 102 Bricks) ───
     if (winId === "mcp-portal") {
-      const sub = inOsWmState.subtabs[winId] || opts.subtab || "servers";
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "routed";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
+        <div class="aither-live-strip" data-mp-metrics>
+          <span><strong>336</strong> MCP Modules · <strong>2,568</strong> Tools · 2-Hop <code>--routed</code> (Top 5–8 Cap)</span>
+          <span class="aither-pill ok" data-mp-hygiene>tool_reach 96.8% · 14 decoys quarantined</span>
+        </div>
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "servers" ? " active" : ""}" data-mp-tab="servers">⬡ MCP Servers</button>
-          <button type="button" class="win-tab-btn${sub === "store" ? " active" : ""}" data-mp-tab="store">⊞ awpack &amp; Store</button>
-          <button type="button" class="win-tab-btn${sub === "agents" ? " active" : ""}" data-mp-tab="agents">◈ Agents &amp; Templates</button>
+          <button type="button" class="win-tab-btn${sub === "routed" ? " active" : ""}" data-mp-tab="routed">⬡ 2-Hop Routed MCP (2,568)</button>
+          <button type="button" class="win-tab-btn${sub === "packs" ? " active" : ""}" data-mp-tab="packs">⊞ awpack (37)</button>
+          <button type="button" class="win-tab-btn${sub === "skills" ? " active" : ""}" data-mp-tab="skills">✦ awskills (112)</button>
+          <button type="button" class="win-tab-btn${sub === "bricks" ? " active" : ""}" data-mp-tab="bricks">⬢ aw* Bricks (102)</button>
+          <button type="button" class="win-tab-btn${sub === "store" ? " active" : ""}" data-mp-tab="store">◈ Store &amp; Agents</button>
         </div>
         <div class="win-list" data-mp-list><div class="win-list-item"><span>Loading MCP Portal…</span></div></div>
       `;
@@ -8247,89 +8425,296 @@
         mountInOsWindowContent(winId, bodyEl, badgeEl, {});
       }));
       const listEl = bodyEl.querySelector("[data-mp-list]");
+      const hygieneEl = bodyEl.querySelector("[data-mp-hygiene]");
       const slug = await resolveActiveWorkspaceSlug();
-      if (sub === "servers") {
-        let servers = [];
-        if (!isRemoteWebRuntime()) {
-          const r = await api("/api/aitheros/mcp");
-          servers = (r && r.servers) || [];
-        } else if (slug) {
-          const [mr, cp] = await Promise.all([
-            workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`),
-            workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/control-plane`),
-          ]);
-          servers = (mr && mr.data && (mr.data.servers || mr.data.mcp_servers)) || [];
-          if (cp && cp.data && cp.data.mcp_count) badgeEl.textContent = `${cp.data.mcp_count} MCP`;
-        }
+
+      if (sub === "routed") {
         listEl.innerHTML = `
-          <div class="win-row" style="justify-content:space-between">
-            <strong>Workspace MCP Servers</strong>
-            <button type="button" class="win-btn" data-mp-modal-add>+ Add MCP Server</button>
+          <div class="win-pane">
+            <div class="win-row" style="justify-content:space-between">
+              <small style="font-family:var(--font-mono);opacity:0.8">Meta-tools: <code>aither_find_tools</code> · <code>aither_call</code> · <code>aither_status</code></small>
+              <span class="aither-pill" data-mp-source>Probing :8182…</span>
+            </div>
+            <div class="mcp-envelope-bar" role="group" aria-label="Agent capability envelope filter" data-mp-envelopes>
+              ${AGENT_CAPABILITY_ENVELOPES.map((env) => `<button type="button" class="mcp-env-chip${bridgeCache.mcpLastAgent === env.id ? " active" : ""}" data-mp-agent="${escapeHtml(env.id)}" title="Namespaces: ${escapeHtml(env.namespaces.join(", "))}">${escapeHtml(env.label)}</button>`).join("")}
+            </div>
+            <form class="win-row" data-mp-search-form autocomplete="off">
+              <input class="win-input" style="flex:1 1 200px" data-mp-q placeholder="Semantic 2-hop search across 336 modules / 2,568 tools (e.g. salescompel, codegraph, microsec)…" />
+              <select class="win-select" style="width:94px" data-mp-limit aria-label="Max returned tools (top 5-8 cap)">
+                <option value="5"${bridgeCache.mcpLastLimit === 5 ? " selected" : ""}>Top 5</option>
+                <option value="6"${bridgeCache.mcpLastLimit === 6 ? " selected" : ""}>Top 6</option>
+                <option value="8"${bridgeCache.mcpLastLimit === 8 ? " selected" : ""}>Top 8</option>
+              </select>
+              <button type="submit" class="win-btn">Find Tools</button>
+            </form>
+            <div data-mp-delegate></div>
+            <div class="win-list" data-mp-tools></div>
+            <div data-mp-exec-panel></div>
           </div>
-        ` + (servers.map((s, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-mp-drill="${idx}"><strong>⬡ ${escapeHtml(s.name || s.id || "MCP Server")}</strong><small>${escapeHtml(s.status || s.transport || "configured")}${s.tools ? ` · ${escapeHtml(String(s.tools))} tools` : ""}</small></button>`).join("") || `<div class="win-list-item"><span>No workspace MCP servers registered yet.</span></div>`);
-        listEl.querySelector("[data-mp-modal-add]").addEventListener("click", () => {
-          openHearthModal({
-            title: "Add MCP Server",
-            fields: [
-              { name: "name", label: "Server Name", placeholder: "local-mcp" },
-              { name: "url", label: "Endpoint URL", placeholder: "https://mcp.example.com/sse" },
-            ],
-            submitLabel: "+ Add MCP",
-            onSubmit: async (vals) => {
-              if (!vals.name || !vals.url) return;
-              if (slug) {
-                await workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`, { method: "POST", body: JSON.stringify({ name: vals.name, url: vals.url }) });
-              }
-              showHearthToast(`Registered MCP server ${vals.name}`);
-              mountInOsWindowContent(winId, bodyEl, badgeEl, {});
-            },
+        `;
+        const toolsEl = listEl.querySelector("[data-mp-tools]");
+        const delEl = listEl.querySelector("[data-mp-delegate]");
+        const execEl = listEl.querySelector("[data-mp-exec-panel]");
+        const srcEl = listEl.querySelector("[data-mp-source]");
+        const qInp = listEl.querySelector("[data-mp-q]");
+        const limSel = listEl.querySelector("[data-mp-limit]");
+
+        const renderCallResult = (res, toolObj, argsObj) => {
+          const trace = Array.isArray(res && res.lora_trace) ? res.lora_trace : [
+            { step: 1, adapter: ":intent-slot-router", status: "ok", detail: `routed -> @${(res && res.owner_agent) || toolObj.owner_agent || "agent"}` },
+            { step: 2, adapter: ":tool-reach", status: res && res.status === "validation_failed" ? "fail" : "ok", detail: res && res.repaired ? "self-repaired JSON-Schema (1 retry)" : "schema-valid aither_call" },
+            { step: 3, adapter: ":ignis", status: res && res.ok ? "ok" : (res && res.status === "pending_approval" ? "pending" : "fail"), detail: res && res.ok ? "post-condition verified" : (res && res.status === "pending_approval" ? "awaiting Decision Card approval" : (res && res.error) || "post-condition failed") },
+          ];
+          const toll = (res && res.awtoll) || null;
+          const isPending = Boolean(res && res.status === "pending_approval" && res.decision_card_id);
+          const traceHtml = `<div class="mcp-lora-trace">${trace.map((st) => `
+            <div class="mcp-lora-step ${st.status === "ok" ? "ok" : (st.status === "pending" ? "pending" : "fail")}">
+              <strong>Step ${escapeHtml(String(st.step || ""))} · ${escapeHtml(st.adapter || "")}</strong>
+              <span>${escapeHtml(st.detail || st.status || "")}</span>
+            </div>
+          `).join("")}</div>`;
+          const cardHtml = isPending ? `
+            <div class="mcp-decision-card" data-mcp-decision-card>
+              <div class="win-row" style="justify-content:space-between">
+                <strong>◈ Write-Gated Decision Card · ${escapeHtml(res.decision_card_id)}</strong>
+                <span class="mcp-access-badge write">PENDING APPROVAL</span>
+              </div>
+              <small>${escapeHtml((res.decision_card && res.decision_card.summary) || `Approve to replay exact validated call to ${res.tool}.`)}</small>
+              <pre class="win-console-out" style="min-height:48px;max-height:120px">${escapeHtml(JSON.stringify({ tool: res.tool, arguments: argsObj }, null, 2))}</pre>
+              <div class="win-row">
+                <button type="button" class="win-btn" data-dc-approve>✓ Approve &amp; Replay Exact Call</button>
+                <button type="button" class="win-btn win-btn-ghost" data-dc-reject>✕ Reject</button>
+              </div>
+            </div>
+          ` : "";
+          execEl.innerHTML = `
+            <div class="win-pane">
+              <div class="win-row" style="justify-content:space-between">
+                <strong>3-Step LoRA Pipeline · ${escapeHtml((res && res.tool) || toolObj.name)}</strong>
+                <span class="aither-pill ${res && res.ok ? "ok" : (isPending ? "warn" : "preview")}">${escapeHtml((res && res.status) || "done")}${toll ? ` · ${Number(toll.latency_ms || 0)}ms · ~${Number(toll.est_tokens || 0)} tok` : ""}</span>
+              </div>
+              ${traceHtml}
+              ${cardHtml}
+              <div class="win-console-out" style="min-height:80px;max-height:180px">${escapeHtml(JSON.stringify(res && (res.result || res.error || res), null, 2).slice(0, 1400))}</div>
+            </div>
+          `;
+          if (isPending) {
+            const appBtn = execEl.querySelector("[data-dc-approve]");
+            const rejBtn = execEl.querySelector("[data-dc-reject]");
+            if (appBtn) {
+              appBtn.addEventListener("click", async () => {
+                appBtn.disabled = true;
+                appBtn.textContent = "Replaying…";
+                const replayed = await invokeMcpTool({
+                  tool: toolObj.name,
+                  arguments: argsObj,
+                  agent: bridgeCache.mcpLastAgent || toolObj.owner_agent || "",
+                  approved: true,
+                  confirm: true,
+                  decision_card_id: res.decision_card_id,
+                });
+                renderCallResult(replayed, toolObj, argsObj);
+                showHearthToast(replayed && replayed.ok ? `Replayed ${toolObj.name}` : "Replay failed");
+              });
+            }
+            if (rejBtn) {
+              rejBtn.addEventListener("click", () => {
+                execEl.innerHTML = `<div class="win-list-item"><span>Decision Card ${escapeHtml(res.decision_card_id)} rejected — tool was NOT executed.</span></div>`;
+                showHearthToast("Decision Card rejected");
+              });
+            }
+          }
+        };
+
+        const openToolInvoke = (toolObj) => {
+          const sampleArgs = {};
+          const props = (toolObj.input_schema && toolObj.input_schema.properties) || {};
+          Object.keys(props).slice(0, 3).forEach((k) => { sampleArgs[k] = ""; });
+          execEl.innerHTML = `
+            <div class="win-pane">
+              <div class="win-row" style="justify-content:space-between">
+                <strong>Invoke <code>${escapeHtml(toolObj.name)}</code></strong>
+                <span class="mcp-access-badge ${toolObj.access === "write" ? "write" : "read"}">${toolObj.access === "write" ? "WRITE · Decision Card Gated" : "READ · Auto (<=4 hops)"}</span>
+              </div>
+              <textarea class="win-code-editor" style="min-height:66px" data-mp-args>${escapeHtml(JSON.stringify(sampleArgs, null, 2))}</textarea>
+              <div class="win-row">
+                <button type="button" class="win-btn" data-mp-call-go>${toolObj.access === "write" ? "Stage Dry-Run Decision Card" : "Execute via aither_call"}</button>
+                <button type="button" class="win-btn win-btn-ghost" data-mp-call-cancel>Cancel</button>
+              </div>
+            </div>
+          `;
+          execEl.querySelector("[data-mp-call-cancel]").addEventListener("click", () => { execEl.innerHTML = ""; });
+          execEl.querySelector("[data-mp-call-go]").addEventListener("click", async () => {
+            let parsed = {};
+            try { parsed = JSON.parse(execEl.querySelector("[data-mp-args]").value || "{}"); } catch (_) {
+              showHearthToast("Invalid JSON arguments");
+              return;
+            }
+            const callRes = await invokeMcpTool({
+              tool: toolObj.name,
+              arguments: parsed,
+              agent: bridgeCache.mcpLastAgent || toolObj.owner_agent || "",
+              hop: 1,
+            });
+            renderCallResult(callRes, toolObj, parsed);
+          });
+        };
+
+        const runSearch = async () => {
+          const lim = Math.min(8, Math.max(1, Number(limSel.value) || 6));
+          bridgeCache.mcpLastLimit = lim;
+          const res = await searchMcpTools({ q: qInp.value.trim(), agent: bridgeCache.mcpLastAgent, tier: "aitheros", limit: lim });
+          if (badgeEl) badgeEl.textContent = `${Number(res.total_modules || 336)} mod · ${Number(res.total_tools || 2568)} tools`;
+          if (srcEl) {
+            const isLiveGw = res.source === "gateway_live";
+            const isLocalFallback = !isLiveGw && !isRemoteWebRuntime() && !res.preview;
+            srcEl.className = `aither-pill ${isLiveGw || isLocalFallback ? "ok" : "preview"}`;
+            srcEl.textContent = isLiveGw
+              ? "Gateway :8182 LIVE"
+              : (isLocalFallback
+                ? `awnix0 Local Catalog (${Number(res.total_tools || 2568).toLocaleString()} tools)`
+                : "Static Preview · Connect awnix0");
+          }
+          if (hygieneEl && res.hygiene) {
+            const score = formatToolReachPct(res.hygiene.tool_reach_score);
+            const decoys = Number(res.hygiene.decoy_quarantined_count || 0);
+            hygieneEl.textContent = `tool_reach ${score} · ${decoys} decoy_tools quarantined`;
+          }
+          if (res.delegate_to) {
+            delEl.innerHTML = `
+              <div class="mcp-delegate-banner">
+                <span><strong>A2A Envelope Handoff:</strong> ${escapeHtml(res.delegation_reason || `Delegate to @${res.delegate_to}`)}</span>
+                <button type="button" class="win-btn" data-mp-switch-agent="${escapeHtml(res.delegate_to)}">Switch to @${escapeHtml(res.delegate_to)}</button>
+              </div>
+            `;
+            const sw = delEl.querySelector("[data-mp-switch-agent]");
+            if (sw) sw.addEventListener("click", () => {
+              bridgeCache.mcpLastAgent = sw.dataset.mpSwitchAgent;
+              listEl.querySelectorAll("[data-mp-agent]").forEach((c) => c.classList.toggle("active", c.dataset.mpAgent === bridgeCache.mcpLastAgent));
+              runSearch();
+            });
+          } else {
+            delEl.innerHTML = "";
+          }
+          const tools = Array.isArray(res.tools) ? res.tools.slice(0, 8) : [];
+          toolsEl.innerHTML = tools.map((t, idx) => `
+            <div class="win-list-item">
+              <div class="win-row" style="justify-content:space-between">
+                <div class="win-row">
+                  <strong><code>${escapeHtml(t.name)}</code></strong>
+                  <span class="aither-pill">${escapeHtml(t.module || "mcp")}</span>
+                  ${t.owner_agent ? `<span class="aither-pill">@${escapeHtml(t.owner_agent)}</span>` : ""}
+                  <span class="mcp-access-badge ${t.access === "write" ? "write" : "read"}">${t.access === "write" ? "WRITE · Gated" : "READ · Auto"}</span>
+                </div>
+                <button type="button" class="win-btn" data-mp-invoke="${idx}">${t.access === "write" ? "Stage" : "Run"}</button>
+              </div>
+              <small style="opacity:0.84">${escapeHtml(t.description || "")}</small>
+            </div>
+          `).join("") || `<div class="win-list-item"><span>No tools matched inside this envelope — clear filter or switch agent envelope above.</span></div>`;
+          toolsEl.querySelectorAll("[data-mp-invoke]").forEach((btn) => {
+            btn.addEventListener("click", () => openToolInvoke(tools[Number(btn.dataset.mpInvoke)]));
+          });
+        };
+
+        listEl.querySelectorAll("[data-mp-agent]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            bridgeCache.mcpLastAgent = btn.dataset.mpAgent || "";
+            listEl.querySelectorAll("[data-mp-agent]").forEach((c) => c.classList.toggle("active", c.dataset.mpAgent === bridgeCache.mcpLastAgent));
+            runSearch();
           });
         });
-        listEl.querySelectorAll("[data-mp-drill]").forEach((btn) => btn.addEventListener("click", () => {
-          const s = servers[Number(btn.dataset.mpDrill)];
-          if (!s) return;
-          openHearthModal({
-            title: `MCP · ${s.name || s.id || "Server"}`,
-            subtitle: `${s.transport || "http-mcp"} · Status: ${s.status || "configured"}`,
-            detailHtml: `<div class="win-list-item"><strong>Tools</strong><span>${escapeHtml(String(s.tools || "Auto-discovered on connect"))}</span></div>${s.url ? `<div class="win-list-item"><strong>Endpoint</strong><span>${escapeHtml(s.url)}</span></div>` : ""}`,
-            actions: [{ label: "Open >_ Shell", onClick: () => openDevAppInOs("terminal") }],
+        listEl.querySelector("[data-mp-search-form]").addEventListener("submit", (ev) => { ev.preventDefault(); runSearch(); });
+        limSel.addEventListener("change", () => runSearch());
+        await runSearch();
+      } else if (sub === "packs" || sub === "skills" || sub === "bricks") {
+        listEl.innerHTML = `
+          <form class="win-row" data-ps-form autocomplete="off">
+            <input class="win-input" style="flex:1 1 auto" data-ps-q placeholder="Filter ${escapeHtml(sub)}…" />
+            <button type="submit" class="win-btn">Filter</button>
+          </form>
+          <div class="win-list" data-ps-items></div>
+        `;
+        const itemsEl = listEl.querySelector("[data-ps-items]");
+        const psQ = listEl.querySelector("[data-ps-q]");
+        const renderPs = async () => {
+          const r = await fetchPacksSkills({ kind: sub, q: psQ.value.trim(), tier: "aitheros" });
+          const arr = Array.isArray(r && r[sub]) ? r[sub] : [];
+          itemsEl.innerHTML = arr.slice(0, 40).map((it) => {
+            const id = it.id || it.name || "";
+            const isPack = sub === "packs";
+            const enabled = Boolean(it.enabled);
+            return `
+              <div class="win-list-item">
+                <div class="win-row" style="justify-content:space-between">
+                  <div class="win-row">
+                    <strong>${escapeHtml(it.name || id)}</strong>
+                    ${it.version ? `<span class="aither-pill">v${escapeHtml(it.version)}</span>` : ""}
+                    ${it.layer ? `<span class="aither-pill">${escapeHtml(it.layer)}</span>` : ""}
+                    ${it.tool_count ? `<span class="aither-pill">${Number(it.tool_count)} tools</span>` : ""}
+                  </div>
+                  <div class="win-row">
+                    ${isPack ? `<button type="button" class="win-btn" data-ps-act="${enabled ? "disable" : "enable"}" data-ps-id="${escapeHtml(id)}">${enabled ? "Disable" : "Enable"}</button>` : ""}
+                    <button type="button" class="win-btn win-btn-ghost" data-ps-act="info" data-ps-id="${escapeHtml(id)}">Info</button>
+                  </div>
+                </div>
+                <small style="opacity:0.84">${escapeHtml(it.summary || it.description || "")}</small>
+              </div>
+            `;
+          }).join("") || `<div class="win-list-item"><span>No ${escapeHtml(sub)} matched.</span></div>`;
+          itemsEl.querySelectorAll("[data-ps-act]").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const res = await runPacksSkillsAction({ kind: sub, id: btn.dataset.psId, action: btn.dataset.psAct });
+              showHearthToast((res && (res.detail || res.error)) || `${btn.dataset.psId}: ${btn.dataset.psAct}`);
+              if (btn.dataset.psAct === "enable" || btn.dataset.psAct === "disable") renderPs();
+            });
           });
-        }));
-      } else if (sub === "store") {
-        const sr = await workspaceFetch("/api/store/apps");
+        };
+        listEl.querySelector("[data-ps-form]").addEventListener("submit", (ev) => { ev.preventDefault(); renderPs(); });
+        await renderPs();
+      } else {
+        const [sr, tr] = await Promise.all([
+          workspaceFetch("/api/store/apps"),
+          workspaceFetch("/api/agent-portal/templates"),
+        ]);
         const apps = (sr && sr.data && Array.isArray(sr.data.apps)) ? sr.data.apps : [];
-        listEl.innerHTML = apps.slice(0, 24).map((a) => `
+        const tpl = (tr && tr.data && (tr.data.templates || tr.data.apps)) || [];
+        const combined = [...apps, ...tpl];
+        listEl.innerHTML = combined.slice(0, 24).map((a) => `
           <div class="win-list-item">
             <div class="win-row" style="justify-content:space-between">
-              <strong>${escapeHtml(a.name || a.slug || "Pack")}</strong>
-              <button type="button" class="win-btn" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install"}</button>
+              <strong>${escapeHtml(a.name || a.slug || "Item")}</strong>
+              ${a.id || a.slug ? `<button type="button" class="win-btn" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install"}</button>` : ""}
             </div>
-            <span>${escapeHtml(a.description || "")}</span>
+            <span>${escapeHtml(a.description || a.role || "")}</span>
           </div>
-        `).join("") || `<div class="win-list-item"><span>Store catalog unavailable right now.</span></div>`;
+        `).join("") || `<div class="win-list-item"><span>Connect OpenAW or awnix0 to browse store &amp; agent templates.</span></div>`;
         listEl.querySelectorAll("[data-mp-install]").forEach((b) => b.addEventListener("click", async () => {
           const aid = b.dataset.mpInstall;
           await workspaceFetch("/api/store/install", { method: "POST", body: JSON.stringify({ app_id: aid, workspace_id: slug || "local" }) });
           b.textContent = "Installed";
           showHearthToast(`Installed ${aid}`);
         }));
-      } else {
-        const [tr, ar] = await Promise.all([
-          workspaceFetch("/api/agent-portal/templates"),
-          slug ? workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/agents`) : workspaceFetch("/api/agent-portal/agents"),
-        ]);
-        const tpl = (tr && tr.data && (tr.data.templates || tr.data.apps)) || [];
-        const ags = (ar && ar.data && (ar.data.agents || ar.data.apps)) || [];
-        listEl.innerHTML = [...ags, ...tpl].slice(0, 24).map((x) => `<div class="win-list-item"><strong>${escapeHtml(x.name || x.slug || "Agent")}</strong><span>${escapeHtml(x.description || x.role || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No agents or templates found.</span></div>`;
       }
       return;
     }
 
-    // ─── AitherOS: Aither Router & awzeal ───
+    // ─── AitherOS: Aither Router & awzeal (Live Silicon Health + Sovereign $0 Routing Controls) ───
     if (winId === "router") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "playground";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
+        <div class="silicon-grid" data-rt-silicon>
+          <div class="silicon-card"><strong>Probing silicon…</strong><small>RTX 5090 (:8126) · DGX Spark (:8124/:8131)</small></div>
+        </div>
+        <div class="aither-live-strip" data-rt-routing>
+          <span style="font-family:var(--font-mono);font-size:11px">Sovereign $0 Routing:</span>
+          <div class="win-row">
+            <button type="button" class="win-tab-btn" data-rt-mode="local_only">Local Only ($0)</button>
+            <button type="button" class="win-tab-btn active" data-rt-mode="local_first">Local First</button>
+            <button type="button" class="win-tab-btn" data-rt-mode="hybrid_fusion">Hybrid Fusion</button>
+            <button type="button" class="win-btn win-btn-ghost" data-rt-refresh>↻ Refresh Silicon</button>
+          </div>
+        </div>
         <div class="win-tabs">
           <button type="button" class="win-tab-btn${sub === "playground" ? " active" : ""}" data-rt-tab="playground">⚡ Inference Playground</button>
           <button type="button" class="win-tab-btn${sub === "fleet" ? " active" : ""}" data-rt-tab="fleet">◈ Model Fleet &amp; Swarms</button>
@@ -8337,10 +8722,44 @@
         </div>
         <div data-rt-pane></div>
       `;
+      const silEl = bodyEl.querySelector("[data-rt-silicon]");
+      const renderSilicon = async (force = false) => {
+        const sum = await fetchPlatformSummary(force);
+        const sil = (sum && sum.silicon) || {};
+        const lanes = [
+          { key: "rtx5090", label: "RTX 5090 (:8126)", d: sil.rtx5090 || {} },
+          { key: "dgx_spark_35b", label: "DGX Spark 35B (:8124)", d: sil.dgx_spark_35b || {} },
+          { key: "dgx_spark_284b", label: "DGX Spark 284B (:8131)", d: sil.dgx_spark_284b || {} },
+          { key: "onyx_zero_local", label: "Onyx Zero Local", d: sil.onyx_zero_local || {} },
+        ];
+        silEl.innerHTML = lanes.map(({ label, d }) => `
+          <div class="silicon-card${d.ok ? " online" : ""}">
+            <div class="win-row" style="justify-content:space-between">
+              <strong style="font-size:12px">${escapeHtml(label)}</strong>
+              <span class="aither-pill ${d.ok ? "ok" : "preview"}">${d.ok ? "LIVE · $0" : (sum.preview ? "Preview" : "Idle")}</span>
+            </div>
+            <small style="opacity:0.84">${escapeHtml(d.model || d.gpu_name || "AitherZeal")}${d.active_slots ? ` · ${Number(d.active_slots)} slots` : ""}</small>
+          </div>
+        `).join("");
+      };
+      bodyEl.querySelector("[data-rt-refresh]").addEventListener("click", () => renderSilicon(true));
+      bodyEl.querySelectorAll("[data-rt-mode]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const mode = btn.dataset.rtMode;
+          bodyEl.querySelectorAll("[data-rt-mode]").forEach((b) => b.classList.toggle("active", b.dataset.rtMode === mode));
+          if (!isRemoteWebRuntime()) {
+            const r = await api("/api/backends/switch", { method: "POST", body: JSON.stringify({ routing_mode: mode }) });
+            showHearthToast(r && r.ok ? `Routing posture -> ${mode}` : ((r && r.error) || `Switched to ${mode}`));
+          } else {
+            showHearthToast(`Routing mode: ${mode} (Static Preview)`);
+          }
+        });
+      });
       bodyEl.querySelectorAll("[data-rt-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.rtTab;
         mountInOsWindowContent(winId, bodyEl, badgeEl, {});
       }));
+      renderSilicon(false);
       const pane = bodyEl.querySelector("[data-rt-pane]");
       if (sub === "playground") {
         pane.innerHTML = `
@@ -8392,9 +8811,16 @@
       return;
     }
 
-    // ─── AitherOS: AitherMicroSec & awseal ───
+    // ─── AitherOS: AitherMicroSec & awseal (Live :8240 Status + Native Launchers) ───
     if (winId === "microsec") {
       bodyEl.innerHTML = `
+        <div class="aither-live-strip" data-ms-live>
+          <span class="aither-pill" data-ms-status>MicroSec :8240 · Probing…</span>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-ms-launch="aither-microsec">aither-microsec ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ms-launch="aither-decisions">aither-decisions ↗</button>
+          </div>
+        </div>
         <div class="win-pane">
           <strong>🛡 AitherMicroSec Payload &amp; URL Triage + awseal Receipt</strong>
           <textarea class="win-code-editor" style="min-height:110px" data-ms-in placeholder="Paste a URL, JSON config, HTTP header, or code snippet to audit for SSRF, secret leaks, and injection sinks…"></textarea>
@@ -8405,6 +8831,27 @@
           <div class="win-console-out" data-ms-out>MicroSec scanner ready (zero-libc deterministic rules + awseal SHA-256 verification).</div>
         </div>
       `;
+      bodyEl.querySelectorAll("[data-ms-launch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const appId = btn.dataset.msLaunch;
+          const r = await launchNativeApp(appId, "aitheros");
+          if (r && r.ok && (r.launched || r.focused)) {
+            showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
+          } else {
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `${appId} unavailable natively — triage active below`);
+          }
+        });
+      });
+      fetchPlatformSummary(false).then((sum) => {
+        const stEl = bodyEl.querySelector("[data-ms-status]");
+        if (!stEl || !sum) return;
+        const ms = sum.microsec || {};
+        const adv = Number(ms.advisory_count || 0);
+        stEl.className = `aither-pill ${ms.ok ? "ok" : "preview"}`;
+        stEl.textContent = ms.ok
+          ? `MicroSec :8240 LIVE · ${adv} advisories · zero-libc ELF/WASM`
+          : (sum.preview ? `MicroSec :8240 · Static Preview (${adv} advisories)` : "MicroSec :8240 Ready");
+      });
       const outEl = bodyEl.querySelector("[data-ms-out]");
       bodyEl.querySelector("[data-ms-scan]").addEventListener("click", async () => {
         const payload = bodyEl.querySelector("[data-ms-in]").value.trim();
@@ -8430,11 +8877,19 @@
       return;
     }
 
-    // ─── AitherOS: Build App · Repos & Strata ───
+    // ─── AitherOS: Build App · Repos & Strata (Single-column <820px split + Native Launchers) ───
     if (winId === "build-app") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "build";
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
+        <div class="aither-live-strip">
+          <span style="font-family:var(--font-mono);font-size:11px">Native Workspaces &amp; Mesh:</span>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-ba-launch="awnix-strata-files">awnix-strata-files ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ba-launch="awbeam">awbeam ↗</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ba-launch="awdive">awdive ↗</button>
+          </div>
+        </div>
         <div class="win-row" style="justify-content:space-between">
           <div class="win-tabs">
             <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">✦ Build App (WFP)</button>
@@ -8448,6 +8903,17 @@
         </div>
         <div data-ba-pane></div>
       `;
+      bodyEl.querySelectorAll("[data-ba-launch]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const appId = btn.dataset.baLaunch;
+          const r = await launchNativeApp(appId, "aitheros");
+          if (r && r.ok && (r.launched || r.focused)) {
+            showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
+          } else {
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `Could not launch ${appId} natively`);
+          }
+        });
+      });
       bodyEl.querySelectorAll("[data-ba-tab]").forEach((b) => b.addEventListener("click", () => {
         inOsWmState.subtabs[winId] = b.dataset.baTab;
         mountInOsWindowContent(winId, bodyEl, badgeEl, {});
@@ -8596,8 +9062,21 @@
   }
 
   document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && String(e.key || "").toLowerCase() === "k") {
+      e.preventDefault();
+      if (dom.spotlightOverlay && !dom.spotlightOverlay.hidden) {
+        closeSpotlight();
+      } else {
+        openSpotlight();
+      }
+      return;
+    }
     if (e.key === "Escape") {
-      if (dom.adaptivePopover && !dom.adaptivePopover.hidden) {
+      if (dom.spotlightOverlay && !dom.spotlightOverlay.hidden) {
+        closeSpotlight();
+      } else if (dom.macosControlPopover && !dom.macosControlPopover.hidden) {
+        toggleControlCenter(false);
+      } else if (dom.adaptivePopover && !dom.adaptivePopover.hidden) {
         dom.adaptivePopover.hidden = true;
       } else if (dom.hearthModalHost && !dom.hearthModalHost.hidden) {
         closeHearthModal();
@@ -8974,6 +9453,776 @@
     }
   });
 
+  // ── Native awnix Platform Bridge Client + Static Preview Fallbacks (zero localhost probing on public web) ──
+  const bridgeCache = {
+    catalog: null,
+    catalogAt: 0,
+    summary: null,
+    summaryAt: 0,
+    packsSkills: {},
+    mcpLastAgent: "",
+    mcpLastLimit: 6,
+    mcpPendingCard: null,
+  };
+
+  const AGENT_CAPABILITY_ENVELOPES = [
+    { id: "",         label: "All Envelopes",    namespaces: ["*"] },
+    { id: "prospero", label: "Prospero",         namespaces: ["salescompel.*", "signxline.*", "greetwell.*", "mail.*"] },
+    { id: "demiurge", label: "Demiurge",         namespaces: ["gidora.*", "sophidora.*", "awgit.*", "awrun.*", "codegraph.*"] },
+    { id: "atlas",    label: "Atlas",            namespaces: ["servidora.*", "gidora.*", "serenehr.*", "whisperwell.*", "fleet.*"] },
+    { id: "athena",   label: "Athena / MicroSec",namespaces: ["zeroauthy.*", "signxline.*", "servidora.*", "threat.*", "microsec.*"] },
+    { id: "lyra",     label: "Lyra",             namespaces: ["dr_*", "brain.*", "research.*", "search.*"] },
+    { id: "iris",     label: "Iris",             namespaces: ["eusyra.*", "media.*", "artcraft.*", "vrm.*"] },
+  ];
+
+  const STATIC_PREVIEW_APPS = [
+    { id: "awnix-strata-files", name: "Files (Strata)", subtitle: "Homestead & AitherStrata mesh files", category: "Files", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "aither-browser", name: "AitherBrowser", subtitle: "Calm private local Chromium browser", category: "Internet", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "aither-mail", name: "Mail", subtitle: "Personal & sovereign encrypted email", category: "Communication", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "awnix-calendar", name: "Notes & Calendar", subtitle: "Family schedule & personal notes", category: "Productivity", tiers: ["hearth"], kind: "native", running: false },
+    { id: "aitherone", name: "AitherOne", subtitle: "Local-first Docs, Sheets & Notes", category: "Productivity", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "awnix-media-viewer", name: "Media & Photos", subtitle: "Photos, video & calm ambient audio", category: "Media", tiers: ["hearth"], kind: "native", running: false },
+    { id: "artcraft", name: "ArtCraft Studio", subtitle: "Creative canvas & illustration studio", category: "Creative", tiers: ["hearth"], kind: "native", running: false },
+    { id: "gobbonet", name: "Family Hearth (GobboNet)", subtitle: "Private family chat & shared rooms", category: "Family", tiers: ["hearth"], kind: "native", running: false },
+    { id: "awnix-theme-studio", name: "Theme Studio & Settings", subtitle: "Appearance, wallpaper & privacy", category: "Settings", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "awnix-system-care", name: "System Care", subtitle: "Health, updates & local diagnostics", category: "Settings", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "awcode", name: "ForgeIDE / awcode", subtitle: "Multi-harness coding IDE & CodeGraph", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "awnix-awsh", name: "AitherShell (awsh)", subtitle: "Persistent PTY agent harness (:8362)", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "aither-tui", name: "Aither TUI", subtitle: "Terminal workstation cockpit", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "awnix-awdk", name: "awdk SDK", subtitle: "Local-first Python agent runtime CLI", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "aither-microsec", name: "AitherMicroSec", subtitle: "Zero-libc security triage (:8240)", category: "Security", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "aither-decisions", name: "Decision Cards", subtitle: "Human-in-the-loop approval inbox", category: "Security", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "awbeam", name: "awbeam Remote", subtitle: "Encrypted AitherMesh desktop streaming", category: "System", tiers: ["aitheros"], kind: "native", running: false },
+    { id: "awdive", name: "awdive Screen Agent", subtitle: "Local desktop automation (:9452)", category: "System", tiers: ["aitheros"], kind: "native", running: false },
+  ];
+
+  const STATIC_PREVIEW_SUMMARY = {
+    ok: true,
+    preview: true,
+    host: "static-preview",
+    awsh: { ok: false, url: "http://127.0.0.1:8362", sessions: [], active_sessions: 0, harnesses_installed: ["claude", "codex", "awdk", "gemini"], spool_published: false },
+    mcp_gateway: { ok: false, url: "http://127.0.0.1:8182", status: "preview", modules_count: 336, tools_count: 2568, routed_mode: true, top_cap: 8, decoy_quarantined_count: 14, tool_reach_score: 96.8 },
+    silicon: {
+      rtx5090: { ok: false, url: "http://127.0.0.1:8126", model: "AitherZeal-35B-PTQ1_0", active_slots: 0, gpu_name: "RTX 5090 (32 GiB)" },
+      dgx_spark_35b: { ok: false, url: "http://100.64.0.1:8124", model: "aitherzeal-35b-engineer-mixed", active_slots: 0, gpu_name: "DGX Spark GB10 (128 GiB)" },
+      dgx_spark_284b: { ok: false, url: "http://100.64.0.1:8131", model: "aitherapex-284b", active_slots: 0, gpu_name: "DGX Spark Apex Lane" },
+      onyx_zero_local: { ok: false, url: "http://127.0.0.1:10000", model: "AitherZeal-35B-v2-MoTE", active_slots: 0, gpu_name: "Onyx Zero RTX 5070" },
+    },
+    microsec: { ok: false, url: "http://127.0.0.1:8240", service: "aither-microsec", advisory_count: 42, rulepack_engines: ["awzeal-microsec-elf (15KB)", "awzeal-microsec-wasm (13KB)"] },
+    lyra_brain: { ok: false, url: "http://127.0.0.1:8270", service: "lyra-brain", agent_available: false },
+    awrise: { ok: false, count: 6, enabled_count: 4, jobs: [] },
+    occupysaas_units: [],
+    windows: [],
+    catalog_counts: { mcp_modules: 336, mcp_tools: 2568, packs: 37, skills: 112, bricks: 102, personas: 62, divisions: 11 },
+  };
+
+  const STATIC_PREVIEW_MCP_TOOLS = [
+    { name: "salescompel_list_deals", module: "salescompel", description: "List open CRM deals & pipeline summary (Read-Auto)", tier: "uprizeos", access: "read", requires_approval: false, owner_agent: "prospero", input_schema: { type: "object", properties: { stage: { type: "string" } } } },
+    { name: "salescompel_upsert_lead", module: "salescompel", description: "Create or update CRM lead (Write-Gated Decision Card)", tier: "uprizeos", access: "write", requires_approval: true, owner_agent: "prospero", input_schema: { type: "object", properties: { company: { type: "string" }, email: { type: "string" } }, required: ["company"] } },
+    { name: "gidora_list_issues", module: "gidora", description: "List repository issues and PR status (Read-Auto)", tier: "aitheros", access: "read", requires_approval: false, owner_agent: "demiurge", input_schema: { type: "object", properties: { repo: { type: "string" } } } },
+    { name: "codegraph_search_symbols", module: "codegraph", description: "Semantic symbol search over local awgraph AST (Read-Auto)", tier: "aitheros", access: "read", requires_approval: false, owner_agent: "demiurge", input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } },
+    { name: "awgit_create_worktree", module: "awgit", description: "Create isolated git worktree with lease lock (Write-Gated)", tier: "aitheros", access: "write", requires_approval: true, owner_agent: "demiurge", input_schema: { type: "object", properties: { branch: { type: "string" } }, required: ["branch"] } },
+    { name: "fleet_status_summary", module: "fleet", description: "Read AitherMesh silicon & service health summary (Read-Auto)", tier: "aitheros", access: "read", requires_approval: false, owner_agent: "atlas", input_schema: { type: "object", properties: {} } },
+    { name: "microsec_scan_payload", module: "microsec", description: "Zero-libc deterministic SSRF/secret/XSS payload scan (Read-Auto)", tier: "aitheros", access: "read", requires_approval: false, owner_agent: "athena", input_schema: { type: "object", properties: { payload: { type: "string" } }, required: ["payload"] } },
+    { name: "zeroauthy_deploy_oidc_client", module: "zeroauthy", description: "Provision OIDC client binding (Write-Gated Decision Card)", tier: "aitheros", access: "write", requires_approval: true, owner_agent: "athena", input_schema: { type: "object", properties: { client_id: { type: "string" } }, required: ["client_id"] } },
+    { name: "dr_search_sweep", module: "deep_research", description: "Multi-source semantic deep research sweep (Read-Auto)", tier: "aitheros", access: "read", requires_approval: false, owner_agent: "lyra", input_schema: { type: "object", properties: { question: { type: "string" } }, required: ["question"] } },
+    { name: "mail_draft_send", module: "mail", description: "Stage and send outbound AitherMail message (Write-Gated)", tier: "hearth", access: "write", requires_approval: true, owner_agent: "prospero", input_schema: { type: "object", properties: { to: { type: "string" }, subject: { type: "string" } }, required: ["to"] } },
+  ];
+
+  const STATIC_PREVIEW_PACKS = [
+    { id: "openaw", version: "0.3.1", license: "Apache-2.0", status: "preview", tool_count: 35, summary: "openAW collaboration, AitherOne Office Suite & Dual-Blog Studio", enabled: true },
+    { id: "deep-research", version: "1.1.0", license: "proprietary", status: "preview", tool_count: 10, summary: "Multi-engine web research, knowledge graph & cited reports", enabled: true },
+    { id: "opencopilot-dev", version: "0.1.0", license: "Apache-2.0", status: "preview", tool_count: 4, summary: "OpenCopilot Dev Env Pack: doctor checks, Fusion presets & .mcp.json", enabled: true },
+    { id: "fusion-coding", version: "1.1.0", license: "proprietary", status: "preview", tool_count: 4, summary: "Multi-tier Fusion coding (Neurons + MCTS checkpoints + Ignis)", enabled: true },
+    { id: "microsec_playbook", version: "0.2.1", license: "Apache-2.0", status: "published", tool_count: 5, summary: "Zero-libc 13KB WASM / 15KB ELF MicroSec Autonomous SOC", enabled: true },
+    { id: "awpatch", version: "0.1.0", license: "Apache-2.0", status: "published", tool_count: 5, summary: "Signed security-patch operations with Ed25519 awseal receipts", enabled: true },
+    { id: "awbeam", version: "0.1.0", license: "Apache-2.0", status: "published", tool_count: 6, summary: "AitherMesh encrypted remote desktop streaming & rescue viewer", enabled: false },
+    { id: "aitherbrowser", version: "0.1.0", license: "proprietary", status: "preview", tool_count: 12, summary: "Untethered local Chromium driven by pilot_* MCP tools", enabled: true },
+    { id: "gobbonet", version: "0.2.0", license: "proprietary", status: "preview", tool_count: 6, summary: "Private household chat & campaign memory rooms", enabled: true },
+    { id: "secure-mcp", version: "0.1.0", license: "Apache-2.0", status: "preview", tool_count: 4, summary: "Fail-closed self-hosted MCP with awseal, awwall & OIDC", enabled: false },
+    { id: "salescompel", version: "0.2.0", license: "Apache-2.0", status: "preview", tool_count: 3, summary: "OccupySaaS CRM with Decision-Card-gated pipeline tools", enabled: false },
+    { id: "math-swarm", version: "0.1.0", license: "Apache-2.0", status: "preview", tool_count: 5, summary: "Kernel-verified evolutionary math swarm (Lean 4 / Z3 / SymPy)", enabled: false },
+  ];
+
+  const STATIC_PREVIEW_SKILLS = [
+    { id: "opencopilot-dev-pack", name: "OpenCopilot Dev Pack", description: "Bootstrap local AitherZeal-35B (:8126 / Spark :8124) & awdk harness", installed: true },
+    { id: "awnix-desktop-ops", name: "awnix Desktop Ops", description: "Deploy, debug & harden awnix0 Linux desktop surfaces", installed: true },
+    { id: "awzeal-microsec-soc-ops", name: "Awzeal MicroSec SOC", description: "Operate zero-libc 13KB WASM / 15KB ELF security runtime", installed: true },
+    { id: "demiurge-code-forge", name: "Demiurge Code Forge", description: "AST complexity audits, sandboxed pytest & diff verification", installed: true },
+    { id: "lyra-research-studio", name: "Lyra Research Studio", description: "Evidence-grounded claim verification & live arXiv synthesis", installed: true },
+    { id: "vera-spec-studio", name: "Vera Spec Studio", description: "Route extraction, endpoint contracts & architecture diagrams", installed: true },
+    { id: "harbor-coding-agent-bench", name: "Harbor Coding Bench", description: "Containerized Terminal-Bench & SWE coding-agent evaluations", installed: true },
+    { id: "aither-browser-ops", name: "AitherBrowser Ops", description: "Playwright :8132 session inspection & hardening", installed: true },
+  ];
+
+  const AW_BRICK_QUICK_DEFS = [
+    { id: "awkno",   name: "awkno",   layer: "Knowledge",  summary: "Local knowledge & ecosystem brick/tool discovery CLI", installed: true },
+    { id: "awfind",  name: "awfind",  layer: "Search",     summary: "Fast local semantic & ripgrep workspace file finder", installed: true },
+    { id: "awgraph", name: "awgraph", layer: "CodeGraph",  summary: "AST symbol graph & dependency call-graph indexer", installed: true },
+    { id: "awm",     name: "awm",     layer: "Memory",     summary: "Persistent local agent memory remember/recall store", installed: true },
+    { id: "awgit",   name: "awgit",   layer: "VCS",        summary: "Multi-agent git worktree & lease-locked patch manager", installed: true },
+    { id: "awrise",  name: "awrise",  layer: "Autonomy",   summary: "Scheduled sovereign wake & autonomous cron supervisor", installed: true },
+    { id: "awseal",  name: "awseal",  layer: "Security",   summary: "Ed25519 receipt signing & artifact attestation verifier", installed: true },
+    { id: "awrun",   name: "awrun",   layer: "Sandbox",    summary: "Isolated local command & container sandbox runner", installed: true },
+    { id: "awbeam",  name: "awbeam",  layer: "Display",    summary: "Encrypted AitherMesh low-latency display streaming", installed: true },
+    { id: "awdive",  name: "awdive",  layer: "Screen",     summary: "Local Wayland screen guide & visual automation (:9452)", installed: true },
+  ];
+
+  async function fetchAppsCatalog(opts = {}) {
+    const now = Date.now();
+    const force = Boolean(opts.force);
+    const tier = String(opts.tier || "").trim().toLowerCase();
+    const q = String(opts.q || "").trim().toLowerCase();
+    if (isRemoteWebRuntime()) {
+      let apps = STATIC_PREVIEW_APPS.slice();
+      if (tier) apps = apps.filter((a) => !a.tiers || a.tiers.includes(tier));
+      if (q) apps = apps.filter((a) => `${a.id} ${a.name} ${a.subtitle} ${a.category}`.toLowerCase().includes(q));
+      return { ok: true, preview: true, apps, counts: { total: apps.length, native: apps.length, flagship: 10, service: 0, running: 0 } };
+    }
+    if (!force && !tier && !q && bridgeCache.catalog && (now - bridgeCache.catalogAt) < 12000) {
+      return bridgeCache.catalog;
+    }
+    const qs = new URLSearchParams();
+    if (tier) qs.set("tier", tier);
+    if (q) qs.set("q", q);
+    const path = qs.toString() ? `/api/apps/catalog?${qs.toString()}` : "/api/apps/catalog";
+    const res = await api(path);
+    if (res && res.ok && Array.isArray(res.apps)) {
+      if (!tier && !q) {
+        bridgeCache.catalog = res;
+        bridgeCache.catalogAt = now;
+      }
+      return res;
+    }
+    let fallbackApps = STATIC_PREVIEW_APPS.slice();
+    if (tier) fallbackApps = fallbackApps.filter((a) => !a.tiers || a.tiers.includes(tier));
+    if (q) fallbackApps = fallbackApps.filter((a) => `${a.id} ${a.name} ${a.subtitle}`.toLowerCase().includes(q));
+    return { ok: true, preview: true, apps: fallbackApps, counts: { total: fallbackApps.length, native: fallbackApps.length, flagship: 10, service: 0, running: 0 } };
+  }
+
+  async function launchNativeApp(appId, tier = "", altId = "") {
+    const id = String(appId || "").trim();
+    if (!id) return { ok: false, launched: false, error: "Empty app id" };
+    if (isRemoteWebRuntime()) {
+      return { ok: false, preview: true, launched: false, error: "Static web preview" };
+    }
+    const body = { id, tier: tier || activeWmShell() };
+    let res = await api("/api/apps/launch", { method: "POST", body: JSON.stringify(body) });
+    if ((!res || !res.ok || (!res.launched && !res.focused)) && altId) {
+      res = await api("/api/apps/launch", { method: "POST", body: JSON.stringify({ id: altId, tier: body.tier }) });
+    }
+    if (res && res.ok && (res.launched || res.focused)) {
+      setTimeout(() => refreshNativeDockState(true), 700);
+    }
+    return res || { ok: false, launched: false };
+  }
+
+  async function fetchPlatformSummary(force = false) {
+    const now = Date.now();
+    if (isRemoteWebRuntime()) return STATIC_PREVIEW_SUMMARY;
+    if (!force && bridgeCache.summary && (now - bridgeCache.summaryAt) < 12000) {
+      return bridgeCache.summary;
+    }
+    const res = await api(force ? "/api/platform/summary?force=1" : "/api/platform/summary?force=0");
+    if (res && res.ok) {
+      bridgeCache.summary = res;
+      bridgeCache.summaryAt = now;
+      return res;
+    }
+    return STATIC_PREVIEW_SUMMARY;
+  }
+
+  async function searchMcpTools(opts = {}) {
+    const q = String(opts.q || "").trim();
+    const agent = String(opts.agent || "").trim().toLowerCase();
+    const tier = String(opts.tier || "aitheros").trim().toLowerCase();
+    const limit = Math.min(8, Math.max(1, Number(opts.limit) || 6));
+    if (!isRemoteWebRuntime()) {
+      const qs = new URLSearchParams({ tier, limit: String(limit) });
+      if (q) qs.set("q", q);
+      if (agent) qs.set("agent", agent);
+      const res = await api(`/api/mcp/tools?${qs.toString()}`);
+      if (res && res.ok && Array.isArray(res.tools)) return res;
+    }
+    // Honest static preview simulation preserving 6-layer 2-hop top 5-8 cap + agent envelopes + A2A handoff
+    const envObj = AGENT_CAPABILITY_ENVELOPES.find((e) => e.id === agent) || null;
+    const ql = q.toLowerCase();
+    let matched = STATIC_PREVIEW_MCP_TOOLS.filter((t) => {
+      if (!ql) return true;
+      return `${t.name} ${t.module} ${t.description} ${t.owner_agent}`.toLowerCase().includes(ql);
+    });
+    let delegateTo = null;
+    let delegationReason = null;
+    if (agent && envObj) {
+      const inEnv = matched.filter((t) => t.owner_agent === agent);
+      if (inEnv.length === 0 && matched.length > 0) {
+        delegateTo = matched[0].owner_agent;
+        delegationReason = `Out-of-domain for @${agent} (${envObj.namespaces.join(", ")}) -> delegate via A2A to @${delegateTo}`;
+      }
+      matched = inEnv;
+    }
+    return {
+      ok: true,
+      preview: true,
+      source: "catalog_fallback",
+      routed_mode: true,
+      meta_tools: ["aither_find_tools", "aither_call", "aither_status"],
+      query: q,
+      agent,
+      limit,
+      max_schema_cap: 8,
+      total_modules: 336,
+      total_tools: 2568,
+      matched_count: matched.length,
+      envelope: agent && envObj ? { agent, allowed_namespaces: envObj.namespaces, max_tools: 30 } : null,
+      delegate_to: delegateTo,
+      delegation_reason: delegationReason,
+      tools: matched.slice(0, limit),
+      hygiene: { decoy_quarantined_count: 14, decoy_tools: ["legacy_raw_dump", "unscoped_eval_v0"], tool_reach_score: 96.8 },
+    };
+  }
+
+  async function invokeMcpTool(payload = {}) {
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/mcp/call", { method: "POST", body: JSON.stringify(payload) });
+      if (res && !res.offline) return res;
+    }
+    // Honest static preview simulation of Read-Auto vs Write-Gated Decision Card + 3-Step LoRA pipeline
+    const toolName = String(payload.tool || "").trim();
+    const tMeta = STATIC_PREVIEW_MCP_TOOLS.find((t) => t.name === toolName) || {
+      name: toolName,
+      access: /(draft|upsert|send|deploy|transition|delete|create|update)/i.test(toolName) ? "write" : "read",
+      owner_agent: payload.agent || "demiurge",
+    };
+    const isWrite = tMeta.access === "write";
+    if (isWrite && !payload.approved) {
+      const cardId = `dc_preview_${Date.now().toString(36)}`;
+      return {
+        ok: false,
+        preview: true,
+        status: "pending_approval",
+        tool: toolName,
+        access: "write",
+        owner_agent: tMeta.owner_agent,
+        decision_card_id: cardId,
+        decision_card: { id: cardId, tool: toolName, arguments: payload.arguments || {}, owner_agent: tMeta.owner_agent, summary: `Dry-run staged for ${toolName} — approve to replay exact validated call.` },
+        repaired: false,
+        lora_trace: [
+          { step: 1, adapter: ":intent-slot-router", status: "ok", detail: `routed -> @${tMeta.owner_agent} (${toolName})` },
+          { step: 2, adapter: ":tool-reach", status: "ok", detail: "JSON-Schema pre-validated (0 repairs needed)" },
+          { step: 3, adapter: ":ignis", status: "pending", detail: "held at Write-Gated Decision Card (not executed yet)" },
+        ],
+        awtoll: { tool: toolName, agent: tMeta.owner_agent, access: "write", latency_ms: 14, ok: false, est_tokens: 185 },
+      };
+    }
+    return {
+      ok: true,
+      preview: true,
+      status: "executed",
+      tool: toolName,
+      access: tMeta.access,
+      owner_agent: tMeta.owner_agent,
+      decision_card_id: payload.decision_card_id || null,
+      repaired: false,
+      lora_trace: [
+        { step: 1, adapter: ":intent-slot-router", status: "ok", detail: `routed -> @${tMeta.owner_agent} (${toolName})` },
+        { step: 2, adapter: ":tool-reach", status: "ok", detail: payload.approved ? `replayed exact Decision Card ${payload.decision_card_id}` : "schema-valid aither_call" },
+        { step: 3, adapter: ":ignis", status: "ok", detail: "post-condition verified (static preview · connect awnix0 for live execution)" },
+      ],
+      result: { preview: true, note: "Static Preview · Connect awnix0 for live execution", tool: toolName, arguments: payload.arguments || {} },
+      awtoll: { tool: toolName, agent: tMeta.owner_agent, access: tMeta.access, latency_ms: 19, ok: true, est_tokens: 210 },
+    };
+  }
+
+  async function fetchPacksSkills(opts = {}) {
+    const kind = String(opts.kind || "all").trim().toLowerCase();
+    const q = String(opts.q || "").trim();
+    const tier = String(opts.tier || "").trim().toLowerCase();
+    if (!isRemoteWebRuntime()) {
+      const qs = new URLSearchParams({ kind });
+      if (q) qs.set("q", q);
+      if (tier) qs.set("tier", tier);
+      const res = await api(`/api/packs-skills?${qs.toString()}`);
+      if (res && res.ok) return res;
+    }
+    const ql = q.toLowerCase();
+    const filt = (arr, keys) => !ql ? arr : arr.filter((x) => keys.map((k) => String(x[k] || "")).join(" ").toLowerCase().includes(ql));
+    return {
+      ok: true,
+      preview: true,
+      kind,
+      counts: { packs: 37, skills: 112, bricks: 102, personas: 62, divisions: 11 },
+      packs: filt(STATIC_PREVIEW_PACKS, ["id", "summary", "license"]),
+      skills: filt(STATIC_PREVIEW_SKILLS, ["id", "name", "description"]),
+      bricks: filt(AW_BRICK_QUICK_DEFS, ["id", "name", "layer", "summary"]),
+      personas: [],
+    };
+  }
+
+  async function runPacksSkillsAction(payload = {}) {
+    if (!isRemoteWebRuntime()) {
+      const res = await api("/api/packs-skills/action", { method: "POST", body: JSON.stringify(payload) });
+      if (res && !res.offline) return res;
+    }
+    const kind = String(payload.kind || "bricks");
+    const id = String(payload.id || "");
+    const action = String(payload.action || "info");
+    if (kind === "packs") {
+      const p = STATIC_PREVIEW_PACKS.find((x) => x.id === id);
+      if (p && (action === "enable" || action === "disable")) {
+        p.enabled = action === "enable";
+      }
+      return { ok: true, preview: true, kind, id, action, detail: p ? `${p.id} v${p.version} (${p.tool_count} tools) — ${p.summary} [Static Preview]` : `${id}: ${action} (Static Preview)` };
+    }
+    const b = AW_BRICK_QUICK_DEFS.find((x) => x.id === id) || STATIC_PREVIEW_SKILLS.find((x) => x.id === id);
+    return { ok: true, preview: true, kind, id, action, detail: b ? `${b.name || b.id}: ${b.summary || b.description} [Static Preview · Connect awnix0 for live execution]` : `${id}: Static Preview` };
+  }
+
+  // ── Tier 1 HomeOS macOS Top Menu Bar, Quick Control Center, Glass Dock & Spotlight ──
+  let _ccAmbientAudio = null;
+
+  function formatToolReachPct(raw) {
+    if (raw === undefined || raw === null || raw === "") return ">=95%";
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return ">=95%";
+    const pct = n <= 1 ? n * 100 : n;
+    return `${pct.toFixed(1)}%`;
+  }
+
+  function formatMacClock(d = new Date()) {
+    try {
+      return d.toLocaleTimeString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+    } catch (_) {
+      const h = String(d.getHours()).padStart(2, "0");
+      const m = String(d.getMinutes()).padStart(2, "0");
+      return `${h}:${m}`;
+    }
+  }
+
+  function syncMacOsClock() {
+    if (dom.macosClock) dom.macosClock.textContent = formatMacClock();
+  }
+
+  function syncMacOsMenuBar() {
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    const isAither = sh === "aitheros";
+    const wcEl = document.querySelector(".hearth-win-controls");
+    if (wcEl && (IS_EMBEDDED || sh === "hearth" || sh === "aitheros")) {
+      wcEl.hidden = true;
+      if (wcEl.style) wcEl.style.display = "none";
+    }
+    if (dom.macosOsMark) dom.macosOsMark.textContent = isAither ? "◈" : "✿";
+    if (dom.macosOsName) dom.macosOsName.textContent = isAither ? "AitherOS" : "HomeOS";
+    if (dom.macosActiveApp) {
+      const actId = inOsWmState.activeId;
+      const meta = (actId && !inOsWmState.minimized[actId] && isWinInCurrentShell(actId)) ? IN_OS_WINDOW_META[actId] : null;
+      dom.macosActiveApp.textContent = meta ? meta.title : "Desktop";
+    }
+    document.querySelectorAll(".cc-theme-chip[data-cc-theme]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.ccTheme === state.themeMode);
+    });
+    if (dom.ccPrivacyPill) {
+      const isRemote = isRemoteWebRuntime();
+      dom.ccPrivacyPill.innerHTML = `<span class="cc-privacy-dot" aria-hidden="true"></span>${isRemote ? "Web Preview" : "Local-only · $0"}`;
+    }
+    if (dom.ccLocalNote) {
+      dom.ccLocalNote.textContent = isRemoteWebRuntime() ? "Connect awnix0 for native apps" : "100% private on this PC";
+    }
+  }
+
+  function toggleControlCenter(forceOpen) {
+    if (!dom.macosControlPopover || !dom.btnControlCenter) return;
+    const open = forceOpen !== undefined ? forceOpen : dom.macosControlPopover.hidden;
+    dom.macosControlPopover.hidden = !open;
+    dom.btnControlCenter.setAttribute("aria-expanded", String(open));
+    if (open) syncMacOsMenuBar();
+  }
+
+  function toggleControlCenterSound() {
+    if (_ccAmbientAudio) {
+      try { _ccAmbientAudio.stop(); } catch (_) {}
+      _ccAmbientAudio = null;
+      if (dom.btnCcSound) {
+        dom.btnCcSound.classList.remove("active");
+        dom.btnCcSound.setAttribute("aria-pressed", "false");
+      }
+      if (dom.ccSoundState) dom.ccSoundState.textContent = "Off";
+      return;
+    }
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor) {
+      showHearthToast("WebAudio unavailable in this browser");
+      return;
+    }
+    const ac = new AudioCtor();
+    const gain = ac.createGain();
+    const vol = Number((dom.ccVolumeSlider && dom.ccVolumeSlider.value) || 30) / 420;
+    gain.gain.value = vol;
+    gain.connect(ac.destination);
+    const osc1 = ac.createOscillator();
+    const osc2 = ac.createOscillator();
+    osc1.type = "sine"; osc1.frequency.value = 110;
+    osc2.type = "triangle"; osc2.frequency.value = 165;
+    osc1.connect(gain); osc2.connect(gain);
+    osc1.start(); osc2.start();
+    _ccAmbientAudio = { stop: () => { osc1.stop(); osc2.stop(); ac.close(); }, gain };
+    if (dom.btnCcSound) {
+      dom.btnCcSound.classList.add("active");
+      dom.btnCcSound.setAttribute("aria-pressed", "true");
+    }
+    if (dom.ccSoundState) dom.ccSoundState.textContent = "Warm Hearth";
+  }
+
+  function toggleCalmFocus() {
+    const next = !dom.body.classList.contains("is-calm-focus");
+    dom.body.classList.toggle("is-calm-focus", next);
+    if (dom.btnCcCalm) {
+      dom.btnCcCalm.classList.toggle("active", next);
+      dom.btnCcCalm.setAttribute("aria-pressed", String(next));
+    }
+    if (dom.ccCalmState) dom.ccCalmState.textContent = next ? "Calm On" : "Balanced";
+    if (!isRemoteWebRuntime()) {
+      invokeNativeAction("app.open", { app: "calm" });
+    }
+    showHearthToast(next ? "Calm Focus enabled" : "Calm Focus balanced");
+  }
+
+  function openSettingsModalOrNative() {
+    if (!isRemoteWebRuntime()) {
+      launchNativeApp("awnix-theme-studio", activeWmShell(), "awnix-system-care").then((res) => {
+        if (res && res.ok && (res.launched || res.focused)) {
+          showHearthToast("Opening Theme Studio & Settings…");
+        } else {
+          toggleControlCenter(true);
+        }
+      });
+      return;
+    }
+    toggleControlCenter(true);
+  }
+
+  async function handleHomeOsDockClick(btnEl, opts = {}) {
+    const dockApp = String(btnEl.dataset.dockApp || "").trim();
+    const dockAlt = String(btnEl.dataset.dockAlt || "").trim();
+    const homeView = String(btnEl.dataset.homeosView || "").trim();
+    const fallbackWin = String(btnEl.dataset.dockFallback || "").trim();
+    const label = btnEl.getAttribute("aria-label") || dockApp;
+
+    if (!opts.forceInOs && !isRemoteWebRuntime() && dockApp) {
+      const res = await launchNativeApp(dockApp, "hearth", dockAlt);
+      if (res && res.ok && (res.launched || res.focused)) {
+        showHearthToast(res.focused ? `Focused ${label}` : `Launched ${label}`);
+        return;
+      }
+    }
+    // Instant in-OS floating window fallback on web/offline or if native app is absent
+    if (fallbackWin === "settings") {
+      openSettingsModalOrNative();
+      return;
+    }
+    if (homeView) {
+      openHomeOsView(homeView);
+      return;
+    }
+    if (fallbackWin) {
+      openInOsWindow(fallbackWin);
+      return;
+    }
+    openHomeOsView("family-hearth");
+  }
+
+  function syncHomeOsDockIndicators() {
+    if (!dom.homeosGlassDock) return;
+    const nativeApps = (bridgeCache.catalog && Array.isArray(bridgeCache.catalog.apps)) ? bridgeCache.catalog.apps : [];
+    const runningSet = new Set(nativeApps.filter((a) => a && a.running).map((a) => String(a.id || "").toLowerCase()));
+    dom.homeosGlassDock.querySelectorAll(".homeos-dock-item[data-dock-app]").forEach((btn) => {
+      const id1 = String(btn.dataset.dockApp || "").toLowerCase();
+      const id2 = String(btn.dataset.dockAlt || "").toLowerCase();
+      const hv = String(btn.dataset.homeosView || "").toLowerCase();
+      const fb = String(btn.dataset.dockFallback || "").toLowerCase();
+      const winId = hv || (fb && fb !== "settings" ? fb : "");
+      const inOsOpen = Boolean(winId && inOsWmState.openOrder.includes(winId));
+      const inOsFocused = Boolean(winId && inOsWmState.activeId === winId && !inOsWmState.minimized[winId]);
+      const nativeRunning = runningSet.has(id1) || (id2 && runningSet.has(id2));
+      btn.classList.toggle("is-running", Boolean(nativeRunning || inOsOpen));
+      btn.classList.toggle("is-active", inOsFocused);
+    });
+  }
+
+  async function refreshNativeDockState(force = false) {
+    if (isRemoteWebRuntime()) {
+      syncHomeOsDockIndicators();
+      return;
+    }
+    await fetchAppsCatalog({ force });
+    syncHomeOsDockIndicators();
+  }
+
+  // ── Pop!_OS Cosmic / macOS Spotlight Launcher (Ctrl/Cmd+K) ──
+  const spotlightState = {
+    items: [],
+    selectedIndex: 0,
+  };
+
+  function closeSpotlight() {
+    if (dom.spotlightOverlay) dom.spotlightOverlay.hidden = true;
+    try {
+      if (document.activeElement && typeof document.activeElement.blur === "function") {
+        document.activeElement.blur();
+      }
+    } catch (_) {}
+  }
+
+  async function openSpotlight(initialQuery = "") {
+    if (!dom.spotlightOverlay || !dom.spotlightInput) return;
+    toggleControlCenter(false);
+    togglePopover(false);
+    dom.spotlightOverlay.hidden = false;
+    dom.spotlightInput.value = String(initialQuery || "");
+    spotlightState.selectedIndex = 0;
+    await renderSpotlightResults(dom.spotlightInput.value);
+    requestAnimationFrame(() => {
+      dom.spotlightInput.focus();
+      dom.spotlightInput.select();
+    });
+  }
+
+  async function renderSpotlightResults(rawQuery = "") {
+    if (!dom.spotlightResults) return;
+    const q = String(rawQuery || "").trim();
+    const ql = q.toLowerCase();
+    const sh = activeWmShell();
+    const cat = await fetchAppsCatalog({ q: q || "" });
+    const catalogApps = Array.isArray(cat.apps) ? cat.apps : [];
+
+    const groups = [];
+    // 1. Native awnix Apps
+    const appHits = catalogApps
+      .filter((a) => !ql || `${a.id} ${a.name} ${a.subtitle} ${a.category}`.toLowerCase().includes(ql))
+      .slice(0, 7)
+      .map((a) => ({
+        group: "Native Apps",
+        ico: a.running ? "●" : "▣",
+        title: a.name || a.id,
+        sub: a.subtitle || a.category || "Native awnix application",
+        badge: a.running ? "Running" : (cat.preview ? "In-OS" : "Native"),
+        running: Boolean(a.running),
+        run: async () => {
+          closeSpotlight();
+          if (!isRemoteWebRuntime()) {
+            const r = await launchNativeApp(a.id, sh);
+            if (r && r.ok && (r.launched || r.focused)) {
+              showHearthToast(r.focused ? `Focused ${a.name}` : `Launched ${a.name}`);
+              return;
+            }
+          }
+          const fallbackMap = {
+            "awnix-strata-files": "files-homestead",
+            "aither-browser": "browser",
+            "aither-mail": "personal-mail",
+            "awnix-calendar": "notes-calendar",
+            "aitherone": "notes-calendar",
+            "awnix-media-viewer": "media-sound",
+            "artcraft": "verb-create",
+            "gobbonet": "family-hearth",
+            "awcode": "opencopilot",
+            "awnix-awsh": "terminal",
+            "aither-tui": "terminal",
+            "awnix-awdk": "terminal",
+            "aither-microsec": "microsec",
+            "aither-decisions": "microsec",
+            "awbeam": "build-app",
+            "awdive": "build-app",
+          };
+          const mapped = fallbackMap[a.id];
+          if (a.id === "awnix-theme-studio" || a.id === "awnix-system-care") {
+            toggleControlCenter(true);
+          } else if (mapped && IN_OS_WINDOW_META[mapped]) {
+            if (IN_OS_WINDOW_META[mapped].shell === "aitheros") openDevAppInOs(mapped);
+            else openInOsWindow(mapped);
+          } else {
+            openHomeOsView("family-hearth", a.name);
+          }
+        },
+      }));
+    if (appHits.length) groups.push({ label: "Native awnix Apps", items: appHits });
+
+    // 2. HomeOS Life Verbs (12)
+    const verbHits = Object.entries(HOME_VERB_META)
+      .filter(([k, v]) => !ql || `${k} ${v.label} ${v.placeholder}`.toLowerCase().includes(ql))
+      .slice(0, q ? 6 : 5)
+      .map(([k, v]) => ({
+        group: "HomeOS Life Verbs",
+        ico: "✿",
+        title: v.label,
+        sub: v.placeholder,
+        badge: "Life Verb",
+        run: () => {
+          closeSpotlight();
+          if (activeWmShell() !== "hearth") show("hearth");
+          activateHomeVerb(k, q && !v.label.toLowerCase().includes(ql) ? q : "");
+        },
+      }));
+    if (verbHits.length) groups.push({ label: "HomeOS Life Verbs", items: verbHits });
+
+    // 3. Personal Spaces
+    const spaceHits = (state.cards || [])
+      .filter((c) => !ql || `${c.title || ""} ${c.prompt || ""}`.toLowerCase().includes(ql))
+      .slice(0, 5)
+      .map((c) => ({
+        group: "Personal Spaces",
+        ico: "⊞",
+        title: c.title || "Space",
+        sub: c.prompt || "Personal living space on this PC",
+        badge: "Space",
+        run: () => {
+          closeSpotlight();
+          expandCard(c.id);
+        },
+      }));
+    if (spaceHits.length) groups.push({ label: "Personal Spaces", items: spaceHits });
+
+    // 4. Plain-English GobboNet & Quick Actions (+ AitherOS Engineering Pillars when in AitherOS)
+    const quickActions = [
+      { ico: "✦", title: "Message family on GobboNet", sub: "Open Family Hearth household chat", badge: "GobboNet", run: () => { closeSpotlight(); openHomeOsView("family-hearth", q); } },
+      { ico: "◎", title: "Guide me step by step", sub: "Calm plain-English walkthrough inside HomeOS", badge: "Guide", run: () => { closeSpotlight(); openInOsWindow("family-hearth", { subtab: "guide", initialQuery: q }); } },
+      { ico: "◐", title: "Toggle Calm Focus", sub: "Dim background motion for quiet focus", badge: "Control", run: () => { closeSpotlight(); toggleCalmFocus(); } },
+      { ico: "♪", title: "Toggle Ambient Hearth Sound", sub: "Play or pause gentle local WebAudio drone", badge: "Sound", run: () => { closeSpotlight(); toggleControlCenterSound(); } },
+      { ico: "✿", title: "Plant starter family spaces", sub: "Recipes, Invoices, Study, Budget, Journal & Workouts", badge: "Spaces", run: () => { closeSpotlight(); plantStarters(); } },
+    ];
+    if (sh === "aitheros" || /mcp|copilot|shell|router|microsec|build|awsh|awpack/i.test(q)) {
+      quickActions.unshift(
+        { ico: "◈", title: "OpenCopilot & ForgeIDE", sub: "Multi-harness coding IDE & $0 Sovereign Fusion", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("opencopilot"); } },
+        { ico: "▸", title: "AitherShell & awnix Bricks", sub: "Interactive console + awkno/awfind/awgraph/awm/awgit/awrise", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("terminal"); } },
+        { ico: "⬡", title: "MCP Portal (336 Modules · 2,568 Tools)", sub: "2-hop routed discovery, 37 awpack, 112 skills, 102 bricks", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("mcp-portal"); } },
+        { ico: "⚡", title: "Aither Router & Silicon Health", sub: "RTX 5090 (:8126) + DGX Spark (:8124/:8131) $0 controls", badge: "AitherOS", run: () => { closeSpotlight(); openDevAppInOs("router"); } },
+      );
+    }
+    const actionHits = quickActions.filter((a) => !ql || `${a.title} ${a.sub} ${a.badge}`.toLowerCase().includes(ql)).slice(0, 6);
+    if (actionHits.length) groups.push({ label: "GobboNet & Quick Actions", items: actionHits });
+
+    const flat = [];
+    const htmlParts = [];
+    groups.forEach((g) => {
+      htmlParts.push(`<div class="spotlight-group-label">${escapeHtml(g.label)}</div>`);
+      g.items.forEach((it) => {
+        const idx = flat.length;
+        flat.push(it);
+        htmlParts.push(`
+          <button type="button" class="spotlight-item${idx === 0 ? " is-selected" : ""}" data-spot-idx="${idx}" role="option" aria-selected="${idx === 0 ? "true" : "false"}">
+            <span class="spotlight-item-left">
+              <span class="spotlight-item-ico">${escapeHtml(it.ico)}</span>
+              <span class="spotlight-item-text">
+                <span class="spotlight-item-title">${escapeHtml(it.title)}</span>
+                <span class="spotlight-item-sub">${escapeHtml(it.sub)}</span>
+              </span>
+            </span>
+            <span class="spotlight-item-right">
+              <span class="spotlight-badge${it.running ? " running" : ""}">${escapeHtml(it.badge)}</span>
+            </span>
+          </button>
+        `);
+      });
+    });
+
+    spotlightState.items = flat;
+    spotlightState.selectedIndex = 0;
+    dom.spotlightResults.innerHTML = htmlParts.join("") || `<div class="spotlight-group-label">No matches — press Enter to ask Family Hearth</div>`;
+    if (dom.spotlightStatus) {
+      dom.spotlightStatus.textContent = cat.preview
+        ? `${flat.length} matches · Web Preview (instant in-OS fallback)`
+        : `${flat.length} matches · Live awnix catalog`;
+    }
+  }
+
+  function highlightSpotlightItem(nextIdx) {
+    if (!dom.spotlightResults || !spotlightState.items.length) return;
+    const clamped = (nextIdx + spotlightState.items.length) % spotlightState.items.length;
+    spotlightState.selectedIndex = clamped;
+    dom.spotlightResults.querySelectorAll(".spotlight-item").forEach((el) => {
+      const sel = Number(el.dataset.spotIdx) === clamped;
+      el.classList.toggle("is-selected", sel);
+      el.setAttribute("aria-selected", String(sel));
+      if (sel && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  // Wire macOS Top Menu Bar, Control Center & Spotlight listeners
+  if (dom.btnSpotlightTrigger) dom.btnSpotlightTrigger.addEventListener("click", () => openSpotlight());
+  if (dom.btnDockSpotlight) dom.btnDockSpotlight.addEventListener("click", () => openSpotlight());
+  if (dom.btnSpotlightClose) dom.btnSpotlightClose.addEventListener("click", () => closeSpotlight());
+  if (dom.btnControlCenter) {
+    dom.btnControlCenter.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleControlCenter();
+    });
+  }
+  if (dom.btnCcSound) dom.btnCcSound.addEventListener("click", () => toggleControlCenterSound());
+  if (dom.btnCcCalm) dom.btnCcCalm.addEventListener("click", () => toggleCalmFocus());
+  if (dom.btnCcSettings) {
+    dom.btnCcSettings.addEventListener("click", () => {
+      toggleControlCenter(false);
+      openSettingsModalOrNative();
+    });
+  }
+  if (dom.ccVolumeSlider) {
+    dom.ccVolumeSlider.addEventListener("input", () => {
+      if (_ccAmbientAudio && _ccAmbientAudio.gain) {
+        _ccAmbientAudio.gain.gain.value = Number(dom.ccVolumeSlider.value || 30) / 420;
+      }
+    });
+  }
+  if (dom.macosControlPopover) {
+    dom.macosControlPopover.addEventListener("click", (e) => {
+      const thBtn = e.target.closest("[data-cc-theme]");
+      if (!thBtn) return;
+      const nextScheme = thBtn.dataset.ccTheme || "hearth";
+      applyShellProfile({ ...(state.shellProfile || {}), color_scheme: nextScheme, is_light: nextScheme === "daylight", _useCuratedPalette: true });
+      invokeNativeAction("theme.scheme", { scheme: nextScheme });
+      syncMacOsMenuBar();
+    });
+  }
+  document.addEventListener("click", (e) => {
+    if (dom.macosControlPopover && !dom.macosControlPopover.hidden && !e.target.closest(".macos-cc-anchor")) {
+      toggleControlCenter(false);
+    }
+  });
+  if (dom.spotlightOverlay) {
+    dom.spotlightOverlay.addEventListener("click", (e) => {
+      if (e.target === dom.spotlightOverlay) closeSpotlight();
+    });
+  }
+  if (dom.spotlightInput) {
+    dom.spotlightInput.addEventListener("input", () => renderSpotlightResults(dom.spotlightInput.value));
+    dom.spotlightInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        highlightSpotlightItem(spotlightState.selectedIndex + 1);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        highlightSpotlightItem(spotlightState.selectedIndex - 1);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const chosen = spotlightState.items[spotlightState.selectedIndex];
+        if (chosen && typeof chosen.run === "function") {
+          chosen.run();
+        } else {
+          const q = dom.spotlightInput.value.trim();
+          closeSpotlight();
+          if (q) openHomeOsView("family-hearth", q);
+        }
+      }
+    });
+  }
+  if (dom.spotlightResults) {
+    dom.spotlightResults.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-spot-idx]");
+      if (!btn) return;
+      const item = spotlightState.items[Number(btn.dataset.spotIdx)];
+      if (item && typeof item.run === "function") item.run();
+    });
+  }
+
   // Boot
   if (IS_EMBEDDED && dom.body) {
     dom.body.classList.add("is-embedded");
@@ -8981,6 +10230,9 @@
   if (INITIAL_SHELL) {
     show(INITIAL_SHELL);
   }
+  syncMacOsClock();
+  syncMacOsMenuBar();
+  setInterval(syncMacOsClock, 15000);
   window.addEventListener("resize", () => {
     if (dom.inOsWm && !dom.inOsWm.hidden) syncInOsWmVisibility();
   });
@@ -8991,10 +10243,12 @@
   if (!isRemoteWebRuntime()) {
     refreshBackendBadgeQuiet();
     refreshEdgeBadgeQuiet();
+    refreshNativeDockState(false);
   }
   setInterval(() => {
     if (!isAnimationPaused() && !isRemoteWebRuntime()) {
       refreshTelemetry();
+      refreshNativeDockState(false);
     }
   }, 8000);
   anim.rafId = requestAnimationFrame(tick);

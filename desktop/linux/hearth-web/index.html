@@ -10,48 +10,97 @@
   <canvas id="hearth-canvas" aria-hidden="true"></canvas>
 
   <main id="hearth-app" class="hearth-shell">
-    <!-- Top headline zone (clears 32px transparent Waybar cleanly) -->
+    <!-- macOS / Pop!_OS-grade Top Menu Bar (standalone & native awnix0; hidden cleanly when body.is-embedded) -->
+    <nav id="macos-menubar" class="macos-menubar" aria-label="Operating System Menu Bar">
+      <div class="macos-menubar-left">
+        <span id="macos-os-mark" class="macos-os-mark" aria-hidden="true">✿</span>
+        <span id="macos-os-name" class="macos-os-name">HomeOS</span>
+        <span class="macos-menubar-sep" aria-hidden="true">·</span>
+        <span id="macos-active-app" class="macos-active-app">Desktop</span>
+      </div>
+      <div class="macos-menubar-center">
+        <!-- HomeOS (Tier 1) Life Verbs Bar (ONLY visible in data-shell="hearth"; zero scrollbar) -->
+        <nav id="home-verbs-bar" class="home-verbs-bar" data-tier-scope="hearth-only" aria-label="HomeOS Life Verbs">
+          <button type="button" class="home-verb-btn active" data-home-verb="home" aria-pressed="true">Home</button>
+          <button type="button" class="home-verb-btn" data-home-verb="shop" aria-pressed="false">Shop</button>
+          <button type="button" class="home-verb-btn" data-home-verb="create" aria-pressed="false">Create</button>
+          <button type="button" class="home-verb-btn" data-home-verb="research" aria-pressed="false">Research</button>
+          <button type="button" class="home-verb-btn" data-home-verb="news" aria-pressed="false">News</button>
+          <button type="button" class="home-verb-btn" data-home-verb="watch" aria-pressed="false">Watch</button>
+          <button type="button" class="home-verb-btn" data-home-verb="listen" aria-pressed="false">Listen</button>
+          <button type="button" class="home-verb-btn" data-home-verb="read" aria-pressed="false">Read</button>
+          <button type="button" class="home-verb-btn" data-home-verb="fix" aria-pressed="false">Fix</button>
+          <button type="button" class="home-verb-btn" data-home-verb="locate" aria-pressed="false">Locate</button>
+          <button type="button" class="home-verb-btn" data-home-verb="social" aria-pressed="false">Social</button>
+          <button type="button" class="home-verb-btn" data-home-verb="finance" aria-pressed="false">Finance</button>
+        </nav>
+        <!-- AitherOS (Tier 2) single-row OpenCopilot & Dev Platform quick-launch bar -->
+        <div id="aitheros-operator-bar" class="tier-quick-bar" data-tier-scope="aitheros-only" role="region" aria-label="AitherOS Dev & Platform Quick Launch">
+          <button type="button" class="tier-quick-chip tier-quick-pro" data-op-app="opencopilot">◈ OpenCopilot</button>
+          <button type="button" class="tier-quick-chip tier-quick-pro" data-op-app="terminal">▸_ AitherShell</button>
+          <button type="button" class="tier-quick-chip" data-op-app="mcp-portal">⬡ MCP Portal</button>
+          <button type="button" class="tier-quick-chip" data-op-app="router">◈ Router &amp; Models</button>
+          <button type="button" class="tier-quick-chip" data-op-app="microsec">◇ MicroSec</button>
+          <button type="button" class="tier-quick-chip" data-op-app="build-app">✦ Build App</button>
+          <button type="button" class="tier-quick-chip" data-op-app="repos">⎇ Repos &amp; PRs</button>
+          <button type="button" class="tier-quick-chip" data-op-app="aitherbench">◎ AitherBench</button>
+          <button type="button" class="tier-quick-chip" data-op-app="dev-docs">▤ Dev Docs</button>
+        </div>
+      </div>
+      <div class="macos-menubar-right">
+        <button type="button" id="btn-spotlight-trigger" class="macos-bar-btn" title="Spotlight Launcher (Ctrl/Cmd+K)" aria-label="Open Spotlight Search">
+          <svg class="macos-bar-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+          <span class="macos-kbd">⌘K</span>
+        </button>
+        <div class="macos-cc-anchor">
+          <button type="button" id="btn-control-center" class="macos-bar-btn" title="Quick Control Center" aria-label="Open Quick Control Center" aria-haspopup="dialog" aria-expanded="false">
+            <svg class="macos-bar-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="6" rx="3"/><circle cx="15" cy="8" r="1.8" fill="currentColor" stroke="none"/><rect x="3" y="13" width="18" height="6" rx="3"/><circle cx="9" cy="16" r="1.8" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <div id="macos-control-popover" class="macos-control-popover" role="dialog" aria-label="Quick Control Center" hidden>
+            <div class="cc-head">
+              <span class="cc-title">Control Center</span>
+              <span id="cc-privacy-pill" class="cc-privacy-pill"><span class="cc-privacy-dot" aria-hidden="true"></span>Local-only · $0</span>
+            </div>
+            <div class="cc-tile-grid">
+              <button type="button" id="btn-cc-sound" class="cc-tile" aria-pressed="false">
+                <svg class="cc-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5L6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>
+                <span class="cc-tile-meta"><strong>Ambient Sound</strong><small id="cc-sound-state">Off</small></span>
+              </button>
+              <button type="button" id="btn-cc-calm" class="cc-tile" aria-pressed="false">
+                <svg class="cc-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+                <span class="cc-tile-meta"><strong>Calm Focus</strong><small id="cc-calm-state">Balanced</small></span>
+              </button>
+            </div>
+            <div class="cc-slider-row">
+              <span class="cc-label">Sound Level</span>
+              <input id="cc-volume-slider" class="cc-slider" type="range" min="0" max="100" value="30" aria-label="Ambient sound volume" />
+            </div>
+            <div class="cc-section">
+              <span class="cc-label">Appearance Theme</span>
+              <div class="cc-theme-row" role="group" aria-label="Quick Theme Switcher">
+                <button type="button" class="cc-theme-chip" data-cc-theme="hearth" title="Hearth Obsidian + Amber"><span class="cc-swatch" style="background:#07080B;border-color:#F5A642"></span>Hearth</button>
+                <button type="button" class="cc-theme-chip" data-cc-theme="aither" title="Aither Electric Blue"><span class="cc-swatch" style="background:#07080B;border-color:#38BDF8"></span>Aither</button>
+                <button type="button" class="cc-theme-chip" data-cc-theme="graphite" title="Graphite"><span class="cc-swatch" style="background:#13151A;border-color:#38BDF8"></span>Graphite</button>
+                <button type="button" class="cc-theme-chip" data-cc-theme="daylight" title="Daylight"><span class="cc-swatch" style="background:#F5F2EB;border-color:#9A6300"></span>Daylight</button>
+              </div>
+            </div>
+            <div class="cc-foot">
+              <span id="cc-local-note" class="cc-foot-note">100% private on this PC</span>
+              <button type="button" id="btn-cc-settings" class="cc-foot-btn">Settings ↗</button>
+            </div>
+          </div>
+        </div>
+        <time id="macos-clock" class="macos-clock" aria-label="Current time">--:--</time>
+      </div>
+    </nav>
+
+    <!-- Top headline zone (strictly minimal; hidden on HomeOS & AitherOS unless override active) -->
     <header class="hearth-header">
       <div class="hearth-headline-row">
         <h1 id="hearth-headline" class="hearth-headline" hidden></h1>
         <button type="button" id="adaptive-off-chip" class="adaptive-off-chip" data-adaptive-reenable="true" hidden>✦ Adaptive (Off)</button>
       </div>
       <p id="hearth-subhead" class="hearth-subhead" hidden></p>
-      <!-- HomeOS (Tier 1) Life Verbs Bar (ONLY visible in data-shell="hearth"; zero scrollbar) -->
-      <nav id="home-verbs-bar" class="home-verbs-bar" data-tier-scope="hearth-only" aria-label="HomeOS Life Verbs">
-        <button type="button" class="home-verb-btn active" data-home-verb="home" aria-pressed="true">Home</button>
-        <button type="button" class="home-verb-btn" data-home-verb="shop" aria-pressed="false">Shop</button>
-        <button type="button" class="home-verb-btn" data-home-verb="create" aria-pressed="false">Create</button>
-        <button type="button" class="home-verb-btn" data-home-verb="research" aria-pressed="false">Research</button>
-        <button type="button" class="home-verb-btn" data-home-verb="news" aria-pressed="false">News</button>
-        <button type="button" class="home-verb-btn" data-home-verb="watch" aria-pressed="false">Watch</button>
-        <button type="button" class="home-verb-btn" data-home-verb="listen" aria-pressed="false">Listen</button>
-        <button type="button" class="home-verb-btn" data-home-verb="read" aria-pressed="false">Read</button>
-        <button type="button" class="home-verb-btn" data-home-verb="fix" aria-pressed="false">Fix</button>
-        <button type="button" class="home-verb-btn" data-home-verb="locate" aria-pressed="false">Locate</button>
-        <button type="button" class="home-verb-btn" data-home-verb="social" aria-pressed="false">Social</button>
-        <button type="button" class="home-verb-btn" data-home-verb="finance" aria-pressed="false">Finance</button>
-      </nav>
-      <!-- HomeOS (Tier 1) — Calm 5-app Obsidian personal workspace launcher (matches UprizeOS/FAIRIES clean chrome) -->
-      <div id="homeos-starter-bar" class="tier-quick-bar" data-tier-scope="hearth-only" role="region" aria-label="HomeOS Personal Workspace">
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="family-hearth">Family Hearth</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="personal-mail">Mail</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="notes-calendar">Notes &amp; Calendar</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="files-homestead">Files</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="media-sound">Media</button>
-      </div>
-      <!-- AitherOS (Tier 2) single-row OpenCopilot & Dev Platform quick-launch bar -->
-      <div id="aitheros-operator-bar" class="tier-quick-bar" data-tier-scope="aitheros-only" role="region" aria-label="AitherOS Dev & Platform Quick Launch">
-        <button type="button" class="tier-quick-chip tier-quick-pro" data-op-app="opencopilot">◈ OpenCopilot</button>
-        <button type="button" class="tier-quick-chip tier-quick-pro" data-op-app="terminal">▸_ AitherShell</button>
-        <button type="button" class="tier-quick-chip" data-op-app="mcp-portal">⬡ MCP Portal</button>
-        <button type="button" class="tier-quick-chip" data-op-app="router">◈ Router &amp; Models</button>
-        <button type="button" class="tier-quick-chip" data-op-app="microsec">◇ MicroSec</button>
-        <button type="button" class="tier-quick-chip" data-op-app="build-app">✦ Build App</button>
-        <button type="button" class="tier-quick-chip" data-op-app="repos">⎇ Repos &amp; PRs</button>
-        <button type="button" class="tier-quick-chip" data-op-app="aitherbench">◎ AitherBench</button>
-        <button type="button" class="tier-quick-chip" data-op-app="dev-docs">▤ Dev Docs</button>
-      </div>
       <div id="hpc-tier-bar" class="hpc-tier-bar" role="region" aria-label="FAIRIES Tier 4 Server and HPC Cluster Command">
         <span id="hpc-telemetry-pill" class="hpc-telemetry-pill"><span class="hpc-live-dot" aria-hidden="true"></span><span id="hpc-telemetry-text">FAIRIES SERVER &amp; CLUSTER · Probing Control Plane, GPU silicon &amp; AitherMesh…</span></span>
         <div class="hpc-tier-actions">
@@ -252,9 +301,60 @@
       </aside>
     </section>
 
-    <!-- Unified Bottom Adaptive Action Bar + Open/Minimized Windows + Minimal Bottom Row -->
+    <!-- Unified Bottom Floating Glass App Dock (HomeOS) / Adaptive Bar (AitherOS) + Minimal Footer Row -->
     <footer class="hearth-footer">
       <div class="in-os-dock-wrap">
+        <!-- HomeOS (Tier 1) Centered macOS / Pop!_OS Floating Glass App Dock (1-row nowrap pill, monochrome SVGs) -->
+        <nav id="homeos-starter-bar" class="homeos-glass-dock" data-tier-scope="hearth-only" role="region" aria-label="HomeOS App Dock">
+          <div class="homeos-dock-apps">
+            <button type="button" class="homeos-dock-item" data-dock-app="awnix-strata-files" data-homeos-view="files-homestead" title="Files" aria-label="Files">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+              <span class="dock-tooltip">Files</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="aither-browser" data-dock-fallback="browser" title="Browser" aria-label="Browser">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 0 1 0 18M12 3a13.5 13.5 0 0 0 0 18"/></svg>
+              <span class="dock-tooltip">Browser</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="aither-mail" data-homeos-view="personal-mail" title="Mail" aria-label="Mail">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/></svg>
+              <span class="dock-tooltip">Mail</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="awnix-calendar" data-dock-alt="aitherone" data-homeos-view="notes-calendar" title="Notes &amp; Calendar" aria-label="Notes &amp; Calendar">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 10h18M8 14h3M8 17h6"/></svg>
+              <span class="dock-tooltip">Notes &amp; Calendar</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="awnix-media-viewer" data-homeos-view="media-sound" title="Media" aria-label="Media">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5"/><polygon points="10 8.5 16 12 10 15.5" fill="currentColor" stroke="none"/></svg>
+              <span class="dock-tooltip">Media</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="artcraft" data-dock-fallback="verb-create" title="ArtCraft" aria-label="ArtCraft">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><circle cx="11" cy="11" r="1.5"/></svg>
+              <span class="dock-tooltip">ArtCraft</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="gobbonet" data-homeos-view="family-hearth" title="Family Hearth" aria-label="Family Hearth">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M12 17a2.5 2.5 0 0 0 2-4c-.7 0-1.1.4-1.3.9-.3-1.2-1.2-2.1-1.2-2.1S10 13.3 10 14.8a2.5 2.5 0 0 0 2 2.2z"/></svg>
+              <span class="dock-tooltip">Family Hearth</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <button type="button" class="homeos-dock-item" data-dock-app="awnix-theme-studio" data-dock-alt="awnix-system-care" data-dock-fallback="settings" title="Settings" aria-label="Settings">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1L7 17M17 7l2.1-2.1"/></svg>
+              <span class="dock-tooltip">Settings</span>
+              <span class="dock-running-dot" aria-hidden="true"></span>
+            </button>
+            <span class="homeos-dock-sep" aria-hidden="true"></span>
+            <button type="button" id="btn-dock-spotlight" class="homeos-dock-item homeos-dock-search" title="Spotlight Search (Ctrl/Cmd+K)" aria-label="Spotlight Search">
+              <svg class="dock-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.8"/><path d="M20 20l-3.6-3.6"/></svg>
+              <span class="dock-tooltip">Search ⌘K</span>
+            </button>
+          </div>
+          <div id="homeos-dock-windows" class="homeos-dock-windows" hidden></div>
+        </nav>
         <div id="in-os-dock" class="in-os-dock" data-adaptive-bar="true" role="region" aria-label="Adaptive Action Bar and Open Windows" hidden></div>
         <div id="adaptive-bar-popover" class="adaptive-bar-popover" role="dialog" aria-label="Adaptive Action Bar Settings" hidden></div>
       </div>
@@ -422,7 +522,7 @@
               <button type="button" class="theme-opt-btn" data-theme-mode="platinum" role="menuitemradio"><span class="theme-swatch-dot" style="background:#07080B;border-color:#E4E8F0"></span>Platinum</button>
               <button type="button" class="theme-opt-btn" data-theme-mode="nixmas" role="menuitemradio"><span class="theme-swatch-dot" style="background:#060C0E;border-color:#F0C65A"></span>Nixmas</button>
               <button type="button" class="theme-opt-btn" data-theme-mode="frost" role="menuitemradio"><span class="theme-swatch-dot" style="background:#070B13;border-color:#7DD3FC"></span>Frost</button>
-              <button type="button" class="theme-opt-btn" data-theme-mode="hearth" role="menuitemradio"><span class="theme-swatch-dot" style="background:#0D0907;border-color:#F5A642"></span>Hearth</button>
+              <button type="button" class="theme-opt-btn" data-theme-mode="hearth" role="menuitemradio"><span class="theme-swatch-dot" style="background:#07080B;border-color:#F5A642"></span>Hearth</button>
               <button type="button" class="theme-opt-btn" data-theme-mode="obsidian" role="menuitemradio"><span class="theme-swatch-dot" style="background:#0D0C0A;border-color:#E8B04A"></span>Obsidian</button>
               <button type="button" class="theme-opt-btn" data-theme-mode="daylight" role="menuitemradio"><span class="theme-swatch-dot" style="background:#F5F2EB;border-color:#9A6300"></span>Daylight</button>
             </div>
@@ -605,6 +705,23 @@
 
     <div id="brain-results" class="drawer-body"></div>
   </aside>
+
+  <!-- Pop!_OS Cosmic / macOS Spotlight Glass Command Palette (Ctrl/Cmd+K) -->
+  <div id="spotlight-overlay" class="spotlight-overlay" role="dialog" aria-modal="true" aria-label="Spotlight Launcher" hidden>
+    <div class="spotlight-card">
+      <div class="spotlight-input-row">
+        <svg class="spotlight-search-svg" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input id="spotlight-input" class="spotlight-input" type="text" autocomplete="off" spellcheck="false" placeholder="Search apps, HomeOS life verbs, spaces, or actions…" aria-label="Spotlight search" />
+        <span class="spotlight-kbd-hint">ESC</span>
+        <button type="button" id="btn-spotlight-close" class="spotlight-close-btn" title="Close Spotlight (Esc)" aria-label="Close Spotlight">×</button>
+      </div>
+      <div id="spotlight-results" class="spotlight-results" role="listbox" aria-label="Spotlight results"></div>
+      <div class="spotlight-footer">
+        <span id="spotlight-status">Local catalog · Instant launch</span>
+        <span>↑↓ Navigate · ↵ Open · Esc Close</span>
+      </div>
+    </div>
+  </div>
 
   <nav id="hearth-ctx-menu" class="hearth-ctx-menu" role="menu" aria-label="Desktop Context Menu" hidden></nav>
 

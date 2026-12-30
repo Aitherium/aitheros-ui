@@ -1685,6 +1685,7 @@ WORKOS_MODULE = "awnix_workos_bridge"
 OCCUPYSAAS_MODULE = "awnix_occupysaas_suite"
 SERVER_MANAGER_MODULE = "awnix_server_manager"
 HYDRA_A2A_MODULE = "awnix_hydra_a2a"
+PLATFORM_BRIDGE_MODULE = "awnix_platform_bridge"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
@@ -1700,6 +1701,9 @@ PLATFORM_API_PREFIXES = (
     "/api/awm/",
     "/api/graph/",
     "/api/apps/",
+    "/api/platform/",
+    "/api/mcp/",
+    "/api/packs-skills",
     "/api/openaw/",
     "/api/uprize/telemetry",
     "/api/uprize/triage",
@@ -3214,11 +3218,59 @@ def _uprize_deployed_apps(method: str, body: Optional[Dict[str, Any]] = None, *,
     return 200, {"ok": True, "apps": apps}
 
 
-def _uprize_apps_catalog(home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+_UPRIZE_BRIDGE_MOD: Any = None
+_UPRIZE_BRIDGE_LOCK = threading.Lock()
+
+
+def _load_uprize_platform_bridge() -> Any:
+    """Lazy-load sibling awnix_platform_bridge.py (pure stdlib)."""
+    global _UPRIZE_BRIDGE_MOD
+    with _UPRIZE_BRIDGE_LOCK:
+        if _UPRIZE_BRIDGE_MOD is not None:
+            return _UPRIZE_BRIDGE_MOD
+        sdir = Path(__file__).resolve().parent
+        for cand in (sdir / "awnix_platform_bridge.py", Path.home() / ".local" / "bin" / "awnix_platform_bridge.py"):
+            if not cand.is_file():
+                continue
+            try:
+                mod = sys.modules.get("awnix_platform_bridge")
+                if mod is None:
+                    loader = importlib.machinery.SourceFileLoader("awnix_platform_bridge", str(cand))
+                    spec = importlib.util.spec_from_loader(loader.name, loader)
+                    if spec is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["awnix_platform_bridge"] = mod
+                    loader.exec_module(mod)
+                _UPRIZE_BRIDGE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _uprize_apps_catalog(
+    home: Optional[Path] = None,
+    *,
+    tier: str = "",
+    query: str = "",
+    kind: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    bridge = _load_uprize_platform_bridge()
+    if bridge is not None and hasattr(bridge, "build_apps_catalog"):
+        return 200, bridge.build_apps_catalog(
+            tier=tier,
+            query=query,
+            kind=kind,
+            home=home,
+            script_dir=Path(__file__).resolve().parent,
+        )
     _, dep = _uprize_deployed_apps("GET", None, home=home)
     deployed = list(dep.get("apps") or [])
     return 200, {
         "ok": True,
+        "apps": [],
+        "counts": {"total": 0, "native": 0, "flagship": 0, "service": 0, "running": 0},
         "taxonomy": {
             "projects": deployed,
             "completed_apps": [
@@ -3301,7 +3353,36 @@ def platform_route(
     if path == "/api/openaw/deployed-apps" and m in ("GET", "POST"):
         return _uprize_deployed_apps(m, body)
     if path == "/api/apps/catalog" and m == "GET":
-        return _uprize_apps_catalog()
+        return _uprize_apps_catalog(tier=q1("tier"), query=q1("q"), kind=q1("kind"))
+    if path in (
+        "/api/apps/launch",
+        "/api/platform/summary",
+        "/api/mcp/tools",
+        "/api/mcp/call",
+        "/api/mcp/decisions",
+        "/api/packs-skills",
+        "/api/packs-skills/action",
+        "/api/platform/software-factory",
+        "/api/platform/dispatch",
+    ) or path.startswith("/api/mcp/decisions/"):
+        bridge = _load_uprize_platform_bridge()
+        if bridge is None:
+            return 503, {"ok": False, "error": "awnix_platform_bridge unavailable"}
+        bridge_spawner = (
+            (lambda argv: (bool(spawner(argv)), None, None))
+            if spawner is not None
+            else None
+        )
+        br_res = bridge.dispatch_bridge_http(
+            m,
+            path,
+            query,
+            body,
+            script_dir=Path(__file__).resolve().parent,
+            spawner=bridge_spawner,
+        )
+        if br_res is not None:
+            return br_res
     if path == "/api/extensions" and m == "GET":
         kind = (q1("kind", "all") or "all").strip().lower()
         if kind not in EXTENSION_KINDS:

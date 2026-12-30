@@ -1271,3 +1271,65 @@ def test_tk_decision_card_floats_compactly_in_corner() -> None:
     assert "windowrulev2 = maxsize 680 740, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
     assert "windowrulev2 = move 100%-w-20 56, class:^(Tk|tk)$, title:^(AitherOS · .*)$" in conf
     assert "windowrulev2 = float, class:^(Tk|tk)$, initialTitle:^(AitherOS · .*)$" in conf
+
+
+def test_homeos_macos_menubar_floating_glass_dock_control_center_and_spotlight() -> None:
+    """Tier 1 HomeOS macOS / Pop!_OS-grade Top Menu Bar, Floating Glass App Dock (monochrome SVGs), Control Center, Spotlight (Ctrl/Cmd+K), and zero muddy brown."""
+    import re as _re
+
+    idx = (HEARTH_WEB_DIR / "index.html").read_text(encoding="utf-8")
+    css = (HEARTH_WEB_DIR / "hearth.css").read_text(encoding="utf-8")
+    js = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
+
+    # 1. macOS-style Top Menu Bar + Quick Control Center popover (hidden cleanly in body.is-embedded)
+    for eid in (
+        'id="macos-menubar"',
+        'id="macos-active-app"',
+        'id="macos-clock"',
+        'id="btn-spotlight-trigger"',
+        'id="btn-control-center"',
+        'id="macos-control-popover"',
+        'id="btn-cc-sound"',
+        'id="btn-cc-calm"',
+        'id="btn-cc-settings"',
+    ):
+        assert eid in idx, f"Missing macOS menubar / control center element {eid}"
+    assert "body.is-embedded .macos-menubar-left" in css
+    assert "syncMacOsMenuBar" in js and "syncMacOsClock" in js and "toggleControlCenter" in js
+
+    # 2. Centered macOS / Pop!_OS Floating Glass App Dock (1-row nowrap, monochrome SVGs, 0 cartoon emojis)
+    assert 'id="homeos-starter-bar" class="homeos-glass-dock"' in idx
+    assert 'id="homeos-dock-windows"' in idx
+    for dock_app in (
+        "awnix-strata-files",
+        "aither-browser",
+        "aither-mail",
+        "awnix-calendar",
+        "aitherone",
+        "awnix-media-viewer",
+        "artcraft",
+        "gobbonet",
+        "awnix-theme-studio",
+        "awnix-system-care",
+    ):
+        assert dock_app in idx, f"Missing native dock app `{dock_app}` in HomeOS Floating Glass Dock"
+    dock_slice = idx.split('id="homeos-starter-bar"', 1)[1].split("</nav>", 1)[0]
+    assert dock_slice.count('class="dock-svg"') >= 9
+    assert dock_slice.count('class="dock-running-dot"') >= 8
+    for emoji in ("📁", "🌐", "📧", "📅", "🎵", "🎨", "🏠", "⚙️", "💬", "🖼"):
+        assert emoji not in dock_slice, f"Cartoon emoji {emoji!r} found inside HomeOS glass dock"
+    assert ".homeos-glass-dock" in css and "body.is-embedded .homeos-glass-dock" in css
+    assert "handleHomeOsDockClick" in js and "syncHomeOsDockIndicators" in js
+
+    # 3. Pop!_OS Cosmic / macOS Spotlight Launcher (Ctrl/Cmd+K)
+    for eid in ('id="spotlight-overlay"', 'id="spotlight-input"', 'id="spotlight-results"', 'id="btn-spotlight-close"'):
+        assert eid in idx, f"Missing Spotlight element {eid}"
+    assert "openSpotlight" in js and "renderSpotlightResults" in js
+    assert 'String(e.key || "").toLowerCase() === "k"' in js
+
+    # 4. Zero muddy brown tokens in HomeOS assets & valid JS syntax
+    brown_re = _re.compile(r"(#140f0b|#211812|#16100c|#130b07|#0a0605|#050403|#040303|#0d0907|rgba\(\s*17,\s*13,\s*10)", _re.I)
+    for name, blob in (("index.html", idx), ("hearth.css", css), ("hearth.js", js)):
+        assert brown_re.search(blob) is None, f"Muddy brown token found in {name}"
+    proc = subprocess.run(["node", "--check", str(HEARTH_WEB_DIR / "hearth.js")], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

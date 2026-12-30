@@ -1283,3 +1283,26 @@ def test_uprize_local_server_fallback_html_and_win_invalid_route(tmp_path: Path)
     finally:
         srv2.stop()
 
+
+def test_uprize_local_server_exposes_platform_bridge_routes(monkeypatch: pytest.MonkeyPatch):
+    """UprizeLocalWebServer mounts awnix_platform_bridge routes cleanly alongside existing routes."""
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    ud = _load("uprize_desktop_platform_bridge_test", "awnix-uprize-desktop")
+    srv = ud.UprizeLocalWebServer(web_dir=None, port=0)
+    base = srv.start()
+    try:
+        for route in (
+            "api/apps/catalog",
+            "api/platform/summary",
+            "api/mcp/tools?limit=6",
+            "api/packs-skills?kind=all",
+            "api/platform/software-factory",
+        ):
+            with urllib.request.urlopen(f"{base}{route}", timeout=4.0) as r:
+                assert r.status == 200
+                doc = json.loads(r.read().decode("utf-8"))
+                assert doc.get("ok") is True
+    finally:
+        srv.stop()
+
+

@@ -1245,13 +1245,13 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "subtitle": "GobboNet Local-First Companion",
         "bottom_pad": 0,
         "palette": {
-            "bg_void": "#040303",
-            "bg_mid": "#0a0605",
-            "bg_center": "#130b07",
-            "primary": "#f4a261",
+            "bg_void": "#07080B",
+            "bg_mid": "#0C0E14",
+            "bg_center": "#13151A",
+            "primary": "#F5A642",
             "secondary": "#e07a5f",
             "highlight": "#ffcf5c",
-            "card_bg": "rgba(13, 10, 8, 0.90)",
+            "card_bg": "rgba(10, 12, 18, 0.96)",
         },
     },
     "aitheros": {
@@ -1321,13 +1321,13 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "subtitle": "openaw.org (Standalone Zen)",
         "bottom_pad": 0,
         "palette": {
-            "bg_void": "#040303",
-            "bg_mid": "#0a0605",
-            "bg_center": "#130b07",
-            "primary": "#f4a261",
+            "bg_void": "#07080B",
+            "bg_mid": "#0C0E14",
+            "bg_center": "#13151A",
+            "primary": "#F5A642",
             "secondary": "#e07a5f",
             "highlight": "#ffcf5c",
-            "card_bg": "rgba(13, 10, 8, 0.90)",
+            "card_bg": "rgba(10, 12, 18, 0.96)",
         },
     },
 }
@@ -4138,8 +4138,54 @@ def _hearth_openaw_deployed_apps(
     return 200, {"ok": True, "apps": apps, "synced_remote": synced_remote}
 
 
-def _hearth_apps_catalog(*, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
-    """3-part OS App Catalog taxonomy: Projects, Completed Apps, Completed Solutions."""
+_PLATFORM_BRIDGE_MOD: Any = None
+_PLATFORM_BRIDGE_LOCK = threading.Lock()
+
+
+def _load_platform_bridge() -> Any:
+    """Lazy-load sibling awnix_platform_bridge.py (pure stdlib)."""
+    global _PLATFORM_BRIDGE_MOD
+    with _PLATFORM_BRIDGE_LOCK:
+        if _PLATFORM_BRIDGE_MOD is not None:
+            return _PLATFORM_BRIDGE_MOD
+        sdir = Path(__file__).resolve().parent
+        for cand in (sdir / "awnix_platform_bridge.py", Path.home() / ".local" / "bin" / "awnix_platform_bridge.py"):
+            if not cand.is_file():
+                continue
+            try:
+                mod = sys.modules.get("awnix_platform_bridge")
+                if mod is None:
+                    loader = importlib.machinery.SourceFileLoader("awnix_platform_bridge", str(cand))
+                    spec = importlib.util.spec_from_loader(loader.name, loader)
+                    if spec is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["awnix_platform_bridge"] = mod
+                    loader.exec_module(mod)
+                _PLATFORM_BRIDGE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _hearth_apps_catalog(
+    *,
+    home: Optional[Path] = None,
+    tier: str = "",
+    query: str = "",
+    kind: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """Unified Native + Flagship + Service Catalog preserving 3-part OS App taxonomy."""
+    bridge = _load_platform_bridge()
+    if bridge is not None and hasattr(bridge, "build_apps_catalog"):
+        return 200, bridge.build_apps_catalog(
+            tier=tier,
+            query=query,
+            kind=kind,
+            home=home,
+            script_dir=Path(__file__).resolve().parent,
+        )
     _, dep_doc = _hearth_openaw_deployed_apps("GET", None, home=home)
     deployed = list(dep_doc.get("apps") or [])
     projects = list(deployed)
@@ -4165,6 +4211,8 @@ def _hearth_apps_catalog(*, home: Optional[Path] = None) -> Tuple[int, Dict[str,
     ]
     return 200, {
         "ok": True,
+        "apps": [],
+        "counts": {"total": 0, "native": 0, "flagship": 0, "service": 0, "running": 0},
         "taxonomy": {
             "projects": projects,
             "completed_apps": completed_apps,
@@ -5225,9 +5273,39 @@ class HearthLocalWebServer:
                     return
 
                 if path_clean == "/api/apps/catalog":
-                    code_oa, res_oa = _hearth_apps_catalog(home=outer.home)
+                    qs_cat = urllib.parse.parse_qs(parsed.query)
+                    code_oa, res_oa = _hearth_apps_catalog(
+                        home=outer.home,
+                        tier=(qs_cat.get("tier") or [""])[0],
+                        query=(qs_cat.get("q") or [""])[0],
+                        kind=(qs_cat.get("kind") or [""])[0],
+                    )
                     self._send_json(res_oa, code=code_oa)
                     return
+
+                if path_clean in (
+                    "/api/platform/summary",
+                    "/api/mcp/tools",
+                    "/api/mcp/decisions",
+                    "/api/packs-skills",
+                    "/api/platform/software-factory",
+                ):
+                    bridge = _load_platform_bridge()
+                    if bridge is None:
+                        self._send_json({"ok": False, "error": "awnix_platform_bridge unavailable"}, code=503)
+                        return
+                    qs_br = urllib.parse.parse_qs(parsed.query)
+                    br_res = bridge.dispatch_bridge_http(
+                        "GET",
+                        path_clean,
+                        qs_br,
+                        {},
+                        home=outer.home,
+                        script_dir=Path(__file__).resolve().parent,
+                    )
+                    if br_res is not None:
+                        self._send_json(br_res[1], code=br_res[0])
+                        return
 
                 if path_clean == "/api/openaw/notes":
                     code_oa, res_oa = _hearth_openaw_notes("GET", None, home=outer.home)
@@ -5693,6 +5771,28 @@ class HearthLocalWebServer:
                     self._send_json(res_et, code=code_et)
                     return
 
+                if path_clean in (
+                    "/api/apps/launch",
+                    "/api/mcp/call",
+                    "/api/packs-skills/action",
+                    "/api/platform/dispatch",
+                ) or path_clean.startswith("/api/mcp/decisions/"):
+                    bridge = _load_platform_bridge()
+                    if bridge is None:
+                        self._send_json({"ok": False, "error": "awnix_platform_bridge unavailable"}, code=503)
+                        return
+                    br_res = bridge.dispatch_bridge_http(
+                        "POST",
+                        path_clean,
+                        {},
+                        body,
+                        home=outer.home,
+                        script_dir=Path(__file__).resolve().parent,
+                    )
+                    if br_res is not None:
+                        self._send_json(br_res[1], code=br_res[0])
+                        return
+
                 if path_clean == "/api/win" or path_clean.startswith("/api/win/"):
                     code_w, res_w = _win_handle(path_clean)
                     self._send_json(res_w, code=code_w)
@@ -6058,7 +6158,7 @@ if _WEBKIT_AVAILABLE:
                     self._warm_hidden = False
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
                         rgba_bg = Gdk.RGBA()
-                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#040303")):
+                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#07080B")):
                             self.webview.set_background_color(rgba_bg)
                         self._dispatch_js_cmd("shell", str(p.get("stage") or "hearth"), {"shell_profile": p})
                         self._dispatch_js_cmd("visibility", "", {"occluded": False})
@@ -6090,7 +6190,7 @@ if _WEBKIT_AVAILABLE:
                 def _do_app(p: Dict[str, Any] = prof) -> bool:
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
                         rgba_bg = Gdk.RGBA()
-                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#040303")):
+                        if rgba_bg.parse(str((p.get("palette") or {}).get("bg_void") or "#07080B")):
                             self.webview.set_background_color(rgba_bg)
                         self._dispatch_js_cmd("shell", str(p.get("stage") or "hearth"), {"shell_profile": p})
                     return False
@@ -6119,7 +6219,7 @@ if _WEBKIT_AVAILABLE:
             win.set_decorated(False)
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
             init_prof = load_active_shell_profile()
-            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#040303")
+            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#07080B")
             bg_css = Gtk.CssProvider()
             bg_css.load_from_data(f"window {{ background: {init_bg_hex}; background-image: none; }}".encode("utf-8"))
             Gtk.StyleContext.add_provider_for_display(
@@ -6171,7 +6271,7 @@ if _WEBKIT_AVAILABLE:
             )
             rgba = Gdk.RGBA()
             if not rgba.parse(init_bg_hex):
-                rgba.parse("#040303")
+                rgba.parse("#07080B")
             rgba.alpha = 1.0
             webview.set_background_color(rgba)
             webview.set_hexpand(True)
@@ -6284,7 +6384,7 @@ if _WEBKIT_AVAILABLE:
                     last_profile_sig[0] = sig
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
                         rgba_bg = Gdk.RGBA()
-                        if rgba_bg.parse(str(prof["palette"].get("bg_void") or "#040303")):
+                        if rgba_bg.parse(str(prof["palette"].get("bg_void") or "#07080B")):
                             self.webview.set_background_color(rgba_bg)
                         self._dispatch_js_cmd("shell", prof["stage"], {"shell_profile": prof})
                 return True
@@ -6708,7 +6808,7 @@ if _GTK_AVAILABLE:
             win.set_decorated(False)
             _init_layershell_bottom(win, self.args.top_margin, self.args.bottom_margin)
             init_prof = load_active_shell_profile()
-            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#040303")
+            init_bg_hex = str(init_prof["palette"].get("bg_void") or "#07080B")
             bg_css = Gtk.CssProvider()
             bg_css.load_from_data(f"window {{ background: {init_bg_hex}; background-image: none; }}".encode("utf-8"))
             Gtk.StyleContext.add_provider_for_display(
@@ -6720,7 +6820,7 @@ if _GTK_AVAILABLE:
             css = Gtk.CssProvider()
             css.load_from_data("""
             window {
-                background: #040303;
+                background: #07080B;
                 background-image: none;
                 color: #fffaf5;
                 font-family: "Inter", "Noto Sans", sans-serif;

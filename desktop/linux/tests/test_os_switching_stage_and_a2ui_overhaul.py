@@ -910,3 +910,89 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     assert 'data-spawn-child' in hjs and 'data-hearth-modal="true"' in hjs and "openHearthModal" in hjs
     assert 'data-adaptive-bar="true"' in idx and 'id="adaptive-bar-popover"' in idx and 'id="adaptive-off-chip"' in idx
     assert "aither_adaptive_bar_v1" in hjs and 'data-adaptive-item="' in hjs and 'data-adaptive-toggle="true"' in hjs
+
+
+def test_aitheros_tier2_floating_windows_bridge_and_6layer_mcp_parity() -> None:
+    """Verify Tier 2 AitherOS floating OS windows wire all 7 awnix platform bridge endpoints, 6-layer 2,568-tool routed MCP (top 5-8 cap, envelopes, 3-step LoRA trace, Decision Cards, decoy_tools hygiene), aw* bricks, silicon health, and preserve #in-os-wm geometry."""
+    linux_dir = Path(__file__).resolve().parent.parent
+    hw_dir = linux_dir / "hearth-web"
+    hcss = (hw_dir / "hearth.css").read_text(encoding="utf-8")
+    hjs = (hw_dir / "hearth.js").read_text(encoding="utf-8")
+
+    # 1. Floating WM invariants preserved (#in-os-wm fixed z-index:24 + syncInOsWmBounds --wm-bottom + <820px split)
+    wm_block = hcss.split(".in-os-wm {", 1)[1].split("}", 1)[0]
+    assert "position: fixed;" in wm_block and "z-index: 24;" in wm_block
+    assert "syncInOsWmBounds" in hjs and "--wm-bottom" in hjs
+    assert "@container in-os-win (max-width: 820px)" in hcss
+
+    # 2. All 7 exact platform bridge endpoints wired cleanly with static web preview guard
+    for ep in (
+        "/api/apps/catalog",
+        "/api/apps/launch",
+        "/api/platform/summary",
+        "/api/mcp/tools",
+        "/api/mcp/call",
+        "/api/packs-skills",
+        "/api/packs-skills/action",
+    ):
+        assert ep in hjs, f"Missing platform bridge endpoint {ep} in hearth.js"
+    assert "fetchAppsCatalog" in hjs and "launchNativeApp" in hjs and "fetchPlatformSummary" in hjs
+    assert "searchMcpTools" in hjs and "invokeMcpTool" in hjs and "fetchPacksSkills" in hjs and "runPacksSkillsAction" in hjs
+
+    # 3. 6 Tier 2 AitherOS engineering pillar native launchers & live controls
+    for marker in (
+        'data-ide-launch="awcode"',
+        'data-ide-launch="forge-ide"',
+        "$0 Fusion",
+        'data-sh-launch="awnix-awsh"',
+        'data-sh-launch="aither-tui"',
+        'data-sh-launch="awnix-awdk"',
+        '"awkno"',
+        '"awfind"',
+        '"awgraph"',
+        '"awm"',
+        '"awgit"',
+        '"awrise"',
+        "RTX 5090 (:8126)",
+        "DGX Spark 35B (:8124)",
+        "DGX Spark 284B (:8131)",
+        'data-ms-launch="aither-microsec"',
+        'data-ms-launch="aither-decisions"',
+        'data-ba-launch="awnix-strata-files"',
+        'data-ba-launch="awbeam"',
+        'data-ba-launch="awdive"',
+    ):
+        assert marker in hjs, f"Missing AitherOS pillar wiring marker {marker!r} in hearth.js"
+
+    # 4. 6-Layer 2,568-tool Routed MCP + 37 awpack + 112 awskills + 102 aw* bricks
+    for mcp_marker in (
+        "aither_find_tools",
+        "aither_call",
+        "aither_status",
+        "AGENT_CAPABILITY_ENVELOPES",
+        "Prospero",
+        "Demiurge",
+        "Atlas",
+        "Athena / MicroSec",
+        "delegate_to",
+        ":intent-slot-router",
+        ":tool-reach",
+        ":ignis",
+        "pending_approval",
+        "decision_card_id",
+        "Approve &amp; Replay Exact Call",
+        "decoy_tools",
+        "tool_reach",
+        "awpack (37)",
+        "awskills (112)",
+        "aw* Bricks (102)",
+        "formatToolReachPct",
+        "awnix0 Local Catalog",
+    ):
+        assert mcp_marker in hjs, f"Missing 6-layer MCP marker {mcp_marker!r} in hearth.js"
+
+    # 5. Visual QA invariants: hide injected .hearth-win-controls on embedded/hearth/aitheros & elevate dock tooltips cleanly
+    assert 'body.is-embedded .hearth-win-controls' in hcss
+    assert 'body[data-shell="hearth"] .hearth-win-controls' in hcss
+    assert 'body[data-shell="aitheros"] .hearth-win-controls' in hcss
+    assert ".homeos-dock-item:focus-visible .dock-tooltip" not in hcss
