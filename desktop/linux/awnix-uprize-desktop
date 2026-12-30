@@ -102,10 +102,10 @@ WIN_TITLE_HINTS: Tuple[str, ...] = (
 _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
     "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
-    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
+    ".win-controls .win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
     "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    ".win-controls .win-btn:hover{background:#1f2228;color:#e6e8ec}"
+    ".win-controls .win-btn.win-close:hover{background:#c94a53;color:#fff}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -203,10 +203,10 @@ SOCK_PATH = RUNTIME_DIR / "awnix-uprize-desktop.sock"
 EMBED_HIDE_DUPLICATE_BARS_CSS = """
 /* Safe-area insets for full-bleed 0..1920 x 0..1200 LayerShell canvas:
    3D WebGL galaxy fills 100% edge-to-edge while interactive HUD clears
-   native Waybar (0..32px) and native MMO Hotbar (bottom 56px). */
+   native Waybar (0..32px) and optional native MMO Hotbar (0px when off, 56px when on). */
 :root {
   --awnix-top-inset: 34px;
-  --awnix-bottom-inset: 60px;
+  --awnix-bottom-inset: 0px;
 }
 
 /* Hide duplicate web top Waybar and duplicate web bottom AdaptiveActionBar */
@@ -5238,10 +5238,30 @@ def is_runtime_available() -> bool:
     return bool(_GTK_AVAILABLE)
 
 
-def build_embed_css(keep_web_bars: bool = False) -> str:
+def _resolve_bottom_inset_px(home: Optional[Path] = None) -> int:
+    """Return 56px when native awnix-mmo-hotbar is active for the current desktop tier, else 0px."""
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "desktop.json"
+    try:
+        if cfg_p.is_file():
+            raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                sh = str(raw.get("ui_shell") or "").strip().lower()
+                mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+                if sh in ("aitheros", "pro", "command") and bool(mods.get("mmo_hotbar", True)) and not bool(raw.get("mmo_hotbar_user_disabled", False)):
+                    return 56
+                if sh in ("uprizeos", "uprize", "fairies", "fairiesos", "fairies.space", "hpc") and bool(mods.get("mmo_hotbar", False)):
+                    return 56
+    except Exception:
+        pass
+    return 0
+
+
+def build_embed_css(keep_web_bars: bool = False, bottom_inset_px: Optional[int] = None) -> str:
     if keep_web_bars:
         return "html, body { background-color: #111214 !important; overflow: hidden !important; }\n"
-    return EMBED_HIDE_DUPLICATE_BARS_CSS
+    inset = _resolve_bottom_inset_px() if bottom_inset_px is None else max(0, int(bottom_inset_px))
+    return EMBED_HIDE_DUPLICATE_BARS_CSS.replace("--awnix-bottom-inset: 0px;", f"--awnix-bottom-inset: {inset}px;", 1)
 
 
 def resolve_chromium_binary(explicit: str = "") -> Optional[str]:

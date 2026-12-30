@@ -301,11 +301,11 @@ def test_ui_wiring_hypr_rules_fleet_checkin_and_hygiene():
     assert "[Install]" not in ov_svc
     assert "WantedBy=" not in ov_svc
 
-    # Hearth OLED palette & WebKit number spin-button fix (#11)
+    # Hearth OLED Obsidian palette & WebKit number spin-button fix (#11)
     h_css = (HEARTH_WEB_DIR / "hearth.css").read_text(encoding="utf-8").lower()
-    assert "#040303" in h_css
-    assert "#f4a261" in h_css
-    assert "#e07a5f" in h_css
+    assert "#07080b" in h_css
+    assert "#f5a642" in h_css
+    assert "#e87a45" in h_css
     assert "color-scheme: dark" in h_css
     assert "-webkit-inner-spin-button" in h_css
 

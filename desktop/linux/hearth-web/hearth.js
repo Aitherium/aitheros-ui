@@ -627,7 +627,7 @@
     platinum: { bg_void: "#07080B", bg_mid: "#0C0E14", bg_center: "#13151A", primary: "#E4E8F0", secondary: "#9AA3B2", highlight: "#FFFFFF" },
     nixmas:   { bg_void: "#060C0E", bg_mid: "#0B1518", bg_center: "#112025", primary: "#F0C65A", secondary: "#34D399", highlight: "#E84855" },
     frost:    { bg_void: "#070B13", bg_mid: "#0D1522", bg_center: "#142033", primary: "#68C7FF", secondary: "#93C5FD", highlight: "#6EE7B7" },
-    hearth:   { bg_void: "#0D0907", bg_mid: "#16100C", bg_center: "#211812", primary: "#F5A642", secondary: "#E87A45", highlight: "#FFCF5C" },
+    hearth:   { bg_void: "#07080B", bg_mid: "#0B0D12", bg_center: "#12151E", primary: "#F5A642", secondary: "#E87A45", highlight: "#FFCF5C" },
     obsidian: { bg_void: "#0D0C0A", bg_mid: "#16140F", bg_center: "#1F1C15", primary: "#E8B04A", secondary: "#8FD19E", highlight: "#F5D080" },
     daylight: { bg_void: "#F5F2EB", bg_mid: "#F7F3EA", bg_center: "#FFFDF8", primary: "#9A6300", secondary: "#137A55", highlight: "#8A5700" },
   };
@@ -741,7 +741,8 @@
 
     updateStageControls();
     updateHeadline();
-    if (typeof renderInOsDock === "function") renderInOsDock();
+    if (typeof syncInOsWmVisibility === "function") syncInOsWmVisibility();
+    else if (typeof renderInOsDock === "function") renderInOsDock();
 
     if (nextSig !== anim.themeSig) {
       anim.themeSig = nextSig;
@@ -791,22 +792,12 @@
       : seedSoilPos();
 
     if (t === "fairies") {
+      // FAIRIES runs on awnix-uprize-desktop (?tier=fairies: 1M WebGL2 particles + Planet Earth + Spatial OS).
+      // Never morph Hearth's own DOM into the legacy HTML #fairies-cluster-hud ghost surface!
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.fairies.pri);
       spawnShockwave(origin.x, origin.y, 240, STAGE_THEMES.fairies.sec);
       spawnShockwave(origin.x, origin.y, 160, STAGE_THEMES.fairies.hi);
-      applyShellProfile({
-        stage: "fairies",
-        bottom_pad: 0,
-        palette: {
-          bg_void: "#03040a",
-          bg_mid: "#060917",
-          bg_center: "#0d1228",
-          primary: "#e8b04a",
-          secondary: "#38bdf8",
-          highlight: "#ffd479",
-        },
-      });
-      setTemporaryHeadline("Igniting ✦ FAIRIES (Spatial OS · 1M Particles · Planet Earth · GPU Cluster)…", 2600);
+      setTemporaryHeadline("Switching to ✦ FAIRIES (Spatial OS · 1M Particles · Planet Earth · GPU Cluster)…", 2600);
     } else if (t === "aitheros") {
       // AitherOS is the clean fast Dev & Platform OS (Obsidian + Electric Blue, no particles / Earth).
       spawnShockwave(origin.x, origin.y, 260, STAGE_THEMES.aitheros.pri);
@@ -6248,6 +6239,11 @@
       minimizeInOsWindow(winMinBtn.dataset.winMin);
       return;
     }
+    const winMaxBtn = e.target.closest("[data-win-max]");
+    if (winMaxBtn) {
+      toggleMaximizeInOsWindow(winMaxBtn.dataset.winMax);
+      return;
+    }
     const winCloseBtn = e.target.closest("[data-win-close]");
     if (winCloseBtn) {
       closeInOsWindow(winCloseBtn.dataset.winClose);
@@ -6261,7 +6257,12 @@
     }
     const winRestoreBtn = e.target.closest("[data-win-restore]");
     if (winRestoreBtn) {
-      openInOsWindow(winRestoreBtn.dataset.winRestore, { restore: true });
+      const targetWid = winRestoreBtn.dataset.winRestore;
+      if (targetWid && targetWid === inOsWmState.activeId && !inOsWmState.minimized[targetWid]) {
+        minimizeInOsWindow(targetWid);
+      } else {
+        openInOsWindow(targetWid, { restore: true });
+      }
       return;
     }
     const spawnChildBtn = e.target.closest("[data-spawn-child]");
@@ -6479,6 +6480,10 @@
   const inOsWmState = {
     openOrder: [],
     minimized: {},
+    maximized: {},
+    bounds: {},
+    zOrder: {},
+    zCounter: 10,
     activeId: "",
     subtabs: {},
     historyStack: [],
@@ -6698,9 +6703,189 @@
     }
   }
 
+  function activeWmShell() {
+    return String(state.activeTheme || "hearth").toLowerCase() === "aitheros" ? "aitheros" : "hearth";
+  }
+
+  function isWinInCurrentShell(winId) {
+    const meta = IN_OS_WINDOW_META[winId];
+    return Boolean(meta && meta.shell === activeWmShell());
+  }
+
+  function applyWindowBounds(winEl, winId) {
+    if (!winEl || !dom.inOsWmWindows) return;
+    const isMax = Boolean(inOsWmState.maximized[winId]);
+    winEl.classList.toggle("is-maximized", isMax);
+    const maxBtn = winEl.querySelector("[data-win-max]");
+    if (maxBtn) {
+      maxBtn.textContent = isMax ? "❐" : "□";
+      maxBtn.title = isMax ? "Restore floating window" : "Maximize window";
+    }
+    if (isMax) return;
+    const stageRect = dom.inOsWmWindows.getBoundingClientRect();
+    const stageW = Math.max(320, Math.round(stageRect.width || window.innerWidth - 32));
+    const stageH = Math.max(240, Math.round(stageRect.height || window.innerHeight - 180));
+    let b = inOsWmState.bounds[winId];
+    if (!b) {
+      if (stageW <= 820) {
+        inOsWmState.maximized[winId] = true;
+        winEl.classList.add("is-maximized");
+        if (maxBtn) {
+          maxBtn.textContent = "❐";
+          maxBtn.title = "Restore floating window";
+        }
+        return;
+      }
+      const tierIdx = Math.max(0, inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id)).indexOf(winId));
+      const w = Math.min(960, Math.max(540, Math.round(stageW * 0.82)));
+      const h = Math.min(640, Math.max(380, Math.round(stageH * 0.88)));
+      const baseLeft = Math.max(0, Math.round((stageW - w) * 0.5));
+      const baseTop = Math.max(0, Math.round((stageH - h) * 0.35));
+      const off = (tierIdx % 5) * 26;
+      b = {
+        left: Math.min(Math.max(0, stageW - w), baseLeft + off),
+        top: Math.min(Math.max(0, stageH - h), baseTop + off),
+        width: w,
+        height: h,
+      };
+      inOsWmState.bounds[winId] = b;
+    } else {
+      b.width = Math.min(stageW, Math.max(320, b.width));
+      b.height = Math.min(stageH, Math.max(220, b.height));
+      b.left = Math.min(Math.max(0, stageW - b.width), Math.max(0, b.left));
+      b.top = Math.min(Math.max(0, stageH - b.height), Math.max(0, b.top));
+    }
+    winEl.style.left = `${b.left}px`;
+    winEl.style.top = `${b.top}px`;
+    winEl.style.width = `${b.width}px`;
+    winEl.style.height = `${b.height}px`;
+  }
+
+  function focusInOsWindow(winId) {
+    if (!winId || !inOsWmState.openOrder.includes(winId)) return;
+    inOsWmState.zCounter += 1;
+    inOsWmState.zOrder[winId] = inOsWmState.zCounter;
+    inOsWmState.minimized[winId] = false;
+    inOsWmState.activeId = winId;
+    syncInOsWmVisibility();
+  }
+
+  function toggleMaximizeInOsWindow(winId) {
+    if (!winId || !inOsWmState.openOrder.includes(winId)) return;
+    inOsWmState.maximized[winId] = !inOsWmState.maximized[winId];
+    if (!inOsWmState.maximized[winId] && !inOsWmState.bounds[winId] && dom.inOsWmWindows) {
+      const r = dom.inOsWmWindows.getBoundingClientRect();
+      const stageW = Math.max(360, Math.round(r.width || window.innerWidth - 32));
+      const stageH = Math.max(260, Math.round(r.height || window.innerHeight - 180));
+      const w = Math.min(860, Math.max(340, Math.round(stageW * 0.88)));
+      const h = Math.min(580, Math.max(280, Math.round(stageH * 0.84)));
+      inOsWmState.bounds[winId] = {
+        left: Math.max(0, Math.round((stageW - w) * 0.5)),
+        top: Math.max(0, Math.round((stageH - h) * 0.5)),
+        width: w,
+        height: h,
+      };
+    }
+    focusInOsWindow(winId);
+  }
+
+  function wireFloatingWindowChrome(winEl, winId) {
+    winEl.addEventListener("pointerdown", () => {
+      if (inOsWmState.activeId !== winId) focusInOsWindow(winId);
+    });
+    const head = winEl.querySelector(".in-os-win-head");
+    if (head) {
+      head.addEventListener("dblclick", (ev) => {
+        if (ev.target.closest("button")) return;
+        toggleMaximizeInOsWindow(winId);
+      });
+      head.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || ev.target.closest("button")) return;
+        if (inOsWmState.maximized[winId]) return;
+        if (!dom.inOsWmWindows) return;
+        focusInOsWindow(winId);
+        const stageRect = dom.inOsWmWindows.getBoundingClientRect();
+        const cur = inOsWmState.bounds[winId] || {
+          left: winEl.offsetLeft,
+          top: winEl.offsetTop,
+          width: winEl.offsetWidth,
+          height: winEl.offsetHeight,
+        };
+        inOsWmState.bounds[winId] = { ...cur };
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const origL = cur.left;
+        const origT = cur.top;
+        winEl.classList.add("is-dragging");
+        try { head.setPointerCapture(ev.pointerId); } catch (_) {}
+        const onMove = (mv) => {
+          const maxL = Math.max(0, Math.round(stageRect.width - cur.width));
+          const maxT = Math.max(0, Math.round(stageRect.height - cur.height));
+          const nl = Math.min(maxL, Math.max(0, Math.round(origL + (mv.clientX - startX))));
+          const nt = Math.min(maxT, Math.max(0, Math.round(origT + (mv.clientY - startY))));
+          inOsWmState.bounds[winId].left = nl;
+          inOsWmState.bounds[winId].top = nt;
+          winEl.style.left = `${nl}px`;
+          winEl.style.top = `${nt}px`;
+        };
+        const onUp = () => {
+          winEl.classList.remove("is-dragging");
+          head.removeEventListener("pointermove", onMove);
+          head.removeEventListener("pointerup", onUp);
+          head.removeEventListener("pointercancel", onUp);
+        };
+        head.addEventListener("pointermove", onMove);
+        head.addEventListener("pointerup", onUp);
+        head.addEventListener("pointercancel", onUp);
+      });
+    }
+    const grip = winEl.querySelector("[data-win-resize]");
+    if (grip) {
+      grip.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || inOsWmState.maximized[winId] || !dom.inOsWmWindows) return;
+        ev.stopPropagation();
+        focusInOsWindow(winId);
+        const stageRect = dom.inOsWmWindows.getBoundingClientRect();
+        const cur = inOsWmState.bounds[winId] || {
+          left: winEl.offsetLeft,
+          top: winEl.offsetTop,
+          width: winEl.offsetWidth,
+          height: winEl.offsetHeight,
+        };
+        inOsWmState.bounds[winId] = { ...cur };
+        const startX = ev.clientX;
+        const startY = ev.clientY;
+        const origW = cur.width;
+        const origH = cur.height;
+        try { grip.setPointerCapture(ev.pointerId); } catch (_) {}
+        const onMove = (mv) => {
+          const maxW = Math.max(320, Math.round(stageRect.width - cur.left));
+          const maxH = Math.max(220, Math.round(stageRect.height - cur.top));
+          const nw = Math.min(maxW, Math.max(320, Math.round(origW + (mv.clientX - startX))));
+          const nh = Math.min(maxH, Math.max(220, Math.round(origH + (mv.clientY - startY))));
+          inOsWmState.bounds[winId].width = nw;
+          inOsWmState.bounds[winId].height = nh;
+          winEl.style.width = `${nw}px`;
+          winEl.style.height = `${nh}px`;
+        };
+        const onUp = () => {
+          grip.removeEventListener("pointermove", onMove);
+          grip.removeEventListener("pointerup", onUp);
+          grip.removeEventListener("pointercancel", onUp);
+        };
+        grip.addEventListener("pointermove", onMove);
+        grip.addEventListener("pointerup", onUp);
+        grip.addEventListener("pointercancel", onUp);
+      });
+    }
+  }
+
   function syncInOsWmVisibility() {
-    const visibleWins = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
-    const active = visibleWins.includes(inOsWmState.activeId) ? inOsWmState.activeId : (visibleWins[visibleWins.length - 1] || "");
+    const tierOpen = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
+    const visibleWins = tierOpen.filter((id) => !inOsWmState.minimized[id]);
+    const active = visibleWins.includes(inOsWmState.activeId)
+      ? inOsWmState.activeId
+      : (visibleWins.sort((a, b) => (inOsWmState.zOrder[a] || 0) - (inOsWmState.zOrder[b] || 0))[visibleWins.length - 1] || "");
     inOsWmState.activeId = active;
     const hasVisible = Boolean(active);
     if (dom.inOsWm) dom.inOsWm.hidden = !hasVisible;
@@ -6712,18 +6897,24 @@
     if (dom.inOsTopbar && hasVisible) {
       const meta = IN_OS_WINDOW_META[active] || { title: active };
       const wsText = _cachedWsSlug ? `s/${_cachedWsSlug}` : (isRemoteWebRuntime() ? "OpenAW Workspace" : "Local Workspace");
-      const tierLbl = String(state.activeTheme || "hearth") === "aitheros" ? "AitherOS Dev" : "HomeOS";
+      const tierLbl = activeWmShell() === "aitheros" ? "AitherOS Dev" : "HomeOS";
       const adStore = loadAdaptiveStore();
       const offChip = adStore.enabled === false ? `<button type="button" class="win-ctl-btn" data-adaptive-reenable="true">✦ Adaptive (Off)</button>` : "";
       dom.inOsTopbar.innerHTML = `
-        <span>👤 operator · ${escapeHtml(wsText)} · ${escapeHtml(tierLbl)}</span>
-        <span class="win-row">${offChip}<span>Active App: <strong>${escapeHtml(meta.title)}</strong> (${inOsWmState.openOrder.length} open)</span></span>
+        <span>◈ operator · ${escapeHtml(wsText)} · ${escapeHtml(tierLbl)}</span>
+        <span class="win-row">${offChip}<span>Active App: <strong>${escapeHtml(meta.title)}</strong> (${tierOpen.length} open)</span></span>
       `;
     }
     if (dom.inOsWmWindows) {
       Array.from(dom.inOsWmWindows.children).forEach((el) => {
         const wid = el.getAttribute("data-hearth-window");
-        el.hidden = wid !== active;
+        const showEl = isWinInCurrentShell(wid) && !inOsWmState.minimized[wid];
+        el.hidden = !showEl;
+        if (showEl) {
+          el.style.zIndex = String(inOsWmState.zOrder[wid] || 10);
+          el.classList.toggle("is-focused", wid === active);
+          applyWindowBounds(el, wid);
+        }
       });
     }
     renderInOsDock();
@@ -6731,11 +6922,11 @@
 
   const ADAPTIVE_CATALOG = {
     hearth: [
-      { id: "family-hearth",   label: "🏠 Family Hearth" },
-      { id: "personal-mail",   label: "✉ Personal Mail" },
-      { id: "notes-calendar",  label: "📅 Notes & Cal" },
-      { id: "files-homestead", label: "▤ Files" },
-      { id: "media-sound",     label: "🎵 Media" },
+      { id: "family-hearth",   label: "Family Hearth" },
+      { id: "personal-mail",   label: "Mail" },
+      { id: "notes-calendar",  label: "Notes & Cal" },
+      { id: "files-homestead", label: "Files" },
+      { id: "media-sound",     label: "Media" },
       { id: "verb-shop",       label: "Shop" },
       { id: "verb-create",     label: "Create" },
       { id: "verb-research",   label: "Research" },
@@ -6750,8 +6941,8 @@
       { id: "opencopilot", label: "◈ OpenCopilot" },
       { id: "terminal",    label: "▸_ AitherShell" },
       { id: "mcp-portal",  label: "⬡ MCP Portal" },
-      { id: "router",      label: "⚡ Router" },
-      { id: "microsec",    label: "🛡 MicroSec" },
+      { id: "router",      label: "◈ Router" },
+      { id: "microsec",    label: "◇ MicroSec" },
       { id: "build-app",   label: "✦ Build App" },
       { id: "repos",       label: "⎇ Repos & PRs" },
       { id: "aitherbench", label: "◎ AitherBench" },
@@ -6911,13 +7102,18 @@
   function renderInOsDock() {
     if (!dom.inOsDock) return;
     const sh = String(state.activeTheme || "hearth").toLowerCase();
-    const supportsAdaptive = sh === "hearth" || sh === "aitheros";
+    // On native awnix0 desktop, never render a duplicate bottom-left shortcut blob:
+    // HomeOS already has its calm 5-app top launcher and AitherOS has native Linux MMO Hotbar + 6 cards.
+    // On awnix0, show #in-os-dock strictly as a clean 1-row open/minimized window strip when windows exist.
+    const isNativeLinuxDesktop = !IS_EMBEDDED && !isRemoteWebRuntime();
+    const supportsAdaptive = (sh === "hearth" || sh === "aitheros") && !isNativeLinuxDesktop;
     const store = loadAdaptiveStore();
     const showAdaptive = supportsAdaptive && store.enabled !== false;
+    const tierWins = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
     if (dom.adaptiveOffChip) {
       dom.adaptiveOffChip.hidden = !(supportsAdaptive && store.enabled === false);
     }
-    if (!showAdaptive && inOsWmState.openOrder.length === 0) {
+    if (!showAdaptive && tierWins.length === 0) {
       dom.inOsDock.hidden = true;
       dom.inOsDock.innerHTML = "";
       return;
@@ -6928,7 +7124,7 @@
     const shortcutHtml = shortcuts.map((it) =>
       `<button type="button" class="in-os-dock-pill" data-adaptive-item="${escapeHtml(it.id)}" title="${it.pinned ? "Pinned" : `Frequent · ${it.count}×`}">${escapeHtml(it.label)}</button>`
     ).join("");
-    const winsHtml = inOsWmState.openOrder.map((wid) => {
+    const winsHtml = tierWins.map((wid) => {
       const meta = IN_OS_WINDOW_META[wid] || { title: wid };
       const isMin = Boolean(inOsWmState.minimized[wid]);
       const isAct = wid === inOsWmState.activeId && !isMin;
@@ -6961,6 +7157,9 @@
     }
     inOsWmState.openOrder = inOsWmState.openOrder.filter((id) => id !== winId);
     delete inOsWmState.minimized[winId];
+    delete inOsWmState.maximized[winId];
+    delete inOsWmState.bounds[winId];
+    delete inOsWmState.zOrder[winId];
     inOsWmState.historyStack = inOsWmState.historyStack.filter((id) => id !== winId);
     if (dom.inOsWmWindows) {
       const el = dom.inOsWmWindows.querySelector(`[data-hearth-window="${CSS.escape(winId)}"]`);
@@ -6996,6 +7195,8 @@
       inOsWmState.openOrder.push(winId);
     }
     inOsWmState.minimized[winId] = false;
+    inOsWmState.zCounter += 1;
+    inOsWmState.zOrder[winId] = inOsWmState.zCounter;
     inOsWmState.activeId = winId;
     if (opts.subtab) inOsWmState.subtabs[winId] = opts.subtab;
     if (inOsWmState.historyStack[inOsWmState.historyStack.length - 1] !== winId) {
@@ -7008,10 +7209,7 @@
       winEl.className = "in-os-win";
       winEl.setAttribute("data-hearth-window", winId);
       winEl.setAttribute("data-win-shell", meta.shell);
-      const showPopout = (IS_EMBEDDED || isRemoteWebRuntime()) ? Boolean(IN_OS_POPOUT_TABS[winId]) : Boolean(meta.nativeApp);
-      const popLabel = (IS_EMBEDDED || isRemoteWebRuntime())
-        ? (winId === "terminal" ? "Pop out >_ awnix tab ↗" : "Open in OpenAW tab ↗")
-        : "Pop out native ↗";
+      const showPopout = (!IS_EMBEDDED && !isRemoteWebRuntime()) && Boolean(meta.nativeApp);
       winEl.innerHTML = `
         <header class="in-os-win-head">
           <div class="in-os-win-head-left">
@@ -7020,14 +7218,17 @@
             <span class="win-badge" data-win-badge>${escapeHtml(meta.badge)}</span>
           </div>
           <div class="in-os-win-head-right">
-            ${showPopout ? `<button type="button" class="win-ctl-btn win-ctl-popout" data-win-popout="${escapeHtml(winId)}">${escapeHtml(popLabel)}</button>` : ""}
+            ${showPopout ? `<button type="button" class="win-ctl-btn win-ctl-popout" data-win-popout="${escapeHtml(winId)}">Pop out native ↗</button>` : ""}
             <button type="button" class="win-ctl-btn" data-win-min="${escapeHtml(winId)}" title="Minimize window">—</button>
+            <button type="button" class="win-ctl-btn" data-win-max="${escapeHtml(winId)}" title="Maximize window">□</button>
             <button type="button" class="win-ctl-btn win-ctl-close" data-win-close="${escapeHtml(winId)}" title="Close window">✕</button>
           </div>
         </header>
         <div class="in-os-win-body" data-win-body></div>
+        <div class="in-os-win-resize" data-win-resize="${escapeHtml(winId)}" title="Drag to resize" aria-hidden="true"></div>
       `;
       dom.inOsWmWindows.appendChild(winEl);
+      wireFloatingWindowChrome(winEl, winId);
     }
     syncInOsWmVisibility();
     const bodyEl = winEl.querySelector("[data-win-body]");
@@ -7525,8 +7726,8 @@
       inOsWmState.subtabs[winId] = sub;
       bodyEl.innerHTML = `
         <div class="win-tabs">
-          <button type="button" class="win-tab-btn${sub === "sound" ? " active" : ""}" data-ms-tab="sound">🎵 Ambient Sound &amp; Calm</button>
-          <button type="button" class="win-tab-btn${sub === "photos" ? " active" : ""}" data-ms-tab="photos">🖼 Photos &amp; Media Preview</button>
+          <button type="button" class="win-tab-btn${sub === "sound" ? " active" : ""}" data-ms-tab="sound">◎ Ambient Sound &amp; Calm</button>
+          <button type="button" class="win-tab-btn${sub === "photos" ? " active" : ""}" data-ms-tab="photos">▤ Photos &amp; Media Preview</button>
         </div>
         <div data-ms-pane></div>
       `;
@@ -8762,6 +8963,9 @@
   if (INITIAL_SHELL) {
     show(INITIAL_SHELL);
   }
+  window.addEventListener("resize", () => {
+    if (dom.inOsWm && !dom.inOsWm.hidden) syncInOsWmVisibility();
+  });
   renderInOsDock();
   resizeCanvas();
   initSwarmMotes(48);

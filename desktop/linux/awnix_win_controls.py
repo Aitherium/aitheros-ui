@@ -301,15 +301,15 @@ WIN_CONTROLS_CSS = r"""
     padding-left: 8px; border-left: 1px solid var(--line, rgba(255, 255, 255, 0.08));
     flex-shrink: 0;
   }
-  .win-btn {
+  .win-controls .win-btn {
     width: 28px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
     background: transparent; color: var(--muted, #9096a2);
     border: none; border-radius: 5px; font-size: 12px; line-height: 1;
     cursor: pointer; padding: 0; font-family: inherit;
     transition: background .12s ease, color .12s ease;
   }
-  .win-btn:hover { background: var(--surface-2, #1f2228); color: var(--text, #e6e8ec); }
-  .win-btn.win-close:hover { background: #c94a53; color: #fff; }
+  .win-controls .win-btn:hover { background: var(--surface-2, #1f2228); color: var(--text, #e6e8ec); }
+  .win-controls .win-btn.win-close:hover { background: #c94a53; color: #fff; }
 
   .awnix-modal-backdrop {
     position: fixed; inset: 0; display: none; align-items: center; justify-content: center;

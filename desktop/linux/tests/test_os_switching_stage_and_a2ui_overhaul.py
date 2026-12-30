@@ -352,7 +352,7 @@ def test_five_theme_appearance_bridge_never_clobbers_to_dark_or_toggle(tmp_path:
         ("aither", "#07080b"),
         ("nixmas", "#060c0e"),
         ("frost", "#070b13"),
-        ("hearth", "#0d0907"),
+        ("hearth", "#07080b"),
         ("obsidian", "#0d0c0a"),
         ("daylight", "#f5f2eb"),
     ):
@@ -476,10 +476,15 @@ def test_m3_no_teal_cyan_electric_blue_homeos_openaw_and_no_workos(tmp_path: Pat
     assert "https://fairies.space/" not in str(hd.resolve_hearth_action("app.open", {"app": "fairies-web"}, home=tmp_path))
 
     # Real HomeOS OpenAW personal capabilities wired in index.html, hearth.js, and awnix-hearth-desktop
+    for starter in ("family-hearth", "personal-mail", "notes-calendar", "files-homestead", "media-sound"):
+        assert f'data-homeos-view="{starter}"' in idx_html
     for view in ("ask", "chat", "feed", "spaces", "messages", "notes"):
-        assert f'data-homeos-view="{view}"' in idx_html
         assert f'data-homeos-tab="{view}"' in idx_html
     assert "/api/openaw/ask" in hjs and "/api/openaw/chat" in hjs and "/api/openaw/notes" in hjs
+    # Floating OS WM + single-row non-wrapping dock + zero muddy brown HomeOS windows
+    assert "rgba(17, 13, 10" not in hcss and "#140f0b" not in hcss.lower()
+    assert "flex-wrap: nowrap !important;" in hcss
+    assert "@container in-os-win (max-width: 820px)" in hcss
 
     monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
     code_ask, res_ask = hd._hearth_openaw_ask({"query": "aither"}, home=tmp_path, spaces_dir=tmp_path / "sp", state_path=tmp_path / "seed.json")
