@@ -131,7 +131,9 @@ def test_waybar_configs_parity_and_click_handlers():
     assert "--unified" in uni["custom/nav-left"]["exec"]
     assert "--unified" in uni["custom/nav-right"]["exec"]
     for idx in range(4):
-        assert 12 <= uni[f"custom/win-{idx}"]["max-length"] <= 24
+        assert "max-length" not in uni[f"custom/win-{idx}"], (
+            f"custom/win-{idx} must omit Waybar max-length so GTK3 never crushes tabs to '[◧ …]'"
+        )
 
     for cfg in (dual, uni):
         assert "awnix-control-center --tab wifi" in cfg["network"]["on-click"]
