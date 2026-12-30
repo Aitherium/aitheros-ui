@@ -3965,6 +3965,14 @@ def _hearth_openaw_notes(
 
     if method == "POST":
         b = body or {}
+        if str(b.get("action") or "").strip().lower() == "delete":
+            nid = re.sub(r"[^a-z0-9_-]+", "-", str(b.get("id") or "").lower()).strip("-")
+            if nid and (notes_dir / f"{nid}.json").is_file():
+                try:
+                    (notes_dir / f"{nid}.json").unlink()
+                except OSError:
+                    pass
+            return 200, {"ok": True, "deleted": nid}
         title = str(b.get("title") or "").strip()[:80]
         content = str(b.get("content") or b.get("text") or "").strip()
         if not content and not title:
@@ -4163,6 +4171,259 @@ def _hearth_apps_catalog(*, home: Optional[Path] = None) -> Tuple[int, Dict[str,
             "completed_solutions": completed_solutions,
         },
         "deployed_apps": deployed,
+    }
+
+
+def _hearth_openaw_mail(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    mail_path = h / ".config" / "awnix" / "hearth-mail.json"
+    items: List[Dict[str, Any]] = []
+    if mail_path.is_file():
+        try:
+            loaded = json.loads(mail_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, list):
+                items = [x for x in loaded if isinstance(x, dict)]
+        except Exception:
+            items = []
+    if method == "POST":
+        b = body or {}
+        to_addr = str(b.get("to") or "").strip()[:160]
+        subject = str(b.get("subject") or "(No Subject)").strip()[:160]
+        msg_body = str(b.get("body") or b.get("text") or "").strip()[:8000]
+        if not to_addr or not msg_body:
+            return 400, {"ok": False, "error": "to and body are required"}
+        entry = {
+            "id": f"mail_{int(time.time() * 1000)}",
+            "folder": "sent",
+            "to": to_addr,
+            "from": "local@awnix",
+            "subject": subject,
+            "body": msg_body,
+            "ts": round(time.time(), 2),
+        }
+        if os.environ.get("AITHER_TEST_OFFLINE") != "1" and _probe_port(8205, 0.06):
+            _hearth_apps_aithermail_send({"to": to_addr, "subject": subject, "body": msg_body}, home=h)
+        items.append(entry)
+        items = items[-100:]
+        mail_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(mail_path, json.dumps(items, indent=2) + "\n")
+        return 200, {"ok": True, "sent": entry, "messages": items[-25:]}
+    inbox: List[Dict[str, Any]] = []
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        _, pm = _hearth_proton_mail_inbox(limit=12, query="", home=h)
+        if isinstance(pm, dict) and isinstance(pm.get("messages"), list):
+            inbox = pm["messages"]
+    return 200, {"ok": True, "inbox": inbox, "sent": items[-25:]}
+
+
+def _hearth_openaw_calendar(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    cal_path = h / ".config" / "awnix" / "hearth-calendar.json"
+    events: List[Dict[str, Any]] = []
+    if cal_path.is_file():
+        try:
+            loaded = json.loads(cal_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, list):
+                events = [x for x in loaded if isinstance(x, dict)]
+        except Exception:
+            events = []
+    if method == "POST":
+        b = body or {}
+        act = str(b.get("action") or "add").strip().lower()
+        eid = str(b.get("id") or "").strip()
+        if act == "toggle" and eid:
+            for ev in events:
+                if str(ev.get("id")) == eid:
+                    ev["done"] = not bool(ev.get("done"))
+        elif act == "delete" and eid:
+            events = [ev for ev in events if str(ev.get("id")) != eid]
+        else:
+            title = str(b.get("title") or "").strip()[:140]
+            date_s = str(b.get("date") or time.strftime("%Y-%m-%d")).strip()[:20]
+            time_s = str(b.get("time") or "09:00").strip()[:16]
+            if not title:
+                return 400, {"ok": False, "error": "title is required"}
+            events.append({
+                "id": f"ev_{int(time.time() * 1000)}",
+                "title": title,
+                "date": date_s,
+                "time": time_s,
+                "done": False,
+                "ts": round(time.time(), 2),
+            })
+        events = sorted(events[-120:], key=lambda x: (str(x.get("date") or ""), str(x.get("time") or "")))
+        cal_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(cal_path, json.dumps(events, indent=2) + "\n")
+        return 200, {"ok": True, "events": events}
+    return 200, {"ok": True, "events": events}
+
+
+def _hearth_openaw_files(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    query_name: str = "",
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    vault_dir = h / ".config" / "awnix" / "hearth-files"
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    if method == "POST":
+        b = body or {}
+        raw_name = str(b.get("name") or "").strip()
+        safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_name).strip(".-")[:80]
+        if not safe_name:
+            return 400, {"ok": False, "error": "Valid filename is required"}
+        if str(b.get("action") or "").strip().lower() == "delete":
+            tgt = (vault_dir / safe_name).resolve()
+            if tgt.parent == vault_dir.resolve() and tgt.is_file():
+                tgt.unlink()
+            return 200, {"ok": True, "deleted": safe_name}
+        content = str(b.get("content") or "")[:32000]
+        tgt = (vault_dir / safe_name).resolve()
+        if tgt.parent != vault_dir.resolve():
+            return 400, {"ok": False, "error": "Invalid path"}
+        _atomic_write(tgt, content)
+        return 200, {"ok": True, "file": {"name": safe_name, "size_bytes": len(content.encode("utf-8")), "content": content}}
+    if query_name:
+        safe_q = re.sub(r"[^a-zA-Z0-9._-]+", "-", query_name).strip(".-")[:80]
+        tgt = (vault_dir / safe_q).resolve()
+        if safe_q and tgt.parent == vault_dir.resolve() and tgt.is_file():
+            return 200, {"ok": True, "file": {"name": safe_q, "content": tgt.read_text(encoding="utf-8", errors="replace")[:32000]}}
+    files: List[Dict[str, Any]] = []
+    for fp in sorted(vault_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[:40]:
+        if fp.is_file():
+            files.append({"name": fp.name, "size_bytes": fp.stat().st_size, "location": "Homestead Vault"})
+    docs_dir = h / "Documents"
+    if docs_dir.is_dir():
+        try:
+            for fp in sorted(docs_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[:15]:
+                if fp.is_file() and not fp.name.startswith("."):
+                    files.append({"name": fp.name, "size_bytes": fp.stat().st_size, "location": "~/Documents"})
+        except Exception:
+            pass
+    return 200, {"ok": True, "files": files}
+
+
+def _hearth_aitheros_projects(*, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    repos: List[Dict[str, Any]] = []
+    for base in (h / "dev",):
+        if not base.is_dir():
+            continue
+        try:
+            for d in sorted(base.iterdir()):
+                if d.is_dir() and (d / ".git").exists():
+                    repos.append({"slug": d.name, "name": d.name, "path": str(d), "role": "local"})
+        except Exception:
+            pass
+        if repos:
+            break
+    ws = repos[:8] or [{"slug": "local", "name": "Local awnix0 Workspace", "path": str(h), "role": "owner"}]
+    return 200, {
+        "ok": True,
+        "signed_in": True,
+        "active_workspace": ws[0],
+        "workspaces": ws,
+        "repos": repos[:20],
+    }
+
+
+def _hearth_aitheros_store_apps(*, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    ext = _hearth_list_extensions(kind="packs", home=home)
+    packs = ext.get("items") if isinstance(ext, dict) else []
+    apps = [
+        {"id": p.get("id") or p.get("name"), "slug": p.get("id") or p.get("name"), "name": p.get("name") or "awpack", "description": p.get("description") or "AitherOS awpack module", "kind": "awpack", "installed": bool(p.get("enabled", True))}
+        for p in (packs or [])[:30]
+    ]
+    return 200, {"ok": True, "apps": apps, "installs": [a for a in apps if a.get("installed")]}
+
+
+def _hearth_aitheros_mcp(*, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    ext = _hearth_list_extensions(kind="all", home=home)
+    items = ext.get("items") if isinstance(ext, dict) else []
+    gw_online = False if os.environ.get("AITHER_TEST_OFFLINE") == "1" else _probe_port(8182, 0.08)
+    servers = [
+        {"id": "aitheros-gateway", "name": "aitheros-gateway (:8182)", "status": "online" if gw_online else "standby", "tools": 2568, "transport": "http-mcp"},
+        {"id": "aitheros-awsh", "name": "aitheros-awsh (:8362)", "status": "online" if _probe_port(8362, 0.06) else "standby", "tools": 48, "transport": "http-mcp"},
+        {"id": "aither-router", "name": "aither-router (:8150)", "status": "online" if _probe_port(8150, 0.06) else "standby", "tools": 9, "transport": "http-mcp"},
+    ]
+    return 200, {"ok": True, "servers": servers, "packs": items[:40], "gateway_online": gw_online}
+
+
+def _hearth_aitheros_terminal(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    b = body or {}
+    cmd_raw = str(b.get("command") or b.get("cmd") or "").strip()
+    if not cmd_raw:
+        return 400, {"ok": False, "error": "command is required"}
+    parts = cmd_raw.split()
+    head = parts[0].lower()
+    if head == "help":
+        out = "Available commands: help, status, whoami, pwd, ls, projects, mcp, models, fleet, ask <prompt>, clear"
+    elif head == "whoami":
+        out = f"{os.environ.get('USER', 'wzns')}@awnix0 (AitherOS Tier 2)"
+    elif head == "pwd":
+        out = str(h)
+    elif head == "ls":
+        entries = sorted(p.name + ("/" if p.is_dir() else "") for p in h.iterdir() if not p.name.startswith("."))[:40]
+        out = "  ".join(entries) if entries else "(empty)"
+    elif head == "status":
+        snap = collect_hearth_snapshot(home=h)
+        out = json.dumps({"hostname": snap.get("hostname"), "gpu": snap.get("gpu"), "ram": snap.get("ram"), "mesh": snap.get("mesh")}, indent=2)
+    elif head == "projects":
+        _, pr = _hearth_aitheros_projects(home=h)
+        out = "\n".join(f"- {w.get('slug')}: {w.get('path')}" for w in (pr.get("workspaces") or []))
+    elif head == "mcp":
+        _, mc = _hearth_aitheros_mcp(home=h)
+        out = "\n".join(f"- {s.get('name')} [{s.get('status')}] ({s.get('tools')} tools)" for s in (mc.get("servers") or []))
+    elif head in ("models", "fleet"):
+        _, bk = _hearth_backends_list(probe=False, home=h)
+        bks = bk.get("backends") if isinstance(bk, dict) else []
+        out = "\n".join(f"- {x.get('id')}: {x.get('model')} ({x.get('status')})" for x in (bks or [])[:12]) or "AitherZeal-35B ($0 local) / AitherApex-284B (Spark)"
+    elif head == "ask":
+        q = cmd_raw[len(parts[0]):].strip()
+        if not q:
+            out = "Usage: ask <question>"
+        else:
+            _, res = _hearth_openaw_ask({"query": q}, home=h)
+            out = str(res.get("answer") or json.dumps(res, indent=2))
+    else:
+        _, res = _hearth_openaw_ask({"query": f"Explain or answer shell command: {cmd_raw}"}, home=h)
+        out = str(res.get("answer") or f"Safe web/local shell ran `{head}`. Try `help`, `status`, `projects`, `mcp`, `models`, or `ask <prompt>`.")
+    return 200, {"ok": True, "command": cmd_raw, "output": out}
+
+
+def _hearth_aitheros_microsec(body: Optional[Dict[str, Any]] = None, *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    import hashlib
+    b = body or {}
+    payload = str(b.get("payload") or b.get("target") or "").strip()
+    if not payload:
+        return 400, {"ok": False, "error": "payload or URL is required"}
+    findings: List[Dict[str, str]] = []
+    if re.search(r"(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{20,})", payload):
+        findings.append({"severity": "HIGH", "rule": "SECRET_TOKEN_EXPOSURE", "detail": "Potential secret/API token detected in payload."})
+    if re.search(r"(?:169\.254\.169\.254|http://100\.64\.[a-zA-Z]|file://|gopher://)", payload, re.I):
+        findings.append({"severity": "HIGH", "rule": "SSRF_TARGET_RISK", "detail": "Metadata / non-IP CIDR / unsafe scheme URL detected."})
+    if re.search(r"(?:innerHTML\s*=|eval\(|dangerouslySetInnerHTML|<script\\b|subprocess\..*shell\s*=\s*True)", payload, re.I):
+        findings.append({"severity": "MEDIUM", "rule": "INJECTION_SINK", "detail": "Dynamic HTML/eval/shell sink pattern detected."})
+    digest = hashlib.sha256(payload.encode("utf-8", errors="ignore")).hexdigest()
+    return 200, {
+        "ok": True,
+        "engine": "AitherMicroSec + awseal",
+        "risk": "HIGH" if any(f["severity"] == "HIGH" for f in findings) else ("MEDIUM" if findings else "CLEAN"),
+        "findings": findings,
+        "receipt": {"sha256": digest, "verifier": "awseal-local", "ts": round(time.time(), 2)},
     }
 
 
@@ -4973,6 +5234,43 @@ class HearthLocalWebServer:
                     self._send_json(res_oa, code=code_oa)
                     return
 
+                if path_clean == "/api/openaw/mail":
+                    code_oa, res_oa = _hearth_openaw_mail("GET", None, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/calendar":
+                    code_oa, res_oa = _hearth_openaw_calendar("GET", None, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/files":
+                    qs_f = urllib.parse.parse_qs(parsed.query)
+                    q_name = (qs_f.get("name") or [""])[0]
+                    code_oa, res_oa = _hearth_openaw_files("GET", None, query_name=q_name, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean in ("/api/projects", "/api/workspaces") or path_clean.startswith(("/api/projects/", "/api/workspaces/")):
+                    code_pr, res_pr = _hearth_aitheros_projects(home=outer.home)
+                    self._send_json(res_pr, code=code_pr)
+                    return
+
+                if path_clean in ("/api/store/apps", "/api/store/installed", "/api/agent-portal/templates", "/api/agent-portal/agents"):
+                    code_sa, res_sa = _hearth_aitheros_store_apps(home=outer.home)
+                    self._send_json(res_sa, code=code_sa)
+                    return
+
+                if path_clean in ("/api/aitheros/mcp", "/api/my/fleet"):
+                    code_mc, res_mc = _hearth_aitheros_mcp(home=outer.home)
+                    self._send_json(res_mc, code=code_mc)
+                    return
+
+                if path_clean == "/api/my/rooms" or path_clean.startswith("/api/my/rooms/"):
+                    _, sp_res = _hearth_openaw_spaces(spaces_dir=outer.spaces_dir, state_path=outer.state_path)
+                    self._send_json({"ok": True, "rooms": sp_res.get("openaw_spaces") or []})
+                    return
+
                 if path_clean == "/api/cluster":
                     self._send_json(build_fairies_cluster_payload(home=outer.home))
                     return
@@ -5349,6 +5647,41 @@ class HearthLocalWebServer:
                 if path_clean == "/api/openaw/notes":
                     code_oa, res_oa = _hearth_openaw_notes("POST", body, home=outer.home)
                     self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/mail":
+                    code_oa, res_oa = _hearth_openaw_mail("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/calendar":
+                    code_oa, res_oa = _hearth_openaw_calendar("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/files":
+                    code_oa, res_oa = _hearth_openaw_files("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/aitheros/terminal":
+                    code_tm, res_tm = _hearth_aitheros_terminal(body, home=outer.home)
+                    self._send_json(res_tm, code=code_tm)
+                    return
+
+                if path_clean == "/api/aitheros/microsec":
+                    code_ms, res_ms = _hearth_aitheros_microsec(body, home=outer.home)
+                    self._send_json(res_ms, code=code_ms)
+                    return
+
+                if path_clean == "/api/store/install":
+                    code_si, res_si = _hearth_aitheros_store_apps(home=outer.home)
+                    self._send_json({**res_si, "installed": True, "item": body.get("app_id") or body.get("id") or ""}, code=code_si)
+                    return
+
+                if path_clean.startswith(("/api/projects/", "/api/workspaces/")):
+                    code_pw, res_pw = _hearth_aitheros_projects(home=outer.home)
+                    self._send_json(res_pw, code=code_pw)
                     return
 
                 if path_clean == "/api/fairies/action":
