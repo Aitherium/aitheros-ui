@@ -1350,7 +1350,7 @@ def _resolve_capture_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
             "kicker_glyph": "▲",
         },
         "aitheros": {
-            "accent": "#00E5FF",
+            "accent": "#38BDF8",
             "accent_alt": "#8B5CF6",
             "bg_deep": "#07080B",
             "bg_surface": "#0C0E13",
@@ -2264,11 +2264,11 @@ def run_self_test() -> int:
         # Create 4x4 RGBA test PNG with a distinct pixel at (2, 1)
         rgba = bytearray(4 * 4 * 4)
         off = (1 * 4 + 2) * 4
-        rgba[off : off + 4] = bytes([0x00, 0xE5, 0xFF, 0xFF])
+        rgba[off : off + 4] = bytes([0x38, 0xBD, 0xF8, 0xFF])
         src_png = encode_png_rgba(4, 4, bytes(rgba), tmp / "src.png")
-        assert sample_png_pixel_hex(src_png, 2, 1) == "#00E5FF"
+        assert sample_png_pixel_hex(src_png, 2, 1) == "#38BDF8"
         cropped = crop_png_rect(src_png, tmp / "crop.png", 2, 1, 2, 2)
-        assert sample_png_pixel_hex(cropped, 0, 0) == "#00E5FF"
+        assert sample_png_pixel_hex(cropped, 0, 0) == "#38BDF8"
 
         # Save pipeline test
         saved = save_and_register_capture(cropped, home_dir=tmp / "home", copy_clipboard=False, register_cb=False)
@@ -2311,7 +2311,7 @@ def run_self_test() -> int:
         # Theme resolution check across Hearth / AitherOS / UprizeOS
         for sh, exp_acc, exp_glyph in (
             ("hearth", "#F4A261", "✿"),
-            ("aitheros", "#00E5FF", "◈"),
+            ("aitheros", "#38BDF8", "◈"),
             ("uprizeos", "#10B981", "▲"),
         ):
             th_home = tmp / f"home-{sh}"
@@ -2333,7 +2333,7 @@ def run_self_test() -> int:
     print(json.dumps({
         "ok": True,
         "monitor": mon["name"],
-        "pixel_hex": "#00E5FF",
+        "pixel_hex": "#38BDF8",
         "vision_fallback": True,
         "themes_verified": ["hearth", "aitheros", "uprizeos"],
         "record_handoff": True,

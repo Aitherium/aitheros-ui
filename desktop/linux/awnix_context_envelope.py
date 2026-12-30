@@ -765,7 +765,7 @@ def suggest_actions_for_context(envelope: Mapping[str, Any]) -> List[Dict[str, s
     if tier == "fairies":
         items = [
             {"id": "ctx-fairies-hpc", "title": "HPC Cluster Topology & GPU Nodes", "subtitle": "Inspect Dual-Plane compute nodes, GPUs, 3FS storage & MoLoRA pools", "group": "Cluster Ops", "badge": "HPC", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-mission-control --view fleet"},
-            {"id": "ctx-fairies-workos", "title": "WorkOS Fleet Control Plane", "subtitle": "Manage enrolled UprizeOS workstations, AitherIdentity SSO & audit trails", "group": "Cluster Ops", "badge": "CTRL", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"id": "ctx-fairies-workos", "title": "AitherIdentity Fleet Control Plane", "subtitle": "Manage enrolled UprizeOS workstations, AitherIdentity SSO & audit trails", "group": "Cluster Ops", "badge": "CTRL", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             {"id": "ctx-fairies-forge", "title": "Model Forge & Cartridge Tiers", "subtitle": "Inspect resident models, MoLoRA cartridges & live mesh inference lanes", "group": "Cluster Ops", "badge": "FORGE", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-model-forge"},
             {"id": "ctx-fairies-drive", "title": "Automate Cluster View (awdive)", "subtitle": "Drive or guide actions across the active cluster console", "group": "Cluster Ops", "badge": "DRIVE", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awdive toggle"},
         ]
@@ -774,7 +774,7 @@ def suggest_actions_for_context(envelope: Mapping[str, Any]) -> List[Dict[str, s
     if tier == "uprizeos":
         items = [
             {"id": "ctx-uprize-a2ui", "title": f"Spawn A2UI Window for {app_cls or 'Workspace'}", "subtitle": "Project a live native Dynamic AI / MCP-UI surface with current context", "group": "For This App", "badge": "A2UI", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
-            {"id": "ctx-uprize-workos", "title": "WorkOS AuthKit & Radar", "subtitle": "Enterprise SSO, SCIM directory sync, RBAC & Radar security events", "group": "For This App", "badge": "WORKOS", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
+            {"id": "ctx-uprize-workos", "title": "AitherIdentity AuthKit & Radar", "subtitle": "Enterprise SSO, SCIM directory sync, RBAC & Radar security events", "group": "For This App", "badge": "IDENTITY", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host launch --app zeroauthy"},
             {"id": "ctx-uprize-crm", "title": "SalesCompel CRM", "subtitle": "Open sovereign CRM pipeline & deal actions", "group": "For This App", "badge": "CRM", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awnix-a2ui-host launch --app salescompel"},
             {"id": "ctx-uprize-drive", "title": "Act on Active Window (awdive)", "subtitle": "Hands-free computer-use with tenant privacy guard", "group": "For This App", "badge": "DRIVE", "kind": "action", "dispatch": "exec", "cmd": "~/.local/bin/awdive toggle"},
         ]

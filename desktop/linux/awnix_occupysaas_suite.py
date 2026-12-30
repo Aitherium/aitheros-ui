@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""awnix_occupysaas_suite — Full 10-Headed Occupy Hydra WorkOS Business Suite & Multi-Engine Deployer.
+"""awnix_occupysaas_suite — Full 10-Headed Occupy Hydra Business Suite & Multi-Engine Deployer.
 
-Stdlib-only. Shared by the UprizeOS (:47940) loopback bridge so UprizeOS ("WorkOS")
+Stdlib-only. Shared by the UprizeOS (:47940) loopback bridge so UprizeOS ("AitherIdentity")
 unifies all 10 clean-room Apache-2.0 Occupy Hydra enterprise applications with live
 Aitherium infrastructure (`awrun`, `AitherComet`, `AitherZero`, `AitherIdentity`,
 `AitherSecrets`, `AitherStrata`, `AitherMail`, `AitherNexus`, and `awdit`):
@@ -205,7 +205,7 @@ OCCUPYSAAS_APPS: Dict[str, Dict[str, Any]] = {
         "default_url": "http://127.0.0.1:8091",
         "health_path": "/healthz",
         "unit_name": "aither-whisperwell",
-        "accent": "#22D3EE",
+        "accent": "#38BDF8",
         "summary": "Zulip /api/v1/* team & agent rooms over hosted AitherRelay + AitherMesh wire",
         "integrations": ["zeroauthy-oidc", "aither-relay", "hydra-ops-brief", "awdit"],
     },
@@ -277,7 +277,7 @@ OCCUPYSAAS_BUNDLES: Dict[str, Dict[str, Any]] = {
     },
     "full-suite": {
         "id": "full-suite",
-        "name": "Full Occupy Hydra WorkOS (All 10)",
+        "name": "Full Occupy Hydra Business Suite (All 10)",
         "description": "Complete sovereign enterprise suite: Identity, CRM, Jira Issues, DocuSign eSign, Confluence Wiki, ServiceNow ITSM, BambooHR People Ops, Whisperwell Rooms, Greetwell Support & DataWell Observability",
         "apps": list(OCCUPYSAAS_APP_ORDER),
     },
@@ -290,7 +290,7 @@ OCCUPYSAAS_BUNDLES: Dict[str, Dict[str, Any]] = {
     "identity-core": {
         "id": "identity-core",
         "name": "Identity Core",
-        "description": "ZeroAuthy OpenID Certified OIDC/SAML/MFA foundation for WorkOS",
+        "description": "ZeroAuthy OpenID Certified OIDC/SAML/MFA foundation for AitherIdentity",
         "apps": ["zeroauthy"],
     },
     "revenue-ops": {
@@ -839,7 +839,7 @@ def _discover_mesh_peer_hosts(home_dir: Optional[Path] = None) -> List[str]:
     for raw_peer in (os.environ.get("AITHER_MESH_PEERS") or "").split(","):
         _add_url(raw_peer)
 
-    # 1. Enrolled WorkOS / FAIRIES server config
+    # 1. Enrolled AitherIdentity / FAIRIES server config
     workos_cfg = _read_json(hd / ".config" / "awnix" / "workos.json")
     _add_url(workos_cfg.get("fairies_server_url"))
 
@@ -1071,7 +1071,7 @@ def get_suite_status(home: Optional[Any] = None, org: Optional[str] = None) -> D
                 {"id": "crm_to_esign", "from": "salescompel", "to": "signxline", "label": "Deal -> Contract eSignature + awdit Seal"},
                 {"id": "itsm_to_jira", "from": "servidora", "to": "gidora", "label": "Incident -> Engineering Issue Escalation"},
                 {"id": "wiki_to_itsm", "from": "sophidora", "to": "servidora", "label": "Team Wiki Runbook -> Service Desk KB"},
-                {"id": "oidc_to_suite", "from": "zeroauthy", "to": "all", "label": "ZeroAuthy / WorkOS SSO -> All 10 Hydra Heads"},
+                {"id": "oidc_to_suite", "from": "zeroauthy", "to": "all", "label": "ZeroAuthy / AitherIdentity SSO -> All 10 Hydra Heads"},
                 {"id": "hr_to_onboard", "from": "serenehr", "to": "servidora", "label": "Hire -> SignXLine Offer + Servidora Provisioning + Whisperwell"},
                 {"id": "hydra_to_chat", "from": "whisperwell", "to": "all", "label": "Whisperwell Zulip Rooms -> Hydra Ops Morning Brief & Alerts"},
                 {"id": "support_to_jira_data", "from": "greetwell", "to": "gidora", "label": "Greetwell $0.00 AI Support -> Gidora Bug Escalation + DataWell .anb Receipt"},
@@ -2646,16 +2646,16 @@ def seed_occupysaas_workos_demo(org: str = "acme", home: Optional[Any] = None) -
     try:
         if gidora_list_issues(home=home_dir)["count"] == 0:
             for item in (
-                {"project": "WORKOS", "title": "Enable ZeroAuthy OIDC SSO across all 10 Occupy Hydra services", "issue_type": "epic", "status": "in_progress", "priority": "high", "sprint": "WorkOS Q1", "assignee": "platform-team"},
-                {"project": "WORKOS", "title": "Wire SignXLine MSA envelopes to SalesCompel deal close", "issue_type": "story", "status": "in_review", "priority": "high", "sprint": "WorkOS Q1", "assignee": "revops"},
-                {"project": "ITSM", "title": "Configure AitherStrata S3 lifecycle retention for Gidora & Sophidora attachments", "issue_type": "task", "status": "todo", "priority": "medium", "sprint": "WorkOS Q1", "assignee": "infra"},
+                {"project": "WORKOS", "title": "Enable ZeroAuthy OIDC SSO across all 10 Occupy Hydra services", "issue_type": "epic", "status": "in_progress", "priority": "high", "sprint": "Hydra Q1", "assignee": "platform-team"},
+                {"project": "WORKOS", "title": "Wire SignXLine MSA envelopes to SalesCompel deal close", "issue_type": "story", "status": "in_review", "priority": "high", "sprint": "Hydra Q1", "assignee": "revops"},
+                {"project": "ITSM", "title": "Configure AitherStrata S3 lifecycle retention for Gidora & Sophidora attachments", "issue_type": "task", "status": "todo", "priority": "medium", "sprint": "Hydra Q1", "assignee": "infra"},
             ):
                 if gidora_create_issue(item, home=home_dir).get("ok"):
                     created["gidora"] += 1
 
         if signxline_list_envelopes(home=home_dir)["count"] == 0:
             for item in (
-                {"title": f"Enterprise Master Services Agreement — {org_slug.title()}", "recipient_name": "Alex Rivera", "recipient_email": f"alex@{org_slug}.example.com", "status": "sent", "document_summary": "Annual WorkOS + FAIRIES Server deployment MSA ($120,000 ARR)", "linked_account": f"{org_slug.title()} Holdings"},
+                {"title": f"Enterprise Master Services Agreement — {org_slug.title()}", "recipient_name": "Alex Rivera", "recipient_email": f"alex@{org_slug}.example.com", "status": "sent", "document_summary": "Annual Business Suite + FAIRIES Server deployment MSA ($120,000 ARR)", "linked_account": f"{org_slug.title()} Holdings"},
                 {"title": "Mutual NDA & Data Processing Addendum (Zero-Egress)", "recipient_name": "Jordan Chen", "recipient_email": f"legal@{org_slug}.example.com", "status": "signed", "document_summary": "Sovereign local-first DPA with cryptographic awseal & awdit audit receipts", "linked_account": "Northwind Logistics"},
             ):
                 if signxline_create_envelope(item, home=home_dir).get("ok"):
@@ -2666,7 +2666,7 @@ def seed_occupysaas_workos_demo(org: str = "acme", home: Optional[Any] = None) -
             r1 = sophidora_create_page(
                 {
                     "space_key": "ITSM",
-                    "title": "ZeroAuthy OIDC + WorkOS Failover Runbook",
+                    "title": "ZeroAuthy OIDC + Identity Failover Runbook",
                     "body_markdown": "# ZeroAuthy OIDC Failover\n\n1. Verify `https://127.0.0.1:8443/healthz`.\n2. Run `awrun queue --json` to inspect active deploys.\n3. Verify tamper-evident `awdit` audit chain before promoting.",
                     "tags": ["runbook", "oidc", "zeroauthy", "workos"],
                     "linked_service": "zeroauthy",
@@ -2680,7 +2680,7 @@ def seed_occupysaas_workos_demo(org: str = "acme", home: Optional[Any] = None) -
                 {
                     "space_key": "ENG",
                     "title": "Occupy Hydra 10-Head Architecture on Aitherium Infrastructure",
-                    "body_markdown": "# Occupy Hydra WorkOS\n\nAll 10 clean-room Apache-2.0 apps orchestrated by **AitherZero** `.psd1` playbooks, **AitherComet** Quadlets, **Hydra Ops** autopilot, **Greetwell** `$0.00` AI support, **DataWell** `.anb` observability, and **awrun** priority queues.",
+                    "body_markdown": "# Occupy Hydra Business Suite\n\nAll 10 clean-room Apache-2.0 apps orchestrated by **AitherZero** `.psd1` playbooks, **AitherComet** Quadlets, **Hydra Ops** autopilot, **Greetwell** `$0.00` AI support, **DataWell** `.anb` observability, and **awrun** priority queues.",
                     "tags": ["architecture", "aitherzero", "aithercomet", "awrun", "hydra"],
                     "linked_service": "aithercomet",
                 },
@@ -2692,7 +2692,7 @@ def seed_occupysaas_workos_demo(org: str = "acme", home: Optional[Any] = None) -
         if servidora_list_incidents(home=home_dir)["count"] == 0:
             for item in (
                 {"short_description": "Verify AitherMail SMTP relay TLS cert for SignXLine envelope notifications", "description": "Ensure port 1025 Proton/AitherMail bridge delivers e-sign invites.", "priority": "P2", "state": "in_progress", "category": "email", "assigned_to": "it-ops", "linked_kb_page_id": kb_id},
-                {"short_description": "Onboard new engineering workstation into FAIRIES WorkOS + Gidora SSO", "description": "Standard workstation enrollment + SCIM group sync via awiam.", "priority": "P3", "state": "new", "category": "access", "assigned_to": "helpdesk", "linked_kb_page_id": kb_id},
+                {"short_description": "Onboard new engineering workstation into FAIRIES AitherIdentity + Gidora SSO", "description": "Standard workstation enrollment + SCIM group sync via awiam.", "priority": "P3", "state": "new", "category": "access", "assigned_to": "helpdesk", "linked_kb_page_id": kb_id},
             ):
                 if servidora_create_incident(item, home=home_dir).get("ok"):
                     created["servidora"] += 1
@@ -2953,7 +2953,7 @@ def _render_quadlet_and_env(
 def _render_aitherzero_psd1(org_slug: str, bundle: str, apps: List[str], integrations: Dict[str, Any]) -> str:
     app_csv = ",".join(apps)
     return (
-        f"# Generated by UprizeOS WorkOS (awnix_occupysaas_suite) for org '{org_slug}'\n"
+        f"# Generated by UprizeOS Business Suite (awnix_occupysaas_suite) for org '{org_slug}'\n"
         "@{\n"
         f"    Org              = '{org_slug}'\n"
         f"    Bundle           = '{bundle}'\n"
@@ -3047,7 +3047,7 @@ def deploy_suite(
     staged_files: List[Dict[str, Any]] = []
     staged_quadlets: List[Dict[str, Any]] = []
     comet_specs: List[Dict[str, Any]] = []
-    sql_lines = [f"-- OccupySaaS WorkOS PostgreSQL init for org '{org_slug}'"]
+    sql_lines = [f"-- OccupySaaS Business PostgreSQL init for org '{org_slug}'"]
 
     for app_id in selected:
         env_text, q_text, c_spec = _render_quadlet_and_env(app_id, org_slug, base_dir, integ, selected)

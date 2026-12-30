@@ -292,11 +292,11 @@ def test_r2_calm_obsidian_tokens_and_allowlisted_exceptions(tmp_path: Path) -> N
     #    and DEFAULT_PLATFORM_WORKSPACE intact; only those allowlisted lines contain neon.
     ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
     ad = _load_script("r2_ad_tokens", "aither-desktop")
-    assert ad.PRESETS["aitherium-obsidian"]["accent"] == "#00e5ff"
-    assert ad.PRESETS["aitherium-obsidian"]["accent_alt"] == "#8b5cf6"
-    assert ad.PROGRESSION_STAGES["aitheros"]["accent"] == "#00e5ff"
+    assert ad.PRESETS["aitherium-obsidian"]["accent"] == "#38bdf8"
+    assert ad.PRESETS["aitherium-obsidian"]["accent_alt"] == "#60a5fa"
+    assert ad.PROGRESSION_STAGES["aitheros"]["accent"] == "#38bdf8"
     assert ad.DEFAULT_PLATFORM_WORKSPACE["portal_url"] == "https://app.aitherium.com"
-    assert ad.DEFAULT_PLATFORM_WORKSPACE["accent"] == "#00e5ff"
+    assert ad.DEFAULT_PLATFORM_WORKSPACE["accent"] == "#38bdf8"
 
     ad_lines = ad_src.splitlines()
     for idx, line in enumerate(ad_lines, 1):
@@ -312,7 +312,7 @@ def test_r2_calm_obsidian_tokens_and_allowlisted_exceptions(tmp_path: Path) -> N
 
     # 3) awnix-mission-control-server remains untouched for tenant branding / app.aitherium.com defaults.
     mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
-    assert '"#00e5ff"' in mc_src
+    assert '"#38bdf8"' in mc_src
     assert "https://app.aitherium.com" in mc_src
 
 

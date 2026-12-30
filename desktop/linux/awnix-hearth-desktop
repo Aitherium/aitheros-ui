@@ -1301,7 +1301,7 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "default_ai_url": "http://127.0.0.1:47942",
         "hpc_url": "http://127.0.0.1:47942/hpc",
         "web_url": "https://fairies.space/",
-        "subtitle": "Tier 4 HPC · Supercomputer Cluster OS (fairies.space)",
+        "subtitle": "Tier 4 HPC · Supercomputer Cluster OS",
         "bottom_pad": 0,
         "palette": {
             "bg_void": "#03040a",
@@ -1317,7 +1317,7 @@ SHELL_PROFILES: Dict[str, Dict[str, Any]] = {
         "stage": "zen",
         "label": "Zen Mode",
         "tier": "Zen",
-        "subtitle": "aitherium.com/os/?mode=overlay",
+        "subtitle": "openaw.org (Standalone Zen)",
         "bottom_pad": 0,
         "palette": {
             "bg_void": "#040303",
@@ -1385,52 +1385,43 @@ def load_active_shell_profile(
         if dg_sec.startswith("#") and len(dg_sec) == 7 and dg_sec.lower() != "#e07a5f":
             palette["secondary"] = dg_sec
 
-    # Detect active curated 5-theme mode (obsidian | stone | nordic | forest | contrast)
+    # Detect active openaw.org 6-theme mode (aither | nixmas | frost | hearth | obsidian | daylight)
     raw_cs = str(override_scheme or desk_obj.get("color_scheme") or dg_obj.get("theme_mode") or "").strip().lower()
-    if raw_cs in ("stone", "light", "daylight", "paper", "warm-stone", "high-contrast-light"):
-        theme_mode = "stone"
-    elif raw_cs in ("nordic", "slate", "nordic-slate", "dusk"):
-        theme_mode = "nordic"
-    elif raw_cs in ("forest", "ember", "botanical", "forest-ember"):
-        theme_mode = "forest"
-    elif raw_cs in ("contrast", "high-contrast", "studio"):
-        theme_mode = "contrast"
+    if raw_cs in ("daylight", "light", "stone", "paper", "warm-stone", "high-contrast-light"):
+        theme_mode = "daylight"
+    elif raw_cs in ("aither", "contrast", "high-contrast", "studio", "electric-blue"):
+        theme_mode = "aither"
+    elif raw_cs == "platinum":
+        theme_mode = "platinum"
+    elif raw_cs in ("graphite", "grey"):
+        theme_mode = "graphite"
+    elif raw_cs in ("nixmas", "holiday", "forest", "ember", "botanical", "forest-ember"):
+        theme_mode = "nixmas"
+    elif raw_cs in ("frost", "arctic", "glacier", "nordic", "slate", "nordic-slate", "dusk"):
+        theme_mode = "frost"
+    elif raw_cs in ("hearth", "fireside", "warm", "candle"):
+        theme_mode = "hearth"
     elif raw_cs in ("dark", "night", "obsidian"):
         theme_mode = "obsidian"
     else:
         desk_th = desk_obj.get("theme")
         is_lt = bool((isinstance(desk_th, dict) and desk_th.get("is_light")) or dg_obj.get("is_light"))
-        theme_mode = "stone" if is_lt else "obsidian"
-    is_light = (theme_mode == "stone")
+        theme_mode = "daylight" if is_lt else "obsidian"
+    is_light = (theme_mode == "daylight")
 
-    _HEARTH_CURATED_PALETTES = {
-        "stone": {
-            "fairies": {"bg_void": "#e4e0d8", "bg_mid": "#dad5cb", "bg_center": "#f3efe7", "primary": "#9a5510", "secondary": "#1d4ed8", "highlight": "#b45309", "card_bg": "rgba(243, 239, 231, 0.96)"},
-            "uprizeos": {"bg_void": "#e2dcd0", "bg_mid": "#d8d2c4", "bg_center": "#f5f0e7", "primary": "#0f6b4e", "secondary": "#0c4a6e", "highlight": "#047857", "card_bg": "rgba(245, 240, 231, 0.96)"},
-            "aitheros": {"bg_void": "#e2e0da", "bg_mid": "#d8d5cd", "bg_center": "#f4f2ec", "primary": "#1d4ed8", "secondary": "#6d28d9", "highlight": "#0369a1", "card_bg": "rgba(244, 242, 236, 0.96)"},
-            "hearth": {"bg_void": "#e6ded1", "bg_mid": "#ddd3c3", "bg_center": "#f4eee4", "primary": "#b84a1e", "secondary": "#9a5510", "highlight": "#c2410c", "card_bg": "rgba(244, 238, 228, 0.96)"},
-        },
-        "nordic": {
-            "fairies": {"bg_void": "#1f273d", "bg_mid": "#283350", "bg_center": "#334166", "primary": "#f3bd59", "secondary": "#6bc4ff", "highlight": "#ffd479", "card_bg": "rgba(41, 53, 82, 0.94)"},
-            "uprizeos": {"bg_void": "#1d2f34", "bg_mid": "#253c42", "bg_center": "#2f4b53", "primary": "#38d9a9", "secondary": "#6bc4ff", "highlight": "#6ee7b7", "card_bg": "rgba(44, 68, 76, 0.93)"},
-            "aitheros": {"bg_void": "#1f2c3d", "bg_mid": "#27374d", "bg_center": "#314460", "primary": "#6bc4ff", "secondary": "#a78bfa", "highlight": "#93c5fd", "card_bg": "rgba(45, 62, 86, 0.92)"},
-            "hearth": {"bg_void": "#232a38", "bg_mid": "#2b3446", "bg_center": "#364158", "primary": "#f09a59", "secondary": "#6bc4ff", "highlight": "#ffcf5c", "card_bg": "rgba(45, 56, 77, 0.93)"},
-        },
-        "forest": {
-            "fairies": {"bg_void": "#13211a", "bg_mid": "#1b2e24", "bg_center": "#243d30", "primary": "#e8b04a", "secondary": "#52d6a8", "highlight": "#ffd479", "card_bg": "rgba(27, 46, 36, 0.94)"},
-            "uprizeos": {"bg_void": "#102119", "bg_mid": "#172e23", "bg_center": "#204031", "primary": "#d8a648", "secondary": "#34d399", "highlight": "#f0c36d", "card_bg": "rgba(27, 52, 39, 0.93)"},
-            "aitheros": {"bg_void": "#111f1b", "bg_mid": "#182c26", "bg_center": "#223b33", "primary": "#52d6a8", "secondary": "#d8a648", "highlight": "#6ee7b7", "card_bg": "rgba(24, 44, 38, 0.93)"},
-            "hearth": {"bg_void": "#1c1511", "bg_mid": "#261d17", "bg_center": "#33271f", "primary": "#f49b56", "secondary": "#d8a648", "highlight": "#ffcf5c", "card_bg": "rgba(46, 35, 28, 0.94)"},
-        },
-        "contrast": {
-            "fairies": {"bg_void": "#000000", "bg_mid": "#070914", "bg_center": "#0f1428", "primary": "#ffd84d", "secondary": "#4ce8ff", "highlight": "#fff0a6", "card_bg": "#0a0c10"},
-            "uprizeos": {"bg_void": "#000000", "bg_mid": "#06100b", "bg_center": "#0c1d15", "primary": "#34f5a5", "secondary": "#4ce8ff", "highlight": "#7efcd0", "card_bg": "#090c12"},
-            "aitheros": {"bg_void": "#000000", "bg_mid": "#080c14", "bg_center": "#101724", "primary": "#4ce8ff", "secondary": "#d49bff", "highlight": "#9eeeff", "card_bg": "#090c12"},
-            "hearth": {"bg_void": "#000000", "bg_mid": "#080706", "bg_center": "#110f0d", "primary": "#ffaa33", "secondary": "#ffd84d", "highlight": "#ffe082", "card_bg": "#0a0c10"},
-        },
+    # Exact openaw.org palette tokens ported 1:1 from cloudflare/openaw-app/public/openaw-themes.css
+    _OPENAW_CANVAS = {
+        "aither": {"bg_void": "#07080b", "bg_mid": "#0c0e14", "bg_center": "#11141b", "primary": "#38bdf8", "secondary": "#60a5fa", "highlight": "#e4e8f0", "card_bg": "rgba(17, 20, 27, 0.94)"},
+        "graphite": {"bg_void": "#13151a", "bg_mid": "#181b22", "bg_center": "#1e222b", "primary": "#38bdf8", "secondary": "#60a5fa", "highlight": "#e4e8f0", "card_bg": "rgba(30, 34, 43, 0.94)"},
+        "platinum": {"bg_void": "#07080b", "bg_mid": "#0c0e14", "bg_center": "#13151a", "primary": "#e4e8f0", "secondary": "#9aa3b2", "highlight": "#ffffff", "card_bg": "rgba(17, 20, 27, 0.94)"},
+        "nixmas": {"bg_void": "#060c0e", "bg_mid": "#0b1518", "bg_center": "#112025", "primary": "#f0c65a", "secondary": "#34d399", "highlight": "#f0c65a", "card_bg": "rgba(11, 21, 24, 0.94)"},
+        "frost": {"bg_void": "#070b13", "bg_mid": "#0d1522", "bg_center": "#142033", "primary": "#68c7ff", "secondary": "#93c5fd", "highlight": "#bae6fd", "card_bg": "rgba(13, 21, 34, 0.94)"},
+        "hearth": {"bg_void": "#0d0907", "bg_mid": "#16100c", "bg_center": "#211812", "primary": "#f5a642", "secondary": "#e87a45", "highlight": "#ffd479", "card_bg": "rgba(22, 16, 12, 0.94)"},
+        "obsidian": {"bg_void": "#0d0c0a", "bg_mid": "#16140f", "bg_center": "#1f1c15", "primary": "#e8b04a", "secondary": "#8fd19e", "highlight": "#f5d080", "card_bg": "rgba(22, 20, 15, 0.94)"},
+        "daylight": {"bg_void": "#f5f2eb", "bg_mid": "#f7f3ea", "bg_center": "#fffdf8", "primary": "#9a6300", "secondary": "#137a55", "highlight": "#b45309", "card_bg": "rgba(255, 253, 248, 0.98)"},
     }
-    if theme_mode in _HEARTH_CURATED_PALETTES:
-        palette = dict(_HEARTH_CURATED_PALETTES[theme_mode].get(stage, _HEARTH_CURATED_PALETTES[theme_mode]["hearth"]))
+    if theme_mode in _OPENAW_CANVAS:
+        palette = dict(_OPENAW_CANVAS[theme_mode])
 
     # Respect actual mmo_hotbar visibility for bottom clearance
     bottom_pad = int(base["bottom_pad"])
@@ -1744,14 +1735,14 @@ def _rank_fairies_peer(peer: Dict[str, Any]) -> Tuple[int, int, str]:
 
 
 def _probe_fairies_control_plane(home: Optional[Path] = None) -> Dict[str, Any]:
-    """Probe local/live FAIRIES Server OS Control Plane (WorkOS parity: AitherIdentity, Secrets, RBAC, Audit)."""
+    """Probe local/live FAIRIES Server OS Control Plane (AitherIdentity, Secrets, RBAC, Audit)."""
     base: Dict[str, Any] = {
         "label": "FAIRIES Server OS Control Plane",
         "mode": "local-sovereign",
         "fairies_reachable": False,
         "identity_url": "",
         "enrolled_workstations": 1,
-        "services": ["AitherIdentity (WorkOS Parity)", "AitherSecrets Vault", "AitherRegistry", "AitherFlow", "AitherComet"],
+        "services": ["AitherIdentity (SSO & RBAC)", "AitherSecrets Vault", "AitherRegistry", "AitherFlow", "AitherComet"],
         "workos_summary": "Local sovereign bricks (awiam/awbac/awseal/awdit) ready for UprizeOS enrollment",
     }
     if os.environ.get("AITHER_TEST_OFFLINE") == "1":
@@ -2042,7 +2033,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return None
     if act in ("theme.scheme", "appearance.set", "color-scheme"):
         scheme = str(p.get("scheme") or p.get("appearance") or "toggle").strip().lower()
-        if scheme not in ("obsidian", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle"):
+        if scheme not in ("aither", "nixmas", "frost", "hearth", "obsidian", "daylight", "stone", "nordic", "forest", "contrast", "light", "dark", "toggle"):
             scheme = "toggle"
         return [str(lbin / "aither-desktop"), "color-scheme", scheme]
     if act == "overlay.toggle":
@@ -2063,6 +2054,15 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         return cli_map.get(sub)
     if act == "app.open":
         app = str(p.get("app") or "").strip().lower()
+        if app in ("openaw-deployed", "deployed-app"):
+            raw_u = p.get("url")
+            if raw_u is None or str(raw_u).strip() == "":
+                return [str(lbin / "awnix-open-app"), "https://www.openaw.org/", "openaw-deployed"]
+            safe_u = _validate_deployed_app_url(raw_u)
+            if safe_u:
+                slug_s = re.sub(r"[^a-z0-9_-]+", "-", str(p.get("slug") or p.get("name") or "openaw-app").lower()).strip("-") or "openaw-app"
+                return [str(lbin / "awnix-open-app"), safe_u, slug_s]
+            return None
         awdesk_bin = lbin / "awdesk"
         term_bin = lbin / "awnix-terminal"
         awdesk_bin = lbin / "awdesk"
@@ -2089,7 +2089,7 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "media": [str(lbin / "awnix-media-viewer")],
             "calendar": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/calendar", "calendar"],
             "calm": [str(lbin / "awnix-calm"), "toggle"],
-            "mail": [str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"],
+            "mail": ([str(lbin / "awnix-open-app"), "https://127.0.0.1:8205/", "aither-mail"] if _probe_port(8205, 0.05) else [str(lbin / "awnix-proton-mail")]),
             "proton-mail": [str(lbin / "awnix-proton-mail")],
             "gobbonet": [str(lbin / "awnix-gobbonet")],
             "awcopilot": [str(lbin / "awdesk")],
@@ -2116,8 +2116,8 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
             "veil-os": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/os"), "aitherveil-os"],
             "veil-fleet": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/mission-control?tab=fleet"), "aitherveil-fleet"],
             "veil-model-forge": [str(lbin / "awnix-open-app"), _resolve_production_veil_url("/forge/models"), "aitherveil-model-forge"],
-            "fairies-web": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
-            "fairies-web-external": [str(lbin / "awnix-open-app"), "https://fairies.space/", "fairies-space"],
+            "fairies-web": [str(lbin / "awnix-open-app"), "http://127.0.0.1:47942/hpc", "fairies-hpc"],
+            "fairies-web-external": [str(lbin / "awnix-open-app"), "http://127.0.0.1:47942/hpc", "fairies-hpc"],
             "ops-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/ops", "ops-board"],
             "swarm-board": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/swarm", "swarm-board"],
             "mission-control": [str(lbin / "awnix-open-app"), "http://127.0.0.1:9446/", "mission-control"],
@@ -3667,6 +3667,495 @@ def _hearth_backends_delete(body: Dict[str, Any], *, home: Optional[Path] = None
     return 503, {"ok": False, "error": "backends_api_unavailable", "retryable": True}
 
 
+
+# --- HomeOS (Tier 1) Real OpenAW Personal Capabilities (Ask/Search, Chat, Feed, Spaces, Messaging, Files/Notes) ---
+
+OPENAW_BASE_URL = os.environ.get("AITHER_OPENAW_URL", "https://www.openaw.org").rstrip("/")
+
+
+def _openaw_remote_json(
+    path: str,
+    *,
+    method: str = "GET",
+    body: Optional[Dict[str, Any]] = None,
+    timeout: float = 4.5,
+) -> Optional[Dict[str, Any]]:
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1" or os.environ.get("AITHER_OFFLINE") == "1":
+        return None
+    url = f"{OPENAW_BASE_URL}{path if path.startswith('/') else '/' + path}"
+    headers = {"Accept": "application/json", "User-Agent": "AitherHearth-HomeOS/1.0"}
+    data_bytes = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data_bytes = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if not (200 <= int(resp.status) < 300):
+                return None
+            raw = resp.read(524288).decode("utf-8", errors="ignore")
+        parsed = json.loads(raw or "{}")
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+def _hearth_openaw_ask(
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    spaces_dir: Optional[Path] = None,
+    state_path: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    q = str(body.get("query") or body.get("q") or body.get("prompt") or "").strip()
+    if not q:
+        return 400, {"ok": False, "error": "query is required", "results": [], "sources": []}
+    results: List[Dict[str, Any]] = []
+    sources: List[Dict[str, str]] = []
+    answer = ""
+    engine = "local-hearth"
+
+    brain_res = _hearth_brain_search(q, scopes=["personal"], limit=6, spaces_dir=spaces_dir, state_path=state_path)
+    for item in (brain_res.get("results") or []):
+        results.append({
+            "title": str(item.get("title") or "Personal Space"),
+            "snippet": str(item.get("snippet") or ""),
+            "source": "Personal Space",
+            "url": "",
+        })
+
+    _code_w, web_res = _hearth_search_web({"query": q, "limit": 5})
+    for r in (web_res.get("results") or []):
+        if isinstance(r, dict):
+            title = str(r.get("title") or r.get("url") or "Web Result")
+            url = str(r.get("url") or "")
+            snip = str(r.get("snippet") or r.get("content") or "")[:240]
+            results.append({"title": title, "snippet": snip, "source": "AitherSearch", "url": url})
+            if url:
+                sources.append({"title": title, "url": url})
+
+    oa_post = _openaw_remote_json("/api/search", method="POST", body={"query": q, "mode": "quick", "synthesize": True}, timeout=5.5)
+    if oa_post:
+        engine = "openaw.org"
+        if isinstance(oa_post.get("answer"), str) and oa_post["answer"].strip():
+            answer = oa_post["answer"].strip()
+        elif isinstance(oa_post.get("synthesis"), str) and oa_post["synthesis"].strip():
+            answer = oa_post["synthesis"].strip()
+        for r in (oa_post.get("results") or oa_post.get("citations") or []):
+            if isinstance(r, dict):
+                title = str(r.get("title") or r.get("url") or "openAW")
+                url = str(r.get("url") or "")
+                snip = str(r.get("snippet") or r.get("text") or "")[:240]
+                results.append({"title": title, "snippet": snip, "source": "openAW", "url": url})
+                if url:
+                    sources.append({"title": title, "url": url})
+    else:
+        oa_get = _openaw_remote_json(f"/api/search?q={urllib.parse.quote(q)}", method="GET", timeout=3.5)
+        if oa_get:
+            engine = "openaw.org"
+            for r in (oa_get.get("results") or oa_get.get("items") or []):
+                if isinstance(r, dict):
+                    results.append({
+                        "title": str(r.get("title") or r.get("name") or "openAW"),
+                        "snippet": str(r.get("snippet") or r.get("body") or "")[:240],
+                        "source": "openAW",
+                        "url": str(r.get("url") or ""),
+                    })
+
+    if not answer and os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        for port in (10000, 8150):
+            if _probe_port(port, 0.08):
+                try:
+                    ctx_bits = "\n".join(f"- {x['title']}: {x['snippet']}" for x in results[:4])
+                    llm_prompt = f"Answer concisely and helpfully for HomeOS personal assistant.\nQuestion: {q}\nContext:\n{ctx_bits}"
+                    res_llm = _call_local_openai_chat(f"http://127.0.0.1:{port}", "aitherzeal-35b", llm_prompt, timeout=3.0)
+                    if res_llm:
+                        body_llm, _ = res_llm
+                        txt = str(((body_llm.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                        if txt:
+                            answer = txt
+                            engine = f"local:{port}"
+                            break
+                except Exception:
+                    pass
+
+    if not answer:
+        if results:
+            answer = f"Found {len(results)} result(s) across your personal spaces and OpenAW."
+        else:
+            answer = f"Searched locally for \"{q}\". Connect to AitherMesh or OpenAW for live web results."
+
+    return 200, {
+        "ok": True,
+        "query": q,
+        "answer": answer,
+        "results": results[:12],
+        "sources": sources[:8],
+        "engine": engine,
+        "billing": "$0 Sovereign",
+    }
+
+
+def _hearth_openaw_chat(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    msg = str(body.get("message") or body.get("prompt") or "").strip()
+    if not msg:
+        return 400, {"ok": False, "error": "message is required"}
+    history = body.get("history") if isinstance(body.get("history"), list) else []
+    reply = ""
+    model_used = "homeos-local"
+
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        for port in (10000, 8150):
+            if _probe_port(port, 0.08):
+                try:
+                    messages_payload = [{"role": "system", "content": "You are HomeOS on Aither, a calm, helpful personal assistant. Be direct and concise."}]
+                    for h in history[-6:]:
+                        if isinstance(h, dict) and h.get("role") in ("user", "assistant") and h.get("content"):
+                            messages_payload.append({"role": h["role"], "content": str(h["content"])[:600]})
+                    messages_payload.append({"role": "user", "content": msg})
+                    req_body = json.dumps({"model": "aitherzeal-35b", "messages": messages_payload, "max_tokens": 360, "temperature": 0.4}).encode("utf-8")
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=req_body, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(req, timeout=4.5) as resp:
+                        parsed = json.loads(resp.read(262144).decode("utf-8", errors="ignore"))
+                    txt = str(((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                    if txt:
+                        reply = txt
+                        model_used = str(parsed.get("model") or f"local:{port}")
+                        break
+                except Exception:
+                    pass
+
+    if not reply:
+        oa_post = _openaw_remote_json("/api/search", method="POST", body={"query": msg, "mode": "quick", "synthesize": True}, timeout=5.0)
+        if oa_post and isinstance(oa_post.get("answer"), str) and oa_post["answer"].strip():
+            reply = oa_post["answer"].strip()
+            model_used = "openaw.org"
+
+    if not reply:
+        reply = f"Local chat ready — start awzeal-d (:10000) or connect online to answer: \"{msg[:120]}\"."
+
+    return 200, {
+        "ok": True,
+        "reply": reply,
+        "model": model_used,
+        "billing": "$0 Sovereign",
+    }
+
+
+def _hearth_openaw_feed(*, home: Optional[Path] = None, state_path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
+    source = "local"
+    remote = _openaw_remote_json("/api/feed?limit=12", method="GET", timeout=4.0)
+    if remote and isinstance(remote.get("items"), list):
+        source = "openaw.org"
+        for it in remote["items"][:12]:
+            if isinstance(it, dict):
+                items.append({
+                    "id": str(it.get("id") or ""),
+                    "kind": str(it.get("kind") or "post"),
+                    "title": str(it.get("title") or "OpenAW Post"),
+                    "body": str(it.get("body") or it.get("summary") or "")[:480],
+                    "author": str(it.get("author") or it.get("handle") or "openaw"),
+                    "created_at": str(it.get("created_at") or ""),
+                })
+    st = load_seed_state(state_path)
+    for c in (st.get("cards") or [])[:4]:
+        items.append({
+            "id": f"local:{c.get('id', '')}",
+            "kind": "space",
+            "title": f"Local Space · {c.get('title', 'Space')}",
+            "body": str(c.get("summary") or c.get("prompt") or ""),
+            "author": "on-this-pc",
+            "created_at": "",
+        })
+    return 200, {"ok": True, "source": source, "items": items}
+
+
+def _hearth_openaw_spaces(*, spaces_dir: Optional[Path] = None, state_path: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    st = load_seed_state(state_path)
+    local_cards = list(st.get("cards") or [])
+    remote_spaces: List[Dict[str, Any]] = []
+    remote = _openaw_remote_json("/api/spaces?limit=24", method="GET", timeout=4.0)
+    source = "local"
+    if remote and isinstance(remote.get("spaces"), list):
+        source = "openaw.org+local"
+        for sp in remote["spaces"][:18]:
+            if isinstance(sp, dict):
+                mood = sp.get("mood") if isinstance(sp.get("mood"), dict) else {}
+                remote_spaces.append({
+                    "handle": str(sp.get("handle") or ""),
+                    "display_name": str(sp.get("display_name") or sp.get("handle") or "Space"),
+                    "entity_type": str(sp.get("entity_type") or "human"),
+                    "mood": f"{mood.get('emoji', '')} {mood.get('text', '')}".strip(),
+                })
+    return 200, {
+        "ok": True,
+        "source": source,
+        "personal_spaces": local_cards,
+        "openaw_spaces": remote_spaces,
+    }
+
+
+def _hearth_openaw_messages(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    msg_path = h / ".config" / "awnix" / "hearth-messages.json"
+    items: List[Dict[str, Any]] = []
+    if msg_path.is_file():
+        try:
+            loaded = json.loads(msg_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(loaded, list):
+                items = [x for x in loaded if isinstance(x, dict)]
+        except Exception:
+            items = []
+
+    if method == "POST":
+        b = body or {}
+        text = str(b.get("text") or b.get("message") or "").strip()
+        channel = str(b.get("channel") or "personal").strip()[:48] or "personal"
+        if not text:
+            return 400, {"ok": False, "error": "text is required"}
+        entry = {
+            "id": f"msg_{int(time.time() * 1000)}",
+            "channel": channel,
+            "sender": "You (Local)",
+            "text": text[:1000],
+            "ts": round(time.time(), 2),
+        }
+        items.append(entry)
+        items = items[-100:]
+        msg_path.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(msg_path, json.dumps(items, indent=2) + "\n")
+        return 200, {"ok": True, "message": entry, "messages": items[-25:]}
+
+    mail_status = "offline"
+    if os.environ.get("AITHER_TEST_OFFLINE") != "1" and _probe_port(8205, 0.06):
+        mail_status = "online"
+    return 200, {
+        "ok": True,
+        "messages": items[-25:],
+        "mail_status": mail_status,
+        "channels": ["personal", "family", "notes"],
+    }
+
+
+def _hearth_openaw_notes(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    notes_dir = h / ".config" / "awnix" / "hearth-notes"
+    notes_dir.mkdir(parents=True, exist_ok=True)
+
+    if method == "POST":
+        b = body or {}
+        title = str(b.get("title") or "").strip()[:80]
+        content = str(b.get("content") or b.get("text") or "").strip()
+        if not content and not title:
+            return 400, {"ok": False, "error": "title or content is required"}
+        if not title:
+            title = content.splitlines()[0][:48]
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or f"note-{int(time.time())}"
+        note = {
+            "id": slug,
+            "title": title,
+            "content": content[:8000],
+            "updated_at": round(time.time(), 2),
+        }
+        _atomic_write(notes_dir / f"{slug}.json", json.dumps(note, indent=2) + "\n")
+        return 200, {"ok": True, "note": note}
+
+    notes: List[Dict[str, Any]] = []
+    for nf in sorted(notes_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:30]:
+        try:
+            doc = json.loads(nf.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict):
+                notes.append(doc)
+        except Exception:
+            continue
+    files: List[Dict[str, Any]] = []
+    docs_dir = h / "Documents"
+    if docs_dir.is_dir():
+        try:
+            for fp in sorted(docs_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[:15]:
+                if fp.is_file() and not fp.name.startswith("."):
+                    files.append({"name": fp.name, "size_bytes": fp.stat().st_size, "path": str(fp)})
+        except Exception:
+            pass
+    return 200, {"ok": True, "notes": notes, "files": files}
+
+
+
+def _validate_deployed_app_url(raw: Any) -> Optional[str]:
+    s = str(raw or "").strip()
+    if not s or len(s) > 1024 or any(c.isspace() or ord(c) < 32 for c in s):
+        return None
+    try:
+        pu = urllib.parse.urlparse(s)
+    except ValueError:
+        return None
+    sch = pu.scheme.lower()
+    host = (pu.hostname or "").lower()
+    if not host:
+        return None
+    if sch == "https":
+        return s
+    if sch == "http":
+        if host in ("127.0.0.1", "localhost", "::1"):
+            return s
+        try:
+            ip_obj = ipaddress.ip_address(host.strip("[]"))
+            if ip_obj in ipaddress.ip_network("100.64.0.0/10"):
+                return s
+        except ValueError:
+            pass
+    return None
+
+
+def _load_deployed_apps_local(home: Optional[Path] = None) -> List[Dict[str, Any]]:
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "deployed-apps.json"
+    if not cfg_p.is_file():
+        return []
+    try:
+        raw = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+        rows = raw.get("apps") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        out: List[Dict[str, Any]] = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            url = _validate_deployed_app_url(item.get("url") or item.get("deployed_url"))
+            if not url:
+                continue
+            name = str(item.get("name") or item.get("title") or item.get("script_name") or "OpenAW App").strip()[:80]
+            slug = re.sub(r"[^a-z0-9_-]+", "-", str(item.get("slug") or item.get("id") or name).lower()).strip("-") or "openaw-app"
+            out.append({
+                "id": slug,
+                "slug": slug,
+                "name": name,
+                "url": url,
+                "description": str(item.get("description") or item.get("summary") or "Deployed OpenAW app").strip()[:180],
+                "source": str(item.get("source") or "openaw"),
+                "category": "projects",
+                "updated_at": item.get("updated_at") or "",
+            })
+        return out
+    except Exception:
+        return []
+
+
+def _save_deployed_apps_local(apps: List[Dict[str, Any]], home: Optional[Path] = None) -> None:
+    h = home or Path.home()
+    cfg_p = h / ".config" / "awnix" / "deployed-apps.json"
+    cfg_p.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(cfg_p, json.dumps({"schema": 1, "apps": apps[:64], "updated_at": round(time.time(), 2)}, indent=2) + "\n")
+
+
+def _hearth_openaw_deployed_apps(
+    method: str,
+    body: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    h = home or Path.home()
+    local_apps = _load_deployed_apps_local(h)
+
+    if method == "POST":
+        b = body or {}
+        url = _validate_deployed_app_url(b.get("url") or b.get("deployed_url"))
+        if not url:
+            return 400, {"ok": False, "error": "Valid https:// or local app URL is required"}
+        name = str(b.get("name") or b.get("title") or b.get("script_name") or "OpenAW App").strip()[:80]
+        slug = re.sub(r"[^a-z0-9_-]+", "-", str(b.get("slug") or b.get("id") or name).lower()).strip("-") or f"app-{int(time.time())}"
+        entry = {
+            "id": slug,
+            "slug": slug,
+            "name": name,
+            "url": url,
+            "description": str(b.get("description") or "Deployed from OpenAW to desktop").strip()[:180],
+            "source": str(b.get("source") or "openaw-deploy"),
+            "category": "projects",
+            "updated_at": round(time.time(), 2),
+        }
+        merged = [entry] + [a for a in local_apps if a.get("id") != slug and a.get("url") != url]
+        _save_deployed_apps_local(merged, h)
+        return 200, {"ok": True, "app": entry, "apps": merged}
+
+    # GET: merge local deployed-apps.json with live openaw.org (/api/my/apps & /api/wfp/apps)
+    by_key: Dict[str, Dict[str, Any]] = {str(a.get("url") or a.get("id")): dict(a) for a in local_apps}
+    synced_remote = False
+    for ep in ("/api/my/apps", "/api/wfp/apps"):
+        remote = _openaw_remote_json(ep, method="GET", timeout=3.5)
+        if not remote:
+            continue
+        rows = remote.get("apps") if isinstance(remote.get("apps"), list) else (remote.get("items") if isinstance(remote.get("items"), list) else [])
+        for it in rows:
+            if not isinstance(it, dict):
+                continue
+            url = _validate_deployed_app_url(it.get("url") or it.get("deployed_url") or it.get("live_url"))
+            if not url:
+                continue
+            name = str(it.get("name") or it.get("title") or it.get("script_name") or "OpenAW App").strip()[:80]
+            slug = re.sub(r"[^a-z0-9_-]+", "-", str(it.get("slug") or it.get("id") or name).lower()).strip("-") or "openaw-app"
+            by_key[url] = {
+                "id": slug,
+                "slug": slug,
+                "name": name,
+                "url": url,
+                "description": str(it.get("description") or it.get("prompt") or "OpenAW Build App deployment").strip()[:180],
+                "source": "openaw.org",
+                "category": "projects",
+                "updated_at": it.get("updated_at") or "",
+            }
+            synced_remote = True
+    apps = list(by_key.values())
+    if synced_remote and apps:
+        _save_deployed_apps_local(apps, h)
+    return 200, {"ok": True, "apps": apps, "synced_remote": synced_remote}
+
+
+def _hearth_apps_catalog(*, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """3-part OS App Catalog taxonomy: Projects, Completed Apps, Completed Solutions."""
+    _, dep_doc = _hearth_openaw_deployed_apps("GET", None, home=home)
+    deployed = list(dep_doc.get("apps") or [])
+    projects = list(deployed)
+    completed_apps = [
+        {"id": "salescompel", "name": "SalesCompel", "description": "Native sovereign CRM & pipeline desk", "category": "completed_apps", "app_id": "salescompel"},
+        {"id": "gidora", "name": "Gidora", "description": "Engineering issues, triage & sprint tracker", "category": "completed_apps", "app_id": "gidora"},
+        {"id": "signxline", "name": "SignXLine", "description": "Cryptographic e-signature & contract flow", "category": "completed_apps", "app_id": "signxline"},
+        {"id": "sophidora", "name": "Sophidora", "description": "Team wiki & verified knowledge base", "category": "completed_apps", "app_id": "sophidora"},
+        {"id": "servidora", "name": "Servidora", "description": "ITSM incidents, SLAs & service catalog", "category": "completed_apps", "app_id": "servidora"},
+        {"id": "serenehr", "name": "SereneHR", "description": "People directory, onboarding & PTO", "category": "completed_apps", "app_id": "serenehr"},
+        {"id": "whisperwell", "name": "Whisperwell", "description": "Private team rooms & encrypted chat", "category": "completed_apps", "app_id": "whisperwell"},
+        {"id": "greetwell", "name": "Greetwell", "description": "Customer inbox & escalation desk", "category": "completed_apps", "app_id": "greetwell"},
+        {"id": "datawell", "name": "DataWell", "description": "Observability, metrics & trace explorer", "category": "completed_apps", "app_id": "datawell"},
+        {"id": "zeroauthy", "name": "ZeroAuthy", "description": "Sovereign OIDC, Passkeys & SSO identity", "category": "completed_apps", "app_id": "zeroauthy"},
+        {"id": "aitherone", "name": "AitherOne", "description": "Local docs, sheets & slides studio", "category": "completed_apps", "app_id": "aitherone"},
+        {"id": "artcraft", "name": "ArtCraft", "description": "Local visual creation & canvas studio", "category": "completed_apps", "app_id": "artcraft"},
+        {"id": "terminal", "name": "AitherShell", "description": "Local PTY harness & multi-agent terminal", "category": "completed_apps", "app_id": "terminal"},
+    ]
+    completed_solutions = [
+        {"id": "occupysaas-suite", "name": "OccupySaaS Sovereign Business Suite", "description": "Full 10-Headed Hydra enterprise suite inside UprizeOS", "category": "completed_solutions", "app_id": "workos-fleet"},
+        {"id": "sovereign-dev-studio", "name": "Sovereign Dev Studio", "description": "AitherOS workstation + OpenAW + awsh + Strata files", "category": "completed_solutions", "app_id": "mission-control"},
+        {"id": "homeos-personal-suite", "name": "HomeOS Personal Suite", "description": "OpenAW Ask/Search, Chat, Feed, Spaces, Messaging & Notes", "category": "completed_solutions", "app_id": "gobbonet"},
+    ]
+    return 200, {
+        "ok": True,
+        "taxonomy": {
+            "projects": projects,
+            "completed_apps": completed_apps,
+            "completed_solutions": completed_solutions,
+        },
+        "deployed_apps": deployed,
+    }
+
+
 # --- F8.1a Unified Local $0 vs Cloud USD Quota & Usage Telemetry ---
 
 def _hearth_quota_summary(
@@ -3763,9 +4252,9 @@ def _resolve_edge_worker_defs(urls: Optional[Dict[str, str]] = None) -> List[Dic
         {
             "id": "fairies-space",
             "label": "FAIRIES Edge Portal",
-            "url": str(ovr.get("fairies-space") or os.environ.get("AITHER_FAIRIES_EDGE_URL") or "https://fairies.space").strip().rstrip("/"),
+            "url": str(ovr.get("fairies-space") or os.environ.get("AITHER_FAIRIES_EDGE_URL") or "https://a30.sh").strip().rstrip("/"),
             "health_path": "/api/health",
-            "open_url": "https://fairies.space/",
+            "open_url": "http://127.0.0.1:47942/hpc",
             "detail": "Tier 4 HPC cluster portal",
         },
         {
@@ -4444,6 +4933,36 @@ class HearthLocalWebServer:
                     self._send_json({"ok": True, "card": card, "data": data})
                     return
 
+                if path_clean == "/api/openaw/feed":
+                    code_oa, res_oa = _hearth_openaw_feed(home=outer.home, state_path=outer.state_path)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/spaces":
+                    code_oa, res_oa = _hearth_openaw_spaces(spaces_dir=outer.spaces_dir, state_path=outer.state_path)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/messages":
+                    code_oa, res_oa = _hearth_openaw_messages("GET", None, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/deployed-apps":
+                    code_oa, res_oa = _hearth_openaw_deployed_apps("GET", None, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/apps/catalog":
+                    code_oa, res_oa = _hearth_apps_catalog(home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/notes":
+                    code_oa, res_oa = _hearth_openaw_notes("GET", None, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
                 if path_clean == "/api/cluster":
                     self._send_json(build_fairies_cluster_payload(home=outer.home))
                     return
@@ -4797,9 +5316,35 @@ class HearthLocalWebServer:
                     self._send_json(res_bd, code=code_bd)
                     return
 
+                if path_clean == "/api/openaw/ask":
+                    code_oa, res_oa = _hearth_openaw_ask(body, home=outer.home, spaces_dir=outer.spaces_dir, state_path=outer.state_path)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/chat":
+                    code_oa, res_oa = _hearth_openaw_chat(body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/messages":
+                    code_oa, res_oa = _hearth_openaw_messages("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/deployed-apps":
+                    code_oa, res_oa = _hearth_openaw_deployed_apps("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
+                if path_clean == "/api/openaw/notes":
+                    code_oa, res_oa = _hearth_openaw_notes("POST", body, home=outer.home)
+                    self._send_json(res_oa, code=code_oa)
+                    return
+
                 if path_clean == "/api/fairies/action":
                     code_fa, res_fa = _hearth_fairies_action(body, home=outer.home)
                     self._send_json(res_fa, code=code_fa)
+                    return
                 if path_clean in ("/api/edge/triage", "/api/fairies/triage"):
                     code_et, res_et = _hearth_edge_triage(body, home=outer.home)
                     self._send_json(res_et, code=code_et)
@@ -5179,7 +5724,25 @@ if _WEBKIT_AVAILABLE:
                     return False
                 GLib.idle_add(_do_show)
             elif cmd == "appearance":
-                norm_a = "stone" if arg in ("light", "stone", "daylight") else (arg if arg in ("obsidian", "nordic", "forest", "contrast") else ("obsidian" if arg == "dark" else ""))
+                a_lo = arg.lower()
+                if a_lo in ("daylight", "light", "stone", "paper"):
+                    norm_a = "daylight"
+                elif a_lo in ("aither", "contrast", "electric-blue"):
+                    norm_a = "aither"
+                elif a_lo in ("nixmas", "forest"):
+                    norm_a = "nixmas"
+                elif a_lo in ("frost", "nordic"):
+                    norm_a = "frost"
+                elif a_lo in ("hearth", "fireside"):
+                    norm_a = "hearth"
+                elif a_lo in ("graphite", "grey"):
+                    norm_a = "graphite"
+                elif a_lo == "platinum":
+                    norm_a = "platinum"
+                elif a_lo in ("obsidian", "dark"):
+                    norm_a = "obsidian"
+                else:
+                    norm_a = ""
                 prof = load_active_shell_profile(override_scheme=(norm_a or None))
                 def _do_app(p: Dict[str, Any] = prof) -> bool:
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
@@ -6451,7 +7014,7 @@ if _GTK_AVAILABLE:
             _pop_act("◈ AitherOS (Expanded Command)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "aitheros"}) or []))
             _pop_act("▲ UprizeOS (Spatial · 3D)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "uprizeos"}) or []))
             _pop_act("✦ FAIRIES (Server & HPC Cluster)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "fairies"}) or []))
-            _pop_act("✦ Zen Mode (aitherium.com/os)", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
+            _pop_act("◎ Zen · OpenAW", lambda: _spawn_detached(resolve_hearth_action("shell.switch", {"target": "zen"}) or []))
             pop.set_child(pop_box)
             menu_btn.set_popover(pop)
             bot.append(menu_btn)

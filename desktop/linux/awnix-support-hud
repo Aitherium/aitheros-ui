@@ -10,7 +10,7 @@ Support Assist session is active (`~/.local/state/awnix/support-assist-active.js
   or expired (`expires_at <= now`).
 - Switches border & badge to amber-red when `role == "control"` or
   `input_allowed == true` so elevated remote control is unmistakable.
-- Respects DarkGlass (`#00E5FF` / AitherOS) and custom tenant workspace
+- Respects DarkGlass (`#38BDF8` / AitherOS) and custom tenant workspace
   themes, with session `tenant` taking precedence when active.
 - Uses `KeyboardMode.NONE`, `Layer.OVERLAY`, `Edge.TOP` (top-center), and
   `exclusive_zone = 0` so it NEVER steals keyboard focus or shifts windows.
@@ -354,7 +354,7 @@ def resolve_theme_tokens(
             "fg": "#F1F5F9",
             "fg_dim": "#CBD5E1",
             "muted": "#64748B",
-            "accent": "#00E5FF",
+            "accent": "#38BDF8",
             "control_border": CONTROL_BORDER_HEX,
             "control_danger": CONTROL_DANGER_HEX,
             "is_custom_tenant": False,
@@ -398,14 +398,14 @@ def format_pill_tooltip(state: Dict[str, Any], theme: Dict[str, Any]) -> str:
 
 def build_hud_css(theme: Dict[str, Any]) -> bytes:
     """Generate GTK4 DarkGlass / custom tenant stylesheet with amber-red control-active alert border."""
-    accent = str(theme.get("accent") or "#00E5FF")
+    accent = str(theme.get("accent") or "#38BDF8")
     fg = str(theme.get("fg") or "#F8FAFC")
     muted = str(theme.get("muted") or "#94A3B8")
     ctrl_border = str(theme.get("control_border") or CONTROL_BORDER_HEX)
     ctrl_danger = str(theme.get("control_danger") or CONTROL_DANGER_HEX)
 
     dr, dg, db = _hex_to_rgb(str(theme.get("bg_deep") or "#07080B"), (7, 8, 11))
-    ar, ag, ab = _hex_to_rgb(accent, (0, 229, 255))
+    ar, ag, ab = _hex_to_rgb(accent, (56, 189, 248))
     cr, cg, cb = _hex_to_rgb(ctrl_danger, (239, 68, 68))
 
     css = f"""

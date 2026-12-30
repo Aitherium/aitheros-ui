@@ -2350,7 +2350,7 @@ def scaffold_extension(
             "  <script src=\"/api/aither/os-sdk.js\"></script>\n"
             "  <style>\n"
             "    body { margin: 0; font-family: Inter, sans-serif; background: var(--bg-deep, #07080B); color: var(--fg, #F1F5F9); display: grid; place-items: center; min-height: 100vh; }\n"
-            "    .card { background: var(--bg-surface, #0C0E13); border: 1px solid rgba(255,255,255,0.12); border-top: 2px solid var(--accent, #00E5FF); border-radius: 14px; padding: 24px 28px; max-width: 520px; }\n"
+            "    .card { background: var(--bg-surface, #0C0E13); border: 1px solid rgba(255,255,255,0.12); border-top: 2px solid var(--accent, #38BDF8); border-radius: 14px; padding: 24px 28px; max-width: 520px; }\n"
             "  </style>\n"
             "</head>\n"
             "<body>\n"

@@ -557,7 +557,7 @@ def active_spirits(brand: Optional[Dict[str, Any]] = None) -> List[Tuple[str, st
 FULL_AGENT_TIERS = [
     ("CORE SPIRITS", True, SPIRITS),
     ("SPECIALISTS", False, [
-        ("aeon", "Aeon", "Live Voice Room", "#22D3EE", _lbin("awnix-mission-control")),
+        ("aeon", "Aeon", "Live Voice Room", "#38BDF8", _lbin("awnix-mission-control")),
         ("athena", "Athena", "Security & Sentry", "#A78BFA", _agent_talk_cmd("athena")),
         ("prometheus", "Prometheus", "Infrastructure & Forge", "#FB923C", _agent_talk_cmd("prometheus")),
         ("themis", "Themis", "Governance & Decisions", "#E2E8F0", _agent_talk_cmd("themis")),
@@ -1936,7 +1936,7 @@ window, .background, .rail-left, .rail-right, .bottom-dock, .edge-strip, .edge-s
     background-image: none;
     border-color: rgba(255, 255, 255, 0.10);
 }}
-.cyan {{ color: {acc}; }}
+.accent-blue {{ color: {acc}; }}
 .edge-strip {{ border-right: 2px solid rgba({r}, {g}, {b}, 0.78); }}
 .edge-strip:hover, .edge-strip-right:hover {{ background-color: rgba({r}, {g}, {b}, 0.16); }}
 .resize-grip:hover {{ background-color: rgba({r}, {g}, {b}, 0.42); }}
@@ -2857,7 +2857,7 @@ button.tab-btn.active {
 }
 .mono { font-family: "JetBrains Mono", monospace; font-size: 11px; }
 .muted { color: #9096a2; font-size: 10.5px; }
-.cyan { color: #6ea8fe; font-weight: 700; }
+.accent-blue { color: #38BDF8; font-weight: 700; }
 .badge {
     background-color: rgba(224, 108, 117, 0.85);
     color: #FFFFFF;
@@ -3866,7 +3866,7 @@ def _run_left_rail() -> int:
         strip.add_css_class("edge-strip")
         strip.set_size_request(EDGE_STRIP_W, -1)
         strip_lbl = Gtk.Label(label="›")
-        strip_lbl.add_css_class("cyan")
+        strip_lbl.add_css_class("accent-blue")
         strip_lbl.set_vexpand(True)
         strip_lbl.set_width_chars(1)
         strip_lbl.set_max_width_chars(1)
@@ -4193,7 +4193,7 @@ def _run_left_rail() -> int:
         brand_btn.set_tooltip_text("Open Aither Mission Control (:9446) · Right-click: Radial Constellation")
         brand_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         dot = Gtk.Label(label="●")
-        dot.add_css_class("cyan")
+        dot.add_css_class("accent-blue")
         title = Gtk.Label()
         title.set_xalign(0.0)
         title.set_hexpand(True)
@@ -8069,14 +8069,16 @@ def _xr_hub_request(
     req = _ureq.Request(url, data=data, headers=headers, method="POST" if data is not None else "GET")
     try:
         with _ureq.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(131072).decode("utf-8", errors="replace")
+            # /api/xr/cam can exceed 180 KiB (camera list + calibration + tune state);
+            # never truncate at 128 KiB or json.loads silently fails and reports cam_running=False!
+            raw = resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace")
             parsed = json.loads(raw)
             return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
 
 
-def _xr_read_live_state(timeout: float = 0.16) -> Dict[str, Any]:
+def _xr_read_live_state(timeout: float = 0.35) -> Dict[str, Any]:
     """Read compact XR + Hand-Cam status from local :9455 (fail-soft when offline)."""
     health = _xr_hub_request("/health", None, timeout=timeout)
     if not health or not health.get("ok"):
@@ -9942,7 +9944,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             thdr.append(thdr_r)
             card.append(thdr)
 
-            xr_init = _xr_read_live_state(timeout=0.25)
+            xr_init = _xr_read_live_state(timeout=0.45)
 
             # Always-visible 4-button Quick-Kill strip (Speaker | Mic | Vision | Hand Cam)
             qrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -9954,7 +9956,7 @@ def _run_topbar_pulldown(kind: str) -> int:
             q_mic.add_css_class("danger-pill" if mic_muted else "user-action-btn")
             q_vis = Gtk.Button(label="Vis Off" if cur_lvl == "off" else "Vis On")
             q_vis.add_css_class("primary-pill" if cur_lvl != "off" else "user-action-btn")
-            q_xr = Gtk.Button(label="✋ LIVE" if xr_init.get("cam_running") else "✋ Hands")
+            q_xr = Gtk.Button(label="✋ Hands ON" if xr_init.get("cam_running") else "✋ Hands")
             q_xr.add_css_class("primary-pill" if xr_init.get("cam_running") else "user-action-btn")
 
             audio_sync_cbs: List[Any] = []
@@ -9998,8 +10000,11 @@ def _run_topbar_pulldown(kind: str) -> int:
             xr_refresh_cbs: List[Any] = []
             def _q_toggle_xr(_b):
                 res = _xr_cam_toggle()
-                running_now = bool(res.get("running", False))
-                q_xr.set_label("✋ LIVE" if running_now else "✋ Hands")
+                if isinstance(res, dict) and "running" in res:
+                    running_now = bool(res.get("running", False))
+                else:
+                    running_now = bool(_xr_read_live_state(timeout=0.5).get("cam_running", False))
+                q_xr.set_label("✋ Hands ON" if running_now else "✋ Hands")
                 _apply_btn_style(q_xr, "primary-pill" if running_now else "user-action-btn")
                 for cb in xr_refresh_cbs:
                     cb()
@@ -10878,7 +10883,7 @@ def _run_topbar_pulldown(kind: str) -> int:
                 )
                 xr_cam_btn.add_css_class("primary-pill" if run_now else "user-action-btn")
                 xr_cam_btn.remove_css_class("user-action-btn" if run_now else "primary-pill")
-                q_xr.set_label("✋ LIVE" if run_now else "✋ Hands")
+                q_xr.set_label("✋ Hands ON" if run_now else "✋ Hands")
                 q_xr.add_css_class("primary-pill" if run_now else "user-action-btn")
                 q_xr.remove_css_class("user-action-btn" if run_now else "primary-pill")
 
@@ -11906,8 +11911,8 @@ def _run_workspace_menu_popup() -> int:
         btn_ui_fairies.add_css_class("primary-pill" if is_fairies_active else "user-action-btn")
         btn_ui_fairies.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-ui fairies --open"), a.quit()))
 
-        btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "✦ Zen Mode")
-        btn_zen.set_tooltip_text("Zen Mode — distraction-free desktop with aitherium.com/os/?mode=overlay")
+        btn_zen = Gtk.Button(label=("✓ " if is_zen else "") + "◎ Zen · OpenAW")
+        btn_zen.set_tooltip_text("Zen Mode — Distraction-free OpenAW app & UI (toggle out anytime to HomeOS / AitherOS / UprizeOS / FAIRIES)")
         btn_zen.add_css_class("primary-pill" if is_zen else "user-action-btn")
         btn_zen.connect("clicked", lambda *_: (_launch(f"{_lbin('aither-desktop')} set-layout zen"), a.quit()))
 

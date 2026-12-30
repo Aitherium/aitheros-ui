@@ -216,7 +216,7 @@ async function hydrateReceipts() {
             <td><code>${esc(r.memory_gib)} GiB</code></td>
             <td>${esc(r.interconnect)}</td>
             <td><code>${esc(r.model)}</code></td>
-            <td><strong class="cyan">${esc(r.batch1_range)}</strong></td>
+            <td><strong class="blue">${esc(r.batch1_range)}</strong></td>
             <td class="muted">${esc(r.notes)}</td>
           </tr>`
         )

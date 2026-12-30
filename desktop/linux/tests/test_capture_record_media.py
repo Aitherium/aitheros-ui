@@ -124,7 +124,7 @@ def test_awnix_record_codecs_audio_geometry_waybar_and_selftest(tmp_path: Path, 
     # Theme-adaptive HUD loading across Hearth / AitherOS / UprizeOS
     th_dir = tmp_path / ".config" / "awnix" / "theme"
     th_dir.mkdir(parents=True)
-    for shell, accent in (("hearth", "#f4a261"), ("aitheros", "#00e5ff"), ("uprizeos", "#10b981")):
+    for shell, accent in (("hearth", "#f4a261"), ("aitheros", "#38bdf8"), ("uprizeos", "#10b981")):
         desk_p = tmp_path / ".config" / "awnix" / "desktop.json"
         dg_p = th_dir / "darkglass-live.json"
         desk_p.write_text(json.dumps({"ui_shell": shell}), encoding="utf-8")
@@ -172,7 +172,7 @@ def test_awnix_capture_handoff_darkglass_and_shell_mode_recording_pill(tmp_path:
     # Dark Glass theme adaptation across Hearth / AitherOS / UprizeOS
     th_dir = tmp_path / ".config" / "awnix" / "theme"
     th_dir.mkdir(parents=True)
-    for shell, accent in (("hearth", "#f4a261"), ("aitheros", "#00e5ff"), ("uprizeos", "#10b981")):
+    for shell, accent in (("hearth", "#f4a261"), ("aitheros", "#38bdf8"), ("uprizeos", "#10b981")):
         (tmp_path / ".config" / "awnix" / "desktop.json").write_text(json.dumps({"ui_shell": shell}), encoding="utf-8")
         (th_dir / "darkglass-live.json").write_text(json.dumps({"ui_shell": shell, "accent": accent}), encoding="utf-8")
         dg = cap._resolve_capture_darkglass(home=tmp_path)

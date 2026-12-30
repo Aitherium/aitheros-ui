@@ -497,12 +497,12 @@ def test_wifi_priority_order_defer_rerender_and_connect_helpers():
 def test_dark_glass_theme_wifi_recovery_and_no_gtk4_password_entry_bug(tmp_path):
     cc = _load_cc()
 
-    # 1. Aitherium Engineering Dark Glass defaults (#00E5FF cyan + 2px top engineering rule) & GargBot Gold (#F4B740)
+    # 1. Aitherium Engineering Dark Glass defaults (#38BDF8 Electric Blue + 2px top engineering rule) & GargBot Gold (#F4B740)
     aith_theme = cc.resolve_theme_and_brand(home=tmp_path)
-    assert aith_theme["accent"] == "#00E5FF"
+    assert aith_theme["accent"] == "#38BDF8"
     assert aith_theme["kicker"] == "AITHERIUM // CONTROL CENTER"
     css_aith = cc.build_css(aith_theme).decode("utf-8")
-    assert "border-top: 2px solid rgba(0, 229, 255" in css_aith
+    assert "border-top: 2px solid rgba(56, 189, 248" in css_aith
 
     tenant_home = tmp_path / "acme"
     (tenant_home / ".aither").mkdir(parents=True)

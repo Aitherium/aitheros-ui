@@ -150,7 +150,7 @@ def test_context_envelope_user_sock_dwell_redaction_and_tiers(tmp_path: Path):
 
     fairies_sugs = ce.suggest_actions_for_context({"tier": "fairies", "focus": {"domain": "ops"}})
     assert any("HPC" in s["title"] for s in fairies_sugs)
-    assert any("WorkOS" in s["title"] for s in fairies_sugs)
+    assert any("AitherIdentity" in s["title"] for s in fairies_sugs)
 
 
 def test_context_envelope_dispatch_awdive_honors_homeos_guide_default():
@@ -379,7 +379,7 @@ def test_hotbar_mcp_invoke_user_sock_stale_a2ui_and_tiers(tmp_path: Path):
     hm_deck = hb.get_tier_adaptive_deck("hearth")
     assert hm_deck["code"] == "✿ HOMEOS" and len(hm_deck["slots"]) == 10
     fr_deck = hb.get_tier_adaptive_deck("fairies")
-    assert fr_deck["code"] == "✦ FAIRIES" and any("WorkOS" in s["label"] for s in fr_deck["slots"])
+    assert fr_deck["code"] == "✦ FAIRIES" and any("Identity" in s["label"] for s in fr_deck["slots"])
 
 
 # ── 6. awnix-palette 4-tier theme/catalog, ! drive, ? router & contextuals ───
@@ -412,7 +412,7 @@ def test_palette_four_tiers_drive_prefix_and_router_ask(tmp_path: Path, monkeypa
 
     # FAIRIES catalog exposes Dual-Plane Cluster Ops
     fairies_cat = pal.build_catalog(os_tier="fairies", app_dirs=[], rolodex_cfg_dir=tmp_path / "r", include_bundled_extensions=False)
-    assert any(i.get("group") == "Cluster Ops" and "WorkOS" in i["title"] for i in fairies_cat)
+    assert any(i.get("group") == "Cluster Ops" and "AitherIdentity" in i["title"] for i in fairies_cat)
 
     # Contextual group prepends on empty query
     ctx_grp = pal.build_contextual_group(

@@ -260,9 +260,9 @@ def generate_obsidian_monogram_png(name: str, out_path: Path, size: int = 64) ->
     # Palette colors matching Aitherium Obsidian
     bg = (7, 8, 11, 255)
     surface = (14, 18, 28, 255)
-    border = (0, 229, 255, 220)
+    border = (56, 189, 248, 220)
     fg = (241, 245, 249, 255)
-    accent = (0, 229, 255, 255)
+    accent = (56, 189, 248, 255)
 
     pixels = bytearray(size * size * 4)
     radius = 12
@@ -481,7 +481,7 @@ def remove_rolodex_entry(rolodex_path: Path, slug: str) -> bool:
 
 def _default_hotbar_slots(prefix: str = "app") -> List[Dict[str, str]]:
     return [
-        {"key": f"F{i + 1}", "id": "", "icon": "\uf0ac", "color": "#00E5FF", "label": f"Slot{i + 1}", "cmd": "", "match": ""}
+        {"key": f"F{i + 1}", "id": "", "icon": "\uf0ac", "color": "#38BDF8", "label": f"Slot{i + 1}", "cmd": "", "match": ""}
         for i in range(10)
     ]
 
@@ -549,7 +549,7 @@ def pin_to_hotbar_inplace(
                         "key": str(prev_slot.get("key") or f"F{target_idx + 1}"),
                         "id": "",
                         "icon": "\uf0ac",
-                        "color": "#00E5FF",
+                        "color": "#38BDF8",
                         "label": f"Slot{target_idx + 1}",
                         "cmd": "",
                         "match": "",
@@ -564,7 +564,7 @@ def pin_to_hotbar_inplace(
         "key": key_name,
         "id": target_id,
         "icon": "\uf0ac",
-        "color": "#00E5FF",
+        "color": "#38BDF8",
         "label": (name or slug)[:10],
         "cmd": f"~/.local/bin/awnix-open-app {shlex.quote(url)} {slug}",
         "match": f"awnix-app-{slug}",
@@ -611,7 +611,7 @@ def unpin_from_hotbar_inplace(
                     "key": str(slot.get("key") or f"F{idx + 1}"),
                     "id": "",
                     "icon": "\uf0ac",
-                    "color": "#00E5FF",
+                    "color": "#38BDF8",
                     "label": f"Slot{idx + 1}",
                     "cmd": "",
                     "match": "",
@@ -972,7 +972,7 @@ def pop_out_active_tab() -> int:
 
 
 def _resolve_appify_darkglass() -> Dict[str, Any]:
-    acc = "#00E5FF"
+    acc = "#38BDF8"
     try:
         for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
             if p.is_file():
@@ -990,7 +990,7 @@ def _resolve_appify_darkglass() -> Dict[str, Any]:
     except Exception:
         pass
     h = acc.lstrip("#")
-    r, g, b = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)) if len(h) == 6 else (0, 229, 255)
+    r, g, b = (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)) if len(h) == 6 else (56, 189, 248)
     return {"accent": acc, "r": r, "g": g, "b": b}
 
 

@@ -368,7 +368,7 @@ def test_workspace_switch_resets_full_theme_dict_and_handles_negative_monitor_of
         th_plat = desktop_mod.resolve_theme_dict(cfg_plat)
         assert th_plat["preset"] == "aitherium-obsidian"
         assert th_plat["bg_deep"] == desktop_mod.PRESETS["aitherium-obsidian"]["bg_deep"]
-        assert th_plat["accent"] == "#00e5ff"
+        assert th_plat["accent"] == "#38bdf8"
         assert th_plat["accent_alt"] == desktop_mod.PRESETS["aitherium-obsidian"]["accent_alt"]
 
     # Negative-offset monitor (e.g. left-of primary at x=-1920, y=0, 1920x1080)

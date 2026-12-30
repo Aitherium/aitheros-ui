@@ -141,7 +141,7 @@ WEAR_PALETTES = {
         "theme_id": "aitherium-obsidian",
         "bg_base": "#090b10",
         "bg_surface": "#0e1118",
-        "accent_primary": "#00E5FF",
+        "accent_primary": "#38BDF8",
         "accent_secondary": "#8B5CF6",
     },
     "hearth": {
@@ -2360,7 +2360,7 @@ def resolve_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Optio
     t_map = reg.get("tenants") if isinstance(reg.get("tenants"), dict) else reg
     if isinstance(t_map, dict) and isinstance(t_map.get(sid), dict):
         tc = t_map[sid]
-        acc = str(tc.get("accent") or tc.get("accent_primary") or "#00E5FF").strip()
+        acc = str(tc.get("accent") or tc.get("accent_primary") or "#38BDF8").strip()
         acc2 = str(tc.get("accent_alt") or tc.get("accent_secondary") or acc).strip()
         return {
             "id": sid,
@@ -3609,7 +3609,7 @@ def dismiss_control_center_window(
     return "quit"
 
 
-def _hex_to_rgb(hx: str, default: Tuple[int, int, int] = (0, 229, 255)) -> Tuple[int, int, int]:
+def _hex_to_rgb(hx: str, default: Tuple[int, int, int] = (56, 189, 248)) -> Tuple[int, int, int]:
     cleaned = (hx or "").strip().lstrip("#")
     if len(cleaned) == 6:
         try:
@@ -3991,9 +3991,9 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
     elif is_custom_tenant:
         brand_name = str(custom_cfg.get("brand") or raw_brand or tenant_slug.replace("-", " ").title()).strip()
         brand_kicker = f"{brand_name.upper()} // CONTROL CENTER"
-        c_accent = str(custom_cfg.get("accent") or ws_accent or "#00E5FF").strip()
+        c_accent = str(custom_cfg.get("accent") or ws_accent or "#38BDF8").strip()
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", c_accent):
-            c_accent = "#00E5FF"
+            c_accent = "#38BDF8"
         defaults = {
             "bg_deep": str(custom_cfg.get("bg_deep") or "#0D1117"),
             "bg_base": str(custom_cfg.get("bg_base") or "#0F1520"),
@@ -4020,7 +4020,7 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "fg": "#F1F5F9",
             "fg_dim": "#CBD5E1",
             "muted": "#64748B",
-            "accent": "#00E5FF",
+            "accent": "#38BDF8",
             "accent_alt": "#8B5CF6",
             "good": "#34D399",
             "warn": "#F59E0B",
@@ -4056,7 +4056,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     dr, dg, db = _hex_to_rgb(theme["bg_deep"], (7, 8, 11))
     sr, sg, sb = _hex_to_rgb(theme["bg_surface"], (12, 14, 19))
     er, eg, eb = _hex_to_rgb(theme["bg_elevated"], (20, 24, 36))
-    ar, ag, ab = _hex_to_rgb(accent, (0, 229, 255))
+    ar, ag, ab = _hex_to_rgb(accent, (56, 189, 248))
     gr, gg, gb = _hex_to_rgb(good, (52, 211, 153))
     wr, wg, wb = _hex_to_rgb(warn, (245, 158, 11))
     ur, ug, ub = _hex_to_rgb(urgent, (248, 113, 113))
@@ -7053,7 +7053,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     ),
                     (
                         f"{_tp_u['glyph']} {_tp_u['label']}" if (_tp_u.get("glyph") and _tp_u.get("label")) else "▲ UprizeOS",
-                        str(_tp_u.get("description") or "Enterprise · WorkOS Identity, SalesCompel CRM, Backends & Spatial XR"),
+                        str(_tp_u.get("description") or "Enterprise · AitherIdentity, SalesCompel CRM, Backends & Spatial XR"),
                         cc_is_uprize and (not cc_is_zen),
                         [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"],
                     ),

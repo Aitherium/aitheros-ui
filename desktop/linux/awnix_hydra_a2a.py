@@ -678,7 +678,7 @@ A2A_AGENT_CATALOG: Tuple[Dict[str, Any], ...] = (
         "role": "Zulip-Compatible Team & Agent Messaging Specialist",
         "category": "hydra_head",
         "hydra_head": "whisperwell",
-        "accent": "#22D3EE",
+        "accent": "#38BDF8",
         "description": "Manages Whisperwell Zulip /api/v1/* streams, #ops-events, #morning-brief, and AitherRelay dispatch.",
         "capabilities": ["stream_management", "team_messaging", "brief_broadcast"],
         "mcp_tools": ["whisperwell.streams.list", "whisperwell.messages.list", "whisperwell.messages.post"],
@@ -917,7 +917,7 @@ MCP_UI_TOOLS: Tuple[Dict[str, Any], ...] = (
         "pack": "zeroauthy",
         "tool": "session.inspect",
         "title": "Inspect ZeroAuthy OIDC Session",
-        "description": "Probe ZeroAuthy :8443 health, issuer metadata, and active WorkOS session posture.",
+        "description": "Probe ZeroAuthy :8443 health, issuer metadata, and active AitherIdentity session posture.",
         "hydra_head": "zeroauthy",
         "agent_id": "zeroauthy-agent",
         "trust_tier": "T0",
@@ -983,7 +983,7 @@ MCP_UI_TOOLS: Tuple[Dict[str, Any], ...] = (
         "schema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "title": "Deal Name", "description": "e.g. Northwind Sovereign WorkOS Rollout"},
+                "name": {"type": "string", "title": "Deal Name", "description": "e.g. Northwind Sovereign Business Rollout"},
                 "account_name": {"type": "string", "title": "Account Name", "default": "Acme Corp"},
                 "amount": {"type": "number", "title": "Amount (USD)", "default": 48000, "minimum": 0, "maximum": 10000000},
                 "stage": {"type": "string", "title": "Stage", "enum": ["qualification", "proposal", "negotiation", "closed_won"], "default": "proposal"},
@@ -2267,7 +2267,7 @@ def _synthesize_agent_a2ui(
 
         data_model.update({"name": "", "account_name": f"{org_slug.title()} Enterprise", "amount": 65000, "stage": "proposal"})
         comps.extend([
-            {"id": "f_deal", "component": "TextField", "label": "Deal Name", "placeholder": "e.g. Sovereign WorkOS Expansion", "value": {"path": "/name"}},
+            {"id": "f_deal", "component": "TextField", "label": "Deal Name", "placeholder": "e.g. Sovereign Business Expansion", "value": {"path": "/name"}},
             {"id": "f_acct", "component": "TextField", "label": "Account", "placeholder": "Account name", "value": {"path": "/account_name"}},
             {"id": "f_stage", "component": "ChoicePicker", "label": "Stage", "value": {"path": "/stage"}, "options": [
                 {"label": s.replace("_", " ").title(), "value": s} for s in ("qualification", "proposal", "negotiation", "closed_won")
@@ -3332,7 +3332,7 @@ def invoke_mcp_ui_tool(
                 if deals:
                     did = str(deals[0]["id"])
                 else:
-                    created_d = ent.salescompel_create_deal({"name": f"{org_slug.title()} Sovereign WorkOS MSA", "account_name": f"{org_slug.title()} Corp", "amount": 75000, "stage": "proposal"}, home=home_dir)
+                    created_d = ent.salescompel_create_deal({"name": f"{org_slug.title()} Sovereign Business MSA", "account_name": f"{org_slug.title()} Corp", "amount": 75000, "stage": "proposal"}, home=home_dir)
                     did = str((created_d.get("deal") or {}).get("id") or "")
             res = occ.signxline_create_from_deal(
                 did,
@@ -3486,7 +3486,7 @@ def invoke_mcp_ui_tool(
                 res = {"ok": False, "error": "conversation_not_found"}
             else:
                 kb_pages = occ.sophidora_list_pages(home=home_dir).get("pages") or []
-                kb_hint = kb_pages[0]["title"] if kb_pages else "Sovereign WorkOS Runbook"
+                kb_hint = kb_pages[0]["title"] if kb_pages else "Sovereign Identity Runbook"
                 ai_body = _clean_text(args.get("body"), 2000) or (
                     f"Resolved via $0.00 local AI using Sophidora KB '{kb_hint}' and SalesCompel account context. "
                     f"Chronicle .anb replay receipt logged in DataWell."
@@ -4187,7 +4187,7 @@ def run_hydra_playbook(
     elif pb_id == "ticket_to_resolution" and occ:
         deals_cnt = len((ent.salescompel_list_deals(home=home_dir).get("deals") or [])) if ent else 0
         kb_pages = occ.sophidora_list_pages(home=home_dir).get("pages") or []
-        kb_title = kb_pages[0]["title"] if kb_pages else "ZeroAuthy OIDC + WorkOS Failover Runbook"
+        kb_title = kb_pages[0]["title"] if kb_pages else "ZeroAuthy OIDC + Identity Failover Runbook"
         steps_executed.append({"head": "salescompel", "action": "context.checked", "ref": f"{deals_cnt}_deals"})
         steps_executed.append({"head": "sophidora", "action": "kb.matched", "ref": kb_title})
 
