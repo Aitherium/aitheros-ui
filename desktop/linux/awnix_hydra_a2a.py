@@ -513,7 +513,7 @@ A2A_AGENT_CATALOG: Tuple[Dict[str, Any], ...] = (
         "a2ui_catalogs": [A2UI_BASIC_CATALOG_ID],
         "trust_tier_floor": "T0",
         "suggested_prompts": [
-            "Generate a live 8-head Occupy Hydra visual command deck",
+            "Generate a live 10-head Occupy Hydra visual command deck",
             "Build an interactive Whisperwell room switcher widget",
         ],
         "handoff_targets": ["hydra", "demi", "whisperwell-agent"],
@@ -522,22 +522,22 @@ A2A_AGENT_CATALOG: Tuple[Dict[str, Any], ...] = (
         "id": "hydra",
         "handle": "@hydra",
         "name": "Hydra Coordinator",
-        "role": "8-Head Occupy Hydra Mesh Orchestrator",
+        "role": "10-Head Occupy Hydra Mesh Orchestrator",
         "category": "spirit",
         "hydra_head": "hydra-ops",
         "accent": "#10B981",
-        "description": "Coordinates cross-app workflows across all 8 Apache-2.0 Occupy Hydra heads with A2A handoffs and awdit receipts.",
+        "description": "Coordinates cross-app workflows across all 10 Apache-2.0 Occupy Hydra heads with A2A handoffs and awdit receipts.",
         "capabilities": ["cross_app_orchestration", "hydra_playbooks", "a2a_routing", "a2ui_synthesis"],
         "mcp_tools": ["hydra-ops.brief.get", "hydra-ops.playbook.run", "zeroauthy.session.inspect"],
         "a2ui_catalogs": [A2UI_BASIC_CATALOG_ID],
         "trust_tier_floor": "T1",
         "suggested_prompts": [
-            "Show full 8-head Occupy Hydra posture and launch cross-app playbooks",
+            "Show full 10-head Occupy Hydra posture and launch cross-app playbooks",
             "Coordinate hire-to-onboard workflow across SereneHR, SignXLine & Servidora",
         ],
         "handoff_targets": ["hydra-ops-agent", "serenehr-agent", "servidora-agent", "zeroauthy-agent"],
     },
-    # 8 Occupy Hydra Head Agents
+    # 10 Occupy Hydra Head Agents
     {
         "id": "zeroauthy-agent",
         "handle": "@zeroauthy-agent",
@@ -553,7 +553,7 @@ A2A_AGENT_CATALOG: Tuple[Dict[str, Any], ...] = (
         "trust_tier_floor": "T2",
         "suggested_prompts": [
             "Inspect ZeroAuthy OIDC session and issuer posture",
-            "Wire ZeroAuthy OIDC SSO across all 8 Occupy Hydra apps",
+            "Wire ZeroAuthy OIDC SSO across all 10 Occupy Hydra apps",
         ],
         "handoff_targets": ["servidora-agent", "hydra-ops-agent", "serenehr-agent"],
     },
@@ -934,8 +934,8 @@ MCP_UI_TOOLS: Tuple[Dict[str, Any], ...] = (
         "id": "zeroauthy.oidc.wire",
         "pack": "zeroauthy",
         "tool": "oidc.wire",
-        "title": "Wire ZeroAuthy OIDC Across All 8 Heads",
-        "description": "Configure ZeroAuthy OIDC issuer & cross-app federation policy across all 8 Occupy Hydra heads.",
+        "title": "Wire ZeroAuthy OIDC Across All 10 Heads",
+        "description": "Configure ZeroAuthy OIDC issuer & cross-app federation policy across all 10 Occupy Hydra heads.",
         "hydra_head": "zeroauthy",
         "agent_id": "zeroauthy-agent",
         "trust_tier": "T2",
@@ -4387,7 +4387,7 @@ def seed_hydra_demo(
     home: Optional[Any] = None,
     db_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Idempotently seed all 8 Occupy Hydra heads + Morning Brief T0/T1/T2 cards + Earned Autonomy."""
+    """Idempotently seed all 10 Occupy Hydra heads + Morning Brief T0/T1/T2 cards + Earned Autonomy."""
     home_dir = _home(home)
     org_slug = _clean_org(org)
     occ = _import_occupysaas()
@@ -4413,7 +4413,7 @@ def seed_hydra_demo(
                 _emit_t0_receipt(
                     conn, org=org_slug, action="oidc.health_sweep",
                     title="ZeroAuthy OIDC & TLS Health Sweep",
-                    summary="Verified internal CA chain & OIDC discovery policy across all 8 Occupy Hydra heads.",
+                    summary="Verified internal CA chain & OIDC discovery policy across all 10 Occupy Hydra heads.",
                     trust_tier="T0",
                     rollback_payload={"type": "noop_sweep"},
                     home_dir=home_dir,
