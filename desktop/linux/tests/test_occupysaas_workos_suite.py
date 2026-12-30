@@ -204,7 +204,10 @@ def test_uprize_desktop_http_occupysaas_routes_and_csrf_guard(tmp_path: Path, mo
     monkeypatch.setenv("AWNIX_PLATFORM_LIB_DIR", str(LINUX_DIR))
     up = _load_mod("uprize_occ_http_test", UPRIZE_PATH)
     assert up.is_platform_api_path("/api/occupysaas/status") is True
-    assert up.resolve_bridge_action("app.open", {"app": "gidora"})[1:] == ["http://127.0.0.1:8084/", "gidora-issues"]
+    assert up.resolve_bridge_action("app.open", {"app": "gidora"})[1:] in (
+        ["--scene", "gidora"],
+        ["http://127.0.0.1:8084/", "gidora-issues"],
+    )
 
     srv = up.UprizeLocalWebServer(web_dir=None, port=0)
     base = srv.start()

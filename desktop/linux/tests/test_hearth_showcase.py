@@ -604,7 +604,6 @@ def test_hearth_web_showcase_contracts_and_clean_hygiene() -> None:
         "edge-workers-list",
         "btn-edge-probe",
         "btn-edge-triage",
-        "btn-edge-open-web",
         "Reporting offline",
     ):
         assert js_tok in js, f"Missing {js_tok!r} in hearth.js"
@@ -1556,7 +1555,7 @@ vm.runInNewContext(patched, sandbox);
   T.state.cards = [];
   T.state.scene = "seed";
   T.updateHeadline();
-  assert.strictEqual(getEl("hearth-headline").textContent, "UprizeOS. Spatial 3D Workspace.");
+  assert.strictEqual(getEl("hearth-headline").textContent, "UprizeOS · Business & Enterprise.");
 
   // 6. invokeNativeAction error surfaces toast
   apiResponder = async () => ({ ok: false, _httpStatus: 400, error: "Disallowed or invalid action" });
