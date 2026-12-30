@@ -1196,16 +1196,41 @@ pub fn fetch_pulse_cached(cache: &Arc<Mutex<TelemetryCache>>) -> Value {
     val
 }
 
+static HOST_TELEM_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub fn fetch_host_telemetry_cached(cache: &Arc<Mutex<TelemetryCache>>, force: bool) -> Value {
-    if !force {
-        if let Ok(c) = cache.lock() {
-            if let Some(ref entry) = c.host {
-                if entry.ts.elapsed() < Duration::from_secs(3) {
-                    return entry.value.clone();
-                }
+    let stale = if let Ok(c) = cache.lock() {
+        if let Some(ref entry) = c.host {
+            if !force && entry.ts.elapsed() < Duration::from_secs(5) {
+                return entry.value.clone();
             }
+            Some(entry.value.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if !force
+        && HOST_TELEM_IN_FLIGHT
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+    {
+        return stale.unwrap_or_else(|| win32_ops::read_host_telemetry_fast(false));
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            HOST_TELEM_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
+    let _reset = if !force { Some(ResetGuard) } else { None };
     let awsh_ok = tcp_alive("127.0.0.1:8362", 180) || tcp_alive("127.0.0.1:8363", 180);
     let val = win32_ops::read_host_telemetry(awsh_ok);
     if let Ok(mut c) = cache.lock() {
@@ -1506,8 +1531,31 @@ pub fn read_disk_decision_cards_in(dir: &Path) -> Vec<Value> {
     cards.into_iter().map(|(_, _, v)| v).collect()
 }
 
+static DISK_DECISIONS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
+
 pub fn read_disk_decision_cards() -> Vec<Value> {
-    read_disk_decision_cards_in(&aither_home().join("decisions"))
+    let lock = DISK_DECISIONS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_millis(1500) {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = read_disk_decision_cards_in(&aither_home().join("decisions"));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn invalidate_disk_decisions_cache() {
+    if let Some(lock) = DISK_DECISIONS_CACHE.get() {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = None;
+        }
+    }
 }
 
 pub fn answer_disk_decision_in(dir: &Path, id: &str, key: &str) -> bool {
@@ -1539,7 +1587,11 @@ pub fn answer_disk_decision_in(dir: &Path, id: &str, key: &str) -> bool {
         obj.insert("answered_via".to_string(), json!("awdesk-shell"));
     }
     if let Ok(pretty) = serde_json::to_string_pretty(&doc) {
-        return fs::write(&candidate, pretty).is_ok();
+        let ok = fs::write(&candidate, pretty).is_ok();
+        if ok {
+            invalidate_disk_decisions_cache();
+        }
+        return ok;
     }
     false
 }

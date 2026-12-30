@@ -72,8 +72,10 @@ const HOTBAR_HEIGHT_DIP: f64 = 70.0;
 struct ActiveDrawerDrag {
     side: &'static str,
     start_cx: i32,
+    last_cx: i32,
     was_open: bool,
     moved: bool,
+    panel_shown: bool,
     last_progress: f64,
 }
 
@@ -118,12 +120,19 @@ pub(crate) fn resolve_drawer_drag_release(was_open: bool, moved: bool, progress:
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PulseSnapshot {
+    pub(crate) inbox: Vec<Value>,
+    pub(crate) telemetry: Value,
+    pub(crate) windows: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum UserEvent {
     TrayMenu(String),
     Hotkey(u32),
     IpcMessage(String),
     WindowIpc(WindowId, String),
-    PulseTick,
+    PulseReady(Box<PulseSnapshot>),
     EdgeHoverTick,
     #[cfg_attr(not(windows), allow(dead_code))]
     MouseChordM4M5,
@@ -168,26 +177,28 @@ fn reposition_hotbar_surface(
     cur_right_w: i32,
 ) {
     if let Some(hb) = surfs.get("hotbar") {
-        let pad = (8.0 * scale).round() as i32;
-        let hb_left = if l_vis && !left_dragged {
-            mon_x_phys + cur_left_w + pad
+        let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+        let vis_left = if l_vis && !left_dragged {
+            mon_x_phys + cur_left_w
         } else {
-            mon_x_phys + pad
+            mon_x_phys
         };
-        let hb_right = if r_vis && !right_dragged {
-            mon_x_phys + mon_w_phys - cur_right_w - pad
+        let vis_right = if r_vis && !right_dragged {
+            mon_x_phys + mon_w_phys - cur_right_w
         } else {
-            mon_x_phys + mon_w_phys - pad
+            mon_x_phys + mon_w_phys
         };
-        let hb_w = (hb_right - hb_left).max((640.0 * scale).round() as i32);
-        let hb_h = (HOTBAR_HEIGHT_DIP * scale).round() as i32;
-        let hb_y = work_bottom - hb_h - (6.0 * scale).round() as i32;
+        let hb_avail_w = (vis_right - vis_left - dip(12.0)).max(dip(560.0));
+        let hb_w = hb_avail_w.min(dip(1940.0));
+        let hb_x = vis_left + ((vis_right - vis_left) - hb_w) / 2;
+        let hb_h = dip(HOTBAR_HEIGHT_DIP);
+        let hb_y = work_bottom - hb_h - dip(4.0);
         hb.window
-            .set_outer_position(PhysicalPosition::new(hb_left, hb_y));
+            .set_outer_position(PhysicalPosition::new(hb_x, hb_y));
         hb.window
-            .set_inner_size(PhysicalSize::new(hb_w as u32, hb_h as u32));
+            .set_inner_size(PhysicalSize::new(hb_w.max(1) as u32, hb_h.max(1) as u32));
         #[cfg(windows)]
-        win32_ops::appbar::set_exact_bounds(hb.window.hwnd(), hb_left, hb_y, hb_w, hb_h);
+        win32_ops::appbar::set_exact_bounds(hb.window.hwnd(), hb_x, hb_y, hb_w, hb_h);
     }
 }
 
@@ -1294,8 +1305,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let _ = menu.append(&m_mission);
     let _ = menu.append(&m_quit);
 
-    let initial_inbox = fetch_waiting_inbox(handle.owns_47931, &handle.decisions);
+    let initial_inbox = fetch_waiting_inbox(true, &handle.decisions);
     let initial_waiting = initial_inbox.len();
+    let mut latest_inbox: Vec<Value> = initial_inbox.clone();
     let mut seen_decision_ids: HashSet<String> = initial_inbox
         .iter()
         .filter_map(|c| c.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
@@ -1370,18 +1382,53 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         });
     }
 
-    // Background 4-second telemetry + decisions + windows pulse
+    // Background 4-second telemetry + decisions + windows poller.
+    // All NVML/GPU queries, TCP probes, disk decision scans, and EnumWindows calls execute
+    // strictly on this background thread — NEVER blocking the Win32 GUI message loop.
+    let pulse_pending = Arc::new(AtomicBool::new(false));
+    let pulse_pending_bg = pulse_pending.clone();
+    let want_windows_poll = Arc::new(AtomicBool::new(show_hotbar_initial || show_winstrip_initial));
+    let want_windows_bg = want_windows_poll.clone();
     let proxy_tick = proxy.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(4));
-        if proxy_tick.send_event(UserEvent::PulseTick).is_err() {
-            break;
+    let owns_47931_bg = handle.owns_47931;
+    let decisions_bg = handle.decisions.clone();
+    let cache_bg = handle.cache.clone();
+    std::thread::spawn(move || {
+        // Brief settle so initial surfaces paint immediately before first telemetry push.
+        std::thread::sleep(Duration::from_millis(800));
+        loop {
+            let inbox = fetch_waiting_inbox(owns_47931_bg, &decisions_bg);
+            let telemetry = fetch_host_telemetry_cached(&cache_bg, false);
+            let windows = if want_windows_bg.load(Ordering::Relaxed) {
+                Some(win32_ops::list_open_windows())
+            } else {
+                None
+            };
+            if pulse_pending_bg
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                if proxy_tick
+                    .send_event(UserEvent::PulseReady(Box::new(PulseSnapshot {
+                        inbox,
+                        telemetry,
+                        windows,
+                    })))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(4));
         }
     });
 
-    // Background ticker: 60ms idle (avatar hit-test, OSD hide, HTTP cmd drain), 16ms during active drawer tab drag
+    // Background ticker: 60ms idle (avatar hit-test, OSD hide, HTTP cmd drain), 16ms during active drawer tab drag.
+    // Coalesced via AtomicBool so the Win32 message queue can never flood if a drag/resize pauses the loop.
     let drawer_drag_active = Arc::new(AtomicBool::new(false));
     let drawer_drag_flag = drawer_drag_active.clone();
+    let edge_tick_pending = Arc::new(AtomicBool::new(false));
+    let edge_tick_pending_bg = edge_tick_pending.clone();
     let proxy_edge = proxy.clone();
     std::thread::spawn(move || loop {
         let step_ms = if drawer_drag_flag.load(Ordering::Relaxed) {
@@ -1390,7 +1437,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             60
         };
         std::thread::sleep(Duration::from_millis(step_ms));
-        if proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err() {
+        if edge_tick_pending_bg
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err()
+        {
             break;
         }
     });
@@ -1398,8 +1449,6 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let port = handle.port;
     let owns_47931 = handle.owns_47931;
     let state_arc = handle.state.clone();
-    let decisions_arc = handle.decisions.clone();
-    let cache_arc = handle.cache.clone();
     let browser_arc = handle.browser_state.clone();
     let cp_bus = handle.control_plane.clone();
     let page_ctx_arc = handle.page_context.clone();
@@ -1420,6 +1469,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut hotbar_visible = show_hotbar_initial;
     let mut winstrip_visible = show_winstrip_initial;
     let mut last_badge_count = initial_waiting;
+    let mut last_right_tab_state: Option<(bool, usize, bool)> = None;
 
     if let Some(lt) = surfaces.get("left-tab") {
         lt.dispatch_js(
@@ -3034,8 +3084,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             .map(|s| s.trim().to_string())
                             .filter(|s| !s.is_empty());
                         let text = explicit.unwrap_or_else(|| {
-                            let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
-                            if let Some(top) = inbox.first() {
+                            if let Some(top) = latest_inbox.first() {
                                 let t = top.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting");
                                 let s = top.get("summary").and_then(|x| x.as_str()).unwrap_or("");
                                 if s.is_empty() { t.to_string() } else { format!("{t}. {s}") }
@@ -3483,8 +3532,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 b.set_visible(false);
                             }
                         } else {
-                            let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
-                            let payload = if let Some(card) = inbox.first() {
+                            let payload = if let Some(card) = latest_inbox.first() {
                                 let title = card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting");
                                 let summary = card.get("summary").and_then(|x| x.as_str()).unwrap_or(title);
                                 json!({
@@ -4574,6 +4622,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 cycle_mouse_mode(&surfaces, &mut osd_hide_at);
             }
             Event::UserEvent(UserEvent::EdgeHoverTick) => {
+                edge_tick_pending.store(false, Ordering::Release);
                 // Drain HTTP /api/browser/* commands queued from :47931
                 let gap = (8.0 * scale).round() as i32;
                 let bx = if left_visible {
@@ -4652,8 +4701,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let mouse_down = win32_ops::appbar::is_left_mouse_down();
 
                         if mouse_down {
-                            active_drawer_drag = Some(drag);
-                            if drag.moved {
+                            let cx_changed = cx != drag.last_cx;
+                            drag.last_cx = cx;
+                            if drag.moved && cx_changed {
                                 let panel_show = progress > 0.02;
                                 if let Some(p) = surfaces.get(panel_role) {
                                     win32_ops::appbar::set_exact_bounds(
@@ -4663,7 +4713,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         panel_w,
                                         rh,
                                     );
-                                    p.set_visible(panel_show);
+                                    if panel_show != drag.panel_shown {
+                                        p.set_visible(panel_show);
+                                        drag.panel_shown = panel_show;
+                                    }
                                 }
                                 if let Some(t) = surfaces.get(tab_role) {
                                     win32_ops::appbar::set_exact_bounds(
@@ -4683,6 +4736,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                     );
                                 }
                             }
+                            active_drawer_drag = Some(drag);
                         } else {
                             active_drawer_drag = None;
                             drawer_drag_active.store(false, Ordering::Relaxed);
@@ -4769,19 +4823,33 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                 }
             }
-            Event::UserEvent(UserEvent::PulseTick) => {
-                let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
+            Event::UserEvent(UserEvent::PulseReady(snap)) => {
+                pulse_pending.store(false, Ordering::Release);
+                want_windows_poll.store(hotbar_visible || winstrip_visible, Ordering::Relaxed);
+                let PulseSnapshot {
+                    inbox,
+                    telemetry: telem,
+                    windows: wins_opt,
+                } = *snap;
                 let waiting = inbox.len();
+                latest_inbox = inbox;
                 waiting_count_cell.set(waiting);
-                if let Some(rt) = surfaces.get("right-tab") {
-                    rt.dispatch_js(
-                        "drawer-tab-state",
-                        &json!({
-                            "open": right_visible,
-                            "waiting": waiting,
-                            "dragging": active_drawer_drag.map(|d| d.side == "right").unwrap_or(false)
-                        }),
-                    );
+                let r_dragging = active_drawer_drag.map(|d| d.side == "right").unwrap_or(false);
+                let cur_rt_state = (right_visible, waiting, r_dragging);
+                if last_right_tab_state != Some(cur_rt_state) {
+                    last_right_tab_state = Some(cur_rt_state);
+                    if let Some(rt) = surfaces.get("right-tab") {
+                        if rt.window.is_visible() {
+                            rt.dispatch_js(
+                                "drawer-tab-state",
+                                &json!({
+                                    "open": right_visible,
+                                    "waiting": waiting,
+                                    "dragging": r_dragging
+                                }),
+                            );
+                        }
+                    }
                 }
                 let snoozed = bubble_snoozed_until
                     .map(|until| Instant::now() < until)
@@ -4789,7 +4857,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 if !snoozed {
                     bubble_snoozed_until = None;
                     // Auto-pop Decision Card Bubble when a brand-new decision arrives
-                    for card in &inbox {
+                    for card in &latest_inbox {
                         if let Some(cid) = card.get("id").and_then(|x| x.as_str()) {
                             if !cid.is_empty() && seen_decision_ids.insert(cid.to_string()) {
                                 show_bubble(
@@ -4813,17 +4881,27 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                 }
 
-                let telem = fetch_host_telemetry_cached(&cache_arc, false);
-                for s in surfaces.values() {
-                    s.dispatch_js("telemetry-update", &telem);
+                // Dispatch telemetry ONLY to visible surfaces that actually render telemetry,
+                // avoiding 15x WebView2 STA ExecuteScript IPC calls to hidden popovers every 4s.
+                for role in ["topbar", "left", "right", "hotbar", "mission-control"] {
+                    if let Some(s) = surfaces.get(role) {
+                        if s.window.is_visible() {
+                            s.dispatch_js("telemetry-update", &telem);
+                        }
+                    }
                 }
                 if hotbar_visible || winstrip_visible {
-                    let wins = win32_ops::list_open_windows();
-                    if let Some(hb) = surfaces.get("hotbar") {
-                        hb.dispatch_js("windows-changed", &wins);
-                    }
-                    if let Some(ws) = surfaces.get("winstrip") {
-                        ws.dispatch_js("windows-changed", &wins);
+                    if let Some(wins) = wins_opt {
+                        if let Some(hb) = surfaces.get("hotbar") {
+                            if hb.window.is_visible() {
+                                hb.dispatch_js("windows-changed", &wins);
+                            }
+                        }
+                        if let Some(ws) = surfaces.get("winstrip") {
+                            if ws.window.is_visible() {
+                                ws.dispatch_js("windows-changed", &wins);
+                            }
+                        }
                     }
                 }
                 // Keep newly opened / freshly maximized apps cleanly inside the reserved WorkArea box
@@ -5363,8 +5441,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 active_drawer_drag = Some(ActiveDrawerDrag {
                                     side,
                                     start_cx,
+                                    last_cx: start_cx,
                                     was_open,
                                     moved: false,
+                                    panel_shown: was_open,
                                     last_progress: if was_open { 1.0 } else { 0.0 },
                                 });
                                 drawer_drag_active.store(true, Ordering::Relaxed);

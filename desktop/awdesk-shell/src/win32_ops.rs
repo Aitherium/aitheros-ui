@@ -14,11 +14,13 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::net::UdpSocket;
 use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -26,16 +28,51 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn run_hidden(bin: &str, args: &[&str]) -> Option<String> {
+fn run_hidden_timeout(bin: &str, args: &[&str], timeout: Duration) -> Option<String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
         return None;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let bytes = reader.join().ok()?;
+    Some(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+fn run_hidden(bin: &str, args: &[&str]) -> Option<String> {
+    run_hidden_timeout(bin, args, Duration::from_millis(3500))
 }
 
 #[allow(dead_code)]
@@ -95,12 +132,12 @@ pub fn is_safe_open_target(raw: &str) -> bool {
 
 #[allow(dead_code)]
 pub fn open_url(url: &str) {
-    let clean = url.trim();
-    if !is_safe_open_target(clean) {
+    let clean = url.trim().to_string();
+    if !is_safe_open_target(&clean) {
         return;
     }
     #[cfg(windows)]
-    unsafe {
+    std::thread::spawn(move || unsafe {
         use windows_sys::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
@@ -122,9 +159,9 @@ pub fn open_url(url: &str) {
             std::ptr::null(),
             SW_SHOWNORMAL,
         );
-    }
+    });
     #[cfg(not(windows))]
-    spawn_detached("xdg-open", &[clean]);
+    spawn_detached("xdg-open", &[&clean]);
 }
 
 #[allow(dead_code)]
@@ -190,7 +227,7 @@ pub fn open_terminal(pwsh_only: bool, title: Option<&str>) {
 #[allow(dead_code)]
 pub fn open_osk() {
     #[cfg(windows)]
-    unsafe {
+    std::thread::spawn(|| unsafe {
         use windows_sys::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
@@ -211,13 +248,13 @@ pub fn open_osk() {
             std::ptr::null(),
             SW_SHOWNORMAL,
         );
-    }
+    });
 }
 
 #[allow(dead_code)]
 pub fn open_magnify() {
     #[cfg(windows)]
-    unsafe {
+    std::thread::spawn(|| unsafe {
         use windows_sys::Win32::System::Com::{
             CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
         };
@@ -238,7 +275,7 @@ pub fn open_magnify() {
             std::ptr::null(),
             SW_SHOWNORMAL,
         );
-    }
+    });
     #[cfg(not(windows))]
     {
         spawn_detached("awnix-magnify", &["toggle"]);
@@ -723,17 +760,184 @@ pub fn read_system_memory() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
+#[cfg(windows)]
+mod nvml_gpu {
+    use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
+
+    #[repr(C)]
+    struct NvmlMemory {
+        total: u64,
+        free: u64,
+        used: u64,
+    }
+
+    #[repr(C)]
+    struct NvmlUtilization {
+        gpu: u32,
+        memory: u32,
+    }
+
+    type FnInit = unsafe extern "C" fn() -> i32;
+    type FnGetHandle = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+    type FnGetName = unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32;
+    type FnGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+    type FnGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+    type FnGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+
+    struct NvmlSession {
+        device: *mut c_void,
+        name: String,
+        get_mem: FnGetMem,
+        get_util: FnGetUtil,
+        get_temp: FnGetTemp,
+    }
+
+    unsafe impl Send for NvmlSession {}
+
+    static NVML: OnceLock<Mutex<Option<NvmlSession>>> = OnceLock::new();
+
+    unsafe fn init_once() -> Option<NvmlSession> {
+        let dll_w: Vec<u16> = "nvml.dll\0".encode_utf16().collect();
+        let lib = LoadLibraryW(dll_w.as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let p_init = GetProcAddress(lib, b"nvmlInit_v2\0".as_ptr());
+        let p_handle = GetProcAddress(lib, b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr());
+        let p_name = GetProcAddress(lib, b"nvmlDeviceGetName\0".as_ptr());
+        let p_mem = GetProcAddress(lib, b"nvmlDeviceGetMemoryInfo\0".as_ptr());
+        let p_util = GetProcAddress(lib, b"nvmlDeviceGetUtilizationRates\0".as_ptr());
+        let p_temp = GetProcAddress(lib, b"nvmlDeviceGetTemperature\0".as_ptr());
+        if p_init.is_null()
+            || p_handle.is_null()
+            || p_name.is_null()
+            || p_mem.is_null()
+            || p_util.is_null()
+            || p_temp.is_null()
+        {
+            return None;
+        }
+        let init_fn: FnInit = std::mem::transmute(p_init);
+        if init_fn() != 0 {
+            return None;
+        }
+        let get_handle: FnGetHandle = std::mem::transmute(p_handle);
+        let mut device: *mut c_void = std::ptr::null_mut();
+        if get_handle(0, &mut device) != 0 || device.is_null() {
+            return None;
+        }
+        let get_name: FnGetName = std::mem::transmute(p_name);
+        let mut name_buf = [0u8; 96];
+        let name = if get_name(device, name_buf.as_mut_ptr(), name_buf.len() as u32) == 0 {
+            let end = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+            String::from_utf8_lossy(&name_buf[..end])
+                .trim()
+                .trim_start_matches("NVIDIA GeForce ")
+                .trim_start_matches("NVIDIA ")
+                .to_string()
+        } else {
+            String::new()
+        };
+        Some(NvmlSession {
+            device,
+            name,
+            get_mem: std::mem::transmute(p_mem),
+            get_util: std::mem::transmute(p_util),
+            get_temp: std::mem::transmute(p_temp),
+        })
+    }
+
+    pub fn query() -> Option<(String, u64, u64, u64, u64)> {
+        let lock = NVML.get_or_init(|| Mutex::new(unsafe { init_once() }));
+        let guard = lock.lock().ok()?;
+        let sess = guard.as_ref()?;
+        let mut mem = NvmlMemory {
+            total: 0,
+            free: 0,
+            used: 0,
+        };
+        let mut util = NvmlUtilization { gpu: 0, memory: 0 };
+        let mut temp: u32 = 0;
+        unsafe {
+            let _ = (sess.get_mem)(sess.device, &mut mem);
+            let _ = (sess.get_util)(sess.device, &mut util);
+            let _ = (sess.get_temp)(sess.device, 0, &mut temp);
+        }
+        let vram_used = mem.used / (1024 * 1024);
+        let vram_tot = mem.total / (1024 * 1024);
+        Some((
+            sess.name.clone(),
+            vram_used,
+            vram_tot,
+            util.gpu as u64,
+            temp as u64,
+        ))
+    }
+}
+
+/// Fast, zero-subprocess host memory/CPU telemetry snapshot (<0.1ms) used as an immediate
+/// non-blocking placeholder while persistent NVML/GPU polling completes off the UI thread.
+pub fn read_host_telemetry_fast(awsh_ok: bool) -> Value {
+    let (ram_used, ram_tot, ram_pct) = read_system_memory();
+    let ram_tot_gb = format!("{:.1}", (ram_tot as f64) / 1_073_741_824.0);
+    let ram_used_gb = format!("{:.1}", (ram_used as f64) / 1_073_741_824.0);
+    let hostname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".to_string());
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    json!({
+        "platform": if cfg!(windows) { "win32" } else { "linux" },
+        "hostname": hostname,
+        "cpus": cpus,
+        "cpuPct": 0,
+        "ramTotGb": ram_tot_gb,
+        "ramUsedGb": ram_used_gb,
+        "ramPct": ram_pct,
+        "gpuName": "",
+        "vramUsed": 0,
+        "vramTot": 0,
+        "gpuUtil": 0,
+        "gpuTemp": 0,
+        "awshOk": awsh_ok,
+        "procs": []
+    })
+}
+
 pub fn read_host_telemetry(awsh_ok: bool) -> Value {
     let (ram_used, ram_tot, ram_pct) = read_system_memory();
     let ram_tot_gb = format!("{:.1}", (ram_tot as f64) / 1_073_741_824.0);
     let ram_used_gb = format!("{:.1}", (ram_used as f64) / 1_073_741_824.0);
 
-    let nv = run_hidden(
+    #[cfg(windows)]
+    let nv = nvml_gpu::query().or_else(|| {
+        run_hidden_timeout(
+            "nvidia-smi",
+            &[
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            Duration::from_millis(2500),
+        )
+        .and_then(|s| parse_nvidia_smi_csv(&s))
+    });
+    #[cfg(not(windows))]
+    let nv = run_hidden_timeout(
         "nvidia-smi",
         &[
             "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
             "--format=csv,noheader,nounits",
         ],
+        Duration::from_millis(2500),
     )
     .and_then(|s| parse_nvidia_smi_csv(&s));
 
@@ -1248,7 +1452,7 @@ pub fn toggle_mic_mute() -> Value {
 
 #[cfg(windows)]
 pub mod appbar {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
@@ -1263,14 +1467,17 @@ pub mod appbar {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CallWindowProcW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
-        GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-        IsWindowVisible, IsZoomed, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
-        SetWindowsHookExW, SystemParametersInfoW, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST,
-        LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_NOZORDER, WH_MOUSE_LL, WM_ERASEBKGND, WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP,
-        WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_EX_TRANSPARENT,
+        GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, SystemParametersInfoW, GWLP_WNDPROC,
+        GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL, WM_ERASEBKGND,
+        WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     };
+
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+    const GW_OWNER: u32 = 4;
 
     #[link(name = "gdi32")]
     extern "system" {
@@ -1279,6 +1486,8 @@ pub mod appbar {
     #[link(name = "user32")]
     extern "system" {
         fn FillRect(hdc: isize, lprc: *const RECT, hbr: isize) -> i32;
+        fn IsHungAppWindow(hwnd: HWND) -> BOOL;
+        fn GetWindow(hwnd: HWND, u_cmd: u32) -> HWND;
     }
 
     static DARK_ORIG_WNDPROC: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
@@ -1320,14 +1529,14 @@ pub mod appbar {
         }
     }
 
-    static REGISTERED: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    static REGISTERED: OnceLock<Mutex<HashMap<isize, (u32, i32, i32, i32, i32)>>> = OnceLock::new();
     static M4_DOWN: AtomicBool = AtomicBool::new(false);
     static M5_DOWN: AtomicBool = AtomicBool::new(false);
     static CHORD_FIRED: AtomicBool = AtomicBool::new(false);
     static CHORD_CALLBACK: OnceLock<Mutex<Option<Box<dyn Fn() + Send + 'static>>>> = OnceLock::new();
 
-    fn reg_set() -> &'static Mutex<HashSet<isize>> {
-        REGISTERED.get_or_init(|| Mutex::new(HashSet::new()))
+    fn reg_map() -> &'static Mutex<HashMap<isize, (u32, i32, i32, i32, i32)>> {
+        REGISTERED.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     pub fn get_work_area() -> Option<(i32, i32, i32, i32)> {
@@ -1656,37 +1865,50 @@ pub mod appbar {
                 bottom: r_bottom,
             };
 
-            let is_new = if let Ok(mut set) = reg_set().lock() {
-                set.insert(hwnd)
+            let spec = (u_edge, r_left, r_top, r_right, r_bottom);
+            let (is_new, needs_update) = if let Ok(mut map) = reg_map().lock() {
+                match map.get(&hwnd).copied() {
+                    Some(prev) if prev == spec => (false, false),
+                    Some(_) => {
+                        map.insert(hwnd, spec);
+                        (false, true)
+                    }
+                    None => {
+                        map.insert(hwnd, spec);
+                        (true, true)
+                    }
+                }
             } else {
-                true
+                (true, true)
             };
-            if is_new {
-                SHAppBarMessage(ABM_NEW, &mut abd);
+            if needs_update {
+                if is_new {
+                    SHAppBarMessage(ABM_NEW, &mut abd);
+                }
+                SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                match u_edge {
+                    ABE_TOP => {
+                        abd.rc.top = r_top;
+                        abd.rc.bottom = r_top + (r_bottom - r_top);
+                    }
+                    ABE_BOTTOM => {
+                        abd.rc.bottom = r_bottom;
+                        abd.rc.top = r_bottom - (r_bottom - r_top);
+                    }
+                    ABE_LEFT => {
+                        abd.rc.top = r_top;
+                        abd.rc.bottom = r_bottom;
+                        abd.rc.right = abd.rc.left + (r_right - r_left);
+                    }
+                    ABE_RIGHT => {
+                        abd.rc.top = r_top;
+                        abd.rc.bottom = r_bottom;
+                        abd.rc.left = abd.rc.right - (r_right - r_left);
+                    }
+                    _ => {}
+                }
+                SHAppBarMessage(ABM_SETPOS, &mut abd);
             }
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            match u_edge {
-                ABE_TOP => {
-                    abd.rc.top = r_top;
-                    abd.rc.bottom = r_top + (r_bottom - r_top);
-                }
-                ABE_BOTTOM => {
-                    abd.rc.bottom = r_bottom;
-                    abd.rc.top = r_bottom - (r_bottom - r_top);
-                }
-                ABE_LEFT => {
-                    abd.rc.top = r_top;
-                    abd.rc.bottom = r_bottom;
-                    abd.rc.right = abd.rc.left + (r_right - r_left);
-                }
-                ABE_RIGHT => {
-                    abd.rc.top = r_top;
-                    abd.rc.bottom = r_bottom;
-                    abd.rc.left = abd.rc.right - (r_right - r_left);
-                }
-                _ => {}
-            }
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
             SetWindowPos(
                 h,
                 HWND_TOPMOST,
@@ -1700,6 +1922,10 @@ pub mod appbar {
     }
 
     pub fn refit_overlapping_windows(skip_hwnds: &[isize]) {
+        // Never yank windows while the user is actively dragging/resizing with the mouse.
+        if is_left_mouse_down() {
+            return;
+        }
         struct Ctx<'a> {
             wa: RECT,
             skip: &'a [isize],
@@ -1707,7 +1933,10 @@ pub mod appbar {
         }
         unsafe extern "system" fn enum_proc(h: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &*(lparam as *const Ctx<'_>);
-            if IsWindowVisible(h) == 0 {
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || IsHungAppWindow(h) != 0 {
+                return 1;
+            }
+            if !GetWindow(h, GW_OWNER).is_null() {
                 return 1;
             }
             let mut win_pid: u32 = 0;
@@ -1748,6 +1977,11 @@ pub mod appbar {
                 ) {
                     return 1;
                 }
+                // Skip untitled Chromium/WebView2 helper/dropdown/popup windows so we never
+                // cross-process deadlock against msedgewebview2.exe surfaces.
+                if cls.starts_with("Chrome_WidgetWin_") && GetWindowTextLengthW(h) <= 0 {
+                    return 1;
+                }
             }
             let mut r: RECT = std::mem::zeroed();
             if GetWindowRect(h, &mut r) == 0 {
@@ -1783,10 +2017,14 @@ pub mod appbar {
                         wa.top,
                         wa_w,
                         wa_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                     );
                 }
-            } else if r.top < wa.top || r.left < wa.left || r.right > wa.right || r.bottom > wa.bottom {
+            } else if r.top < wa.top - 10
+                || r.left < wa.left - 10
+                || r.right > wa.right + 10
+                || r.bottom > wa.bottom + 10
+            {
                 let mut nx = r.left.max(wa.left);
                 let mut ny = r.top.max(wa.top);
                 let nw = rw.min(wa_w);
@@ -1804,7 +2042,7 @@ pub mod appbar {
                     ny,
                     nw,
                     nh,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
                 );
             }
             1
@@ -1828,8 +2066,8 @@ pub mod appbar {
     }
 
     pub fn unregister_edge(hwnd: isize) -> bool {
-        let removed = if let Ok(mut set) = reg_set().lock() {
-            set.remove(&hwnd)
+        let removed = if let Ok(mut map) = reg_map().lock() {
+            map.remove(&hwnd).is_some()
         } else {
             false
         };
@@ -1846,8 +2084,8 @@ pub mod appbar {
     }
 
     pub fn unregister_all() {
-        let hwnds: Vec<isize> = if let Ok(mut set) = reg_set().lock() {
-            set.drain().collect()
+        let hwnds: Vec<isize> = if let Ok(mut map) = reg_map().lock() {
+            map.drain().map(|(h, _)| h).collect()
         } else {
             Vec::new()
         };
@@ -1901,6 +2139,11 @@ pub fn list_open_windows() -> Value {
             WS_EX_TOOLWINDOW,
         };
 
+        #[link(name = "user32")]
+        extern "system" {
+            fn IsHungAppWindow(hwnd: HWND) -> BOOL;
+        }
+
         struct Ctx {
             fg: HWND,
             self_pid: u32,
@@ -1909,7 +2152,7 @@ pub fn list_open_windows() -> Value {
 
         unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             let ctx = &mut *(lparam as *mut Ctx);
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || IsHungAppWindow(hwnd) != 0 {
                 return 1;
             }
             let mut win_pid: u32 = 0;
@@ -1997,6 +2240,8 @@ pub fn control_window(hwnd_str: &str, action: &str) -> bool {
         extern "system" {
             fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
             fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+            fn IsHungAppWindow(hwnd: HWND) -> i32;
+            fn ShowWindowAsync(hwnd: HWND, n_cmd_show: i32) -> i32;
         }
         let trimmed = hwnd_str.trim();
         let parsed = if let Some(hex) = trimmed
@@ -2012,21 +2257,38 @@ pub fn control_window(hwnd_str: &str, action: &str) -> bool {
         };
         let h = raw as HWND;
         unsafe {
+            if IsHungAppWindow(h) != 0 {
+                return false;
+            }
+            let mut tgt_pid: u32 = 0;
+            let tgt_tid = GetWindowThreadProcessId(h, &mut tgt_pid);
+            let is_foreign = tgt_pid != 0 && tgt_pid != std::process::id();
             match action {
                 "focus" => {
                     let _ = AllowSetForegroundWindow(u32::MAX);
                     let fg = GetForegroundWindow();
                     let cur_tid = GetCurrentThreadId();
-                    let fg_tid = if !fg.is_null() {
+                    let fg_ok = !fg.is_null() && IsHungAppWindow(fg) == 0;
+                    let fg_tid = if fg_ok {
                         GetWindowThreadProcessId(fg, std::ptr::null_mut())
                     } else {
                         0
                     };
-                    let tgt_tid = GetWindowThreadProcessId(h, std::ptr::null_mut());
-                    let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
-                    let attached_tgt = tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid && AttachThreadInput(cur_tid, tgt_tid, 1) != 0;
+                    let attached_fg =
+                        fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                    let attached_tgt = !is_foreign
+                        && tgt_tid != 0
+                        && tgt_tid != cur_tid
+                        && tgt_tid != fg_tid
+                        && AttachThreadInput(cur_tid, tgt_tid, 1) != 0;
                     if IsIconic(h) != 0 {
-                        ShowWindow(h, SW_RESTORE);
+                        if is_foreign {
+                            ShowWindowAsync(h, SW_RESTORE);
+                        } else {
+                            ShowWindow(h, SW_RESTORE);
+                        }
+                    } else if is_foreign {
+                        ShowWindowAsync(h, SW_SHOW);
                     } else {
                         ShowWindow(h, SW_SHOW);
                     }
@@ -2040,8 +2302,20 @@ pub fn control_window(hwnd_str: &str, action: &str) -> bool {
                     }
                     ok
                 }
-                "minimize" => ShowWindow(h, SW_MINIMIZE) != 0,
-                "maximize" => ShowWindow(h, SW_MAXIMIZE) != 0,
+                "minimize" => {
+                    if is_foreign {
+                        ShowWindowAsync(h, SW_MINIMIZE) != 0
+                    } else {
+                        ShowWindow(h, SW_MINIMIZE) != 0
+                    }
+                }
+                "maximize" => {
+                    if is_foreign {
+                        ShowWindowAsync(h, SW_MAXIMIZE) != 0
+                    } else {
+                        ShowWindow(h, SW_MAXIMIZE) != 0
+                    }
+                }
                 "close" => PostMessageW(h, WM_CLOSE, 0, 0) != 0,
                 _ => false,
             }
@@ -2111,5 +2385,27 @@ mod tests {
     fn text_scale_factor_is_within_safe_bounds() {
         let f = read_windows_text_scale_factor();
         assert!((1.0..=2.5).contains(&f), "unexpected text scale factor: {f}");
+    }
+
+    #[test]
+    fn host_telemetry_fast_returns_immediately_without_subprocess() {
+        let t0 = Instant::now();
+        let v = read_host_telemetry_fast(true);
+        assert!(t0.elapsed() < Duration::from_millis(250));
+        assert_eq!(v.get("awshOk").and_then(|x| x.as_bool()), Some(true));
+        assert!(v.get("ramTotGb").and_then(|x| x.as_str()).is_some());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn run_hidden_timeout_kills_hung_subprocess() {
+        let t0 = Instant::now();
+        let res = run_hidden_timeout("sleep", &["5"], Duration::from_millis(120));
+        assert!(res.is_none());
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "timeout helper blocked too long: {:?}",
+            t0.elapsed()
+        );
     }
 }
