@@ -3332,6 +3332,10 @@ function createEncasingShell({
       openLocalMissionControl("/tasks", /tasks|127\.0\.0\.1:9446/i, { width: 1360, height: 880, title: "Mission Control · Tasks", key: "mc-tasks" });
       return;
     }
+    if (cmd === "app.awgit") {
+      openLocalMissionControl("/git", /git|127\.0\.0\.1:9446/i, { width: 1380, height: 880, title: "awGit · Semantic Version Control", key: "awgit" });
+      return;
+    }
     if (cmd === "app.calendar.web") {
       openLocalMissionControl("/calendar", /calendar|127\.0\.0\.1:9446/i, { width: 1320, height: 860, title: "Mission Control · Calendar", key: "mc-calendar" });
       return;

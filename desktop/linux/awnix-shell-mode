@@ -8126,6 +8126,24 @@ def _xr_cam_toggle(device: Optional[str] = None) -> Dict[str, Any]:
     if device:
         body["device"] = device
     res = _xr_hub_request("/api/xr/cam/toggle", body, timeout=2.5)
+    if res is None:
+        # User explicitly clicked Hands toggle while awnix-xr.service was stopped
+        # (we never auto-start gestures/XR on OS switch — start on explicit user opt-in).
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "start", "awnix-xr.service"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+            )
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if _xr_hub_request("/health", None, timeout=0.25) is not None:
+                    break
+                time.sleep(0.15)
+            res = _xr_hub_request("/api/xr/cam/toggle", body, timeout=2.5)
+        except Exception:
+            res = None
     subprocess.Popen(["pkill", "-RTMIN+10", "waybar"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return res or {"ok": False, "error": "awxr daemon offline on :9455"}
 
