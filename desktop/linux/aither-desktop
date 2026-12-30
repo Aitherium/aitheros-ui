@@ -245,14 +245,11 @@ PROGRESSION_STAGES: Dict[str, Dict[str, Any]] = {
         "xr_url": "http://127.0.0.1:9455",
         "default_services": [
             "awnix-uprize-desktop.service",
-            "awnix-gestures.service",
             "awnix-a2ui-host.service",
             "awdive.service",
             "awnix-stt.service",
             "awnix-stt-shim.service",
             "awnix-fairy-voice.service",
-            "awnix-xr.service",
-            "awnix-xr-overlay.service",
         ],
         "capabilities": ["spatial_3d", "gestures", "voice", "agentic", "a2ui", "mcp_to_ui", "awkit"],
         "tagline": "Business & Enterprise · 10-Headed OccupySaaS Hydra · Autonomous Ops · 4 Sovereign Roles",
@@ -3648,6 +3645,10 @@ def _migrate_loaded_config(
             cfg["modules"]["port9001"] = False
         cfg["aitherd_port9001_migrated"] = True
         dirty = True
+    if not cfg.get("gestures_user_enabled") and not cfg.get("gestures_default_migrated"):
+        cfg["modules"]["gestures"] = False
+        cfg["gestures_default_migrated"] = True
+        dirty = True
     return dirty
 
 
@@ -6400,6 +6401,9 @@ def create_daemon_server(
                                     state["config"].pop("mmo_hotbar_user_enabled", None)
                                     if "layout_mode" not in data:
                                         state["config"]["mmo_hotbar_user_disabled"] = True
+                            elif k == "gestures":
+                                state["config"]["gestures_user_enabled"] = bool(v)
+                                state["config"]["gestures_default_migrated"] = True
                     elif ui_shell_changed:
                         cur_sh_new = str(state["config"].get("ui_shell") or "aitheros")
                         if cur_sh_new in ("hearth", "uprizeos", "fairies"):
@@ -9080,6 +9084,9 @@ def main(argv: List[str]) -> int:
             cfg = load_config()
             if args.module in cfg["modules"]:
                 cfg["modules"][args.module] = val
+                if args.module == "gestures":
+                    cfg["gestures_user_enabled"] = bool(val)
+                    cfg["gestures_default_migrated"] = True
                 save_config(cfg)
             res = {"ok": True, "offline_saved": True, "modules": cfg["modules"]}
         print(json.dumps(res, indent=2))

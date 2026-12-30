@@ -42,8 +42,13 @@ def test_progression_stages_edition_defaults() -> None:
     up = stages["uprizeos"]
     assert up["default_ai"] == "spatial-agentic"
     assert {"spatial_3d", "gestures", "voice", "agentic", "a2ui", "mcp_to_ui", "awkit"} <= set(up["capabilities"])
-    for svc in ("awnix-gestures.service", "awnix-a2ui-host.service", "awdive.service", "awnix-stt.service", "awnix-xr.service"):
+    for svc in ("awnix-uprize-desktop.service", "awnix-a2ui-host.service", "awdive.service", "awnix-stt.service"):
         assert svc in up["default_services"]
+    tp = _load("awnix_tier_profiles_editions_test", "awnix_tier_profiles.py")
+    tp_up_svcs = tp.get_tier_profile("uprizeos")["default_services"]
+    for opt_svc in ("awnix-gestures.service", "awnix-xr.service", "awnix-xr-overlay.service"):
+        assert opt_svc not in up["default_services"]
+        assert opt_svc not in tp_up_svcs
 
     # FAIRIES (fairies.space) -> Tier 4 HPC Supercomputer Cluster OS
     fa = stages["fairies"]
@@ -120,7 +125,7 @@ def test_fairies_local_edition_surfaces_and_http(tmp_path: Path) -> None:
     idx_html = (LINUX_DIR / "hearth-web" / "index.html").read_text(encoding="utf-8")
     assert 'data-stage="fairies"' in idx_html
     assert 'data-shell="fairies"' in idx_html
-    assert 'href="/hpc"' in idx_html
+    assert 'href="./hpc"' in idx_html
 
     # Live loopback HTTP check on ephemeral port: /hpc, /api/cluster, /api/certifications
     srv = hd.HearthLocalWebServer(
