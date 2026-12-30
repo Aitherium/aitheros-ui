@@ -811,8 +811,12 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     assert "Personal Spaces" not in idx
     for dev_app in ("opencopilot", "terminal", "mcp-portal", "router", "microsec", "build-app", "repos", "aitherbench", "dev-docs"):
         assert f'data-op-app="{dev_app}"' in idx
-    assert "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix" in hjs
-    assert "awcopilot" not in hjs.split("OpenCopilot · AitherOS Platform")[1][:120]
+    # Zero top marketing taglines in HomeOS or AitherOS (Law #0 OS cleanliness)
+    assert 'id="hearth-headline" class="hearth-headline" hidden' in idx
+    assert "Your home canvas. Calm, private, and ready to help." not in hjs
+    assert "AitherOS · Dev & Platform OS." not in hjs
+    assert "100% on this PC · Plain English · Zero jargon" not in hjs
+    assert "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix" not in hjs
     assert "Aitherium Cloud" in hjs and "OpenAW Cloud" not in hjs
     assert "body.is-embedded .stage-toggle" in hcss and "body.is-embedded .copilot-edge-handle" in hcss
 

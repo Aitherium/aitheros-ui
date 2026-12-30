@@ -792,7 +792,7 @@
       : seedSoilPos();
 
     if (t === "fairies") {
-      // FAIRIES runs on awnix-uprize-desktop (?tier=fairies: 1M WebGL2 particles + Planet Earth + Spatial OS).
+      // FAIRIES (THE Spatial OS) runs on awnix-uprize-desktop (?tier=fairies: 1M WebGL2 particles + Planet Earth + Spatial Rings).
       // Never morph Hearth's own DOM into the legacy HTML #fairies-cluster-hud ghost surface!
       spawnShockwave(origin.x, origin.y, 340, STAGE_THEMES.fairies.pri);
       spawnShockwave(origin.x, origin.y, 240, STAGE_THEMES.fairies.sec);
@@ -895,20 +895,9 @@
     const isPro = mode === "aitheros";
     const isUprize = mode === "uprizeos";
     const isFairies = mode === "fairies";
-    let title = isFairies
-      ? "FAIRIES · Spatial OS & Supercomputer Cluster."
-      : (isUprize
-        ? "UprizeOS · Business & Enterprise."
-        : (isPro
-          ? "AitherOS · Dev & Platform OS."
-        : "Your home canvas. Calm, private, and ready to help."));
-    let sub = isFairies
-      ? "THE Spatial OS · 1M WebGL2 Particles · Planet Earth · Spatial Rings · awzeal-3fs KV · a30.sh"
-      : (isUprize
-        ? "10-Headed OccupySaaS Hydra · Autonomous Ops · 4 Sovereign Roles · Proton Privacy"
-        : (isPro
-          ? "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix"
-        : "100% on this PC · Plain English · Zero jargon"));
+    // Law #0 OS cleanliness: HomeOS and AitherOS carry zero webpage hero taglines at the top.
+    let title = isUprize ? "UprizeOS · Business & Enterprise." : "";
+    let sub = "";
 
     if (state.headlineOverride) {
       title = state.headlineOverride;
@@ -917,24 +906,15 @@
         ? "FAIRIES Spatial Cluster · Bare Metal to Supernodes."
         : (isUprize
           ? "UprizeOS Business Fabric · Enterprise Mesh & Nodes."
-          : "The Aither family. From your PC to the mesh.");
+          : "");
       sub = isFairies
         ? "4× RTX PRO 6000 NVLink (384 GiB) · 2× H100 (68.9 tok/s) · DGX Spark (1.04M ctx) · awzeal-3fs KV"
-        : "Underneath it all: AitherMesh. Keep it 100% local for free — or reach into the mesh.";
+        : "";
     } else if (sc === "cards") {
-      const n = state.cards.length;
-      if (isFairies) {
-        title = "FAIRIES · Tier 4 HPC Cluster Command.";
-      } else if (isUprize) {
+      if (isUprize) {
         title = "UprizeOS. Spatial 3D Workspace.";
-      } else if (isPro) {
-        title = "AitherOS. Your seed, expanded.";
-      } else if (n <= 2) {
-        title = "No apps inside. Agents build what you ask for.";
-      } else if (n <= 4) {
-        title = "The more you ask, the more it grows.";
       } else {
-        title = "One spine. Everything grows from your seed.";
+        title = "";
       }
     }
 
@@ -962,17 +942,25 @@
       scheduleFairiesClusterHydrate();
     }
 
-    if (dom.headline.textContent !== title) {
-      dom.headline.classList.add("fading");
-      setTimeout(() => {
-        dom.headline.textContent = title;
-        dom.headline.classList.remove("fading");
-      }, 110);
+    if (!title) {
+      dom.headline.classList.remove("fading");
+      dom.headline.textContent = "";
+      dom.headline.hidden = true;
+    } else {
+      dom.headline.hidden = false;
+      if (dom.headline.textContent !== title) {
+        dom.headline.classList.add("fading");
+        setTimeout(() => {
+          dom.headline.textContent = title;
+          dom.headline.classList.remove("fading");
+        }, 110);
+      }
     }
     if (sub) {
       dom.subhead.textContent = sub;
       dom.subhead.hidden = false;
     } else {
+      dom.subhead.textContent = "";
       dom.subhead.hidden = true;
     }
   }
