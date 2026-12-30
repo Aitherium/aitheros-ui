@@ -1790,10 +1790,19 @@ function ensureAvatarOnScreen(win) {
   } catch { /* screen unavailable in tests */ }
 }
 
+function isAvatarDisabledByEnv(env = process.env) {
+  const disableOrb = ["1", "true", "yes", "on"].includes(String((env && env.AWDESK_DISABLE_ORB) || "").trim().toLowerCase());
+  const disableAvatar = ["1", "true", "yes", "on"].includes(String((env && env.AWDESK_DISABLE_AVATAR) || "").trim().toLowerCase());
+  return disableOrb || disableAvatar;
+}
+
 function showOverlay({ focus = false } = {}) {
   // Excised for customer tenant installs (awnix parity, 2026-12-03): the legacy
   // floating avatar menu window must never open or come back on customer desks.
   if (deskPostureState.customer || process.argv.includes("--tenant-shell")) return;
+  // Unconditional headless bridge mode on native awnix Linux (Screenshot #7):
+  // even explicit focus:true calls must never create/show the X11 Desk avatar window.
+  if (isAvatarDisabledByEnv()) return;
   const window = createWindow();
   // Fairy mode (owner 2026-11-06: "awdesk keeps spawning these avatars when I am
   // intending to switch to FAIRIES"). ~20 AUTOMATIC callers -- the room stage, the
@@ -1859,6 +1868,7 @@ function showOverlay({ focus = false } = {}) {
  *  the ONE fairy cluster stand together, so showOverlay's stand-down must not run. */
 function showBodyDirect() {
   if (deskPostureState.customer || process.argv.includes("--tenant-shell")) return;
+  if (isAvatarDisabledByEnv()) return;
   const win = createWindow();
   if (!avatarRendererReady) {
     avatarPendingShow = true;
@@ -3531,6 +3541,7 @@ function readCompanionFile() {
   }
 }
 function avatarHiddenByOwner() {
+  if (isAvatarDisabledByEnv()) return true;
   return readCompanionFile().avatarHidden === true;
 }
 function setAvatarHiddenByOwner(hidden) {

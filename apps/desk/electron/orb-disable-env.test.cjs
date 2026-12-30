@@ -198,3 +198,47 @@ test("clearing AWDESK_DISABLE_ORB allows normal orb creation and show", () => {
   assert.equal(orb.orbVisible(), true);
   orb.stopOrb();
 });
+
+
+test("main.cjs showOverlay({ focus: true }) and showBodyDirect() abort before createWindow() when AWDESK_DISABLE_ORB=1 or AWDESK_DISABLE_AVATAR=1", () => {
+  const vm = require("node:vm");
+  const mainSrc = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
+  const start = mainSrc.indexOf("function isAvatarDisabledByEnv(");
+  const end = mainSrc.indexOf("/** Destroy a crashed/wedged transparent avatarWindow");
+  assert.ok(start !== -1 && end > start, "expected showOverlay / showBodyDirect block in main.cjs");
+  const slice = mainSrc.slice(start, end);
+
+  for (const envPair of [
+    { AWDESK_DISABLE_ORB: "1", AWDESK_DISABLE_AVATAR: "0" },
+    { AWDESK_DISABLE_ORB: "0", AWDESK_DISABLE_AVATAR: "1" },
+  ]) {
+    let created = 0;
+    const ctx = {
+      process: { env: { ...envPair }, argv: [] },
+      deskPostureState: { customer: false },
+      createWindow: () => { created += 1; return FakeWindow.all[0]; },
+      companionMode: () => "both",
+      avatarHiddenByOwner: () => false,
+      isAvatarDrawerDocked: () => false,
+      getActiveCharacter: () => null,
+      isHidden: () => false,
+      setAvatarHiddenByOwner: () => {},
+      writeAvatarDrawerState: () => {},
+      avatarRendererReady: true,
+      avatarPendingShow: false,
+      avatarPendingFocus: false,
+      ensureAvatarOnScreen: () => {},
+      scheduleHyprlandWindowConfiguration: () => {},
+      avatarGrowing: false,
+      orbWindow: { standDownForAvatar: () => {} },
+      tray: null,
+      refreshTrayMenu: () => {},
+    };
+    vm.runInNewContext(`${slice}
+globalThis.__exports = { isAvatarDisabledByEnv, showOverlay, showBodyDirect };`, ctx);
+    assert.equal(ctx.__exports.isAvatarDisabledByEnv(), true);
+    ctx.__exports.showOverlay({ focus: true });
+    ctx.__exports.showBodyDirect();
+    assert.equal(created, 0, `createWindow() must NOT run when ${JSON.stringify(envPair)}`);
+  }
+});
