@@ -100,9 +100,26 @@ ICON_MAP = (
     ("aither browser", "󰊯"),
     ("capture-studio", "󰄀"),
     ("capture studio", "󰄀"),
+    ("calendar", "◷"),
+    ("strata", "󰉋"),
     ("aitherone", "󰈙"),
+    ("zeroauthy", "◆"),
+    ("uprize", "◆"),
+    ("salescompel", "◈"),
+    ("servidora", "◈"),
+    ("sophidora", "▤"),
+    ("serenehr", "◈"),
+    ("whisperwell", "◉"),
+    ("greetwell", "◉"),
+    ("datawell", "◈"),
+    ("gidora", "◈"),
+    ("signxline", "✦"),
+    ("a2ui", "✦"),
+    ("artcraft", "✦"),
+    ("aithermail", "✉"),
+    ("hearth", "⌂"),
     ("aitherium", "◈"),
-    ("chuzz", "󰖟"),
+    ("chuzz", "◉"),
     ("chromium", "󰊯"),
     ("chrome", "󰊯"),
     ("foot", "󰆍"),
@@ -110,7 +127,6 @@ ICON_MAP = (
     ("pwsh", "󰆍"),
     ("code", "󰨞"),
     ("thunar", "󰉋"),
-    ("strata", "󰉋"),
     ("discord", "󰙯"),
     ("blender", "󰂫"),
     ("desk", "✦"),
@@ -437,7 +453,7 @@ def _clean_title(cls: str, title: str, max_len: int) -> str:
             t = "X"
         elif tlow.startswith("index of "):
             t = "Downloads"
-        elif not t or tlow in ("new tab", "chromium", "google chrome"):
+        elif not t or tlow in ("new tab", "chromium", "google chrome", "127.0.0.1", "localhost"):
             t = "Browser"
     else:
         t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome)$", "", t, flags=re.I)
@@ -445,12 +461,20 @@ def _clean_title(cls: str, title: str, max_len: int) -> str:
         t = re.sub(r"\s*[-—]\s*Google Antigravity$", "", t, flags=re.I)
         if "strata" in cl or "aitherstrata" in tlow:
             t = "Strata Files"
+        elif "calendar" in cl or tlow.startswith("aitheros calendar"):
+            t = "Calendar"
         elif cl == "foot" and (not t or tlow == "foot"):
             t = "Terminal"
         elif "antigravity" in cl:
             t = t if t else "Antigravity"
         elif tlow in ("aither — aither browser", "aither"):
             t = "Aither"
+        elif re.match(r"^(?:https?://)?(?:127\.0\.0\.1|localhost)(?::\d+)?(?:/.*|_/)?$", t, re.I):
+            t = "Aither Web"
+        elif " — " in t and max_len <= 16:
+            head = t.split(" — ", 1)[0].strip()
+            if head:
+                t = head
     if not t:
         t = cls or "Window"
     return t[:max_len] + ("…" if len(t) > max_len else "")
@@ -464,7 +488,7 @@ def _icon_for(cls: str, title: str) -> str:
     for key, ico in ICON_MAP:
         if key in s:
             return ico
-    return "󰖯"
+    return "◈"
 
 
 def _stage_mode_active() -> bool:
@@ -685,11 +709,20 @@ def build_docked_pill_payload(
             "class": cls_out,
         }
     if not has_min:
+        # Keep the top bar calm & concise: show inline desktop glyphs only for 1-2 desktops (<=4 apps);
+        # when 3+ desktops or >4 off-desktop staged apps exist, summarize cleanly (`◧ 13 · 3 desks`)
+        # instead of flooding the bar with icons and crushing window tab labels.
+        if len(ordered_wids) >= 3 or n > 4:
+            n_desks = len(ordered_wids) + (1 if 0 in by_ws else 0)
+            desk_word = "desk" if n_desks == 1 else "desks"
+            pill_text = f"◧ {n} · {n_desks} {desk_word}"
+        else:
+            pill_text = f"◧ {n} · {inline_hint}" if inline_hint else f"◧ {n} staged"
         return {
-            "text": f"◧ {n} · {inline_hint}" if inline_hint else f"◧ {n} staged",
+            "text": pill_text,
             "tooltip": html.escape(
                 f"{n} staged app(s) on other desktops:\n{summary_block}{active_section}\n\n"
-                "Left-click: Jump to desktop & open · Right-click: Open first · Middle-click: Desktop Overview",
+                "Left-click: Desktop Overview / Jump · Right-click: Open first · Middle-click: Desktop Overview",
                 quote=False,
             ),
             "class": ["has-minimized", "on-active-ws"] if has_here else ["has-minimized", "other-staged"],
@@ -949,7 +982,7 @@ def format_slot_payload(
         other_ws = (not is_min) and (not is_staged) and (int(w.get("ws_id") or 0) > 0) and (int(w.get("ws_id") or 0) != active_ws)
         other_staged = is_staged and active_ws > 0 and stage_ws != active_ws
         other_min = is_min and hws > 0 and active_ws > 0 and hws != active_ws
-        max_ch = 14 if n_vis <= 2 else (11 if n_vis == 3 else 9)
+        max_ch = 15 if n_vis <= 2 else (13 if n_vis == 3 else 11)
         short = _clean_title(w["class"], w["title"], max_ch if (is_min or is_staged or other_ws) else (max_ch + 2))
         if is_min:
             text = f"{hws}·⬇ {ico} {short}" if other_min else f"⬇ {ico} {short}"
@@ -1329,10 +1362,10 @@ def main(argv: List[str]) -> int:
         stage_on = _stage_mode_active()
         min_here = [w for w in wins if w.get("minimized")]
         lyr_badge = {
-            "ws": f"◫ WS {cur_ws}" if cur_ws > 0 else "◫ WS",
+            "ws": "◫",
             "stage": "◧ Staged",
-            "all": "◎ All WS",
-        }.get(layer, "◫ WS")
+            "all": "◎ All",
+        }.get(layer, "◫")
         lyr_desc = {
             "ws": f"This Desktop (WS {cur_ws})" if cur_ws > 0 else "This Desktop",
             "stage": "Staged Windows",

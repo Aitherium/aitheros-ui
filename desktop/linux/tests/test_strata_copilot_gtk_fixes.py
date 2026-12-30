@@ -182,8 +182,10 @@ def test_topbar_window_strip_action_bar_labels_and_safe_super_3f():
     assert ws._clean_title("chromium-browser", "Google Antigravity - Chromium", 18) == "Antigravity"
 
     wb = (LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8")
-    assert '"max-length": 22' in wb
+    # custom/win-0..3 intentionally omit Waybar `max-length` (Python bounds labels cleanly;
+    # Waybar v0.13 max-length enables GTK3 ellipsize which crushes tabs to `[◧ …]`)
     assert '"max-length": 11' not in wb
+    assert '"max-length": 22' not in wb
 
     rings = _load_script("awnix_activity_rings_polish_test", "awnix_activity_rings.py")
     nav = rings.ActivityRingNavigator()

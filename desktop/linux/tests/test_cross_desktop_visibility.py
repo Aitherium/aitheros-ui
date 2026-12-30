@@ -210,3 +210,32 @@ def test_nav_left_tooltip_lists_other_desktops_map(tmp_path: Path, monkeypatch: 
     assert "Other desktops:" in tip
     assert "Desktop 3:" in tip and "Antigravity" in tip
     assert "Middle-click: All Desktops Overview" in tip
+
+
+def test_topbar_clarity_summarizes_many_off_desktop_staged_apps_and_prevents_ellipsis_crushing(monkeypatch: pytest.MonkeyPatch):
+    """Multi-desktop staged counts must summarize cleanly (`◧ N · K desks`) with zero tofu `󰖯` or Waybar `max-length` crushing."""
+    ws = _load("cross_desk_clarity_mod", "awnix-window-strip")
+    monkeypatch.setattr(ws, "_stage_mode_active", lambda: True)
+
+    clients = [
+        {"address": "0x101", "class": "org.aitheros.a2ui", "title": "ZeroAuthy — Sovereign OIDC & Passkeys", "mapped": True, "workspace": {"id": -91, "name": "special:stage-1"}},
+        {"address": "0x102", "class": "chrome-127.0.0.1__-Default", "title": "127.0.0.1", "mapped": True, "workspace": {"id": -91, "name": "special:stage-1"}},
+        {"address": "0x401", "class": "org.aitheros.a2ui", "title": "SalesCompel — Native CRM Desk", "mapped": True, "workspace": {"id": -94, "name": "special:stage-4"}},
+        {"address": "0x402", "class": "chrome-127.0.0.1__strata-Default", "title": "Strata — File Manager", "mapped": True, "workspace": {"id": -94, "name": "special:stage-4"}},
+        {"address": "0x601", "class": "artcraft", "title": "ArtCraft", "mapped": True, "workspace": {"id": -96, "name": "special:stage-6"}},
+        {"address": "0x602", "class": "artcraft", "title": "ArtCraft", "mapped": True, "workspace": {"id": -96, "name": "special:stage-6"}},
+    ]
+    pill = ws.build_docked_pill_payload(clients, [], homes={}, active_ws=2)
+    assert pill["text"] == "◧ 6 · 3 desks", f"Expected clean compact multi-desktop summary, got {pill}"
+    assert "\U000f05af" not in pill["text"] and "\U000f05af" not in pill["tooltip"]
+    assert "other-staged" in pill["class"]
+    assert ws._clean_title("chrome-127.0.0.1__-Default", "127.0.0.1", 16) == "Aither Web"
+    assert ws._clean_title("org.aitheros.a2ui", "SalesCompel — Native CRM Desk", 14) == "SalesCompel"
+
+    uni = json.loads((LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8"))
+    for i in range(4):
+        assert "max-length" not in uni[f"custom/win-{i}"], f"custom/win-{i} must not set Waybar max-length (causes GTK3 '[◧ …]' crushing)"
+    assert uni["hyprland/workspaces"]["window-rewrite-default"] != " \U000f05af"
+    css = (LINUX_DIR / "waybar-unified.css").read_text(encoding="utf-8")
+    assert "#custom-minimized.has-minimized.other-staged" in css
+    assert "#custom-win-0.staged" in css

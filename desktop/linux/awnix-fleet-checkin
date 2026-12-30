@@ -3435,7 +3435,28 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         and isinstance(term_cfg, dict)
         and "foot" in json.dumps(term_cfg).lower()
     )
-    if (has_omni or not has_legacy) and not needs_mode_compact and not needs_mesh_pill and not needs_terminal_purge:
+    needs_win_maxlen_fix = any(
+        isinstance(cur.get(f"custom/win-{i}"), dict) and "max-length" in cur[f"custom/win-{i}"]
+        for i in range(4)
+    )
+    ws_cfg = cur.get("hyprland/workspaces")
+    uni_ws = uni.get("hyprland/workspaces")
+    needs_ws_rewrite_upgrade = (
+        isinstance(ws_cfg, dict)
+        and isinstance(uni_ws, dict)
+        and (
+            ws_cfg.get("window-rewrite-default") == " 󰖯"
+            or "class<org.aitheros.a2ui>" not in (ws_cfg.get("window-rewrite") or {})
+        )
+    )
+    if (
+        (has_omni or not has_legacy)
+        and not needs_mode_compact
+        and not needs_mesh_pill
+        and not needs_terminal_purge
+        and not needs_win_maxlen_fix
+        and not needs_ws_rewrite_upgrade
+    ):
         return False
     if has_legacy and not has_omni:
         new_right: List[str] = []
@@ -3467,6 +3488,15 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         cur["custom/mode"] = uni["custom/mode"]
     if needs_terminal_purge and "custom/terminal" in uni:
         cur["custom/terminal"] = uni["custom/terminal"]
+    if needs_win_maxlen_fix:
+        for i in range(4):
+            wmod = cur.get(f"custom/win-{i}")
+            if isinstance(wmod, dict):
+                wmod.pop("max-length", None)
+    if needs_ws_rewrite_upgrade and isinstance(ws_cfg, dict) and isinstance(uni_ws, dict):
+        ws_cfg["window-rewrite-default"] = uni_ws.get("window-rewrite-default", " ◈")
+        if isinstance(uni_ws.get("window-rewrite"), dict):
+            ws_cfg["window-rewrite"] = uni_ws["window-rewrite"]
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
 
