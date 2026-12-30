@@ -6880,6 +6880,31 @@
     }
   }
 
+  function syncInOsWmBounds() {
+    if (!dom.inOsWm) return;
+    try {
+      const vh = window.innerHeight || 900;
+      let minBottomTop = vh;
+      const footer = document.querySelector(".hearth-footer");
+      if (footer) {
+        const fr = footer.getBoundingClientRect();
+        if (fr.height > 0 && fr.top > 120 && fr.top < minBottomTop) minBottomTop = fr.top;
+      }
+      if (dom.inOsDock && !dom.inOsDock.hidden) {
+        const dr = dom.inOsDock.getBoundingClientRect();
+        if (dr.height > 0 && dr.top > 120 && dr.top < minBottomTop) minBottomTop = dr.top;
+      }
+      if (minBottomTop < vh) {
+        const bottomPx = Math.min(Math.round(vh * 0.45), Math.max(88, Math.ceil(vh - minBottomTop) + 10));
+        dom.inOsWm.style.setProperty("--wm-bottom", `${bottomPx}px`);
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener("resize", () => {
+    if (dom.inOsWm && !dom.inOsWm.hidden) syncInOsWmBounds();
+  });
+
   function syncInOsWmVisibility() {
     const tierOpen = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
     const visibleWins = tierOpen.filter((id) => !inOsWmState.minimized[id]);
@@ -6891,6 +6916,8 @@
     if (dom.inOsWm) dom.inOsWm.hidden = !hasVisible;
     if (hasVisible) {
       dom.body.dataset.inOsWin = "1";
+      syncInOsWmBounds();
+      requestAnimationFrame(syncInOsWmBounds);
     } else {
       delete dom.body.dataset.inOsWin;
     }
@@ -7139,6 +7166,9 @@
       ? `<button type="button" class="in-os-dock-pill adaptive-toggle-pill" data-adaptive-toggle="true" aria-haspopup="dialog">✦ Adaptive</button>`
       : "";
     dom.inOsDock.innerHTML = `<div class="in-os-dock-items">${shortcutHtml}${dividerHtml}${winsHtml}</div>${rightHtml}`;
+    if (dom.inOsWm && !dom.inOsWm.hidden) {
+      requestAnimationFrame(syncInOsWmBounds);
+    }
   }
 
   function minimizeInOsWindow(winId) {
