@@ -25,6 +25,8 @@ contextBridge.exposeInMainWorld("aitherShell", {
     speak: Boolean(speak),
     ...(opts && typeof opts === "object" ? opts : {}),
   }),
+  speak: (text) => ipcRenderer.invoke("aither-shell:speak", String(text || "")),
+  getPageContext: () => ipcRenderer.invoke("aither-shell:page-context"),
   dictateSubmit: (wavB64, aiPolish = true, format = "wav") => ipcRenderer.invoke("aither-shell:dictate-submit", { wavB64: String(wavB64 || ""), aiPolish: Boolean(aiPolish), format: String(format || "wav") }),
   getTelemetry: () => ipcRenderer.invoke("aither-shell:telemetry"),
   onTelemetry: (cb) => {

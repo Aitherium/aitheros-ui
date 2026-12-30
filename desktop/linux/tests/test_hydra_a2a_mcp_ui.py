@@ -359,8 +359,10 @@ def test_uprize_desktop_http_hydra_a2a_mcp_serenehr_whisperwell_routes(tmp_path:
     assert up.is_platform_api_path("/api/hydra/ops/brief") is True
     assert up.is_platform_api_path("/api/a2a/agents") is True
     assert up.is_platform_api_path("/api/mcp-ui/catalog") is True
-    for sc in ("a2a", "mcp-ui", "hydra", "serenehr", "whisperwell", "greetwell", "datawell"):
+    for sc in ("a2a", "mcp-ui", "hydra", "serenehr", "whisperwell", "greetwell", "datawell", "hydra-desk", "workos-mode"):
         assert sc in up._VALID_SCENES
+    assert up.resolve_bridge_action("app.open", {"app": "hydra-desk"})[1:] == ["--scene", "hydra-desk"]
+    assert up.resolve_bridge_action("app.open", {"app": "workos-mode"})[1:] == ["--scene", "hydra-desk"]
 
     srv = up.UprizeLocalWebServer(web_dir=None, port=0)
     base = srv.start()

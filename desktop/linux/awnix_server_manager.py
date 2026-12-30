@@ -58,6 +58,7 @@ DEPLOY_ENGINES = ("auto", "quadlet", "aitherzero", "awrun", "aithercomet")
 UPLINK_MODES = ("sovereign-offline", "aitherium-account", "fairies-cluster")
 GPO_AI_ROUTING_MODES = ("local_only", "local_first", "hybrid_fusion")
 GPO_SHELL_TIERS = ("hearth", "aitheros", "uprizeos", "fairies")
+GPO_SHELL_MODES = ("hydra", "workspace", "zen", "power")
 AWPATCH_MODES = ("audit", "enforce")
 AWPATCH_CHANNELS = ("stable", "beta", "canary", "pinned")
 
@@ -625,6 +626,7 @@ DEFAULT_GPO: Dict[str, Any] = {
     "trust_org_ca": True,
     "allow_cloud_byok": False,
     "default_shell_tier": "aitheros",
+    "default_shell_mode": "hydra",
     "awpatch_mode": "enforce",
     "awpatch_signer_pubkey": "",
 }
@@ -2483,6 +2485,14 @@ def update_gpo(
             return {"ok": False, "error": f"invalid default_shell_tier (expected {', '.join(GPO_SHELL_TIERS)})"}
         updates["default_shell_tier"] = st
 
+    if "default_shell_mode" in patch:
+        sm = str(patch["default_shell_mode"] or "").strip().lower()
+        if sm == "workos":
+            sm = "hydra"
+        if sm not in GPO_SHELL_MODES:
+            return {"ok": False, "error": f"invalid default_shell_mode (expected {', '.join(GPO_SHELL_MODES)})"}
+        updates["default_shell_mode"] = sm
+
     for bool_key in ("require_awdit", "trust_org_ca", "allow_cloud_byok"):
         if bool_key in patch:
             if not isinstance(patch[bool_key], bool):
@@ -2846,6 +2856,10 @@ def _hydrate_gpo(raw_gpo: Optional[Dict[str, Any]], *, home_dir: Optional[Path] 
         out.update(copy.deepcopy(raw_gpo))
     if out.get("awpatch_mode") not in AWPATCH_MODES:
         out["awpatch_mode"] = DEFAULT_GPO["awpatch_mode"]
+    raw_sm = str(out.get("default_shell_mode") or "").strip().lower()
+    if raw_sm == "workos":
+        raw_sm = "hydra"
+    out["default_shell_mode"] = raw_sm if raw_sm in GPO_SHELL_MODES else DEFAULT_GPO["default_shell_mode"]
     pk = str(out.get("awpatch_signer_pubkey") or "").strip().lower()
     if not pk or not _HEX64_RE.fullmatch(pk):
         live_pk, live_mode = _probe_live_awpatch_signer(home_dir=home_dir)

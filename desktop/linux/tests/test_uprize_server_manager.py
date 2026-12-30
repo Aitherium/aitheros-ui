@@ -645,20 +645,27 @@ elif sub == "export-awpack":
         assert c == 200 and ex_live["ok"] is True and ex_live["exported"] is True
         assert (srv_dir / "acme" / "awpacks" / "awpatch.rules-1.0.0.awpack").is_file()
 
-        # 10. GPO auto-populates awpatch_signer_pubkey + awpatch_mode across workstations, gpo & join-codes/verify
+        # 10. GPO auto-populates awpatch_signer_pubkey + awpatch_mode + default_shell_mode across workstations, gpo & join-codes/verify
         c, ws = _req("GET", "api/server/workstations?org=acme")
         assert c == 200 and ws["gpo"]["awpatch_signer_pubkey"] == fake_key and ws["gpo"]["awpatch_mode"] == "enforce"
+        assert ws["gpo"]["default_shell_mode"] == "hydra"
 
         c, bad_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_signer_pubkey": "not-a-hex-key"})
         assert c == 400 and bad_gpo["ok"] is False
 
+        c, bad_mode = _req("POST", "api/server/gpo", {"org": "acme", "default_shell_mode": "invalid-mode"})
+        assert c == 400 and bad_mode["ok"] is False
+
         custom_key = "d" * 64
-        c, ok_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_mode": "audit", "awpatch_signer_pubkey": custom_key})
+        # Legacy alias "workos" silently normalizes to "hydra"
+        c, ok_gpo = _req("POST", "api/server/gpo", {"org": "acme", "awpatch_mode": "audit", "awpatch_signer_pubkey": custom_key, "default_shell_mode": "workos"})
         assert c == 200 and ok_gpo["gpo"]["awpatch_mode"] == "audit" and ok_gpo["gpo"]["awpatch_signer_pubkey"] == custom_key
+        assert ok_gpo["gpo"]["default_shell_mode"] == "hydra"
 
         jc = _req("POST", "api/server/join-codes", {"org": "acme", "ttl_minutes": 30, "max_uses": 2})[1]["join_code"]["code"]
         c, enr = _req("POST", "api/server/join-codes/verify", {"code": jc, "hostname": "ws-patch-01", "os_name": "linux", "user": "alice"})
         assert c == 200 and enr["verified"] is True
         assert enr["gpo"]["awpatch_mode"] == "audit" and enr["gpo"]["awpatch_signer_pubkey"] == custom_key
+        assert enr["gpo"]["default_shell_mode"] == "hydra"
     finally:
         srv.stop()

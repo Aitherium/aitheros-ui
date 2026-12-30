@@ -4995,6 +4995,23 @@ function createEncasingShell({
         return true;
       } catch { return false; }
     });
+    ipcMain.handle("aither-shell:speak", async (_e, text = "") => {
+      const spoken = String(text || "").trim().slice(0, 600);
+      if (!spoken) return { ok: false, error: "empty_text" };
+      try { speakAloud(spoken); } catch { /* ignore */ }
+      return { ok: true };
+    });
+    ipcMain.handle("aither-shell:page-context", async () => {
+      try {
+        const focused = BrowserWindow.getFocusedWindow?.();
+        const wc = focused && !focused.isDestroyed?.() ? focused.webContents : null;
+        const url = wc ? String(wc.getURL?.() || "") : "";
+        if (/^https?:\/\//i.test(url)) {
+          return { title: String(wc.getTitle?.() || url), url };
+        }
+      } catch { /* ignore */ }
+      return null;
+    });
     ipcMain.handle("aither-shell:ask", async (_e, payload = {}) => {
       const {
         prompt = "",
