@@ -1329,7 +1329,367 @@ pub fn register_default_browser_hkcu(exe_path: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Upgraded AitherBrowser Chrome v2 HTML (DarkGlass Obsidian, zero innerHTML)
+// 5b. awnix0-Parity Browser Layout, Agent Sign-In Allowlist, Stages & Suggest
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserLayoutConfig {
+    #[serde(default = "default_true")]
+    pub rail_open: bool,
+    #[serde(default)]
+    pub rail_collapsed: bool,
+    #[serde(default = "default_rail_width")]
+    pub rail_width: u32,
+    #[serde(default = "default_sidecar_width")]
+    pub sidecar_width: u32,
+    #[serde(default = "default_terminal_height")]
+    pub terminal_height: u32,
+    #[serde(default)]
+    pub bookmarks_bar_open: bool,
+    #[serde(default = "default_ui_density")]
+    pub ui_density: String,
+    #[serde(default)]
+    pub agent_cookie_sites: Vec<String>,
+}
+
+fn default_rail_width() -> u32 {
+    248
+}
+fn default_sidecar_width() -> u32 {
+    432
+}
+fn default_terminal_height() -> u32 {
+    240
+}
+fn default_ui_density() -> String {
+    "cozy".to_string()
+}
+
+impl Default for BrowserLayoutConfig {
+    fn default() -> Self {
+        Self {
+            rail_open: true,
+            rail_collapsed: false,
+            rail_width: default_rail_width(),
+            sidecar_width: default_sidecar_width(),
+            terminal_height: default_terminal_height(),
+            bookmarks_bar_open: false,
+            ui_density: default_ui_density(),
+            agent_cookie_sites: Vec::new(),
+        }
+    }
+}
+
+fn browser_layout_path() -> PathBuf {
+    aither_home().join("browser-layout.json")
+}
+
+pub fn load_browser_layout_at(path: &Path) -> BrowserLayoutConfig {
+    let mut cfg = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BrowserLayoutConfig>(&raw).ok())
+        .unwrap_or_default();
+    cfg.rail_width = cfg.rail_width.clamp(180, 420);
+    cfg.sidecar_width = cfg.sidecar_width.clamp(280, 640);
+    cfg.terminal_height = cfg.terminal_height.clamp(140, 640);
+    let d = cfg.ui_density.trim().to_ascii_lowercase();
+    cfg.ui_density = match d.as_str() {
+        "compact" | "cozy" | "comfortable" => d,
+        _ => "cozy".to_string(),
+    };
+    cfg
+}
+
+pub fn save_browser_layout_at(path: &Path, cfg: &BrowserLayoutConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(cfg) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+pub fn load_browser_layout() -> BrowserLayoutConfig {
+    load_browser_layout_at(&browser_layout_path())
+}
+
+pub fn save_browser_layout(cfg: &BrowserLayoutConfig) {
+    save_browser_layout_at(&browser_layout_path(), cfg);
+}
+
+pub fn update_browser_layout_from_json(patch: &Value) -> BrowserLayoutConfig {
+    let mut cfg = load_browser_layout();
+    if let Some(v) = patch.get("railOpen").or_else(|| patch.get("rail_open")).and_then(|x| x.as_bool()) {
+        cfg.rail_open = v;
+    }
+    if let Some(v) = patch.get("railCollapsed").or_else(|| patch.get("rail_collapsed")).and_then(|x| x.as_bool()) {
+        cfg.rail_collapsed = v;
+    }
+    if let Some(v) = patch.get("railWidth").or_else(|| patch.get("rail_width")).and_then(|x| x.as_u64()) {
+        cfg.rail_width = (v as u32).clamp(180, 420);
+    }
+    if let Some(v) = patch.get("sidecarWidth").or_else(|| patch.get("sidecar_width")).and_then(|x| x.as_u64()) {
+        cfg.sidecar_width = (v as u32).clamp(280, 640);
+    }
+    if let Some(v) = patch.get("terminalHeight").or_else(|| patch.get("terminal_height")).and_then(|x| x.as_u64()) {
+        cfg.terminal_height = (v as u32).clamp(140, 640);
+    }
+    if let Some(v) = patch.get("bookmarksBarOpen").or_else(|| patch.get("bookmarks_bar_open")).and_then(|x| x.as_bool()) {
+        cfg.bookmarks_bar_open = v;
+    }
+    if let Some(d) = patch.get("uiDensity").or_else(|| patch.get("ui_density")).and_then(|x| x.as_str()) {
+        let low = d.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "compact" | "cozy" | "comfortable") {
+            cfg.ui_density = low;
+        }
+    }
+    save_browser_layout(&cfg);
+    cfg
+}
+
+pub fn toggle_agent_signin_site_in(cfg: &mut BrowserLayoutConfig, host: &str, allow: Option<bool>) -> bool {
+    let clean = extract_host(host);
+    if clean.is_empty() || is_loopback_host(&clean) {
+        return false;
+    }
+    let currently = cfg.agent_cookie_sites.iter().any(|s| extract_host(s) == clean);
+    let next = allow.unwrap_or(!currently);
+    cfg.agent_cookie_sites.retain(|s| extract_host(s) != clean);
+    if next {
+        cfg.agent_cookie_sites.push(clean);
+        cfg.agent_cookie_sites.sort();
+        cfg.agent_cookie_sites.dedup();
+    }
+    next
+}
+
+pub fn toggle_agent_signin_site(host: &str, allow: Option<bool>) -> (bool, BrowserLayoutConfig) {
+    let mut cfg = load_browser_layout();
+    let allowed = toggle_agent_signin_site_in(&mut cfg, host, allow);
+    save_browser_layout(&cfg);
+    (allowed, cfg)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedStageTab {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default = "default_human_profile")]
+    pub profile: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+fn default_human_profile() -> String {
+    "human".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserStage {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub tabs: Vec<SavedStageTab>,
+    #[serde(default)]
+    pub active_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserStagesStore {
+    pub active_id: String,
+    pub stages: Vec<BrowserStage>,
+}
+
+impl Default for BrowserStagesStore {
+    fn default() -> Self {
+        Self {
+            active_id: "stage-1".to_string(),
+            stages: vec![BrowserStage {
+                id: "stage-1".to_string(),
+                name: "Stage 1".to_string(),
+                workspace: String::new(),
+                tabs: vec![SavedStageTab {
+                    url: "aither://start".to_string(),
+                    title: "Obsidian Start".to_string(),
+                    profile: "human".to_string(),
+                    pinned: false,
+                }],
+                active_index: 0,
+            }],
+        }
+    }
+}
+
+fn browser_stages_path() -> PathBuf {
+    aither_home().join("browser-stages.json")
+}
+
+pub fn load_stages_at(path: &Path) -> BrowserStagesStore {
+    let mut store = fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<BrowserStagesStore>(&raw).ok())
+        .unwrap_or_default();
+    if store.stages.is_empty() {
+        store = BrowserStagesStore::default();
+    }
+    if !store.stages.iter().any(|s| s.id == store.active_id) {
+        store.active_id = store.stages[0].id.clone();
+    }
+    store
+}
+
+pub fn save_stages_at(path: &Path, store: &BrowserStagesStore) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec_pretty(store) {
+        let _ = fs::write(path, bytes);
+    }
+}
+
+pub fn load_stages() -> BrowserStagesStore {
+    load_stages_at(&browser_stages_path())
+}
+
+pub fn save_stages(store: &BrowserStagesStore) {
+    save_stages_at(&browser_stages_path(), store);
+}
+
+pub fn stages_summary_json(store: &BrowserStagesStore) -> Value {
+    let active_stage = store
+        .stages
+        .iter()
+        .find(|s| s.id == store.active_id)
+        .or_else(|| store.stages.first());
+    let list: Vec<Value> = store
+        .stages
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "workspace": s.workspace,
+                "tabs": s.tabs.len(),
+                "active": s.id == store.active_id,
+            })
+        })
+        .collect();
+    json!({
+        "ok": true,
+        "activeId": store.active_id,
+        "activeName": active_stage.map(|s| s.name.as_str()).unwrap_or("Stage 1"),
+        "workspace": active_stage.map(|s| s.workspace.as_str()).unwrap_or(""),
+        "list": list,
+    })
+}
+
+pub fn create_stage_in(store: &mut BrowserStagesStore, name: &str, workspace: &str) -> BrowserStage {
+    let next_n = store.stages.len() + 1;
+    let clean_name = name.trim();
+    let final_name = if clean_name.is_empty() {
+        format!("Stage {next_n}")
+    } else {
+        clean_name.chars().take(40).collect()
+    };
+    let clean_ws: String = workspace
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let id = format!("stage-{}-{}", now_unix(), next_n);
+    let stage = BrowserStage {
+        id: id.clone(),
+        name: final_name,
+        workspace: clean_ws,
+        tabs: vec![SavedStageTab {
+            url: "aither://start".to_string(),
+            title: "Obsidian Start".to_string(),
+            profile: "human".to_string(),
+            pinned: false,
+        }],
+        active_index: 0,
+    };
+    store.stages.push(stage.clone());
+    store.active_id = id;
+    stage
+}
+
+pub fn suggest_urls(query: &str) -> Vec<Value> {
+    let q = query.trim().to_ascii_lowercase();
+    let lib = browser_engines::load_library();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for bm in &lib.bookmarks {
+        if seen.len() >= 12 {
+            break;
+        }
+        if q.is_empty()
+            || bm.url.to_ascii_lowercase().contains(&q)
+            || bm.title.to_ascii_lowercase().contains(&q)
+        {
+            if seen.insert(bm.url.clone()) {
+                out.push(json!({
+                    "kind": "bookmark",
+                    "url": bm.url,
+                    "title": bm.title,
+                }));
+            }
+        }
+    }
+    for h in &lib.history {
+        if seen.len() >= 12 {
+            break;
+        }
+        if q.is_empty()
+            || h.url.to_ascii_lowercase().contains(&q)
+            || h.title.to_ascii_lowercase().contains(&q)
+        {
+            if seen.insert(h.url.clone()) {
+                out.push(json!({
+                    "kind": if h.profile == "agent" { "agent" } else { "history" },
+                    "url": h.url,
+                    "title": h.title,
+                }));
+            }
+        }
+    }
+    let builtins = [
+        ("aither://start", "Obsidian Start"),
+        ("aither://bookmarks", "Bookmarks"),
+        ("aither://history", "History"),
+        ("aither://downloads", "Downloads"),
+        ("aither://passwords", "Passwords"),
+        ("aither://extensions", "Extensions"),
+        ("aither://engines", "Engines (Chuzz / Obscura)"),
+        ("aither://pins", "Pins & Boards"),
+        ("https://www.openaw.org", "openAW"),
+        ("https://app.aitherium.com/one", "AitherOne"),
+        ("http://127.0.0.1:9446", "Mission Control"),
+    ];
+    for (u, t) in builtins {
+        if seen.len() >= 12 {
+            break;
+        }
+        if q.is_empty() || u.contains(&q) || t.to_ascii_lowercase().contains(&q) {
+            if seen.insert(u.to_string()) {
+                out.push(json!({
+                    "kind": "aither",
+                    "url": u,
+                    "title": t,
+                }));
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 6. Upgraded AitherBrowser Chrome v2 HTML (awnix0 Parity + DarkGlass Obsidian, zero innerHTML)
 // ---------------------------------------------------------------------------
 
 pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
@@ -1339,6 +1699,27 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
 <title>AitherBrowser</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --tabbar-h: 38px;
+    --tab-h: 29px;
+    --bar-h: 44px;
+    --ctl-h: 28px;
+    --fs-ui: 11.5px;
+  }
+  body[data-density="compact"] {
+    --tabbar-h: 34px;
+    --tab-h: 26px;
+    --bar-h: 38px;
+    --ctl-h: 25px;
+    --fs-ui: 11px;
+  }
+  body[data-density="comfortable"] {
+    --tabbar-h: 42px;
+    --tab-h: 33px;
+    --bar-h: 48px;
+    --ctl-h: 31px;
+    --fs-ui: 12.5px;
+  }
   html, body {
     height: 100%; width: 100%; overflow: hidden;
     background: #07080b; color: #e8edf5;
@@ -1351,39 +1732,73 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     border: 1px solid #26324a; border-bottom: none;
   }
   .tabs {
-    height: 40px; display: flex; align-items: flex-end; gap: 4px;
+    height: var(--tabbar-h); display: flex; align-items: flex-end; gap: 4px;
     padding: 4px 6px 0 8px; background: #07080b; border-bottom: 1px solid #161d2d;
     overflow: hidden;
   }
-  .tabs-list {
-    display: flex; align-items: flex-end; gap: 4px; min-width: 0; flex: 0 1 auto;
-    overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
-  }
-  .tabs-list::-webkit-scrollbar { display: none; }
   .brand-mark {
     width: 22px; height: 28px; margin-bottom: 2px; display: grid; place-items: center;
     color: #38bdf8; font-size: 13px; flex-shrink: 0; cursor: grab;
   }
+  #stageBtn {
+    height: 25px; max-width: 156px; margin-bottom: 3px; padding: 0 8px;
+    display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+    border-radius: 7px; border: 1px solid #1f2a3f; background: #101521;
+    color: #dbe6f5; font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  #stageBtn:hover, #stageBtn.active-toggle { border-color: #38bdf8; color: #ffffff; }
+  #stageBtn .sdot {
+    width: 7px; height: 7px; border-radius: 50%; flex: none;
+    background: #475569;
+  }
+  #stageBtn.bound .sdot { background: #38bdf8; box-shadow: 0 0 6px rgba(56,189,248,0.65); }
+  #stageName { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #stageBtn .caret { color: #64748b; font-size: 9px; flex: none; }
+  .tab-scroll-btn {
+    width: 20px; height: 24px; margin-bottom: 3px; padding: 0; border-radius: 6px;
+    background: transparent; border: 1px solid transparent; color: #94a3b8;
+    font-size: 14px; flex-shrink: 0;
+  }
+  .tab-scroll-btn[hidden] { display: none; }
+  .tab-scroll-btn:hover { background: #141b29; border-color: #26324a; color: #fff; }
+  .tabs-list {
+    display: flex; align-items: flex-end; gap: 3px; min-width: 0; flex: 0 1 auto;
+    overflow-x: auto; overflow-y: hidden; scrollbar-width: none; scroll-behavior: smooth;
+  }
+  .tabs-list::-webkit-scrollbar { display: none; }
+  .tabs-list.more-left { -webkit-mask-image: linear-gradient(to right, transparent, #000 18px); mask-image: linear-gradient(to right, transparent, #000 18px); }
+  .tabs-list.more-right { -webkit-mask-image: linear-gradient(to left, transparent, #000 18px); mask-image: linear-gradient(to left, transparent, #000 18px); }
+  .tabs-list.more-left.more-right {
+    -webkit-mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+    mask-image: linear-gradient(to right, transparent, #000 18px, #000 calc(100% - 18px), transparent);
+  }
+  .tab-actions {
+    display: flex; align-items: center; gap: 3px; margin-bottom: 3px; flex-shrink: 0;
+  }
   .drag-spacer {
-    flex: 1 1 36px; min-width: 28px; height: 34px; cursor: grab;
+    flex: 1 1 28px; min-width: 24px; height: 32px; cursor: grab;
   }
   .drag-spacer:active { cursor: grabbing; }
   .win-ctls {
     display: flex; align-items: center; gap: 3px; margin-bottom: 4px; flex-shrink: 0;
   }
   .win-btn {
-    width: 28px; height: 26px; padding: 0; border-radius: 6px; font-size: 12px; font-weight: 600;
+    width: 28px; height: 25px; padding: 0; border-radius: 6px; font-size: 12px; font-weight: 600;
     background: transparent; border: 1px solid transparent; color: #94a3b8;
   }
   .win-btn:hover { background: #141b29; border-color: #26324a; color: #ffffff; }
   .win-btn.close-win:hover { background: rgba(239,68,68,0.22); border-color: rgba(239,68,68,0.55); color: #fecaca; }
   .tab {
-    height: 30px; max-width: 210px; min-width: 92px; display: flex; align-items: center; gap: 6px;
-    padding: 0 8px 0 10px; border-radius: 7px 7px 0 0; cursor: pointer;
+    position: relative;
+    height: var(--tab-h); max-width: 220px; min-width: 120px; display: flex; align-items: center; gap: 6px;
+    padding: 0 8px 0 9px; border-radius: 7px 7px 0 0; cursor: pointer;
     background: #0d111a; color: #94a3b8; border: 1px solid #182033; border-bottom: none;
-    font-size: 11.5px; transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
-    flex-shrink: 0;
+    font-size: var(--fs-ui); transition: background 80ms ease, color 80ms ease, border-color 80ms ease;
+    flex: 0 0 auto;
   }
+  .tab.pinned { min-width: 0; max-width: 136px; padding: 0 8px; }
+  .tab.drop-before { box-shadow: inset 2px 0 0 #38bdf8; }
+  .tab.drop-after { box-shadow: inset -2px 0 0 #38bdf8; }
   .tab:hover { background: #141b29; color: #e2e8f0; }
   .tab.active {
     background: #0c0e13; color: #ffffff; border-color: rgba(56,189,248,0.45);
@@ -1391,34 +1806,41 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   }
   .tab.agent { border-color: rgba(245,158,11,0.35); }
   .tab.agent.active { border-color: rgba(245,158,11,0.75); box-shadow: inset 0 2px 0 #f59e0b; }
-  .tab.private { border-color: rgba(168,85,247,0.38); }
+  .tab.private { border-color: rgba(168,85,247,0.38); font-style: italic; }
   .tab.private.active { border-color: rgba(168,85,247,0.78); box-shadow: inset 0 2px 0 #a855f7; }
   .tab .badge {
     font: 700 9px/1 "JetBrains Mono", Consolas, monospace; padding: 2px 4px; border-radius: 4px;
-    flex-shrink: 0;
+    flex-shrink: 0; font-style: normal;
   }
   .tab.human .badge { color: #38bdf8; background: rgba(56,189,248,0.10); }
   .tab.agent .badge { color: #fbbf24; background: rgba(245,158,11,0.14); }
   .tab.private .badge { color: #c084fc; background: rgba(168,85,247,0.16); }
+  .tab .pin-ic { font-size: 9.5px; color: #38bdf8; flex-shrink: 0; font-style: normal; }
   .tab .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tab .close {
     width: 16px; height: 16px; display: grid; place-items: center; border-radius: 4px;
-    font-size: 12px; color: #64748b; flex-shrink: 0;
+    font-size: 12px; color: #64748b; flex-shrink: 0; font-style: normal;
   }
   .tab .close:hover { background: rgba(239,68,68,0.22); color: #fca5a5; }
   .tab-add {
-    height: 24px; margin-bottom: 3px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
+    height: 24px; padding: 0 7px; border-radius: 6px; font-size: 11px; font-weight: 600;
     background: #111622; color: #cbd5e1; border: 1px solid #1e293b; cursor: pointer; flex-shrink: 0;
   }
   .tab-add:hover { border-color: #38bdf8; color: #ffffff; }
-  .tab-add.plus-btn { width: 26px; padding: 0; font-size: 14px; font-weight: 700; }
+  .tab-add.plus-btn { width: 25px; padding: 0; font-size: 14px; font-weight: 700; }
   .tab-add.agent-btn { color: #fbbf24; border-color: rgba(245,158,11,0.35); }
   .tab-add.agent-btn:hover { border-color: #f59e0b; color: #fef3c7; }
   .tab-add.private-btn { color: #c084fc; border-color: rgba(168,85,247,0.38); }
   .tab-add.private-btn:hover { border-color: #a855f7; color: #f3e8ff; }
+  #tabsAllBtn {
+    height: 24px; min-width: 34px; padding: 0 7px; border-radius: 6px;
+    background: #101521; color: #dbe6f5; border: 1px solid #1e293b;
+    font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace; gap: 3px;
+  }
+  #tabsAllBtn:hover, #tabsAllBtn.active-toggle { border-color: #38bdf8; color: #ffffff; }
   .profile-pill {
     margin-bottom: 5px; margin-right: 4px;
-    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 8px; border-radius: 999px;
+    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 7px; border-radius: 999px;
     border: 1px solid rgba(56,189,248,0.32); color: #38bdf8; background: rgba(56,189,248,0.08);
     white-space: nowrap; flex-shrink: 0;
   }
@@ -1429,7 +1851,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     border-color: rgba(168,85,247,0.58); color: #c084fc; background: rgba(168,85,247,0.14);
   }
   .bar {
-    height: 46px; display: flex; align-items: center; gap: 6px;
+    height: var(--bar-h); display: flex; align-items: center; gap: 5px;
     padding: 4px 8px; background: #0c0e13; border-bottom: 1px solid #1c2538;
     overflow: hidden;
   }
@@ -1437,35 +1859,45 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     display: flex; align-items: center; gap: 4px; flex-shrink: 0;
   }
   button {
-    height: 28px; display: inline-flex; align-items: center; justify-content: center;
+    height: var(--ctl-h); display: inline-flex; align-items: center; justify-content: center;
     background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
-    border-radius: 7px; padding: 0 8px; font-size: 11.5px; line-height: 1; cursor: pointer;
+    border-radius: 7px; padding: 0 8px; font-size: var(--fs-ui); line-height: 1; cursor: pointer;
     white-space: nowrap; flex-shrink: 0;
   }
   button:hover { border-color: #38bdf8; color: #ffffff; }
   button.active-toggle {
     border-color: #38bdf8; color: #38bdf8; background: rgba(56,189,248,0.12);
   }
-  .nav-btn { width: 28px; padding: 0; font-size: 12.5px; font-weight: 600; }
+  .nav-btn { width: var(--ctl-h); padding: 0; font-size: 12.5px; font-weight: 600; }
   .omnibox {
-    flex: 1 1 auto; min-width: min(320px, 46vw); height: 32px;
+    flex: 1 1 auto; min-width: min(180px, 28vw); height: calc(var(--ctl-h) + 3px);
     display: flex; align-items: center; gap: 4px;
     padding: 0 4px 0 10px; border-radius: 9px;
     background: #07080b; border: 1px solid #26324a;
   }
   .omnibox:focus-within { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,0.18); }
   #urlIn {
-    flex: 1 1 auto; min-width: 120px; height: 28px; border: none; background: transparent;
+    flex: 1 1 auto; min-width: 110px; height: 26px; border: none; background: transparent;
     color: #f1f5f9; font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
   }
   .omni-btn {
-    height: 24px; padding: 0 7px; border-radius: 6px; font-size: 11px;
+    height: 23px; padding: 0 7px; border-radius: 6px; font-size: 11px;
     background: #111622; border-color: #1e293b;
   }
-  #starBtn { width: 26px; padding: 0; font-size: 13px; }
+  #starBtn { width: 25px; padding: 0; font-size: 13px; }
   #starBtn.saved { color: #facc15; border-color: rgba(250,204,21,0.55); }
+  #agentLoginBtn { width: 26px; padding: 0; font-size: 11.5px; color: #94a3b8; }
+  #agentLoginBtn.allowed {
+    color: #fbbf24; border-color: rgba(245,158,11,0.55); background: rgba(245,158,11,0.14);
+  }
+  #zoomBadge {
+    display: none; height: 23px; padding: 0 6px; border-radius: 6px;
+    font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace;
+    color: #38bdf8; background: rgba(56,189,248,0.10); border-color: rgba(56,189,248,0.38);
+  }
+  #zoomBadge.on { display: inline-flex; }
   .shield-btn {
-    height: 24px; font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace;
+    height: 23px; font: 600 10.5px/1 "JetBrains Mono", Consolas, monospace;
     padding: 0 7px; display: inline-flex; align-items: center; gap: 4px;
     color: #94a3b8; border-color: #1e293b; border-radius: 6px; background: #111622;
   }
@@ -1473,14 +1905,27 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     color: #38bdf8; border-color: rgba(56,189,248,0.45); background: rgba(56,189,248,0.10);
   }
   .eng-pill {
-    height: 28px; display: inline-flex; align-items: center; gap: 6px;
-    padding: 0 8px; border-radius: 7px; background: #111622; border: 1px solid #1c2538;
+    height: var(--ctl-h); display: inline-flex; align-items: center; gap: 5px;
+    padding: 0 7px; border-radius: 7px; background: #111622; border: 1px solid #1c2538;
     font-size: 11px; color: #94a3b8; cursor: pointer;
   }
   .eng-pill:hover { border-color: #38bdf8; color: #ffffff; }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; flex-shrink: 0; }
   .dot.on { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
   .dot.warn { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
+  #agentBanner {
+    height: var(--ctl-h); display: inline-flex; align-items: center; gap: 5px;
+    padding: 0 7px; border-radius: 7px; border: 1px solid #1c2538; background: #101521;
+    font-size: 10.5px; color: #94a3b8; cursor: pointer;
+  }
+  #agentBanner:not(.agent-active) #agentBannerTxt { display: none; }
+  #agentBanner.agent-active {
+    border-color: rgba(168,85,247,0.55); background: rgba(168,85,247,0.16); color: #f3e8ff;
+  }
+  #agentBanner .adot {
+    width: 7px; height: 7px; border-radius: 50%; background: #475569; flex: none;
+  }
+  #agentBanner.agent-active .adot { background: #a855f7; box-shadow: 0 0 7px #a855f7; }
   #menuBtn { width: 30px; padding: 0; font-size: 14px; font-weight: 700; letter-spacing: 1px; }
   #findWrap {
     display: none; align-items: center; gap: 6px; height: 38px;
@@ -1506,36 +1951,21 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   }
   .bm-chip:hover { border-color: #38bdf8; color: #fff; background: #161e2e; }
   .bm-add { color: #38bdf8; border-color: rgba(56,189,248,0.32); }
-  #moreMenu {
-    display: none; position: fixed; top: 86px; right: 8px; width: 256px; z-index: 9999;
-    background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
-    padding: 6px; box-shadow: 0 12px 32px rgba(0,0,0,0.65);
-    flex-direction: column; gap: 3px;
-  }
-  #moreMenu.open { display: flex; }
-  .menu-item {
-    width: 100%; height: 27px; justify-content: space-between; padding: 0 9px;
-    background: transparent; border: 1px solid transparent; border-radius: 6px;
-    font-size: 11.5px; color: #d8e2f0;
-  }
-  .menu-item:hover { background: #141b29; border-color: rgba(56,189,248,0.35); color: #ffffff; }
-  .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; }
-  .menu-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 4px;
-    padding: 2px 4px;
-  }
-  .menu-lbl { font-size: 11px; color: #94a3b8; padding-left: 4px; }
-  .menu-z { height: 24px; padding: 0 8px; font-size: 11px; }
 </style>
 </head>
-<body>
+<body data-density="cozy">
 <div class="chrome-root">
   <div class="tabs" id="tabBar">
     <span class="brand-mark" id="brandDrag" title="AitherBrowser">◈</span>
-    <div class="tabs-list" id="tabStrip">
+    <button id="stageBtn" title="Stages: saved tab arrangements per workspace"><span class="sdot"></span><span id="stageName">Stage 1</span><span class="caret">▾</span></button>
+    <button class="tab-scroll-btn" id="tabsScrollLeft" hidden title="Scroll tabs left">‹</button>
+    <div class="tabs-list" id="tabStrip"></div>
+    <button class="tab-scroll-btn" id="tabsScrollRight" hidden title="Scroll tabs right">›</button>
+    <div class="tab-actions">
       <button class="tab-add plus-btn" id="newHumanTab" title="New Human Tab (Ctrl+T)">+</button>
       <button class="tab-add agent-btn" id="newAgentTab" title="New Isolated Agent Tab (Separate Cookies)">+ Agent</button>
       <button class="tab-add private-btn" id="newPrivateTab" title="New InPrivate Ephemeral Tab (Ctrl+Shift+N)">+ Private</button>
+      <button id="tabsAllBtn" title="Search &amp; Manage Tabs (Ctrl+Shift+A)"><span id="tabsAllCount">1</span> ▾</button>
     </div>
     <div class="drag-spacer" id="winDragSpacer" title="Drag window · Double-click to maximize"></div>
     <span class="profile-pill" id="profilePill">HUMAN</span>
@@ -1547,20 +1977,23 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   </div>
   <div class="bar">
     <div class="nav-group">
-      <button id="railBtn" title="Toggle App Rail &amp; Vertical Tabs (Ctrl+B)">Rail</button>
+      <button id="railBtn" title="Toggle Aither Destination Rail (Ctrl+B)">Rail</button>
       <button class="nav-btn" id="backBtn" title="Back">&lt;</button>
       <button class="nav-btn" id="fwdBtn" title="Forward">&gt;</button>
       <button class="nav-btn" id="relBtn" title="Reload">↻</button>
     </div>
     <div class="omnibox">
-      <input id="urlIn" type="text" value="aither://start" spellcheck="false" />
-      <button class="omni-btn" id="starBtn" title="Bookmark Page">☆</button>
+      <input id="urlIn" type="text" list="urlSugg" value="aither://start" spellcheck="false" placeholder="Search or enter an address (aither://start, aither://engines)..." />
+      <datalist id="urlSugg"></datalist>
+      <button class="omni-btn" id="starBtn" title="Bookmark Page (Ctrl+D)">☆</button>
+      <button class="omni-btn" id="agentLoginBtn" title="Let agent use my sign-in on this site (off by default)">⚷</button>
+      <button class="omni-btn" id="zoomBadge" title="Zoom level — click to reset to 100% (Ctrl+0)">100%</button>
       <button class="shield-btn on" id="shieldBtn" title="Toggle AitherShield Adblock &amp; Tracker Blocker">Shield <span id="shieldCount">0</span></button>
       <button class="omni-btn" id="goBtn">Go</button>
     </div>
     <div class="right-group">
       <button id="splitBtn" title="Toggle Split-Pane View">Split</button>
-      <button id="termBtn" title="Toggle Bottom awsh Terminal Drawer">Term</button>
+      <button id="termBtn" title="Toggle Bottom awsh Terminal Drawer (Ctrl+`)">Term</button>
       <button id="dockRailsBtn" title="Attach/Detach Left Rail &amp; Right awcopilot to Browser Edges">Dock</button>
       <button id="sidecarBtn" title="Toggle awcopilot Sidecar">awcopilot</button>
       <button class="eng-pill" id="engPill" title="Browser Engines (Chuzz / Obscura)">
@@ -1568,7 +2001,8 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
         <span class="dot" id="obscuraDot"></span>
         <span>Engines</span>
       </button>
-      <button id="menuBtn" title="More Tools &amp; Pages">⋯</button>
+      <button id="agentBanner" title="You are browsing. Click to open an isolated Agent tab or hand off."><span class="adot"></span><span id="agentBannerTxt">Human</span></button>
+      <button id="menuBtn" title="More Tools, Density &amp; Pages">⋯</button>
     </div>
   </div>
   <div id="bmBar" role="toolbar" aria-label="Bookmarks Bar"></div>
@@ -1583,7 +2017,14 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
 (() => {
   const API = window.location.origin;
   const inp = document.getElementById("urlIn");
+  const urlSugg = document.getElementById("urlSugg");
   const tabStrip = document.getElementById("tabStrip");
+  const tabsScrollLeft = document.getElementById("tabsScrollLeft");
+  const tabsScrollRight = document.getElementById("tabsScrollRight");
+  const stageBtn = document.getElementById("stageBtn");
+  const stageName = document.getElementById("stageName");
+  const tabsAllBtn = document.getElementById("tabsAllBtn");
+  const tabsAllCount = document.getElementById("tabsAllCount");
   const newHumanBtn = document.getElementById("newHumanTab");
   const newAgentBtn = document.getElementById("newAgentTab");
   const newPrivateBtn = document.getElementById("newPrivateTab");
@@ -1596,6 +2037,10 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   const shieldBtn = document.getElementById("shieldBtn");
   const shieldCount = document.getElementById("shieldCount");
   const starBtn = document.getElementById("starBtn");
+  const agentLoginBtn = document.getElementById("agentLoginBtn");
+  const zoomBadge = document.getElementById("zoomBadge");
+  const agentBanner = document.getElementById("agentBanner");
+  const agentBannerTxt = document.getElementById("agentBannerTxt");
   const bmBar = document.getElementById("bmBar");
   const findWrap = document.getElementById("findWrap");
   const findIn = document.getElementById("findIn");
@@ -1607,8 +2052,10 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   let bookmarksCache = [];
   let bookmarksBarOpen = false;
   let adblockEnabled = true;
+  let agentCookieSites = new Set();
+  let dragTabId = 0;
+  let suggestSeq = 0;
 
-  // Suppress default WebView2 browser context menu on chrome (keep native copy/paste in URL/Find inputs)
   document.addEventListener("contextmenu", (e) => {
     if (e.target && e.target.closest && e.target.closest("input, textarea")) return;
     e.preventDefault();
@@ -1632,8 +2079,32 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     }
   }
   function computeTargetChromeCss() {
-    return 92 + (bookmarksBarOpen ? 30 : 0) + (findWrap.classList.contains("open") ? 38 : 0);
+    const d = document.body.dataset.density || "cozy";
+    const base = d === "compact" ? 76 : (d === "comfortable" ? 94 : 86);
+    return Math.max(92, base) + (bookmarksBarOpen ? 30 : 0) + (findWrap.classList.contains("open") ? 38 : 0);
   }
+  function updateStripOverflow() {
+    const over = tabStrip.scrollWidth > tabStrip.clientWidth + 2;
+    const moreL = over && tabStrip.scrollLeft > 2;
+    const moreR = over && (tabStrip.scrollLeft + tabStrip.clientWidth < tabStrip.scrollWidth - 2);
+    tabStrip.classList.toggle("more-left", moreL);
+    tabStrip.classList.toggle("more-right", moreR);
+    tabsScrollLeft.hidden = !over;
+    tabsScrollRight.hidden = !over;
+  }
+  tabsScrollLeft.addEventListener("click", () => { tabStrip.scrollLeft -= 180; setTimeout(updateStripOverflow, 140); });
+  tabsScrollRight.addEventListener("click", () => { tabStrip.scrollLeft += 180; setTimeout(updateStripOverflow, 140); });
+  tabStrip.addEventListener("scroll", updateStripOverflow);
+  tabStrip.addEventListener("wheel", (e) => {
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+      tabStrip.scrollLeft += e.deltaY;
+      updateStripOverflow();
+    }
+  }, { passive: true });
+  tabStrip.addEventListener("dblclick", (e) => {
+    if (e.target === tabStrip) send("new-tab", { profile: "human", url: "aither://start" });
+  });
+
   function renderBookmarksBar() {
     if (!bmBar) return;
     bmBar.textContent = "";
@@ -1692,6 +2163,12 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
       }).catch(() => {});
     } catch {}
   }
+  function hostOf(raw) {
+    try {
+      const u = new URL(String(raw || ""));
+      return (u.protocol === "http:" || u.protocol === "https:") ? u.hostname.toLowerCase() : "";
+    } catch { return ""; }
+  }
   function normUrl(raw) {
     let u = String(raw || "").trim();
     if (!u) return "";
@@ -1702,6 +2179,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
       else if (p.startsWith("downloads")) u = API + "/aither-page/downloads";
       else if (p.startsWith("extensions")) u = API + "/aither-page/extensions";
       else if (p.startsWith("passwords")) u = API + "/aither-page/passwords";
+      else if (p.startsWith("pins") || p.startsWith("boards")) u = API + "/pins-board";
       else if (p.startsWith("engines") || p.startsWith("settings")) u = API + "/aither-page/engines";
       else if (p.startsWith("start") || p.startsWith("newtab") || p === "") u = API + "/aither-page/start";
       else if (p.startsWith("one")) u = "https://app.aitherium.com/one";
@@ -1713,10 +2191,21 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     }
     return u;
   }
-  function refreshStar() {
-    const saved = bookmarkedUrls.has(inp.value.trim());
+  function refreshStarAndSignIn() {
+    const cur = inp.value.trim();
+    const saved = bookmarkedUrls.has(cur);
     starBtn.textContent = saved ? "★" : "☆";
     starBtn.classList.toggle("saved", saved);
+    const h = hostOf(cur);
+    const isLocal = !h || h === "127.0.0.1" || h === "localhost";
+    agentLoginBtn.disabled = isLocal;
+    const allowed = !isLocal && agentCookieSites.has(h);
+    agentLoginBtn.classList.toggle("allowed", allowed);
+    agentLoginBtn.title = isLocal
+      ? "Agent sign-in sharing applies to external websites"
+      : (allowed
+        ? "Agent sign-in ALLOWED on " + h + " — click to revoke"
+        : "Let agent use my sign-in on " + h + " (off by default)");
   }
   function renderShield(cfg) {
     if (!cfg || typeof cfg !== "object") return;
@@ -1730,19 +2219,24 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   }
   async function syncEnginesAndLibrary() {
     try {
-      const [eng, lib, adb] = await Promise.all([
+      const [eng, lib, adb, lay] = await Promise.all([
         fetch(API + "/api/browser/engines").then((r) => r.json()).catch(() => null),
         fetch(API + "/api/browser/library").then((r) => r.json()).catch(() => null),
         fetch(API + "/api/browser/adblock").then((r) => r.json()).catch(() => null),
+        fetch(API + "/api/browser/layout").then((r) => r.json()).catch(() => null),
       ]);
       if (eng) {
         chuzzDot.className = "dot" + (eng.chuzz && eng.chuzz.installed ? " on" : "");
         obscuraDot.className = "dot" + (eng.obscura && eng.obscura.reachable ? " warn" : "");
       }
       if (lib && Array.isArray(lib.bookmarks)) {
+        bookmarksCache = lib.bookmarks;
         bookmarkedUrls = new Set(lib.bookmarks.map((b) => b.url));
-        refreshStar();
       }
+      if (lay && Array.isArray(lay.agent_cookie_sites)) {
+        agentCookieSites = new Set(lay.agent_cookie_sites.map((s) => String(s || "").toLowerCase()));
+      }
+      refreshStarAndSignIn();
       if (adb) renderShield(adb);
     } catch {}
   }
@@ -1750,10 +2244,27 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     const u = normUrl(raw);
     if (!u) return;
     inp.value = u;
-    refreshStar();
+    refreshStarAndSignIn();
     send("close-menu");
     send("navigate", { url: u });
   }
+  inp.addEventListener("input", async () => {
+    const seq = ++suggestSeq;
+    try {
+      const res = await fetch(API + "/api/browser/suggest?q=" + encodeURIComponent(inp.value.trim()))
+        .then((r) => r.json())
+        .catch(() => null);
+      if (seq !== suggestSeq || !res || !Array.isArray(res.items)) return;
+      urlSugg.textContent = "";
+      for (const row of res.items) {
+        const opt = document.createElement("option");
+        opt.value = String(row.url || "");
+        const prefix = row.kind === "bookmark" ? "★ " : (row.kind === "agent" ? "agent · " : "");
+        opt.label = prefix + String(row.title || row.url || "");
+        urlSugg.appendChild(opt);
+      }
+    } catch {}
+  });
   document.getElementById("winDragSpacer").addEventListener("mousedown", (e) => {
     if (e.button === 0) send("win-drag");
   });
@@ -1765,15 +2276,34 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   document.getElementById("winMaxBtn").addEventListener("click", () => send("win-maximize"));
   document.getElementById("winCloseBtn").addEventListener("click", () => send("win-close"));
 
+  stageBtn.addEventListener("click", (e) => { e.stopPropagation(); send("toggle-stages"); });
+  tabsAllBtn.addEventListener("click", (e) => { e.stopPropagation(); send("toggle-tab-manager"); });
   document.getElementById("goBtn").addEventListener("click", () => nav(inp.value));
   inp.addEventListener("keydown", (e) => { if (e.key === "Enter") nav(inp.value); });
   document.getElementById("backBtn").addEventListener("click", () => send("back"));
   document.getElementById("fwdBtn").addEventListener("click", () => send("forward"));
   document.getElementById("relBtn").addEventListener("click", () => send("reload"));
   document.getElementById("engPill").addEventListener("click", () => nav("aither://engines"));
+  zoomBadge.addEventListener("click", () => send("zoom-reset"));
+  agentBanner.addEventListener("click", () => send("new-tab", { profile: "agent", url: normUrl(inp.value) || "aither://start" }));
   menuBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     send("toggle-menu", { url: normUrl(inp.value) });
+  });
+  agentLoginBtn.addEventListener("click", async () => {
+    const h = hostOf(inp.value.trim());
+    if (!h) return;
+    try {
+      const res = await fetch(API + "/api/browser/agent-signin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host: h }),
+      }).then((r) => r.json());
+      if (res && Array.isArray(res.sites)) {
+        agentCookieSites = new Set(res.sites.map((s) => String(s || "").toLowerCase()));
+        refreshStarAndSignIn();
+      }
+    } catch {}
   });
   starBtn.addEventListener("click", async () => {
     const u = inp.value.trim();
@@ -1786,7 +2316,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
       if (res && Array.isArray(res.bookmarks)) {
         bookmarksCache = res.bookmarks;
         bookmarkedUrls = new Set(res.bookmarks.map((b) => b.url));
-        refreshStar();
+        refreshStarAndSignIn();
         if (bookmarksBarOpen) renderBookmarksBar();
       }
     } catch {}
@@ -1822,9 +2352,13 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     if (kind === "focus-url") { send("close-menu"); inp.focus(); inp.select(); }
     else if (kind === "open-find") { send("close-menu"); setFindOpen(true); }
     else if (kind === "toggle-bookmarks-bar") { send("close-menu"); setBookmarksBarOpen(!bookmarksBarOpen); }
+    else if (kind === "open-tab-manager") { send("toggle-tab-manager"); }
+    else if (kind === "toggle-bookmark") { starBtn.click(); }
   };
-  window.__setBrowserMenuOpen = (open) => {
-    menuBtn.classList.toggle("active-toggle", Boolean(open));
+  window.__setBrowserMenuOpen = (open, mode) => {
+    menuBtn.classList.toggle("active-toggle", Boolean(open) && (!mode || mode === "main"));
+    stageBtn.classList.toggle("active-toggle", Boolean(open) && mode === "stages");
+    tabsAllBtn.classList.toggle("active-toggle", Boolean(open) && mode === "tabmanager");
   };
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -1838,6 +2372,9 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     if (e.shiftKey && k === "n") {
       e.preventDefault();
       send("new-tab", { profile: "private", url: "aither://start" });
+    } else if (e.shiftKey && k === "a") {
+      e.preventDefault();
+      send("toggle-tab-manager");
     } else if (e.shiftKey && k === "t") {
       e.preventDefault();
       send("reopen-closed-tab");
@@ -1847,6 +2384,12 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     } else if (!e.shiftKey && k === "b") {
       e.preventDefault();
       send("toggle-rail");
+    } else if (!e.shiftKey && k === "d") {
+      e.preventDefault();
+      starBtn.click();
+    } else if (k === "`") {
+      e.preventDefault();
+      send("toggle-terminal");
     } else if (e.key === "Tab") {
       e.preventDefault();
       send(e.shiftKey ? "prev-tab" : "next-tab");
@@ -1884,6 +2427,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   window.addEventListener("resize", () => {
     setTimeout(reportChromeHeight, 30);
     setTimeout(reportWebviewMetrics, 50);
+    setTimeout(updateStripOverflow, 60);
   });
   setTimeout(reportChromeHeight, 60);
   setTimeout(reportChromeHeight, 350);
@@ -1891,10 +2435,24 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   syncEnginesAndLibrary();
   setInterval(syncEnginesAndLibrary, 15000);
 
-  window.__setBrowserUrl = (u) => { if (u) { inp.value = u; refreshStar(); } };
+  window.__setBrowserUrl = (u) => { if (u) { inp.value = u; refreshStarAndSignIn(); } };
   window.__setBrowserState = (st) => {
     if (!st || !Array.isArray(st.tabs)) return;
     activeId = st.activeTabId || 0;
+    if (st.uiDensity && document.body.dataset.density !== st.uiDensity) {
+      document.body.dataset.density = st.uiDensity;
+      setTimeout(reportChromeHeight, 30);
+    }
+    const z = Number(st.zoomPct) || 100;
+    zoomBadge.textContent = z + "%";
+    zoomBadge.classList.toggle("on", z !== 100);
+    if (st.stage) {
+      stageName.textContent = String(st.stage.activeName || "Stage 1");
+      const ws = String(st.stage.workspace || "").trim();
+      stageBtn.classList.toggle("bound", Boolean(ws));
+      stageBtn.title = ws ? ("Stage: " + stageName.textContent + " · Workspace " + ws) : ("Stage: " + stageName.textContent + " · Personal session");
+    }
+    tabsAllCount.textContent = String(st.tabs.length);
     railBtn.classList.toggle("active-toggle", Boolean(st.railOpen));
     sidecarBtn.classList.toggle("active-toggle", Boolean(st.sidecarOpen));
     splitBtn.classList.toggle("active-toggle", Boolean(st.splitOpen));
@@ -1904,43 +2462,82 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
       setBookmarksBarOpen(st.bookmarksBarOpen);
     }
     if (st.adblock) renderShield(st.adblock);
-    while (tabStrip.firstChild && tabStrip.firstChild !== newHumanBtn) {
-      tabStrip.removeChild(tabStrip.firstChild);
-    }
+    tabStrip.textContent = "";
     let activeTab = null;
+    let activeEl = null;
+    let hasAgentTab = false;
     for (const t of st.tabs) {
       const prof = String(t.profile || "human").toLowerCase();
+      if (prof === "agent") hasAgentTab = true;
       const cls = prof === "agent" ? "agent" : (prof === "private" ? "private" : "human");
       const el = document.createElement("div");
-      el.className = "tab " + cls + (t.id === activeId ? " active" : "");
-      if (t.id === activeId) activeTab = t;
+      el.className = "tab " + cls + (t.id === activeId ? " active" : "") + (t.pinned ? " pinned" : "");
+      el.draggable = true;
+      if (t.id === activeId) { activeTab = t; activeEl = el; }
+      if (t.pinned) {
+        const pinIc = document.createElement("span");
+        pinIc.className = "pin-ic";
+        pinIc.textContent = "●";
+        pinIc.title = "Pinned tab";
+        el.appendChild(pinIc);
+      }
       const badge = document.createElement("span");
       badge.className = "badge";
       badge.textContent = cls === "agent" ? "AGENT" : (cls === "private" ? "PRIV" : "◈");
       const title = document.createElement("span");
       title.className = "title";
       title.textContent = String(t.title || t.url || "Tab");
-      const close = document.createElement("span");
-      close.className = "close";
-      close.textContent = "×";
-      close.title = "Close Tab";
-      close.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
-      el.append(badge, title, close);
+      el.append(badge, title);
+      if (!t.pinned) {
+        const close = document.createElement("span");
+        close.className = "close";
+        close.textContent = "×";
+        close.title = "Close Tab";
+        close.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
+        el.appendChild(close);
+      }
       el.addEventListener("click", () => send("switch-tab", { id: t.id }));
+      el.addEventListener("auxclick", (ev) => {
+        if (ev.button === 1 && !t.pinned) { ev.preventDefault(); send("close-tab", { id: t.id }); }
+      });
       el.addEventListener("contextmenu", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         send("open-tab-menu", { id: t.id, x: Math.round(ev.clientX), y: Math.round(ev.clientY) });
       });
-      tabStrip.insertBefore(el, newHumanBtn);
+      el.addEventListener("dragstart", (ev) => {
+        dragTabId = t.id;
+        if (ev.dataTransfer) ev.dataTransfer.effectAllowed = "move";
+      });
+      el.addEventListener("dragover", (ev) => {
+        if (!dragTabId || dragTabId === t.id) return;
+        ev.preventDefault();
+        el.classList.add("drop-before");
+      });
+      el.addEventListener("dragleave", () => { el.classList.remove("drop-before", "drop-after"); });
+      el.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        el.classList.remove("drop-before", "drop-after");
+        if (dragTabId && dragTabId !== t.id) {
+          send("reorder-tab", { fromId: dragTabId, toId: t.id });
+        }
+        dragTabId = 0;
+      });
+      tabStrip.appendChild(el);
     }
+    if (activeEl && activeEl.scrollIntoView) {
+      activeEl.scrollIntoView({ inline: "nearest", block: "nearest" });
+    }
+    updateStripOverflow();
     if (activeTab) {
       if (document.activeElement !== inp && activeTab.url) inp.value = String(activeTab.url);
       const prof = String(activeTab.profile || "human").toLowerCase();
       profilePill.textContent = prof === "agent" ? "AGENT" : (prof === "private" ? "PRIVATE" : "HUMAN");
       profilePill.classList.toggle("agent", prof === "agent");
       profilePill.classList.toggle("private", prof === "private");
-      refreshStar();
+      agentBanner.classList.toggle("agent-active", prof === "agent" || hasAgentTab);
+      agentBannerTxt.textContent = prof === "agent" ? "Agent Tab" : (hasAgentTab ? "Agent Live" : "Human");
+      refreshStarAndSignIn();
     }
   };
 })();
@@ -1948,8 +2545,8 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
-/// Dedicated floating frameless Obsidian popup menu for AitherBrowser (`⋯` overflow & tab right-click).
-/// Floats directly over the webpage with ZERO chrome resize, ZERO page jump, and ZERO white flash.
+/// Dedicated floating frameless Obsidian popup for AitherBrowser (`⋯` overflow, tab context menu,
+/// `awnix0` Stages switcher, and `Ctrl+Shift+A` Tab Manager). Floats cleanly over live pages.
 pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -1965,33 +2562,80 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
   }
   .menu-shell {
     width: 100%; height: 100%; display: flex; flex-direction: column; gap: 3px;
-    padding: 6px; background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
+    padding: 7px; background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
+    overflow: hidden;
   }
   .menu-item {
-    width: 100%; height: 28px; display: flex; align-items: center; justify-content: space-between;
+    width: 100%; height: 27px; display: flex; align-items: center; justify-content: space-between;
     padding: 0 9px; background: transparent; border: 1px solid transparent; border-radius: 6px;
-    font-size: 11.5px; color: #d8e2f0; cursor: pointer;
+    font-size: 11.5px; color: #d8e2f0; cursor: pointer; flex: none;
   }
   .menu-item:hover { background: #141b29; border-color: rgba(56,189,248,0.35); color: #ffffff; }
   .menu-item .k { font: 600 10px/1 "JetBrains Mono", Consolas, monospace; color: #64748b; }
   .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; flex: none; }
   .menu-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 4px;
+    display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 4px; flex: none;
   }
   .menu-lbl { font-size: 11px; color: #94a3b8; padding-left: 5px; }
   .z-grp { display: flex; align-items: center; gap: 4px; }
   .menu-z {
-    height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
+    height: 23px; padding: 0 7px; border-radius: 6px; font-size: 10.5px; cursor: pointer;
     background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
   }
-  .menu-z:hover { border-color: #38bdf8; color: #ffffff; }
+  .menu-z:hover, .menu-z.on { border-color: #38bdf8; color: #ffffff; background: rgba(56,189,248,0.14); }
   .hidden { display: none !important; }
+  .pop-title {
+    font: 700 10.5px/1 "JetBrains Mono", Consolas, monospace; letter-spacing: 0.08em;
+    text-transform: uppercase; color: #38bdf8; padding: 2px 4px 4px;
+  }
+  .pop-in {
+    width: 100%; height: 28px; padding: 0 9px; border-radius: 7px;
+    background: #07080b; border: 1px solid #26324a; color: #f8fafc;
+    font: 11.5px Inter, "Segoe UI", sans-serif; outline: none; flex: 1; min-width: 0;
+  }
+  .pop-in:focus { border-color: #38bdf8; }
+  .pop-row { display: flex; align-items: center; gap: 4px; flex: none; }
+  .pop-btn {
+    height: 26px; padding: 0 8px; border-radius: 6px; border: 1px solid #1e293b;
+    background: #141925; color: #dbe6f5; font-size: 11px; font-weight: 600; cursor: pointer; flex: none;
+  }
+  .pop-btn:hover { border-color: #38bdf8; color: #ffffff; }
+  .pop-btn.danger:hover { border-color: #f43f5e; color: #fda4af; }
+  .pop-list {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 3px;
+    padding-right: 2px;
+  }
+  .pop-list::-webkit-scrollbar { width: 4px; }
+  .pop-list::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 99px; }
+  .pop-sec {
+    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; letter-spacing: 0.07em;
+    text-transform: uppercase; color: #64748b; padding: 5px 4px 2px;
+  }
+  .pop-card {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 7px;
+    border: 1px solid #182033; background: #0f131d; color: #e2e8f0; cursor: pointer;
+  }
+  .pop-card:hover { border-color: rgba(56,189,248,0.45); background: #141b29; }
+  .pop-card.active { border-color: #38bdf8; background: rgba(56,189,248,0.12); }
+  .pop-card-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+  .pop-card-t { font-size: 11.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pop-card-s { font-size: 10px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pop-chip {
+    padding: 1px 5px; border-radius: 4px; font: 600 9.5px/1.3 "JetBrains Mono", Consolas, monospace;
+    background: #141b29; border: 1px solid #26324a; color: #38bdf8; flex: none;
+  }
+  .pop-icon {
+    width: 22px; height: 22px; border-radius: 5px; border: none; background: transparent;
+    color: #94a3b8; cursor: pointer; font-size: 11px; flex: none;
+  }
+  .pop-icon:hover { background: #1e293b; color: #fff; }
+  .pop-note { font-size: 10.5px; color: #64748b; padding: 2px 4px; }
 </style>
 </head>
 <body>
 <div class="menu-shell" id="mainMenu">
   <button class="menu-item" data-u="aither://start"><span>Obsidian Start</span><span class="k">aither://start</span></button>
-  <button class="menu-item" data-u="aither://bookmarks"><span>Bookmarks</span><span class="k">Ctrl+B</span></button>
+  <button class="menu-item" data-u="aither://bookmarks"><span>Bookmarks</span><span class="k">Ctrl+Shift+O</span></button>
   <button class="menu-item" data-u="aither://history"><span>History</span><span class="k">Ctrl+H</span></button>
   <button class="menu-item" data-u="aither://downloads"><span>Downloads</span><span class="k">Ctrl+J</span></button>
   <button class="menu-item" data-u="aither://passwords"><span>Passwords</span><span class="k">Vault</span></button>
@@ -2007,30 +2651,88 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
       <button class="menu-z" id="zoomInBtn">+</button>
     </div>
   </div>
+  <div class="menu-row">
+    <span class="menu-lbl">Density</span>
+    <div class="z-grp">
+      <button class="menu-z" data-dens="compact">Compact</button>
+      <button class="menu-z" data-dens="cozy">Cozy</button>
+      <button class="menu-z" data-dens="comfortable">Comfy</button>
+    </div>
+  </div>
   <button class="menu-item" id="bmBarBtn"><span>Bookmarks Bar</span><span class="k">Ctrl+Shift+B</span></button>
-  <button class="menu-item" id="railToggleBtn"><span>App Rail &amp; Tabs</span><span class="k">Ctrl+B</span></button>
+  <button class="menu-item" id="railToggleBtn"><span>Destination Rail</span><span class="k">Ctrl+B</span></button>
   <button class="menu-item" id="reopenTabBtn"><span>Reopen Closed Tab</span><span class="k">Ctrl+Shift+T</span></button>
   <div class="menu-sep"></div>
   <button class="menu-item" id="importBtn"><span>Import Bookmarks</span><span class="k">Edge / Chrome</span></button>
   <button class="menu-item" id="popoutBtn"><span>Popout Tab</span><span class="k">New Window</span></button>
   <button class="menu-item" id="chuzzBtn"><span>Open in Chuzz</span><span class="k">Blitz</span></button>
   <button class="menu-item" id="obscuraBtn"><span>Open in Obscura</span><span class="k">:3000</span></button>
+  <button class="menu-item" id="chromiumExtBtn"><span>Open in Chromium</span><span class="k">CRX / MV3</span></button>
 </div>
+
 <div class="menu-shell hidden" id="tabMenu">
   <button class="menu-item" id="tmReload"><span>Reload Tab</span><span class="k">Ctrl+R</span></button>
+  <button class="menu-item" id="tmPin"><span id="tmPinLbl">Pin Tab</span><span class="k">Keep left</span></button>
   <button class="menu-item" id="tmDup"><span>Duplicate Tab</span><span class="k">Clone</span></button>
   <button class="menu-item" id="tmPopout"><span>Popout to Window</span><span class="k">Window</span></button>
   <div class="menu-sep"></div>
+  <button class="menu-item" id="tmCloseOthers"><span>Close Other Tabs</span><span class="k">Unpinned</span></button>
   <button class="menu-item" id="tmClose"><span>Close Tab</span><span class="k">Ctrl+W</span></button>
 </div>
+
+<div class="menu-shell hidden" id="stagesMenu">
+  <div class="pop-title">Stages · Workspace Tab Sets</div>
+  <div class="pop-list" id="stagesList"></div>
+  <div class="menu-sep"></div>
+  <div class="pop-row">
+    <input class="pop-in" id="stageNameIn" type="text" maxlength="40" placeholder="Stage name (e.g. Aitherium)" />
+    <button class="pop-btn" id="stageNewBtn">New</button>
+    <button class="pop-btn" id="stageRenameBtn">Rename</button>
+  </div>
+  <div class="pop-row">
+    <input class="pop-in" id="stageWsIn" type="text" maxlength="48" placeholder="Workspace slug (garg, aitherium)" />
+    <button class="pop-btn" id="stageAssignBtn">Assign</button>
+    <button class="pop-btn danger" id="stageDelBtn">Delete</button>
+  </div>
+  <div class="pop-note" id="stageNote">Each stage remembers its own open tabs and workspace label.</div>
+</div>
+
+<div class="menu-shell hidden" id="tabManagerMenu">
+  <div class="pop-title">Tab Manager · Ctrl+Shift+A</div>
+  <div class="pop-row">
+    <input class="pop-in" id="tmSearchIn" type="search" placeholder="Search open &amp; recently closed tabs..." />
+  </div>
+  <div class="pop-row">
+    <button class="pop-btn" id="tmNewBtn">+ New</button>
+    <button class="pop-btn" id="tmReopenBtn">↻ Reopen</button>
+    <button class="pop-btn" id="tmCloseOthersBtn">Close others</button>
+    <button class="pop-btn danger" id="tmCloseAllBtn">Close all</button>
+  </div>
+  <div class="pop-list" id="tmList"></div>
+</div>
+
 <script>
 (() => {
   const API = window.location.origin;
   const mainMenu = document.getElementById("mainMenu");
   const tabMenu = document.getElementById("tabMenu");
+  const stagesMenu = document.getElementById("stagesMenu");
+  const tabManagerMenu = document.getElementById("tabManagerMenu");
   const zoomResetBtn = document.getElementById("zoomResetBtn");
+  const tmPinLbl = document.getElementById("tmPinLbl");
+  const stagesList = document.getElementById("stagesList");
+  const stageNameIn = document.getElementById("stageNameIn");
+  const stageWsIn = document.getElementById("stageWsIn");
+  const stageDelBtn = document.getElementById("stageDelBtn");
+  const stageNote = document.getElementById("stageNote");
+  const tmSearchIn = document.getElementById("tmSearchIn");
+  const tmList = document.getElementById("tmList");
   let currentUrl = "";
   let targetTabId = 0;
+  let activeStageId = "";
+  let cachedTabs = [];
+  let cachedClosed = [];
+  let cachedActiveTabId = 0;
 
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   function send(act, extra) {
@@ -2038,19 +2740,141 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
       window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
     }
   }
+  function renderStagesPopup(st) {
+    stagesList.textContent = "";
+    const list = (st && Array.isArray(st.list)) ? st.list : [];
+    activeStageId = String((st && st.activeId) || "");
+    for (const s of list) {
+      const card = document.createElement("div");
+      card.className = "pop-card" + (s.active ? " active" : "");
+      const main = document.createElement("div");
+      main.className = "pop-card-main";
+      const t = document.createElement("div");
+      t.className = "pop-card-t";
+      t.textContent = String(s.name || "Stage");
+      const sub = document.createElement("div");
+      sub.className = "pop-card-s";
+      sub.textContent = (s.tabs || 0) + " tab(s)" + (s.workspace ? (" · workspace " + s.workspace) : " · personal");
+      main.append(t, sub);
+      card.appendChild(main);
+      if (s.workspace) {
+        const chip = document.createElement("span");
+        chip.className = "pop-chip";
+        chip.textContent = String(s.workspace);
+        card.appendChild(chip);
+      }
+      card.addEventListener("click", () => {
+        send("close-menu");
+        if (!s.active) send("stage-switch", { stageId: s.id });
+      });
+      stagesList.appendChild(card);
+    }
+    stageDelBtn.disabled = list.length <= 1;
+    stageNameIn.value = String((st && st.activeName) || "");
+    stageWsIn.value = String((st && st.workspace) || "");
+    stageNote.textContent = (st && st.workspace)
+      ? ("Active stage bound to workspace " + st.workspace + ".")
+      : "Personal session stage. Assign a workspace label or create a new stage.";
+  }
+  function renderTabManager() {
+    tmList.textContent = "";
+    const q = tmSearchIn.value.trim().toLowerCase();
+    const openMatches = cachedTabs.filter((t) =>
+      !q || String(t.title || "").toLowerCase().includes(q) || String(t.url || "").toLowerCase().includes(q)
+    );
+    const sec1 = document.createElement("div");
+    sec1.className = "pop-sec";
+    sec1.textContent = "Open Tabs (" + openMatches.length + ")";
+    tmList.appendChild(sec1);
+    for (const t of openMatches) {
+      const row = document.createElement("div");
+      row.className = "pop-card" + (t.id === cachedActiveTabId ? " active" : "");
+      const main = document.createElement("div");
+      main.className = "pop-card-main";
+      const tt = document.createElement("div");
+      tt.className = "pop-card-t";
+      tt.textContent = (t.pinned ? "● " : "") + String(t.title || t.url || "Tab");
+      const ss = document.createElement("div");
+      ss.className = "pop-card-s";
+      ss.textContent = String(t.url || "");
+      main.append(tt, ss);
+      const pinB = document.createElement("button");
+      pinB.className = "pop-icon";
+      pinB.textContent = t.pinned ? "◆" : "◇";
+      pinB.title = t.pinned ? "Unpin tab" : "Pin tab";
+      pinB.addEventListener("click", (ev) => { ev.stopPropagation(); send("pin-tab", { id: t.id }); send("close-menu"); });
+      const xB = document.createElement("button");
+      xB.className = "pop-icon";
+      xB.textContent = "×";
+      xB.title = "Close tab";
+      xB.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); send("close-menu"); });
+      row.append(main, pinB, xB);
+      row.addEventListener("click", () => { send("switch-tab", { id: t.id }); send("close-menu"); });
+      tmList.appendChild(row);
+    }
+    const closedMatches = cachedClosed.filter((c) =>
+      !q || String(c.url || "").toLowerCase().includes(q)
+    );
+    if (closedMatches.length > 0) {
+      const sec2 = document.createElement("div");
+      sec2.className = "pop-sec";
+      sec2.textContent = "Recently Closed (" + closedMatches.length + ")";
+      tmList.appendChild(sec2);
+      for (const c of closedMatches.slice(0, 8)) {
+        const row = document.createElement("div");
+        row.className = "pop-card";
+        const main = document.createElement("div");
+        main.className = "pop-card-main";
+        const tt = document.createElement("div");
+        tt.className = "pop-card-t";
+        tt.textContent = String(c.url || "").replace(/^https?:\/\//, "");
+        const ss = document.createElement("div");
+        ss.className = "pop-card-s";
+        ss.textContent = "Click to reopen (" + String(c.profile || "human") + ")";
+        main.append(tt, ss);
+        row.appendChild(main);
+        row.addEventListener("click", () => {
+          send("new-tab", { profile: c.profile || "human", url: c.url });
+          send("close-menu");
+        });
+        tmList.appendChild(row);
+      }
+    }
+  }
   window.__setBrowserMenuMode = (opts) => {
     const o = opts || {};
     currentUrl = String(o.url || "");
     targetTabId = Number(o.tabId || 0);
     if (o.zoomPct) zoomResetBtn.textContent = String(o.zoomPct) + "%";
-    const isTab = o.mode === "tab";
-    mainMenu.classList.toggle("hidden", isTab);
-    tabMenu.classList.toggle("hidden", !isTab);
+    tmPinLbl.textContent = o.pinned ? "Unpin Tab" : "Pin Tab";
+    const dens = String(o.uiDensity || "cozy");
+    document.querySelectorAll("[data-dens]").forEach((b) => b.classList.toggle("on", b.dataset.dens === dens));
+    const mode = String(o.mode || "main");
+    mainMenu.classList.toggle("hidden", mode !== "main");
+    tabMenu.classList.toggle("hidden", mode !== "tab");
+    stagesMenu.classList.toggle("hidden", mode !== "stages");
+    tabManagerMenu.classList.toggle("hidden", mode !== "tabmanager");
+    if (mode === "stages") {
+      renderStagesPopup(o.stages || {});
+    } else if (mode === "tabmanager") {
+      cachedTabs = Array.isArray(o.tabs) ? o.tabs : [];
+      cachedClosed = Array.isArray(o.closedTabs) ? o.closedTabs : [];
+      cachedActiveTabId = Number(o.activeTabId || 0);
+      tmSearchIn.value = "";
+      renderTabManager();
+      setTimeout(() => tmSearchIn.focus(), 30);
+    }
   };
   document.querySelectorAll("[data-u]").forEach((b) => {
     b.addEventListener("click", () => {
       send("close-menu");
       send("navigate", { url: b.dataset.u });
+    });
+  });
+  document.querySelectorAll("[data-dens]").forEach((b) => {
+    b.addEventListener("click", () => {
+      send("set-density", { density: b.dataset.dens });
+      send("close-menu");
     });
   });
   document.getElementById("findBtn").addEventListener("click", () => { send("close-menu"); send("menu-find"); });
@@ -2093,10 +2917,47 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
       if (!r || !r.ok) send("navigate", { url: "aither://engines" });
     } catch { send("navigate", { url: "aither://engines" }); }
   });
+  document.getElementById("chromiumExtBtn").addEventListener("click", async () => {
+    send("close-menu");
+    try {
+      await fetch(API + "/api/browser/launch-chromium-ext", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: currentUrl || "https://www.openaw.org" }),
+      });
+    } catch {}
+  });
   document.getElementById("tmReload").addEventListener("click", () => { send("close-menu"); send("reload-tab", { id: targetTabId }); });
+  document.getElementById("tmPin").addEventListener("click", () => { send("close-menu"); send("pin-tab", { id: targetTabId }); });
   document.getElementById("tmDup").addEventListener("click", () => { send("close-menu"); send("duplicate-tab", { id: targetTabId }); });
   document.getElementById("tmPopout").addEventListener("click", () => { send("close-menu"); send("popout-tab", { id: targetTabId }); });
+  document.getElementById("tmCloseOthers").addEventListener("click", () => { send("close-menu"); send("close-other-tabs", { id: targetTabId }); });
   document.getElementById("tmClose").addEventListener("click", () => { send("close-menu"); send("close-tab", { id: targetTabId }); });
+
+  document.getElementById("stageNewBtn").addEventListener("click", () => {
+    send("stage-create", { name: stageNameIn.value.trim(), workspace: stageWsIn.value.trim() });
+    send("close-menu");
+  });
+  document.getElementById("stageRenameBtn").addEventListener("click", () => {
+    const nm = stageNameIn.value.trim();
+    if (!nm) return;
+    send("stage-rename", { stageId: activeStageId, name: nm });
+    send("close-menu");
+  });
+  document.getElementById("stageAssignBtn").addEventListener("click", () => {
+    send("stage-assign", { stageId: activeStageId, workspace: stageWsIn.value.trim() });
+    send("close-menu");
+  });
+  stageDelBtn.addEventListener("click", () => {
+    send("stage-delete", { stageId: activeStageId });
+    send("close-menu");
+  });
+
+  tmSearchIn.addEventListener("input", renderTabManager);
+  document.getElementById("tmNewBtn").addEventListener("click", () => { send("new-tab", { profile: "human", url: "aither://start" }); send("close-menu"); });
+  document.getElementById("tmReopenBtn").addEventListener("click", () => { send("reopen-closed-tab"); send("close-menu"); });
+  document.getElementById("tmCloseOthersBtn").addEventListener("click", () => { send("close-other-tabs", { id: cachedActiveTabId }); send("close-menu"); });
+  document.getElementById("tmCloseAllBtn").addEventListener("click", () => { send("close-all-unpinned"); send("close-menu"); });
+
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") send("close-menu");
   });
@@ -2248,12 +3109,12 @@ pub const AITHER_BROWSER_TERMINAL_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
-/// Collapsible internal AitherBrowser Left App Rail & Vertical Tab Strip (`/browser-rail`).
+/// Collapsible & resizable `awnix0`-parity AitherBrowser Destination Rail (`/browser-rail`).
 pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>AitherBrowser App Rail</title>
+<title>AitherBrowser Destination Rail</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -2263,37 +3124,50 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
     user-select: none;
   }
   .rail-root {
-    width: 100%; height: 100%; display: flex; flex-direction: column;
+    width: 100%; height: 100%; display: flex; flex-direction: column; position: relative;
     border-right: 1px solid #26324a; background: #0a0d14;
   }
   .rail-hdr {
-    height: 36px; flex: 0 0 36px; display: flex; align-items: center; justify-content: space-between;
-    padding: 0 10px; border-bottom: 1px solid #1c2538; background: #0c0e13;
+    height: 38px; flex: 0 0 38px; display: flex; align-items: center; gap: 5px;
+    padding: 0 8px; border-bottom: 1px solid #1c2538; background: #0c0e13;
   }
   .rail-brand {
-    display: inline-flex; align-items: center; gap: 6px;
+    flex: 1; min-width: 0; display: inline-flex; align-items: center; gap: 6px;
     font: 700 11.5px/1 "JetBrains Mono", Consolas, monospace; color: #38bdf8; letter-spacing: 0.04em;
+    overflow: hidden; white-space: nowrap;
   }
-  .rail-close {
-    width: 22px; height: 22px; border-radius: 6px; border: 1px solid #1c2538;
-    background: #141925; color: #94a3b8; cursor: pointer; font-size: 11px;
+  .rail-ctl {
+    width: 24px; height: 24px; border-radius: 6px; border: 1px solid #1c2538;
+    background: #141925; color: #94a3b8; cursor: pointer; font-size: 11px; flex: none;
   }
-  .rail-close:hover { border-color: #38bdf8; color: #fff; }
-  .rail-scroll { flex: 1 1 auto; overflow-y: auto; padding: 8px 7px; display: flex; flex-direction: column; gap: 10px; }
-  .rail-scroll::-webkit-scrollbar { width: 5px; }
+  .rail-ctl:hover { border-color: #38bdf8; color: #fff; }
+  .rail-scroll {
+    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden;
+    padding: 6px 6px 8px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .rail-scroll::-webkit-scrollbar { width: 4px; }
   .rail-scroll::-webkit-scrollbar-thumb { background: #1c2538; border-radius: 99px; }
-  .sec-lbl {
-    font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace;
-    letter-spacing: 0.09em; text-transform: uppercase; color: #64748b; padding: 0 6px 4px;
+  .sec-hdr {
+    width: 100%; display: flex; align-items: center; justify-content: space-between;
+    padding: 2px 6px; border: none; background: transparent; cursor: pointer;
+    font: 700 9.5px/1.2 "JetBrains Mono", Consolas, monospace;
+    letter-spacing: 0.08em; text-transform: uppercase; color: #64748b;
   }
-  .sec-list { display: flex; flex-direction: column; gap: 2px; }
+  .sec-hdr:hover { color: #cbd5e1; }
+  .sec-list { display: flex; flex-direction: column; gap: 2px; margin-top: 2px; }
+  .sec-wrap.folded .sec-list { display: none; }
   .r-item {
     width: 100%; height: 28px; display: flex; align-items: center; gap: 8px;
-    padding: 0 8px; border-radius: 7px; border: 1px solid transparent;
+    padding: 0 7px; border-radius: 7px; border: 1px solid transparent;
     background: transparent; color: #cbd5e1; font-size: 12px; text-align: left; cursor: pointer;
   }
   .r-item:hover { background: #131926; border-color: rgba(56,189,248,0.28); color: #fff; }
   .r-item.active { background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); color: #fff; }
+  .r-ic {
+    width: 20px; height: 20px; border-radius: 5px; flex: 0 0 20px;
+    display: grid; place-items: center; font: 700 10px/1 "JetBrains Mono", Consolas, monospace;
+    background: #141b29; color: #38bdf8; border: 1px solid #1e293b;
+  }
   .r-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #38bdf8; }
   .r-dot.agent { background: #fbbf24; }
   .r-dot.private { background: #c084fc; }
@@ -2303,76 +3177,165 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
     color: #64748b; font-size: 11px; cursor: pointer; flex: 0 0 18px;
   }
   .r-x:hover { background: rgba(244,63,94,0.2); color: #fda4af; }
+  .more-btn {
+    width: 100%; height: 26px; display: flex; align-items: center; gap: 8px;
+    padding: 0 7px; border-radius: 7px; border: 1px dashed #1e293b; background: transparent;
+    color: #94a3b8; font-size: 11px; cursor: pointer;
+  }
+  .more-btn:hover { border-color: #38bdf8; color: #fff; }
   .rail-layers {
-    flex: 0 0 auto; padding: 8px; border-top: 1px solid #1c2538; background: #0c0e13;
-    display: grid; grid-template-columns: 1fr 1fr; gap: 5px;
+    flex: 0 0 auto; padding: 7px; border-top: 1px solid #1c2538; background: #0c0e13;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 4px;
   }
   .l-btn {
-    height: 28px; border-radius: 7px; border: 1px solid #1c2538; background: #131926;
-    color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;
+    height: 34px; border-radius: 7px; border: 1px solid #1c2538; background: #131926;
+    color: #cbd5e1; padding: 0 7px; cursor: pointer; text-align: left;
+    display: flex; flex-direction: column; justify-content: center; gap: 1px;
   }
-  .l-btn:hover { border-color: #38bdf8; color: #fff; }
-  .l-btn.on { border-color: #38bdf8; color: #38bdf8; background: rgba(56,189,248,0.12); }
+  .l-btn b { font-size: 11px; font-weight: 700; color: #f1f5f9; line-height: 1.1; }
+  .l-btn span { font-size: 9.5px; color: #64748b; line-height: 1.1; }
+  .l-btn:hover { border-color: #38bdf8; }
+  .l-btn.on { border-color: #38bdf8; background: rgba(56,189,248,0.12); }
+  .l-btn.on b, .l-btn.on span { color: #38bdf8; }
+  .width-row {
+    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
+    padding-top: 2px; gap: 4px;
+  }
+  .w-btn {
+    flex: 1; height: 22px; border-radius: 5px; border: 1px solid #1c2538; background: #0f1420;
+    color: #94a3b8; font: 600 10px/1 "JetBrains Mono", Consolas, monospace; cursor: pointer;
+  }
+  .w-btn:hover { border-color: #38bdf8; color: #fff; }
+  body.collapsed .rail-hdr { flex-direction: column; height: auto; padding: 6px 0; gap: 4px; }
+  body.collapsed .rail-brand span.btxt,
+  body.collapsed .sec-hdr,
+  body.collapsed .r-txt,
+  body.collapsed .r-x,
+  body.collapsed .l-btn span,
+  body.collapsed .width-row { display: none; }
+  body.collapsed .r-item { justify-content: center; padding: 0; }
+  body.collapsed .rail-layers { grid-template-columns: 1fr; padding: 5px 4px; }
+  body.collapsed .l-btn { align-items: center; height: 26px; padding: 0; }
 </style>
 </head>
 <body>
 <div class="rail-root">
   <div class="rail-hdr">
-    <span class="rail-brand">◈ AITHER RAIL</span>
-    <button class="rail-close" id="closeRailBtn" title="Hide App Rail (Ctrl+B)">«</button>
+    <span class="rail-brand"><span>◈</span><span class="btxt">AITHER</span></span>
+    <button class="rail-ctl" id="collapseIconBtn" title="Collapse to icon strip (56px)">«</button>
+    <button class="rail-ctl" id="closeRailBtn" title="Hide Rail (Ctrl+B)">✕</button>
   </div>
   <div class="rail-scroll">
-    <div>
-      <div class="sec-lbl">Aither Apps</div>
+    <div class="sec-wrap" data-sec="today">
+      <button class="sec-hdr" type="button"><span>Today</span><span>▾</span></button>
       <div class="sec-list">
-        <button class="r-item" data-url="aither://start"><span class="r-dot"></span><span class="r-txt">Start Page</span></button>
-        <button class="r-item" data-url="https://app.aitherium.com/one"><span class="r-dot"></span><span class="r-txt">AitherOne</span></button>
-        <button class="r-item" data-url="https://app.aitherium.com/studio"><span class="r-dot"></span><span class="r-txt">Aither Studio</span></button>
-        <button class="r-item" data-url="http://127.0.0.1:9446"><span class="r-dot"></span><span class="r-txt">Mission Control</span></button>
-        <button class="r-item" data-url="https://www.openaw.org"><span class="r-dot"></span><span class="r-txt">openAW</span></button>
-        <button class="r-item" data-url="http://127.0.0.1:9445"><span class="r-dot"></span><span class="r-txt">Files / Strata</span></button>
+        <button class="r-item" data-url="aither://start" title="Obsidian Start"><span class="r-ic">◈</span><span class="r-txt">Start Page</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9446" title="Mission Control"><span class="r-ic">MC</span><span class="r-txt">Mission Control</span></button>
+        <button class="r-item" data-url="https://app.aitherium.com/one" title="AitherOne"><span class="r-ic">1</span><span class="r-txt">AitherOne</span></button>
       </div>
     </div>
-    <div>
-      <div class="sec-lbl">Open Tabs</div>
+    <div class="sec-wrap" data-sec="agents">
+      <button class="sec-hdr" type="button"><span>Agents</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="http://127.0.0.1:9446/agents" title="Managed Agents"><span class="r-ic">AG</span><span class="r-txt">Agents</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9446/swarms" title="Swarms"><span class="r-ic">SW</span><span class="r-txt">Swarms</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9446/decisions" title="Decision Cards"><span class="r-ic">DC</span><span class="r-txt">Decisions</span></button>
+      </div>
+    </div>
+    <div class="sec-wrap" data-sec="talk">
+      <button class="sec-hdr" type="button"><span>Talk</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="https://www.openaw.org" title="openAW"><span class="r-ic">AW</span><span class="r-txt">openAW</span></button>
+        <button class="r-item" data-url="https://127.0.0.1:8205" title="AitherMail"><span class="r-ic">✉</span><span class="r-txt">AitherMail</span></button>
+        <button class="r-item" data-url="https://app.aitherium.com/relay" title="Relay"><span class="r-ic">#</span><span class="r-txt">Relay</span></button>
+      </div>
+    </div>
+    <div class="sec-wrap" data-sec="work">
+      <button class="sec-hdr" type="button"><span>Work</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="https://app.aitherium.com/workspace/business" title="BusinessPilot"><span class="r-ic">BP</span><span class="r-txt">BusinessPilot</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:9445" title="Files / Strata"><span class="r-ic">FS</span><span class="r-txt">Files / Strata</span></button>
+        <button class="r-item" data-url="aither://pins" title="Pins &amp; Boards"><span class="r-ic">PB</span><span class="r-txt">Pins &amp; Boards</span></button>
+      </div>
+    </div>
+    <div class="sec-wrap" data-sec="create">
+      <button class="sec-hdr" type="button"><span>Create</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="https://app.aitherium.com/studio?mode=media" title="Aither Studio"><span class="r-ic">ST</span><span class="r-txt">Aither Studio</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:4195" title="Eusyra Sound"><span class="r-ic">♪</span><span class="r-txt">Eusyra Sound</span></button>
+      </div>
+    </div>
+    <div class="sec-wrap" data-sec="know">
+      <button class="sec-hdr" type="button"><span>Know</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="aither://bookmarks" title="Bookmarks"><span class="r-ic">★</span><span class="r-txt">Bookmarks</span></button>
+        <button class="r-item" data-url="aither://history" title="History"><span class="r-ic">◷</span><span class="r-txt">History</span></button>
+        <button class="r-item" data-url="aither://downloads" title="Downloads"><span class="r-ic">↓</span><span class="r-txt">Downloads</span></button>
+      </div>
+    </div>
+    <button class="more-btn" id="moreDestBtn" type="button"><span class="r-ic">⋯</span><span class="r-txt" id="moreDestTxt">More destinations</span></button>
+    <div class="sec-wrap folded" id="platformWrap" data-sec="platform">
+      <button class="sec-hdr" type="button"><span>Platform</span><span>▾</span></button>
+      <div class="sec-list">
+        <button class="r-item" data-url="aither://passwords" title="Passwords"><span class="r-ic">⚷</span><span class="r-txt">Passwords</span></button>
+        <button class="r-item" data-url="aither://extensions" title="Extensions"><span class="r-ic">❖</span><span class="r-txt">Extensions</span></button>
+        <button class="r-item" data-url="aither://engines" title="Chuzz &amp; Obscura"><span class="r-ic">⚡</span><span class="r-txt">Chuzz &amp; Obscura</span></button>
+        <button class="r-item" data-url="http://127.0.0.1:3002/" title="Grafana"><span class="r-ic">GR</span><span class="r-txt">Grafana</span></button>
+      </div>
+    </div>
+    <div class="sec-wrap" data-sec="tabs">
+      <button class="sec-hdr" type="button"><span>Open Tabs</span><span id="railTabCount">1</span></button>
       <div class="sec-list" id="railTabs"></div>
-    </div>
-    <div>
-      <div class="sec-lbl">Library &amp; Engines</div>
-      <div class="sec-list">
-        <button class="r-item" data-url="aither://bookmarks"><span class="r-txt">Bookmarks</span></button>
-        <button class="r-item" data-url="aither://history"><span class="r-txt">History</span></button>
-        <button class="r-item" data-url="aither://downloads"><span class="r-txt">Downloads</span></button>
-        <button class="r-item" data-url="aither://passwords"><span class="r-txt">Passwords</span></button>
-        <button class="r-item" data-url="aither://extensions"><span class="r-txt">Extensions</span></button>
-        <button class="r-item" data-url="aither://engines"><span class="r-txt">Chuzz &amp; Obscura</span></button>
-      </div>
     </div>
   </div>
   <div class="rail-layers">
-    <button class="l-btn" id="rSplit">Split</button>
-    <button class="l-btn" id="rTerm">Term</button>
-    <button class="l-btn" id="rDock">Dock Rails</button>
-    <button class="l-btn" id="rSidecar">awcopilot</button>
+    <button class="l-btn" id="rTerm"><b>awsh</b><span>Terminal</span></button>
+    <button class="l-btn" id="rSplit"><b>Split</b><span>Dual Pane</span></button>
+    <button class="l-btn" id="rDock"><b>Dock</b><span>Desktop Rails</span></button>
+    <button class="l-btn" id="rSidecar"><b>awcopilot</b><span>Sidecar</span></button>
+    <div class="width-row">
+      <button class="w-btn" id="wNarrow" title="Narrower rail">− Width</button>
+      <button class="w-btn" id="wWide" title="Wider rail">+ Width</button>
+    </div>
   </div>
 </div>
 <script>
 (() => {
   const railTabs = document.getElementById("railTabs");
+  const railTabCount = document.getElementById("railTabCount");
+  const collapseIconBtn = document.getElementById("collapseIconBtn");
+  const moreDestBtn = document.getElementById("moreDestBtn");
+  const moreDestTxt = document.getElementById("moreDestTxt");
+  const platformWrap = document.getElementById("platformWrap");
   const rSplit = document.getElementById("rSplit");
   const rTerm = document.getElementById("rTerm");
   const rDock = document.getElementById("rDock");
   const rSidecar = document.getElementById("rSidecar");
+  let railCollapsed = false;
+
   document.addEventListener("contextmenu", (e) => e.preventDefault());
   function send(act, extra) {
     if (window.ipc && window.ipc.postMessage) {
       window.ipc.postMessage(JSON.stringify(Object.assign({ type: "browser:ctl", action: act }, extra || {})));
     }
   }
+  document.querySelectorAll(".sec-hdr").forEach((h) => {
+    h.addEventListener("click", () => {
+      const wrap = h.closest(".sec-wrap");
+      if (wrap) wrap.classList.toggle("folded");
+    });
+  });
+  moreDestBtn.addEventListener("click", () => {
+    const folded = platformWrap.classList.toggle("folded");
+    moreDestTxt.textContent = folded ? "More destinations" : "Less destinations";
+  });
   document.querySelectorAll("[data-url]").forEach((b) => {
     b.addEventListener("click", () => send("navigate", { url: b.dataset.url }));
   });
+  collapseIconBtn.addEventListener("click", () => send("toggle-rail-collapsed"));
   document.getElementById("closeRailBtn").addEventListener("click", () => send("toggle-rail"));
+  document.getElementById("wNarrow").addEventListener("click", () => send("resize-rail", { delta: -28 }));
+  document.getElementById("wWide").addEventListener("click", () => send("resize-rail", { delta: 28 }));
   rSplit.addEventListener("click", () => send("toggle-split"));
   rTerm.addEventListener("click", () => send("toggle-terminal"));
   rDock.addEventListener("click", () => send("dock-rails"));
@@ -2380,25 +3343,34 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
 
   window.__setBrowserRailState = (st) => {
     if (!st || !Array.isArray(st.tabs)) return;
+    railCollapsed = Boolean(st.railCollapsed);
+    document.body.classList.toggle("collapsed", railCollapsed);
+    collapseIconBtn.textContent = railCollapsed ? "»" : "«";
+    collapseIconBtn.title = railCollapsed ? "Expand rail (248px)" : "Collapse to icon strip (56px)";
     rSplit.classList.toggle("on", Boolean(st.splitOpen));
     rTerm.classList.toggle("on", Boolean(st.terminalOpen));
     rDock.classList.toggle("on", Boolean(st.railsDocked));
     rSidecar.classList.toggle("on", Boolean(st.sidecarOpen));
+    railTabCount.textContent = String(st.tabs.length);
     railTabs.textContent = "";
     for (const t of st.tabs) {
       const row = document.createElement("div");
       row.className = "r-item" + (t.id === st.activeTabId ? " active" : "");
+      row.title = String(t.title || t.url || "Tab");
       const dot = document.createElement("span");
       const p = String(t.profile || "human").toLowerCase();
       dot.className = "r-dot" + (p === "agent" ? " agent" : (p === "private" ? " private" : ""));
       const txt = document.createElement("span");
       txt.className = "r-txt";
-      txt.textContent = String(t.title || t.url || "Tab");
-      const x = document.createElement("button");
-      x.className = "r-x";
-      x.textContent = "×";
-      x.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
-      row.append(dot, txt, x);
+      txt.textContent = (t.pinned ? "● " : "") + String(t.title || t.url || "Tab");
+      row.append(dot, txt);
+      if (!t.pinned) {
+        const x = document.createElement("button");
+        x.className = "r-x";
+        x.textContent = "×";
+        x.addEventListener("click", (ev) => { ev.stopPropagation(); send("close-tab", { id: t.id }); });
+        row.appendChild(x);
+      }
       row.addEventListener("click", () => send("switch-tab", { id: t.id }));
       railTabs.appendChild(row);
     }
@@ -2825,5 +3797,93 @@ mod tests {
         assert!(ADBLOCK_INIT_SCRIPT.contains("XMLHttpRequest"));
         assert!(ADBLOCK_INIT_SCRIPT.contains("pageAllowlisted"));
         assert!(ADBLOCK_INIT_SCRIPT.contains("applyCosmetic"));
+
+        // awnix0-parity browser chrome, menu, stages, tabmanager & destination rail checks
+        for needle in [
+            "stageBtn",
+            "tabsAllBtn",
+            "tabsScrollLeft",
+            "tabsScrollRight",
+            "agentLoginBtn",
+            "zoomBadge",
+            "agentBanner",
+            "urlSugg",
+            "/api/browser/suggest",
+            "/api/browser/agent-signin",
+            "reorder-tab",
+            "toggle-stages",
+            "toggle-tab-manager",
+        ] {
+            assert!(html.contains(needle), "missing awnix0 chrome control: {needle}");
+        }
+        for needle in [
+            "stagesMenu",
+            "tabManagerMenu",
+            "tmPin",
+            "tmCloseOthers",
+            "chromiumExtBtn",
+            "stageNewBtn",
+            "tmSearchIn",
+            "data-dens",
+        ] {
+            assert!(menu.contains(needle), "missing awnix0 menu/popup control: {needle}");
+        }
+        let rail = AITHER_BROWSER_RAIL_HTML;
+        for needle in [
+            "collapseIconBtn",
+            "toggle-rail-collapsed",
+            "resize-rail",
+            "More destinations",
+            "Mission Control",
+            "BusinessPilot",
+            "Aither Studio",
+            "railTabs",
+        ] {
+            assert!(rail.contains(needle), "missing awnix0 rail control: {needle}");
+        }
+        assert!(!rail.contains("innerHTML"));
+        assert!(!rail.contains("document.write"));
+    }
+
+    #[test]
+    fn awnix0_layout_stages_signin_and_suggest_roundtrip() {
+        let dir = temp_test_dir("awnix0_parity");
+        let layout_path = dir.join("browser-layout.json");
+        let mut cfg = load_browser_layout_at(&layout_path);
+        assert!(cfg.rail_open);
+        assert_eq!(cfg.rail_width, 248);
+        assert_eq!(cfg.ui_density, "cozy");
+
+        assert!(toggle_agent_signin_site_in(&mut cfg, "https://github.com/Aitherium", None));
+        assert_eq!(cfg.agent_cookie_sites, vec!["github.com".to_string()]);
+        assert!(!toggle_agent_signin_site_in(&mut cfg, "http://127.0.0.1:47931/", Some(true)));
+        cfg.rail_width = 999;
+        cfg.ui_density = "compact".to_string();
+        save_browser_layout_at(&layout_path, &cfg);
+
+        let reloaded = load_browser_layout_at(&layout_path);
+        assert_eq!(reloaded.rail_width, 420);
+        assert_eq!(reloaded.ui_density, "compact");
+        assert_eq!(reloaded.agent_cookie_sites, vec!["github.com".to_string()]);
+
+        let stages_path = dir.join("browser-stages.json");
+        let mut st = load_stages_at(&stages_path);
+        assert_eq!(st.stages.len(), 1);
+        let created = create_stage_in(&mut st, "Aitherium Ops", "aitherium");
+        assert_eq!(created.name, "Aitherium Ops");
+        assert_eq!(created.workspace, "aitherium");
+        save_stages_at(&stages_path, &st);
+
+        let st2 = load_stages_at(&stages_path);
+        assert_eq!(st2.stages.len(), 2);
+        assert_eq!(st2.active_id, created.id);
+        let summary = stages_summary_json(&st2);
+        assert_eq!(summary["activeName"], "Aitherium Ops");
+        assert_eq!(summary["workspace"], "aitherium");
+
+        let sugg = suggest_urls("aither://");
+        assert!(!sugg.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

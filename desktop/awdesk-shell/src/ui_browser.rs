@@ -26,9 +26,7 @@ use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
 
 const BROWSER_CHROME_DIP: f64 = 92.0;
-const BROWSER_RAIL_DIP: f64 = 220.0;
-const BROWSER_SIDECAR_DIP: f64 = 432.0;
-const BROWSER_TERM_DIP: f64 = 220.0;
+const BROWSER_RAIL_COLLAPSED_DIP: f64 = 56.0;
 const BROWSER_BG_RGBA: (u8, u8, u8, u8) = (7, 8, 11, 255);
 const BROWSER_MENU_BG_RGBA: (u8, u8, u8, u8) = (12, 14, 19, 255);
 
@@ -37,6 +35,7 @@ pub(crate) struct BrowserTab {
     pub(crate) url: String,
     pub(crate) title: String,
     pub(crate) profile: String,
+    pub(crate) pinned: bool,
     pub(crate) webview: WebView,
 }
 
@@ -52,6 +51,12 @@ pub(crate) struct NativeBrowserWindow {
     pub(crate) chrome: WebView,
     pub(crate) rail: Option<WebView>,
     pub(crate) rail_open: bool,
+    pub(crate) rail_collapsed: bool,
+    pub(crate) rail_width_dip: u32,
+    pub(crate) sidecar_width_dip: u32,
+    pub(crate) terminal_height_dip: u32,
+    pub(crate) ui_density: String,
+    pub(crate) stages: browser_parity::BrowserStagesStore,
     pub(crate) bookmarks_bar_open: bool,
     pub(crate) closed_tabs: Vec<(String, String)>,
     pub(crate) sidecar: Option<WebView>,
@@ -60,6 +65,7 @@ pub(crate) struct NativeBrowserWindow {
     pub(crate) rails_docked: bool,
     pub(crate) menu_popup: Option<ManagedSurface>,
     pub(crate) menu_open: bool,
+    pub(crate) menu_mode: String,
     pub(crate) menu_opened_at: Option<Instant>,
     pub(crate) sidecar_open: bool,
     pub(crate) split_open: bool,
@@ -172,6 +178,18 @@ fn build_shortcut_init_script(profile_json: &str, tab_id: u64, is_chrome: bool) 
     if (e.shiftKey && k === "n") {{
       act = "new-tab";
       extra = {{ profile: "private", url: "aither://start" }};
+    }} else if (e.shiftKey && k === "a") {{
+      act = "open-tab-manager";
+    }} else if (e.shiftKey && k === "t") {{
+      act = "reopen-closed-tab";
+    }} else if (e.shiftKey && k === "b") {{
+      act = "toggle-bookmarks-bar";
+    }} else if (!e.shiftKey && k === "b") {{
+      act = "toggle-rail";
+    }} else if (!e.shiftKey && k === "d") {{
+      act = "toggle-bookmark";
+    }} else if (k === "`") {{
+      act = "toggle-terminal";
     }} else if (e.key === "Tab") {{
       act = e.shiftKey ? "prev-tab" : "next-tab";
     }} else if (k === "t") {{
@@ -304,6 +322,60 @@ impl NativeBrowserWindow {
             .map(|t| t.id)
     }
 
+    fn effective_rail_dip(&self) -> f64 {
+        if !self.rail_open {
+            0.0
+        } else if self.rail_collapsed {
+            BROWSER_RAIL_COLLAPSED_DIP
+        } else {
+            self.rail_width_dip.clamp(180, 420) as f64
+        }
+    }
+
+    fn persist_layout(&self) {
+        let mut cfg = browser_parity::load_browser_layout();
+        cfg.rail_open = self.rail_open;
+        cfg.rail_collapsed = self.rail_collapsed;
+        cfg.rail_width = self.rail_width_dip.clamp(180, 420);
+        cfg.sidecar_width = self.sidecar_width_dip.clamp(280, 640);
+        cfg.terminal_height = self.terminal_height_dip.clamp(140, 640);
+        cfg.bookmarks_bar_open = self.bookmarks_bar_open;
+        cfg.ui_density = self.ui_density.clone();
+        browser_parity::save_browser_layout(&cfg);
+    }
+
+    fn snapshot_active_stage(&mut self) {
+        let saved: Vec<browser_parity::SavedStageTab> = self
+            .tabs
+            .iter()
+            .filter(|t| t.profile != "private")
+            .map(|t| browser_parity::SavedStageTab {
+                url: t.url.clone(),
+                title: t.title.clone(),
+                profile: t.profile.clone(),
+                pinned: t.pinned,
+            })
+            .collect();
+        let active_idx = self
+            .tabs
+            .iter()
+            .filter(|t| t.profile != "private")
+            .position(|t| t.id == self.active_tab_id)
+            .unwrap_or(0);
+        if let Some(st) = self
+            .stages
+            .stages
+            .iter_mut()
+            .find(|s| s.id == self.stages.active_id)
+        {
+            if !saved.is_empty() {
+                st.tabs = saved;
+                st.active_index = active_idx;
+            }
+        }
+        browser_parity::save_stages(&self.stages);
+    }
+
     pub(crate) fn layout(&self, w_in: u32, h_in: u32) {
         let live_scale = self.window.scale_factor().max(1.0);
         let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
@@ -312,18 +384,20 @@ impl NativeBrowserWindow {
         let h = h_in.max(ch + 160);
         let content_h = h.saturating_sub(ch);
         let rw = if self.rail_open {
-            ((BROWSER_RAIL_DIP * live_scale).round() as u32).min(w / 3)
+            ((self.effective_rail_dip() * live_scale).round() as u32).min(w / 3)
         } else {
             0
         };
         let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w.saturating_sub(rw) / 2)
+            (((self.sidecar_width_dip.clamp(280, 640) as f64) * live_scale).round() as u32)
+                .min(w.saturating_sub(rw) / 2)
         } else {
             0
         };
         let content_w = w.saturating_sub(rw + sw);
         let term_h = if self.terminal_open {
-            ((BROWSER_TERM_DIP * live_scale).round() as u32).min(content_h / 2)
+            (((self.terminal_height_dip.clamp(140, 640) as f64) * live_scale).round() as u32)
+                .min(content_h / 2)
         } else {
             0
         };
@@ -412,15 +486,33 @@ impl NativeBrowserWindow {
             b.sidecar_open = self.sidecar_open;
         }
         let adblock_cfg = browser_parity::load_adblock();
+        let tab_vals: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "url": t.url,
+                    "title": t.title,
+                    "profile": t.profile,
+                    "pinned": t.pinned,
+                })
+            })
+            .collect();
         let payload = json!({
-            "tabs": metas,
+            "tabs": tab_vals,
             "activeTabId": self.active_tab_id,
             "railOpen": self.rail_open,
+            "railCollapsed": self.rail_collapsed,
+            "railWidth": self.rail_width_dip,
             "bookmarksBarOpen": self.bookmarks_bar_open,
             "sidecarOpen": self.sidecar_open,
             "splitOpen": self.split_open && self.resolved_split_tab().is_some(),
             "terminalOpen": self.terminal_open,
             "railsDocked": self.rails_docked,
+            "zoomPct": self.zoom_pct,
+            "uiDensity": self.ui_density,
+            "stage": browser_parity::stages_summary_json(&self.stages),
             "adblock": browser_parity::adblock_status_json(&adblock_cfg),
         });
         let payload_s = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
@@ -433,6 +525,16 @@ impl NativeBrowserWindow {
     }
 
     pub(crate) fn open_tab(&mut self, profile: &str, url: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        self.open_tab_with_pin(profile, url, false, api);
+    }
+
+    pub(crate) fn open_tab_with_pin(
+        &mut self,
+        profile: &str,
+        url: &str,
+        pinned: bool,
+        api: &Arc<Mutex<BrowserApiState>>,
+    ) {
         let clean_profile = normalize_browser_profile(profile);
         let target = if url.trim().is_empty() {
             format!("http://127.0.0.1:{}/aither-page/start", self.port)
@@ -448,7 +550,8 @@ impl NativeBrowserWindow {
         let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
         let ch = self.chrome_h_phys.max(min_ch);
         let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(sz.width.max(480) / 2)
+            (((self.sidecar_width_dip.clamp(280, 640) as f64) * live_scale).round() as u32)
+                .min(sz.width.max(480) / 2)
         } else {
             0
         };
@@ -531,13 +634,181 @@ impl NativeBrowserWindow {
                 url: target.to_string(),
                 title,
                 profile: clean_profile.to_string(),
+                pinned,
                 webview: wv,
             });
             self.active_tab_id = id;
             if self.split_open && self.split_tab_id.is_none() && prev_active != id {
                 self.split_tab_id = Some(prev_active);
             }
+            self.snapshot_active_stage();
             self.layout(sz.width, sz.height);
+            self.sync_state(api);
+        }
+    }
+
+    pub(crate) fn pin_tab(&mut self, id: u64, api: &Arc<Mutex<BrowserApiState>>) {
+        let tid = if id > 0 { id } else { self.active_tab_id };
+        if let Some(pos) = self.tabs.iter().position(|t| t.id == tid) {
+            let next_pin = !self.tabs[pos].pinned;
+            let mut tab = self.tabs.remove(pos);
+            tab.pinned = next_pin;
+            let insert_at = self.tabs.iter().filter(|t| t.pinned).count();
+            self.tabs.insert(insert_at, tab);
+            self.snapshot_active_stage();
+            self.sync_state(api);
+        }
+    }
+
+    pub(crate) fn reorder_tab(&mut self, from_id: u64, to_id: u64, api: &Arc<Mutex<BrowserApiState>>) {
+        if from_id == to_id || from_id == 0 || to_id == 0 {
+            return;
+        }
+        let Some(from_idx) = self.tabs.iter().position(|t| t.id == from_id) else {
+            return;
+        };
+        let Some(to_idx) = self.tabs.iter().position(|t| t.id == to_id) else {
+            return;
+        };
+        if self.tabs[from_idx].pinned != self.tabs[to_idx].pinned {
+            return;
+        }
+        let tab = self.tabs.remove(from_idx);
+        let dest = to_idx.min(self.tabs.len());
+        self.tabs.insert(dest, tab);
+        self.snapshot_active_stage();
+        self.sync_state(api);
+    }
+
+    pub(crate) fn close_other_tabs(&mut self, keep_id: u64, api: &Arc<Mutex<BrowserApiState>>) {
+        let keep = if keep_id > 0 { keep_id } else { self.active_tab_id };
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep && !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        for tid in to_close {
+            if self.tabs.len() > 1 {
+                self.close_tab(tid, api);
+            }
+        }
+    }
+
+    pub(crate) fn close_all_unpinned(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        let to_close: Vec<u64> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.pinned)
+            .map(|t| t.id)
+            .collect();
+        let has_pinned = self.tabs.iter().any(|t| t.pinned);
+        if !has_pinned {
+            let keep = self.active_tab_id;
+            for tid in to_close {
+                if tid != keep && self.tabs.len() > 1 {
+                    self.close_tab(tid, api);
+                }
+            }
+            self.navigate_active("aither://start", api);
+            return;
+        }
+        for tid in to_close {
+            if self.tabs.len() > 1 {
+                self.close_tab(tid, api);
+            }
+        }
+    }
+
+    pub(crate) fn switch_stage(&mut self, target_stage_id: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        if target_stage_id == self.stages.active_id {
+            return;
+        }
+        if !self.stages.stages.iter().any(|s| s.id == target_stage_id) {
+            return;
+        }
+        self.snapshot_active_stage();
+        self.stages.active_id = target_stage_id.to_string();
+        browser_parity::save_stages(&self.stages);
+        let saved_tabs = self
+            .stages
+            .stages
+            .iter()
+            .find(|s| s.id == self.stages.active_id)
+            .map(|s| (s.tabs.clone(), s.active_index))
+            .unwrap_or_else(|| (Vec::new(), 0));
+        for old in self.tabs.drain(..) {
+            let _ = old.webview.set_visible(false);
+        }
+        self.split_open = false;
+        self.split_tab_id = None;
+        if saved_tabs.0.is_empty() {
+            self.open_tab_with_pin("human", "aither://start", false, api);
+        } else {
+            let mut opened_ids = Vec::new();
+            for st in &saved_tabs.0 {
+                self.open_tab_with_pin(&st.profile, &st.url, st.pinned, api);
+                opened_ids.push(self.active_tab_id);
+            }
+            if let Some(&want_id) = opened_ids.get(saved_tabs.1) {
+                self.switch_tab(want_id, api);
+            }
+        }
+        self.sync_state(api);
+    }
+
+    pub(crate) fn create_stage(&mut self, name: &str, workspace: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        self.snapshot_active_stage();
+        let created = browser_parity::create_stage_in(&mut self.stages, name, workspace);
+        browser_parity::save_stages(&self.stages);
+        for old in self.tabs.drain(..) {
+            let _ = old.webview.set_visible(false);
+        }
+        self.split_open = false;
+        self.split_tab_id = None;
+        self.stages.active_id = created.id;
+        self.open_tab_with_pin("human", "aither://start", false, api);
+        self.sync_state(api);
+    }
+
+    pub(crate) fn rename_stage(&mut self, id: &str, name: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(s) = self.stages.stages.iter_mut().find(|x| x.id == id) {
+            s.name = clean.chars().take(40).collect();
+            browser_parity::save_stages(&self.stages);
+            self.sync_state(api);
+        }
+    }
+
+    pub(crate) fn assign_stage_workspace(&mut self, id: &str, workspace: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        let clean: String = workspace
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
+        if let Some(s) = self.stages.stages.iter_mut().find(|x| x.id == id) {
+            s.workspace = clean;
+            browser_parity::save_stages(&self.stages);
+            self.sync_state(api);
+        }
+    }
+
+    pub(crate) fn delete_stage(&mut self, id: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        if self.stages.stages.len() <= 1 {
+            return;
+        }
+        let deleting_active = self.stages.active_id == id;
+        self.stages.stages.retain(|s| s.id != id);
+        if deleting_active {
+            let next_id = self.stages.stages[0].id.clone();
+            self.stages.active_id = "__deleted__".to_string();
+            self.switch_stage(&next_id, api);
+        } else {
+            browser_parity::save_stages(&self.stages);
             self.sync_state(api);
         }
     }
@@ -675,7 +946,7 @@ impl NativeBrowserWindow {
         let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
         let ch = self.chrome_h_phys.max(min_ch);
         let w = sz.width.max(480);
-        let sw = ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w / 2);
+        let sw = ((self.sidecar_width_dip.clamp(280, 640) as f64 * live_scale).round() as u32).min(w / 2);
         let content_w = w.saturating_sub(sw);
         let content_h = sz.height.max(ch + 160).saturating_sub(ch);
 
@@ -732,13 +1003,14 @@ impl NativeBrowserWindow {
         let ch = self.chrome_h_phys.max(min_ch);
         let w = sz.width.max(480);
         let sw = if self.sidecar_open {
-            ((BROWSER_SIDECAR_DIP * live_scale).round() as u32).min(w / 2)
+            (((self.sidecar_width_dip.clamp(280, 640) as f64) * live_scale).round() as u32).min(w / 2)
         } else {
             0
         };
         let content_w = w.saturating_sub(sw);
         let content_h = sz.height.max(ch + 160).saturating_sub(ch);
-        let term_h = ((BROWSER_TERM_DIP * live_scale).round() as u32).min(content_h / 2);
+        let term_h = (((self.terminal_height_dip.clamp(140, 640) as f64) * live_scale).round() as u32)
+            .min(content_h / 2);
         let body_h = content_h.saturating_sub(term_h);
 
         let term_builder = WebViewBuilder::new()
@@ -771,7 +1043,8 @@ impl NativeBrowserWindow {
         let live_scale = self.window.scale_factor().max(1.0);
         let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
         let ch = self.chrome_h_phys.max(min_ch);
-        let rw = ((BROWSER_RAIL_DIP * live_scale).round() as u32).min(sz.width.max(480) / 3);
+        let rw = ((self.effective_rail_dip().max(BROWSER_RAIL_COLLAPSED_DIP) * live_scale).round() as u32)
+            .min(sz.width.max(480) / 3);
         let content_h = sz.height.max(ch + 160).saturating_sub(ch);
 
         let rail_builder = WebViewBuilder::new()
@@ -799,13 +1072,48 @@ impl NativeBrowserWindow {
         if self.rail_open {
             self.ensure_rail();
         }
+        self.persist_layout();
         let sz = self.window.inner_size();
         self.layout(sz.width, sz.height);
         self.sync_state(api);
     }
 
+    pub(crate) fn toggle_rail_collapsed(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
+        if !self.rail_open {
+            self.rail_open = true;
+            self.rail_collapsed = false;
+            self.ensure_rail();
+        } else {
+            self.rail_collapsed = !self.rail_collapsed;
+        }
+        self.persist_layout();
+        let sz = self.window.inner_size();
+        self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    pub(crate) fn resize_rail(&mut self, delta: i32, api: &Arc<Mutex<BrowserApiState>>) {
+        self.rail_collapsed = false;
+        let next = (self.rail_width_dip as i32 + delta).clamp(180, 420) as u32;
+        self.rail_width_dip = next;
+        self.persist_layout();
+        let sz = self.window.inner_size();
+        self.layout(sz.width, sz.height);
+        self.sync_state(api);
+    }
+
+    pub(crate) fn set_density(&mut self, density: &str, api: &Arc<Mutex<BrowserApiState>>) {
+        let low = density.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "compact" | "cozy" | "comfortable") {
+            self.ui_density = low;
+            self.persist_layout();
+            self.sync_state(api);
+        }
+    }
+
     pub(crate) fn toggle_bookmarks_bar(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
         self.bookmarks_bar_open = !self.bookmarks_bar_open;
+        self.persist_layout();
         let _ = self
             .chrome
             .evaluate_script("window.__handleBrowserShortcut && window.__handleBrowserShortcut('toggle-bookmarks-bar');");
@@ -949,13 +1257,14 @@ impl NativeBrowserWindow {
 
     pub(crate) fn close_menu(&mut self) {
         self.menu_open = false;
+        self.menu_mode.clear();
         self.menu_opened_at = None;
         if let Some(ref mp) = self.menu_popup {
             mp.window.set_visible(false);
         }
         let _ = self
             .chrome
-            .evaluate_script("window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(false);");
+            .evaluate_script("window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(false, '');");
     }
 
     pub(crate) fn menu_window_id(&self) -> Option<WindowId> {
@@ -993,10 +1302,11 @@ impl NativeBrowserWindow {
         anchor_y_dip: Option<f64>,
     ) {
         let live_scale = self.window.scale_factor().max(1.0);
-        let (w_dip, h_dip) = if mode == "tab" {
-            (196.0, 146.0)
-        } else {
-            (268.0, 524.0)
+        let (w_dip, h_dip) = match mode {
+            "tab" => (208.0, 206.0),
+            "stages" => (328.0, 390.0),
+            "tabmanager" => (396.0, 470.0),
+            _ => (272.0, 578.0),
         };
         let mw = (w_dip * live_scale).round() as i32;
         let mh = (h_dip * live_scale).round() as i32;
@@ -1005,19 +1315,29 @@ impl NativeBrowserWindow {
             .outer_position()
             .unwrap_or(PhysicalPosition::new(100, 100));
         let inner = self.window.inner_size();
-        let (mx, my) = if mode == "tab" {
-            let ax = anchor_x_dip.unwrap_or(120.0);
-            let ay = anchor_y_dip.unwrap_or(36.0);
-            (
-                win_pos.x + (ax * live_scale).round() as i32,
-                win_pos.y + (ay * live_scale).round() as i32 + (4.0 * live_scale).round() as i32,
-            )
-        } else {
-            let pad = (8.0 * live_scale).round() as i32;
-            (
+        let pad = (8.0 * live_scale).round() as i32;
+        let (mx, my) = match mode {
+            "tab" => {
+                let ax = anchor_x_dip.unwrap_or(120.0);
+                let ay = anchor_y_dip.unwrap_or(36.0);
+                (
+                    win_pos.x + (ax * live_scale).round() as i32,
+                    win_pos.y + (ay * live_scale).round() as i32 + (4.0 * live_scale).round() as i32,
+                )
+            }
+            "stages" => (
+                win_pos.x + (30.0 * live_scale).round() as i32,
+                win_pos.y + (42.0 * live_scale).round() as i32,
+            ),
+            "tabmanager" => (
+                (win_pos.x + (inner.width as i32) - mw - (140.0 * live_scale).round() as i32)
+                    .max(win_pos.x + pad),
+                win_pos.y + (42.0 * live_scale).round() as i32,
+            ),
+            _ => (
                 win_pos.x + (inner.width as i32) - mw - pad,
                 win_pos.y + (self.chrome_h_phys as i32) + (4.0 * live_scale).round() as i32,
-            )
+            ),
         };
 
         if self.menu_popup.is_none() {
@@ -1067,11 +1387,42 @@ impl NativeBrowserWindow {
             #[cfg(windows)]
             win32_ops::appbar::set_exact_bounds(mp.window.hwnd(), mx, my, mw, mh);
             let _ = mp.webview.zoom(base_webview_zoom());
+            let pinned_target = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.pinned)
+                .unwrap_or(false);
+            let tabs_json: Vec<Value> = self
+                .tabs
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "url": t.url,
+                        "title": t.title,
+                        "profile": t.profile,
+                        "pinned": t.pinned,
+                    })
+                })
+                .collect();
+            let closed_json: Vec<Value> = self
+                .closed_tabs
+                .iter()
+                .rev()
+                .map(|(prof, u)| json!({ "profile": prof, "url": u }))
+                .collect();
             let payload = json!({
                 "mode": mode,
                 "url": url,
                 "tabId": tab_id,
+                "pinned": pinned_target,
                 "zoomPct": self.zoom_pct,
+                "uiDensity": self.ui_density,
+                "stages": browser_parity::stages_summary_json(&self.stages),
+                "tabs": tabs_json,
+                "closedTabs": closed_json,
+                "activeTabId": self.active_tab_id,
             });
             let js = format!(
                 "window.__setBrowserMenuMode && window.__setBrowserMenuMode({});",
@@ -1081,12 +1432,12 @@ impl NativeBrowserWindow {
             mp.window.set_visible(true);
             mp.window.set_focus();
             self.menu_open = true;
+            self.menu_mode = mode.to_string();
             self.menu_opened_at = Some(Instant::now());
-            if mode != "tab" {
-                let _ = self.chrome.evaluate_script(
-                    "window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(true);",
-                );
-            }
+            let mode_json = serde_json::to_string(mode).unwrap_or_else(|_| "\"main\"".to_string());
+            let _ = self.chrome.evaluate_script(&format!(
+                "window.__setBrowserMenuOpen && window.__setBrowserMenuOpen(true, {mode_json});"
+            ));
         }
     }
 
@@ -1291,14 +1642,22 @@ pub(crate) fn spawn_native_browser(
         "AitherBrowser spawn: complete (ch={chrome_h}px, active_tab=1)"
     ));
 
-    let nb = NativeBrowserWindow {
+    let layout_cfg = browser_parity::load_browser_layout();
+    let stages_store = browser_parity::load_stages();
+    let mut nb = NativeBrowserWindow {
         window,
         #[cfg(target_os = "linux")]
         gtk_fixed,
         chrome,
         rail: None,
-        rail_open: false,
-        bookmarks_bar_open: false,
+        rail_open: layout_cfg.rail_open,
+        rail_collapsed: layout_cfg.rail_collapsed,
+        rail_width_dip: layout_cfg.rail_width,
+        sidecar_width_dip: layout_cfg.sidecar_width,
+        terminal_height_dip: layout_cfg.terminal_height,
+        ui_density: layout_cfg.ui_density,
+        stages: stages_store,
+        bookmarks_bar_open: layout_cfg.bookmarks_bar_open,
         closed_tabs: Vec::new(),
         sidecar: None,
         terminal: None,
@@ -1306,6 +1665,7 @@ pub(crate) fn spawn_native_browser(
         rails_docked: false,
         menu_popup: None,
         menu_open: false,
+        menu_mode: String::new(),
         menu_opened_at: None,
         sidecar_open: false,
         split_open: false,
@@ -1319,6 +1679,7 @@ pub(crate) fn spawn_native_browser(
             url: resolved_initial.clone(),
             title: tab_title_from_url(&resolved_initial),
             profile: clean_profile.to_string(),
+            pinned: false,
             webview: content,
         }],
         popouts: Vec::new(),
@@ -1330,6 +1691,9 @@ pub(crate) fn spawn_native_browser(
         port,
         proxy,
     };
+    if nb.rail_open {
+        nb.ensure_rail();
+    }
     nb.layout(w as u32, h as u32);
     nb.sync_state(api);
     Ok(nb)
@@ -1526,7 +1890,24 @@ pub(crate) fn handle_browser_ipc(
                     "next-tab" => nb.cycle_tab(1, browser_arc),
                     "prev-tab" => nb.cycle_tab(-1, browser_arc),
                     "close-tab" => nb.close_tab(tid, browser_arc),
+                    "pin-tab" => nb.pin_tab(tid, browser_arc),
+                    "reorder-tab" => {
+                        let from_id = v.get("fromId").and_then(|x| x.as_u64()).unwrap_or(0);
+                        let to_id = v.get("toId").and_then(|x| x.as_u64()).unwrap_or(0);
+                        nb.reorder_tab(from_id, to_id, browser_arc);
+                    }
+                    "close-other-tabs" => nb.close_other_tabs(tid, browser_arc),
+                    "close-all-unpinned" => nb.close_all_unpinned(browser_arc),
                     "toggle-rail" => nb.toggle_rail(browser_arc),
+                    "toggle-rail-collapsed" => nb.toggle_rail_collapsed(browser_arc),
+                    "resize-rail" => {
+                        let delta = v.get("delta").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                        nb.resize_rail(delta, browser_arc);
+                    }
+                    "set-density" => {
+                        let d = v.get("density").and_then(|x| x.as_str()).unwrap_or("cozy");
+                        nb.set_density(d, browser_arc);
+                    }
                     "toggle-bookmarks-bar" => nb.toggle_bookmarks_bar(browser_arc),
                     "reopen-closed-tab" => nb.reopen_closed_tab(browser_arc),
                     "toggle-sidecar" => nb.toggle_sidecar(browser_arc),
@@ -1534,11 +1915,55 @@ pub(crate) fn handle_browser_ipc(
                     "toggle-split" => nb.toggle_split(browser_arc),
                     "popout-tab" => nb.popout_tab(elwt, tid, browser_arc),
                     "adblock-sync" => nb.sync_adblock(browser_arc),
-                    "zoom-in" => nb.adjust_zoom(10),
-                    "zoom-out" => nb.adjust_zoom(-10),
+                    "stage-switch" => {
+                        let sid = v.get("stageId").and_then(|x| x.as_str()).unwrap_or("");
+                        nb.switch_stage(sid, browser_arc);
+                    }
+                    "stage-create" => {
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        let ws = v.get("workspace").and_then(|x| x.as_str()).unwrap_or("");
+                        nb.create_stage(name, ws, browser_arc);
+                    }
+                    "stage-rename" => {
+                        let sid = v.get("stageId").and_then(|x| x.as_str()).unwrap_or("");
+                        let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                        nb.rename_stage(sid, name, browser_arc);
+                    }
+                    "stage-assign" => {
+                        let sid = v.get("stageId").and_then(|x| x.as_str()).unwrap_or("");
+                        let ws = v.get("workspace").and_then(|x| x.as_str()).unwrap_or("");
+                        nb.assign_stage_workspace(sid, ws, browser_arc);
+                    }
+                    "stage-delete" => {
+                        let sid = v.get("stageId").and_then(|x| x.as_str()).unwrap_or("");
+                        nb.delete_stage(sid, browser_arc);
+                    }
+                    "toggle-stages" => {
+                        if nb.menu_open && nb.menu_mode == "stages" {
+                            nb.close_menu();
+                        } else {
+                            nb.open_menu_popup(elwt, "stages", "", nb.active_tab_id, None, None);
+                        }
+                    }
+                    "toggle-tab-manager" => {
+                        if nb.menu_open && nb.menu_mode == "tabmanager" {
+                            nb.close_menu();
+                        } else {
+                            nb.open_menu_popup(elwt, "tabmanager", "", nb.active_tab_id, None, None);
+                        }
+                    }
+                    "zoom-in" => {
+                        nb.adjust_zoom(10);
+                        nb.sync_state(browser_arc);
+                    }
+                    "zoom-out" => {
+                        nb.adjust_zoom(-10);
+                        nb.sync_state(browser_arc);
+                    }
                     "zoom-reset" => {
                         nb.zoom_pct = 100;
                         nb.adjust_zoom(0);
+                        nb.sync_state(browser_arc);
                     }
                     "chrome-height" => apply_chrome_height(nb, v),
                     "find" => {
@@ -1571,7 +1996,7 @@ pub(crate) fn handle_browser_ipc(
                         nb.window.set_visible(false);
                     }
                     "toggle-menu" => {
-                        if nb.menu_open {
+                        if nb.menu_open && nb.menu_mode == "main" {
                             nb.close_menu();
                         } else {
                             let active_url = if !url.is_empty() {
@@ -1681,11 +2106,34 @@ pub(crate) fn handle_browser_ipc(
                     }
                     "next-tab" => nb.cycle_tab(1, browser_arc),
                     "prev-tab" => nb.cycle_tab(-1, browser_arc),
-                    "zoom-in" => nb.adjust_zoom(10),
-                    "zoom-out" => nb.adjust_zoom(-10),
+                    "zoom-in" => {
+                        nb.adjust_zoom(10);
+                        nb.sync_state(browser_arc);
+                    }
+                    "zoom-out" => {
+                        nb.adjust_zoom(-10);
+                        nb.sync_state(browser_arc);
+                    }
                     "zoom-reset" => {
                         nb.zoom_pct = 100;
                         nb.adjust_zoom(0);
+                        nb.sync_state(browser_arc);
+                    }
+                    "open-tab-manager" => {
+                        if nb.menu_open && nb.menu_mode == "tabmanager" {
+                            nb.close_menu();
+                        } else {
+                            nb.open_menu_popup(elwt, "tabmanager", "", nb.active_tab_id, None, None);
+                        }
+                    }
+                    "reopen-closed-tab" => nb.reopen_closed_tab(browser_arc),
+                    "toggle-bookmarks-bar" => nb.toggle_bookmarks_bar(browser_arc),
+                    "toggle-rail" => nb.toggle_rail(browser_arc),
+                    "toggle-terminal" => nb.toggle_terminal(browser_arc),
+                    "toggle-bookmark" => {
+                        let _ = nb.chrome.evaluate_script(
+                            "window.__handleBrowserShortcut && window.__handleBrowserShortcut('toggle-bookmark');",
+                        );
                     }
                     "focus-url" => {
                         let _ = nb.chrome.focus();

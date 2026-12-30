@@ -769,17 +769,20 @@ pub fn build_awdesk_init_script_with_cap(
         autoBtn.id = "aither-awc-autohide-btn";
         autoBtn.type = "button";
         autoBtn.className = "icon-btn";
-        autoBtn.textContent = "Auto-Hide";
-        autoBtn.title = "Toggle Right Sidecar Auto-Hide (hover right screen edge)";
+        autoBtn.textContent = "Tab Drawer";
+        autoBtn.title = "Toggle Drawable Tab vs Pinned AppBar";
         autoBtn.style.cssText = "all:unset;cursor:pointer;height:20px;padding:0 8px;border-radius:6px;font:600 10.5px/20px Inter,'Segoe UI',sans-serif;color:#94A3B8;background:#101521;border:1px solid #1E2738;";
         const syncAutoBtn = (shellSt) => {{
           if (!shellSt || typeof shellSt !== "object") return;
           const on = Boolean(shellSt.autoHideRight);
           autoBtn.classList.toggle("active", on);
-          autoBtn.textContent = on ? "Auto-Hide: ON" : "Auto-Hide";
+          autoBtn.textContent = on ? "Tab Drawer" : "Pinned";
+          autoBtn.style.color = on ? "#38BDF8" : "#94A3B8";
+          autoBtn.style.borderColor = on ? "rgba(56,189,248,0.45)" : "#1E2738";
+          autoBtn.style.background = on ? "rgba(56,189,248,0.12)" : "#101521";
           autoBtn.title = on
-            ? "Auto-Hide ON (move mouse away to hide; touch right edge to reveal) — click to pin"
-            : "Pinned — click to enable Auto-Hide on right screen edge";
+            ? "Drawable Tab mode (click or pull right edge tab to open/close — zero hover auto-open) — click to pin"
+            : "Pinned AppBar — click to switch to Drawable Tab mode";
         }};
         autoBtn.addEventListener("click", (ev) => {{
           ev.stopPropagation();

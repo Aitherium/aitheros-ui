@@ -6,7 +6,7 @@
 //!
 //! Surfaces:
 //! - Top Bar (32 DIPs, WS_POPUP, Win32 AppBar + RefitWindows)
-//! - Left Rail (288 DIPs) + Right awconnect Sidecar (416 DIPs) with Auto-Hide Edge Hover
+//! - Left Rail (288 DIPs) + Right awconnect Sidecar (432 DIPs) with Drawable Edge Tabs (click or pull — zero hover auto-open)
 //! - Bottom Hotbar (60 DIPs) + Window Strip (30 DIPs) with live `windows-changed` push
 //! - Decision Card Bubble Toast (top-right transparent card, auto-pops on new decisions)
 //! - OSD HUD Pill (bottom-center click-through pill on Volume / Mouse Mode / Stay Awake / Layout)
@@ -41,6 +41,10 @@ use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
@@ -59,8 +63,59 @@ const TOPBAR_HEIGHT_DIP: f64 = 32.0;
 const WINSTRIP_HEIGHT_DIP: f64 = 30.0;
 const LEFT_WIDTH_DIP: f64 = 288.0;
 const RIGHT_WIDTH_DIP: f64 = 432.0;
+const DRAWER_TAB_WIDTH_DIP: f64 = 26.0;
+const DRAWER_TAB_LEFT_HEIGHT_DIP: f64 = 128.0;
+const DRAWER_TAB_RIGHT_HEIGHT_DIP: f64 = 160.0;
 const HOTBAR_HEIGHT_DIP: f64 = 70.0;
-const AUTOHIDE_LEAVE_MS: u64 = 320;
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveDrawerDrag {
+    side: &'static str,
+    start_cx: i32,
+    was_open: bool,
+    moved: bool,
+    last_progress: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_drawer_drag_frame(
+    side: &str,
+    start_cx: i32,
+    cur_cx: i32,
+    was_open: bool,
+    mon_x: i32,
+    mon_w: i32,
+    panel_w: i32,
+    tab_w: i32,
+) -> (i32, i32, f64, bool) {
+    let pw = panel_w.max(1);
+    let dx = cur_cx - start_cx;
+    let moved = dx.abs() >= 8;
+    let base = if was_open { pw } else { 0 };
+    if side == "right" {
+        let exposed = (base - dx).clamp(0, pw);
+        let panel_x = mon_x + mon_w - exposed;
+        let tab_x = panel_x - tab_w;
+        let progress = (exposed as f64) / (pw as f64);
+        (panel_x, tab_x, progress, moved)
+    } else {
+        let exposed = (base + dx).clamp(0, pw);
+        let panel_x = mon_x - pw + exposed;
+        let tab_x = mon_x + exposed;
+        let progress = (exposed as f64) / (pw as f64);
+        (panel_x, tab_x, progress, moved)
+    }
+}
+
+pub(crate) fn resolve_drawer_drag_release(was_open: bool, moved: bool, progress: f64) -> bool {
+    if !moved {
+        !was_open
+    } else if !was_open {
+        progress >= 0.16
+    } else {
+        progress >= 0.72
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum UserEvent {
@@ -769,6 +824,84 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         win32_ops::appbar::set_exact_bounds(h, right_x_phys, rail_y_init, right_w_phys, rail_h_phys);
     }
 
+    // 3b. Drawable Edge Handle Tabs (click or drag to pull/push Left Rail & Right awcopilot — zero hover auto-open)
+    let tab_w_phys = dip_init(DRAWER_TAB_WIDTH_DIP);
+    let left_tab_h_phys = dip_init(DRAWER_TAB_LEFT_HEIGHT_DIP);
+    let right_tab_h_phys = dip_init(DRAWER_TAB_RIGHT_HEIGHT_DIP);
+    let left_tab_y_init = rail_y_init + (((rail_h_phys - left_tab_h_phys) as f64) * 0.44).round() as i32;
+    let right_tab_y_init = rail_y_init + (((rail_h_phys - right_tab_h_phys) as f64) * 0.44).round() as i32;
+    let show_left_tab_init = !is_std_initial && initial_state.auto_hide_left;
+    let show_right_tab_init = initial_state.auto_hide_right;
+    let left_tab_x_init = if show_left_initial {
+        mon_x_phys + left_w_phys
+    } else {
+        mon_x_phys
+    };
+    let right_tab_x_init = if show_right_initial {
+        mon_x_phys + mon_w_phys - right_w_phys - tab_w_phys
+    } else {
+        mon_x_phys + mon_w_phys - tab_w_phys
+    };
+    let left_tab = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "left-tab",
+        "Aither Left Drawer Tab",
+        "/drawer-tab?side=left",
+        left_tab_x_init,
+        left_tab_y_init,
+        tab_w_phys,
+        left_tab_h_phys,
+        true,
+        true,
+        show_left_tab_init,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = left_tab.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_transparent_frameless_chrome(h);
+        win32_ops::appbar::set_exact_bounds(
+            h,
+            left_tab_x_init,
+            left_tab_y_init,
+            tab_w_phys,
+            left_tab_h_phys,
+        );
+    }
+
+    let right_tab = spawn_surface(
+        &event_loop,
+        proxy.clone(),
+        handle.port,
+        "right-tab",
+        "awcopilot Drawer Tab",
+        "/drawer-tab?side=right",
+        right_tab_x_init,
+        right_tab_y_init,
+        tab_w_phys,
+        right_tab_h_phys,
+        true,
+        true,
+        show_right_tab_init,
+        false,
+    )?;
+    #[cfg(windows)]
+    {
+        let h = right_tab.window.hwnd();
+        win32_ops::appbar::make_dock_toolwindow(h, false);
+        win32_ops::appbar::set_transparent_frameless_chrome(h);
+        win32_ops::appbar::set_exact_bounds(
+            h,
+            right_tab_x_init,
+            right_tab_y_init,
+            tab_w_phys,
+            right_tab_h_phys,
+        );
+    }
+
     // 4, 4b, 4c. Unified Radial + Real 3D VRM Avatar Host + Winged Fairy Orb
     let (radial, avatar_host, fairy_orb, mut avatar_fairy) = spawn_avatar_and_fairy(
         &event_loop,
@@ -1029,6 +1162,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         ("topbar", topbar),
         ("left", left_rail),
         ("right", right_rail),
+        ("left-tab", left_tab),
+        ("right-tab", right_tab),
         ("radial", radial),
         ("command-center", command_center),
         ("avatar", avatar_host),
@@ -1094,8 +1229,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let m_zen_toggle = MenuItem::new("Toggle Zen / Command Cockpit (Ctrl+Alt+Shift+Z)", true, None);
     let m_standard = MenuItem::new("Switch to Standard Desktop (Ctrl+Alt+Shift+A)", true, None);
     let m_sidecar = MenuItem::new("Toggle awcopilot Sidecar (Ctrl+Alt+Shift+C)", true, None);
-    let m_left_autohide = MenuItem::new("Left Rail: Auto-Hide / Pin", true, None);
-    let m_right_autohide = MenuItem::new("awcopilot Sidecar: Auto-Hide / Pin", true, None);
+    let m_left_autohide = MenuItem::new("Left Rail: Drawable Tab / Pin", true, None);
+    let m_right_autohide = MenuItem::new("awcopilot Sidecar: Drawable Tab / Pin", true, None);
     let m_hotbar = MenuItem::new("Toggle Bottom Hotbar", true, None);
     let m_winstrip = MenuItem::new("Toggle Window Strip", true, None);
     let m_mouse = MenuItem::new("Cycle Mouse Mode (M4+M5)", true, None);
@@ -1244,10 +1379,17 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         }
     });
 
-    // Background 60ms lightweight edge-hover, avatar hit-test & OSD auto-hide ticker
+    // Background ticker: 60ms idle (avatar hit-test, OSD hide, HTTP cmd drain), 16ms during active drawer tab drag
+    let drawer_drag_active = Arc::new(AtomicBool::new(false));
+    let drawer_drag_flag = drawer_drag_active.clone();
     let proxy_edge = proxy.clone();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(60));
+        let step_ms = if drawer_drag_flag.load(Ordering::Relaxed) {
+            16
+        } else {
+            60
+        };
+        std::thread::sleep(Duration::from_millis(step_ms));
         if proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err() {
             break;
         }
@@ -1271,16 +1413,26 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let mut calendar_opened_at: Option<Instant> = None;
     let mut left_visible = show_left_initial;
     let left_dragged = Cell::new(false);
-    #[cfg(windows)]
-    let mut left_leave_since: Option<Instant> = None;
     let mut right_visible = show_right_initial;
     let right_dragged = Cell::new(false);
-    let right_sticky_until: Cell<Option<Instant>> = Cell::new(None);
-    #[cfg(windows)]
-    let mut right_leave_since: Option<Instant> = None;
+    let mut active_drawer_drag: Option<ActiveDrawerDrag> = None;
+    let waiting_count_cell = Cell::new(initial_waiting);
     let mut hotbar_visible = show_hotbar_initial;
     let mut winstrip_visible = show_winstrip_initial;
     let mut last_badge_count = initial_waiting;
+
+    if let Some(lt) = surfaces.get("left-tab") {
+        lt.dispatch_js(
+            "drawer-tab-state",
+            &json!({ "open": left_visible, "waiting": 0, "dragging": false }),
+        );
+    }
+    if let Some(rt) = surfaces.get("right-tab") {
+        rt.dispatch_js(
+            "drawer-tab-state",
+            &json!({ "open": right_visible, "waiting": initial_waiting, "dragging": false }),
+        );
+    }
     let mut osd_hide_at: Option<Instant> = None;
     let mut bubble_snoozed_until: Option<Instant> = None;
     let mut last_bubble_payload: Option<Value> = None;
@@ -1542,6 +1694,50 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 inner_bottom,
                 scale,
             );
+            if let Some(lt) = surfs.get("left-tab") {
+                let (auto_l, is_std) = state_arc
+                    .lock()
+                    .map(|s| (s.auto_hide_left, s.layout_mode.eq_ignore_ascii_case("standard")))
+                    .unwrap_or((true, false));
+                let show_lt = auto_l && !is_std && !left_dragged.get();
+                let tab_w = dip(DRAWER_TAB_WIDTH_DIP);
+                let tab_h = dip(DRAWER_TAB_LEFT_HEIGHT_DIP);
+                let tx = if l_vis { mon_x_phys + cur_left_w } else { mon_x_phys };
+                let ty = cur_rail_y + (((cur_rail_h - tab_h) as f64) * 0.44).round() as i32;
+                lt.window.set_outer_position(PhysicalPosition::new(tx, ty));
+                lt.window.set_inner_size(PhysicalSize::new(tab_w.max(1) as u32, tab_h.max(1) as u32));
+                #[cfg(windows)]
+                win32_ops::appbar::set_exact_bounds(lt.window.hwnd(), tx, ty, tab_w, tab_h);
+                lt.set_visible(show_lt);
+                lt.dispatch_js(
+                    "drawer-tab-state",
+                    &json!({ "open": l_vis, "waiting": 0, "dragging": false }),
+                );
+            }
+            if let Some(rt) = surfs.get("right-tab") {
+                let auto_r = state_arc
+                    .lock()
+                    .map(|s| s.auto_hide_right)
+                    .unwrap_or(true);
+                let show_rt = auto_r && !right_dragged.get();
+                let tab_w = dip(DRAWER_TAB_WIDTH_DIP);
+                let tab_h = dip(DRAWER_TAB_RIGHT_HEIGHT_DIP);
+                let tx = if r_vis {
+                    mon_x_phys + mon_w_phys - cur_right_w - tab_w
+                } else {
+                    mon_x_phys + mon_w_phys - tab_w
+                };
+                let ty = cur_rail_y + (((cur_rail_h - tab_h) as f64) * 0.44).round() as i32;
+                rt.window.set_outer_position(PhysicalPosition::new(tx, ty));
+                rt.window.set_inner_size(PhysicalSize::new(tab_w.max(1) as u32, tab_h.max(1) as u32));
+                #[cfg(windows)]
+                win32_ops::appbar::set_exact_bounds(rt.window.hwnd(), tx, ty, tab_w, tab_h);
+                rt.set_visible(show_rt);
+                rt.dispatch_js(
+                    "drawer-tab-state",
+                    &json!({ "open": r_vis, "waiting": waiting_count_cell.get(), "dragging": false }),
+                );
+            }
             #[cfg(windows)]
             {
                 let (auto_l, overlay_l, auto_r, mode) = state_arc
@@ -1559,6 +1755,12 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 let mut skip = Vec::new();
                 if let Some(t) = surfs.get("topbar") {
                     skip.push(t.window.hwnd());
+                }
+                if let Some(lt) = surfs.get("left-tab") {
+                    skip.push(lt.window.hwnd());
+                }
+                if let Some(rt) = surfs.get("right-tab") {
+                    skip.push(rt.window.hwnd());
                 }
                 if let Some(l) = surfs.get("left") {
                     let h = l.window.hwnd();
@@ -1675,10 +1877,19 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                               ws_vis: bool,
                               tab: Option<&str>| {
             *right_vis = true;
-            // Give 6s to cross the 4K screen when opened from Left Rail/Top Bar/Hotbar,
-            // and keep it open as long as it holds focus.
-            right_sticky_until.set(Some(Instant::now() + Duration::from_secs(6)));
             if let Some(s) = surfs.get("right") {
+                if !right_dragged.get() {
+                    let cur_ry = rail_y_phys.get();
+                    let cur_rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                    let rx = mon_x_phys + mon_w_phys - right_w_phys;
+                    s.window.set_outer_position(PhysicalPosition::new(rx, cur_ry));
+                    s.window.set_inner_size(PhysicalSize::new(
+                        right_w_phys.max(1) as u32,
+                        cur_rh.max(1) as u32,
+                    ));
+                    #[cfg(windows)]
+                    win32_ops::appbar::set_exact_bounds(s.window.hwnd(), rx, cur_ry, right_w_phys, cur_rh);
+                }
                 s.set_visible(true);
                 s.window.set_focus();
                 #[cfg(windows)]
@@ -2895,10 +3106,6 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                     "shell.sidecar" => {
                         right_visible = !right_visible;
-                        #[cfg(windows)]
-                        {
-                            right_leave_since = None;
-                        }
                         let cur_ry = rail_y_phys.get();
                         work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
@@ -2921,14 +3128,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             }
                             s.set_visible(right_visible);
                             if right_visible {
-                                right_sticky_until.set(Some(Instant::now() + Duration::from_secs(6)));
                                 s.window.set_focus();
                                 #[cfg(windows)]
                                 {
                                     let _ = win32_ops::control_window(&s.window.hwnd().to_string(), "focus");
                                 }
-                            } else {
-                                right_sticky_until.set(None);
                             }
                         }
                         if let Ok(mut st) = state_arc.lock() {
@@ -2941,12 +3145,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     }
                     "shell.sidecar-close" => {
                         right_visible = false;
-                        #[cfg(windows)]
-                        {
-                            right_leave_since = None;
-                        }
                         if let Some(s) = surfaces.get("right") {
-                            s.window.set_visible(false);
+                            s.set_visible(false);
                         }
                         if let Ok(mut st) = state_arc.lock() {
                             st.right_open = false;
@@ -2963,6 +3163,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let explicit_bool = arg.and_then(|a| a.as_bool());
                         let next = if let Ok(mut st) = state_arc.lock() {
                             st.auto_hide_left = explicit_bool.unwrap_or(!st.auto_hide_left);
+                            if st.auto_hide_left {
+                                st.left_open = false;
+                            } else {
+                                st.left_open = true;
+                            }
                             save_persisted_state(&st);
                             let v = st.to_electron_json();
                             broadcast_state(&surfaces, &v);
@@ -2973,30 +3178,10 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let cur_ry = rail_y_phys.get();
                         work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                        #[cfg(windows)]
-                        {
-                            left_leave_since = None;
-                        }
                         if next {
-                            #[cfg(windows)]
-                            {
-                                let cursor_inside = win32_ops::appbar::get_cursor_pos()
-                                    .map(|(cx, cy)| {
-                                        cx <= mon_x_phys + left_w_phys + 28
-                                            && cy >= cur_ry - 8
-                                    })
-                                    .unwrap_or(false);
-                                left_visible = cursor_inside;
-                                if let Some(l) = surfaces.get("left") {
-                                    l.set_visible(left_visible);
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                left_visible = false;
-                                if let Some(l) = surfaces.get("left") {
-                                    l.set_visible(false);
-                                }
+                            left_visible = false;
+                            if let Some(l) = surfaces.get("left") {
+                                l.set_visible(false);
                             }
                         } else {
                             left_visible = true;
@@ -3021,8 +3206,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
-                            if next { "Left Rail: Auto-Hide" } else { "Left Rail: Pinned" },
-                            "Hover left screen edge",
+                            if next { "Left Rail: Drawable Tab" } else { "Left Rail: Pinned" },
+                            if next { "Click or pull left edge tab" } else { "Docked on left edge" },
                         );
                     }
                     "shell.autohide-right" => {
@@ -3030,6 +3215,11 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         let explicit_bool = arg.and_then(|a| a.as_bool());
                         let next = if let Ok(mut st) = state_arc.lock() {
                             st.auto_hide_right = explicit_bool.unwrap_or(!st.auto_hide_right);
+                            if st.auto_hide_right {
+                                st.right_open = false;
+                            } else {
+                                st.right_open = true;
+                            }
                             save_persisted_state(&st);
                             let v = st.to_electron_json();
                             broadcast_state(&surfaces, &v);
@@ -3041,39 +3231,23 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         work_bottom_phys.set(win32_ops::get_taskbar_top(mon_y_phys, mon_h_phys));
                         let rail_h_now = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
                         let rx = mon_x_phys + mon_w_phys - right_w_phys;
-                        #[cfg(windows)]
-                        {
-                            right_leave_since = None;
-                        }
                         if next {
-                            #[cfg(windows)]
-                            {
-                                let cursor_inside = win32_ops::appbar::get_cursor_pos()
-                                    .map(|(cx, cy)| cx >= rx - 28 && cy >= cur_ry - 8)
-                                    .unwrap_or(false);
-                                right_visible = cursor_inside;
-                                if let Some(r) = surfaces.get("right") {
-                                    r.window.set_outer_position(PhysicalPosition::new(rx, cur_ry));
-                                    r.window.set_inner_size(PhysicalSize::new(
-                                        right_w_phys.max(1) as u32,
-                                        rail_h_now.max(1) as u32,
-                                    ));
-                                    win32_ops::appbar::set_exact_bounds(
-                                        r.window.hwnd(),
-                                        rx,
-                                        cur_ry,
-                                        right_w_phys,
-                                        rail_h_now,
-                                    );
-                                    r.set_visible(right_visible);
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                right_visible = false;
-                                if let Some(r) = surfaces.get("right") {
-                                    r.set_visible(false);
-                                }
+                            right_visible = false;
+                            if let Some(r) = surfaces.get("right") {
+                                r.window.set_outer_position(PhysicalPosition::new(rx, cur_ry));
+                                r.window.set_inner_size(PhysicalSize::new(
+                                    right_w_phys.max(1) as u32,
+                                    rail_h_now.max(1) as u32,
+                                ));
+                                #[cfg(windows)]
+                                win32_ops::appbar::set_exact_bounds(
+                                    r.window.hwnd(),
+                                    rx,
+                                    cur_ry,
+                                    right_w_phys,
+                                    rail_h_now,
+                                );
+                                r.set_visible(false);
                             }
                         } else {
                             right_visible = true;
@@ -3098,18 +3272,14 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         show_osd(
                             &surfaces,
                             &mut osd_hide_at,
-                            if next { "Sidecar: Auto-Hide" } else { "Sidecar: Pinned" },
-                            "Hover right screen edge",
+                            if next { "awcopilot: Drawable Tab" } else { "awcopilot: Pinned" },
+                            if next { "Click or pull right edge tab" } else { "Docked on right edge" },
                         );
                     }
                     "shell.minimize-left" => {
                         left_visible = false;
-                        #[cfg(windows)]
-                        {
-                            left_leave_since = None;
-                        }
                         if let Some(l) = surfaces.get("left") {
-                            l.window.set_visible(false);
+                            l.set_visible(false);
                         }
                         if let Ok(mut st) = state_arc.lock() {
                             st.left_open = false;
@@ -4451,108 +4621,81 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     // Dynamic Win32 { forward: true } hit-test for the 3D VRM avatar window:
                     // interactive whenever cursor is over the 3D body silhouette, click-through on empty alpha.
                     ui_avatar_fairy::tick_hit_test(&surfaces, &mut avatar_fairy, cx, cy);
-                    let (auto_l, auto_r, is_std) = state_arc
-                        .lock()
-                        .map(|s| {
-                            (
-                                s.auto_hide_left,
-                                s.auto_hide_right,
-                                s.layout_mode.eq_ignore_ascii_case("standard"),
-                            )
-                        })
-                        .unwrap_or((true, false, false));
-                    let top_vis = surfaces
-                        .get("topbar")
-                        .map(|t| t.window.is_visible())
-                        .unwrap_or(false);
-                    let min_y = if top_vis {
-                        mon_y_phys + top_h_phys
-                    } else {
-                        mon_y_phys
-                    };
-                    let leave_dur = Duration::from_millis(AUTOHIDE_LEAVE_MS);
-                    let mouse_down = win32_ops::appbar::is_left_mouse_down();
 
-                    // Left edge hover reveal/hide (active in zen & command modes whenever auto_hide_left is ON)
-                    if auto_l && !is_std {
-                        if cx <= mon_x_phys + 4 && cy >= min_y && !left_visible {
-                            left_visible = true;
-                            left_leave_since = None;
-                            if let Some(l) = surfaces.get("left") {
-                                if !left_dragged.get() {
-                                    let cur_ry = rail_y_phys.get();
-                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                    // Drawable Edge Tab interactive drag-to-pull / push & click-to-toggle
+                    // (ZERO mouse-proximity auto-open or accidental mouse-leave auto-hide!)
+                    if let Some(mut drag) = active_drawer_drag {
+                        let dip = |v: f64| -> i32 { (v * scale).round() as i32 };
+                        let cur_ry = rail_y_phys.get();
+                        let rh = (work_bottom_phys.get() - cur_ry).max(dip(420.0));
+                        let tab_w = dip(DRAWER_TAB_WIDTH_DIP);
+                        let (panel_w, tab_h, panel_role, tab_role) = if drag.side == "right" {
+                            (right_w_phys, dip(DRAWER_TAB_RIGHT_HEIGHT_DIP), "right", "right-tab")
+                        } else {
+                            (left_w_phys, dip(DRAWER_TAB_LEFT_HEIGHT_DIP), "left", "left-tab")
+                        };
+                        let tab_y = cur_ry + (((rh - tab_h) as f64) * 0.44).round() as i32;
+                        let (panel_x, tab_x, progress, moved_now) = compute_drawer_drag_frame(
+                            drag.side,
+                            drag.start_cx,
+                            cx,
+                            drag.was_open,
+                            mon_x_phys,
+                            mon_w_phys,
+                            panel_w,
+                            tab_w,
+                        );
+                        if moved_now {
+                            drag.moved = true;
+                        }
+                        drag.last_progress = progress;
+                        let mouse_down = win32_ops::appbar::is_left_mouse_down();
+
+                        if mouse_down {
+                            active_drawer_drag = Some(drag);
+                            if drag.moved {
+                                let panel_show = progress > 0.02;
+                                if let Some(p) = surfaces.get(panel_role) {
                                     win32_ops::appbar::set_exact_bounds(
-                                        l.window.hwnd(),
-                                        mon_x_phys,
+                                        p.window.hwnd(),
+                                        panel_x,
                                         cur_ry,
-                                        left_w_phys,
+                                        panel_w,
                                         rh,
                                     );
+                                    p.set_visible(panel_show);
                                 }
-                                l.set_visible(true);
-                                let cur_ry = rail_y_phys.get();
-                                let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
-                            }
-                            reposition_hotbar_surface(
-                                &surfaces,
-                                left_visible,
-                                right_visible,
-                                left_dragged.get(),
-                                right_dragged.get(),
-                                mon_x_phys,
-                                mon_w_phys,
-                                work_bottom_phys.get(),
-                                scale,
-                                left_w_phys,
-                                right_w_phys,
-                            );
-                        } else if left_visible && !left_dragged.get() {
-                            let inside = surfaces
-                                .get("left")
-                                .and_then(|l| {
-                                    l.window.outer_position().ok().map(|p| {
-                                        let s = l.window.outer_size();
-                                        cx >= p.x - 4
-                                            && cx <= p.x + (s.width as i32) + 28
-                                            && cy >= p.y - 8
-                                            && cy <= p.y + (s.height as i32) + 8
-                                    })
-                                })
-                                .unwrap_or(false);
-                            if inside || mouse_down {
-                                left_leave_since = None;
-                            } else {
-                                let since = left_leave_since.get_or_insert_with(Instant::now);
-                                if since.elapsed() >= leave_dur {
-                                    left_visible = false;
-                                    left_leave_since = None;
-                                    if let Some(l) = surfaces.get("left") {
-                                        l.set_visible(false);
-                                    }
-                                    let cur_ry = rail_y_phys.get();
-                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
+                                if let Some(t) = surfaces.get(tab_role) {
+                                    win32_ops::appbar::set_exact_bounds(
+                                        t.window.hwnd(),
+                                        tab_x,
+                                        tab_y,
+                                        tab_w,
+                                        tab_h,
+                                    );
+                                    t.dispatch_js(
+                                        "drawer-tab-state",
+                                        &json!({
+                                            "open": progress >= 0.5,
+                                            "waiting": if drag.side == "right" { waiting_count_cell.get() } else { 0 },
+                                            "dragging": true
+                                        }),
+                                    );
                                 }
                             }
                         } else {
-                            left_leave_since = None;
-                        }
-                    } else {
-                        left_leave_since = None;
-                    }
-
-                    // Right awconnect sidecar auto-hide (works in ALL layout modes including standard!)
-                    if auto_r {
-                        if cx >= mon_x_phys + mon_w_phys - 4 && cy >= min_y && !right_visible {
-                            right_visible = true;
-                            right_leave_since = None;
-                            if let Some(r) = surfaces.get("right") {
-                                if !right_dragged.get() {
-                                    let cur_ry = rail_y_phys.get();
-                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                                    let rx = mon_x_phys + mon_w_phys - right_w_phys;
+                            active_drawer_drag = None;
+                            drawer_drag_active.store(false, Ordering::Relaxed);
+                            let final_open = resolve_drawer_drag_release(
+                                drag.was_open,
+                                drag.moved,
+                                drag.last_progress,
+                            );
+                            if drag.side == "right" {
+                                right_dragged.set(false);
+                                right_visible = final_open;
+                                let rx = mon_x_phys + mon_w_phys - right_w_phys;
+                                if let Some(r) = surfaces.get("right") {
                                     win32_ops::appbar::set_exact_bounds(
                                         r.window.hwnd(),
                                         rx,
@@ -4560,12 +4703,55 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                         right_w_phys,
                                         rh,
                                     );
+                                    r.set_visible(final_open);
+                                    if final_open {
+                                        r.window.set_focus();
+                                        let _ = win32_ops::control_window(&r.window.hwnd().to_string(), "focus");
+                                    }
                                 }
-                                r.set_visible(true);
-                                let cur_ry = rail_y_phys.get();
-                                let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
+                                if let Ok(mut st) = state_arc.lock() {
+                                    st.right_open = final_open;
+                                    save_persisted_state(&st);
+                                    let v = st.to_electron_json();
+                                    broadcast_state(&surfaces, &v);
+                                }
+                            } else {
+                                left_dragged.set(false);
+                                left_visible = final_open;
+                                if let Some(l) = surfaces.get("left") {
+                                    win32_ops::appbar::set_exact_bounds(
+                                        l.window.hwnd(),
+                                        mon_x_phys,
+                                        cur_ry,
+                                        left_w_phys,
+                                        rh,
+                                    );
+                                    l.set_visible(final_open);
+                                    if final_open {
+                                        l.window.set_focus();
+                                        let _ = win32_ops::control_window(&l.window.hwnd().to_string(), "focus");
+                                    }
+                                }
+                                if let Ok(mut st) = state_arc.lock() {
+                                    st.left_open = final_open;
+                                    save_persisted_state(&st);
+                                    let v = st.to_electron_json();
+                                    broadcast_state(&surfaces, &v);
+                                }
                             }
+                            sync_shell_box(
+                                &surfaces,
+                                &mut avatar_fairy,
+                                left_visible,
+                                right_visible,
+                                hotbar_visible,
+                                winstrip_visible,
+                                cur_ry,
+                                rh,
+                                left_w_phys,
+                                right_w_phys,
+                                false,
+                            );
                             reposition_hotbar_surface(
                                 &surfaces,
                                 left_visible,
@@ -4579,57 +4765,24 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 left_w_phys,
                                 right_w_phys,
                             );
-                        } else if right_visible && !right_dragged.get() {
-                            let inside = surfaces
-                                .get("right")
-                                .and_then(|r| {
-                                    r.window.outer_position().ok().map(|p| {
-                                        let s = r.window.outer_size();
-                                        cx >= p.x - 28
-                                            && cx <= p.x + (s.width as i32) + 4
-                                            && cy >= p.y - 8
-                                            && cy <= p.y + (s.height as i32) + 8
-                                    })
-                                })
-                                .unwrap_or(false);
-                            if inside {
-                                right_sticky_until.set(None);
-                            }
-                            let right_focused = surfaces
-                                .get("right")
-                                .map(|r| win32_ops::is_window_or_child_focused(r.window.hwnd()))
-                                .unwrap_or(false);
-                            let right_sticky = right_sticky_until
-                                .get()
-                                .map(|u| Instant::now() < u)
-                                .unwrap_or(false);
-                            if inside || mouse_down || right_focused || right_sticky {
-                                right_leave_since = None;
-                            } else {
-                                let since = right_leave_since.get_or_insert_with(Instant::now);
-                                if since.elapsed() >= leave_dur {
-                                    right_visible = false;
-                                    right_leave_since = None;
-                                    right_sticky_until.set(None);
-                                    if let Some(r) = surfaces.get("right") {
-                                        r.set_visible(false);
-                                    }
-                                    let cur_ry = rail_y_phys.get();
-                                    let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
-                                    sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
-                                }
-                            }
-                        } else {
-                            right_leave_since = None;
                         }
-                    } else {
-                        right_leave_since = None;
                     }
                 }
             }
             Event::UserEvent(UserEvent::PulseTick) => {
                 let inbox = fetch_waiting_inbox(owns_47931, &decisions_arc);
                 let waiting = inbox.len();
+                waiting_count_cell.set(waiting);
+                if let Some(rt) = surfaces.get("right-tab") {
+                    rt.dispatch_js(
+                        "drawer-tab-state",
+                        &json!({
+                            "open": right_visible,
+                            "waiting": waiting,
+                            "dragging": active_drawer_drag.map(|d| d.side == "right").unwrap_or(false)
+                        }),
+                    );
+                }
                 let snoozed = bubble_snoozed_until
                     .map(|until| Instant::now() < until)
                     .unwrap_or(false);
@@ -5198,14 +5351,102 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 }
                             }
                         }
+                        "drawer:drag-start" => {
+                            let side_str = v.get("side").and_then(|x| x.as_str()).unwrap_or("left");
+                            let side: &'static str = if side_str == "right" { "right" } else { "left" };
+                            let was_open = if side == "right" { right_visible } else { left_visible };
+                            #[cfg(windows)]
+                            {
+                                let start_cx = win32_ops::appbar::get_cursor_pos()
+                                    .map(|(x, _)| x)
+                                    .unwrap_or(if side == "right" { mon_x_phys + mon_w_phys } else { mon_x_phys });
+                                active_drawer_drag = Some(ActiveDrawerDrag {
+                                    side,
+                                    start_cx,
+                                    was_open,
+                                    moved: false,
+                                    last_progress: if was_open { 1.0 } else { 0.0 },
+                                });
+                                drawer_drag_active.store(true, Ordering::Relaxed);
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let cur_ry = rail_y_phys.get();
+                                let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                                if side == "right" {
+                                    right_visible = !was_open;
+                                    if let Some(r) = surfaces.get("right") {
+                                        r.set_visible(right_visible);
+                                    }
+                                } else {
+                                    left_visible = !was_open;
+                                    if let Some(l) = surfaces.get("left") {
+                                        l.set_visible(left_visible);
+                                    }
+                                }
+                                sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
+                            }
+                        }
+                        "drawer:toggle" => {
+                            let side_str = v.get("side").and_then(|x| x.as_str()).unwrap_or("left");
+                            let cur_ry = rail_y_phys.get();
+                            let rh = (work_bottom_phys.get() - cur_ry).max((420.0 * scale).round() as i32);
+                            if side_str == "right" {
+                                right_dragged.set(false);
+                                right_visible = !right_visible;
+                                if let Some(r) = surfaces.get("right") {
+                                    let rx = mon_x_phys + mon_w_phys - right_w_phys;
+                                    r.window.set_outer_position(PhysicalPosition::new(rx, cur_ry));
+                                    r.window.set_inner_size(PhysicalSize::new(right_w_phys.max(1) as u32, rh.max(1) as u32));
+                                    #[cfg(windows)]
+                                    win32_ops::appbar::set_exact_bounds(r.window.hwnd(), rx, cur_ry, right_w_phys, rh);
+                                    r.set_visible(right_visible);
+                                    if right_visible {
+                                        r.window.set_focus();
+                                    }
+                                }
+                                if let Ok(mut st) = state_arc.lock() {
+                                    st.right_open = right_visible;
+                                    save_persisted_state(&st);
+                                    let st_v = st.to_electron_json();
+                                    broadcast_state(&surfaces, &st_v);
+                                }
+                            } else {
+                                left_dragged.set(false);
+                                left_visible = !left_visible;
+                                if let Some(l) = surfaces.get("left") {
+                                    l.window.set_outer_position(PhysicalPosition::new(mon_x_phys, cur_ry));
+                                    l.window.set_inner_size(PhysicalSize::new(left_w_phys.max(1) as u32, rh.max(1) as u32));
+                                    #[cfg(windows)]
+                                    win32_ops::appbar::set_exact_bounds(l.window.hwnd(), mon_x_phys, cur_ry, left_w_phys, rh);
+                                    l.set_visible(left_visible);
+                                    if left_visible {
+                                        l.window.set_focus();
+                                    }
+                                }
+                                if let Ok(mut st) = state_arc.lock() {
+                                    st.left_open = left_visible;
+                                    save_persisted_state(&st);
+                                    let st_v = st.to_electron_json();
+                                    broadcast_state(&surfaces, &st_v);
+                                }
+                            }
+                            sync_shell_box(&surfaces, &mut avatar_fairy, left_visible, right_visible, hotbar_visible, winstrip_visible, cur_ry, rh, left_w_phys, right_w_phys, false);
+                        }
                         "panel:drag-start" => {
                             if let Some(r) =
                                 resolve_surface_role(&v, sender_wid, &surfaces, &win_to_role)
                             {
                                 if r == "left" {
                                     left_dragged.set(true);
+                                    if let Some(lt) = surfaces.get("left-tab") {
+                                        lt.set_visible(false);
+                                    }
                                 } else if r == "right" {
                                     right_dragged.set(true);
+                                    if let Some(rt) = surfaces.get("right-tab") {
+                                        rt.set_visible(false);
+                                    }
                                 }
                                 if let Some(s) = surfaces.get(&r) {
                                     let _ = s.window.drag_window();
@@ -5386,4 +5627,39 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod drawer_tab_tests {
+    use super::*;
+
+    #[test]
+    fn drawer_drag_math_left_and_right_click_and_pull() {
+        let (px, tx, prog, moved) = compute_drawer_drag_frame("left", 10, 14, false, 0, 1920, 288, 26);
+        assert!(!moved);
+        assert!(prog < 0.05);
+        assert!(px <= 0 && tx >= 0);
+        assert!(resolve_drawer_drag_release(false, moved, prog));
+
+        let (px2, tx2, prog2, moved2) = compute_drawer_drag_frame("left", 10, 90, false, 0, 1920, 288, 26);
+        assert!(moved2);
+        assert_eq!(px2, -288 + 80);
+        assert_eq!(tx2, 80);
+        assert!(resolve_drawer_drag_release(false, moved2, prog2));
+
+        let (_, _, prog3, moved3) = compute_drawer_drag_frame("left", 288, 120, true, 0, 1920, 288, 26);
+        assert!(moved3);
+        assert!(!resolve_drawer_drag_release(true, moved3, prog3));
+
+        let (rpx, rtx, rprog, rmoved) = compute_drawer_drag_frame("right", 1910, 1810, false, 0, 1920, 432, 26);
+        assert!(rmoved);
+        assert_eq!(rpx, 1920 - 100);
+        assert_eq!(rtx, 1920 - 100 - 26);
+        assert!(resolve_drawer_drag_release(false, rmoved, rprog));
+
+        let (_, _, rprog_click, rmoved_click) =
+            compute_drawer_drag_frame("right", 1480, 1482, true, 0, 1920, 432, 26);
+        assert!(!rmoved_click);
+        assert!(!resolve_drawer_drag_release(true, rmoved_click, rprog_click));
+    }
 }

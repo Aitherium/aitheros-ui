@@ -2327,6 +2327,178 @@ fn ask_local_agent(prompt: &str) -> Value {
     })
 }
 
+pub const AITHER_DRAWER_TAB_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Aither Drawer Tab</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent !important;
+    user-select: none; -webkit-user-select: none;
+    font-family: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  }
+  .tab-btn {
+    all: unset; box-sizing: border-box;
+    width: 100%; height: 100%;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 6px; padding: 8px 0;
+    cursor: ew-resize;
+    background: rgba(11, 14, 21, 0.94);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+    color: #CBD5E1;
+    position: relative;
+    transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  }
+  body.side-left .tab-btn {
+    border-left: none;
+    border-radius: 0 11px 11px 0;
+    box-shadow: inset 2px 0 0 rgba(56, 189, 248, 0.85);
+  }
+  body.side-right .tab-btn {
+    border-right: none;
+    border-radius: 11px 0 0 11px;
+    box-shadow: inset -2px 0 0 rgba(56, 189, 248, 0.85);
+  }
+  .tab-btn:hover, .tab-btn.dragging {
+    background: rgba(18, 25, 42, 0.98);
+    border-color: rgba(56, 189, 248, 0.85);
+    color: #FFFFFF;
+  }
+  .tab-btn.dragging { cursor: grabbing; }
+  .spark {
+    font-size: 11px; line-height: 1; color: #38BDF8;
+    text-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
+  }
+  .chev-svg {
+    width: 12px; height: 12px; flex: none; display: block; color: #38BDF8;
+    transition: transform 140ms ease;
+  }
+  .lbl {
+    writing-mode: vertical-rl;
+    text-orientation: mixed;
+    font: 700 8.5px/1 "JetBrains Mono", Consolas, monospace;
+    letter-spacing: 0.14em;
+    color: #94A3B8;
+  }
+  .tab-btn:hover .lbl, .tab-btn.open .lbl { color: #E2E8F0; }
+  body.side-left .lbl { transform: rotate(180deg); }
+  .grip {
+    display: flex; flex-direction: column; gap: 2.5px; opacity: 0.7;
+  }
+  .grip span {
+    width: 3px; height: 3px; border-radius: 50%; background: #38BDF8;
+  }
+  .badge {
+    display: none; min-width: 17px; height: 16px; padding: 0 4px;
+    border-radius: 999px; background: #EF4444; color: #FFFFFF;
+    font: 700 9px/16px "JetBrains Mono", Consolas, monospace;
+    text-align: center; box-shadow: 0 0 8px rgba(239, 68, 68, 0.55);
+  }
+  .badge.on { display: inline-block; }
+</style>
+</head>
+<body>
+<button class="tab-btn" id="tabBtn" type="button" aria-label="Pull or click to toggle drawer">
+  <span class="spark" id="sparkEl">◈</span>
+  <svg class="chev-svg" id="chevSvg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline id="chevPoly" points="4,2 8,6 4,10"></polyline>
+  </svg>
+  <span class="lbl" id="lblEl">AITHER</span>
+  <span class="grip" aria-hidden="true"><span></span><span></span><span></span></span>
+  <span class="badge" id="badgeEl"></span>
+</button>
+<script>
+(() => {
+  const API = window.location.origin;
+  const params = new URLSearchParams(window.location.search || "");
+  const side = params.get("side") === "right" ? "right" : "left";
+  document.body.classList.add("side-" + side);
+
+  const btn = document.getElementById("tabBtn");
+  const spark = document.getElementById("sparkEl");
+  const chevPoly = document.getElementById("chevPoly");
+  const lbl = document.getElementById("lblEl");
+  const badge = document.getElementById("badgeEl");
+
+  spark.textContent = side === "right" ? "✦" : "◈";
+  lbl.textContent = side === "right" ? "COPILOT" : "AITHER";
+  btn.title = side === "right"
+    ? "Click or drag left to open/close awcopilot"
+    : "Click or drag right to open/close Aither Left Rail";
+
+  let isOpen = false;
+  let lastWaiting = 0;
+  function render(st) {
+    if (st && typeof st.open === "boolean") isOpen = st.open;
+    if (st && typeof st.waiting === "number") lastWaiting = st.waiting;
+    const dragging = Boolean(st && st.dragging);
+    btn.classList.toggle("open", isOpen);
+    btn.classList.toggle("dragging", dragging);
+    // Point right ("4,2 8,6 4,10") when pulling right or pushing right; point left ("8,2 4,6 8,10") otherwise.
+    const pointRight = (side === "left" && !isOpen) || (side === "right" && isOpen);
+    chevPoly.setAttribute("points", pointRight ? "4,2 8,6 4,10" : "8,2 4,6 8,10");
+    if (side === "right" && lastWaiting > 0) {
+      badge.textContent = lastWaiting > 99 ? "99" : String(lastWaiting);
+      badge.classList.add("on");
+    } else {
+      badge.textContent = "";
+      badge.classList.remove("on");
+    }
+  }
+  render({ open: false, waiting: 0, dragging: false });
+
+  async function pollLive() {
+    try {
+      const [h, s] = await Promise.all([
+        fetch(API + "/health", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+        fetch(API + "/api/shell/state", { cache: "no-store" }).then((r) => r.json()).catch(() => null),
+      ]);
+      const next = {};
+      if (h && typeof h.decisionsWaiting === "number") next.waiting = h.decisionsWaiting;
+      if (s && typeof s === "object") {
+        if (side === "right" && typeof s.rightOpen === "boolean") next.open = s.rightOpen;
+        if (side === "left" && typeof s.leftOpen === "boolean") next.open = s.leftOpen;
+      }
+      render(next);
+    } catch (_) {}
+  }
+
+  function post(obj) {
+    try {
+      if (window.ipc && typeof window.ipc.postMessage === "function") {
+        window.ipc.postMessage(JSON.stringify(obj));
+      }
+    } catch (_) {}
+  }
+
+  document.addEventListener("contextmenu", (e) => e.preventDefault());
+  btn.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    post({ type: "drawer:drag-start", side });
+  });
+  btn.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      post({ type: "drawer:toggle", side });
+    }
+  });
+
+  const prevDispatch = window.__aitherDispatch;
+  window.__aitherDispatch = function(channel, payload) {
+    if (channel === "drawer-tab-state") render(payload);
+    if (typeof prevDispatch === "function") prevDispatch(channel, payload);
+  };
+  pollLive();
+  setInterval(pollLive, 3500);
+})();
+</script>
+</body>
+</html>"#;
+
 const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
@@ -4085,6 +4257,101 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                         &browser_extensions::launch_chromium_with_extensions(url),
                     )
                 }
+                (Method::Get, "/api/browser/layout") => {
+                    let cfg = browser_parity::load_browser_layout();
+                    json_resp(200, &json!(cfg))
+                }
+                (Method::Post, "/api/browser/layout") => {
+                    let body = read_body_json(&mut req);
+                    let cfg = browser_parity::update_browser_layout_from_json(&body);
+                    json_resp(200, &json!({ "ok": true, "layout": cfg }))
+                }
+                (Method::Get, "/api/browser/agent-signin") => {
+                    let cfg = browser_parity::load_browser_layout();
+                    json_resp(200, &json!({ "ok": true, "sites": cfg.agent_cookie_sites }))
+                }
+                (Method::Post, "/api/browser/agent-signin") => {
+                    let body = read_body_json(&mut req);
+                    let host = body.get("host").and_then(|x| x.as_str()).unwrap_or("");
+                    let allow = body.get("allow").and_then(|x| x.as_bool());
+                    let (allowed, cfg) = browser_parity::toggle_agent_signin_site(host, allow);
+                    json_resp(
+                        200,
+                        &json!({
+                            "ok": true,
+                            "host": browser_parity::extract_host(host),
+                            "allowed": allowed,
+                            "sites": cfg.agent_cookie_sites
+                        }),
+                    )
+                }
+                (Method::Get, "/api/browser/stages") => {
+                    let st = browser_parity::load_stages();
+                    json_resp(200, &browser_parity::stages_summary_json(&st))
+                }
+                (Method::Post, "/api/browser/stages") => {
+                    let body = read_body_json(&mut req);
+                    let act = body.get("action").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut st = browser_parity::load_stages();
+                    match act {
+                        "create" => {
+                            let name = body.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                            let ws = body.get("workspace").and_then(|x| x.as_str()).unwrap_or("");
+                            browser_parity::create_stage_in(&mut st, name, ws);
+                            browser_parity::save_stages(&st);
+                        }
+                        "rename" => {
+                            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            let name = body.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
+                            if !name.is_empty() {
+                                if let Some(s) = st.stages.iter_mut().find(|x| x.id == id) {
+                                    s.name = name.chars().take(40).collect();
+                                    browser_parity::save_stages(&st);
+                                }
+                            }
+                        }
+                        "assign" => {
+                            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            let ws: String = body
+                                .get("workspace")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                                .take(48)
+                                .collect();
+                            if let Some(s) = st.stages.iter_mut().find(|x| x.id == id) {
+                                s.workspace = ws;
+                                browser_parity::save_stages(&st);
+                            }
+                        }
+                        "switch" => {
+                            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            if st.stages.iter().any(|x| x.id == id) {
+                                st.active_id = id.to_string();
+                                browser_parity::save_stages(&st);
+                            }
+                        }
+                        "delete" => {
+                            let id = body.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            if st.stages.len() > 1 {
+                                st.stages.retain(|x| x.id != id);
+                                if !st.stages.iter().any(|x| x.id == st.active_id) {
+                                    st.active_id = st.stages[0].id.clone();
+                                }
+                                browser_parity::save_stages(&st);
+                            }
+                        }
+                        _ => {}
+                    }
+                    json_resp(200, &browser_parity::stages_summary_json(&st))
+                }
+                (Method::Get, "/api/browser/suggest") => {
+                    let q = relay_query_param(&raw_url, "q").unwrap_or_default();
+                    let items = browser_parity::suggest_urls(&q);
+                    json_resp(200, &json!({ "ok": true, "query": q, "items": items }))
+                }
 
                 // -----------------------------------------------------------
                 // Command Center Universal Search (`/command-center`, `/api/search`)
@@ -4662,6 +4929,7 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                     }
                 }
                 (Method::Get, "/quick-radial") => html_resp(AITHER_QUICK_RADIAL_HTML),
+                (Method::Get, "/drawer-tab") => html_resp(AITHER_DRAWER_TAB_HTML),
                 (Method::Get, "/fairy") => html_resp(avatar_stage::AITHER_FAIRY_ORB_HTML),
                 (Method::Get, "/avatar") => html_resp(avatar_stage::AITHER_AVATAR_STAGE_V2_HTML),
                 (Method::Get, p) if p == "/awconnect-ext" || p.starts_with("/awconnect-ext/") => {
@@ -4781,6 +5049,24 @@ mod tests {
 
         let radial = ureq::get(&format!("{base}/quick-radial")).call().unwrap().into_string().unwrap();
         assert!(radial.contains("FAIRY & AVATAR"));
+
+        let dtab = ureq::get(&format!("{base}/drawer-tab?side=right")).call().unwrap().into_string().unwrap();
+        assert!(dtab.contains("drawer:drag-start"));
+        assert!(dtab.contains("drawer:toggle"));
+        assert!(dtab.contains("COPILOT"));
+        assert!(!dtab.contains("innerHTML"));
+        assert!(!dtab.contains("document.write"));
+
+        let layout_res: Value = ureq::get(&format!("{base}/api/browser/layout")).call().unwrap().into_json().unwrap();
+        assert!(layout_res["rail_width"].as_u64().unwrap_or(0) >= 180);
+
+        let stages_res: Value = ureq::get(&format!("{base}/api/browser/stages")).call().unwrap().into_json().unwrap();
+        assert_eq!(stages_res["ok"], true);
+        assert!(stages_res["list"].is_array());
+
+        let sugg_res: Value = ureq::get(&format!("{base}/api/browser/suggest?q=aither")).call().unwrap().into_json().unwrap();
+        assert_eq!(sugg_res["ok"], true);
+        assert!(!sugg_res["items"].as_array().unwrap().is_empty());
 
         let avatar = ureq::get(&format!("{base}/avatar")).call().unwrap().into_string().unwrap();
         assert!(avatar.contains("radial:open"));
