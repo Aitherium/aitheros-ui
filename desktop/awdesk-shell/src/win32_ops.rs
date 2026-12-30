@@ -1254,7 +1254,8 @@ pub mod appbar {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_CLOAKED,
+        DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+        DWMWA_COLOR_NONE,
     };
     use windows_sys::Win32::UI::Shell::{
         SHAppBarMessage, ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_NEW,
@@ -1263,11 +1264,12 @@ pub mod appbar {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, CallWindowProcW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect,
         GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-        IsWindowVisible, IsZoomed, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW,
-        SystemParametersInfoW, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST, MSG, MSLLHOOKSTRUCT,
-        SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WH_MOUSE_LL,
-        WM_ERASEBKGND, WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDPROC, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        IsWindowVisible, IsZoomed, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+        SetWindowsHookExW, SystemParametersInfoW, GWLP_WNDPROC, GWL_EXSTYLE, HWND_TOPMOST,
+        LWA_ALPHA, MSG, MSLLHOOKSTRUCT, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, WH_MOUSE_LL, WM_ERASEBKGND, WM_NCDESTROY, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
 
     #[link(name = "gdi32")]
@@ -1572,16 +1574,42 @@ pub mod appbar {
         }
     }
 
+    /// Disables Windows 11 DWM border and corner rounding on frameless transparent WebView2
+    /// surfaces while preserving tao's `WM_NCCALCSIZE = 0` frameless style (never overwriting
+    /// `GWL_STYLE` or firing `SWP_FRAMECHANGED`, which causes Windows to paint a classic titlebar).
+    pub fn set_transparent_frameless_chrome(hwnd: isize) {
+        unsafe {
+            let h = hwnd as HWND;
+            let none_color: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                h,
+                DWMWA_BORDER_COLOR as u32,
+                &none_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            let no_round: u32 = 1; // DWMWCP_DONOTROUND
+            let _ = DwmSetWindowAttribute(
+                h,
+                33, // DWMWA_WINDOW_CORNER_PREFERENCE
+                &no_round as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
     pub fn set_click_through(hwnd: isize, enabled: bool) {
         unsafe {
             let h = hwnd as HWND;
+            set_transparent_frameless_chrome(hwnd);
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-            let next = if enabled {
-                ex | (WS_EX_LAYERED as isize) | (WS_EX_TRANSPARENT as isize)
+            if enabled {
+                let next = ex | (WS_EX_LAYERED as isize) | (WS_EX_TRANSPARENT as isize);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+                let _ = SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
             } else {
-                ex & !(WS_EX_TRANSPARENT as isize)
-            };
-            SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+                let next = ex & !((WS_EX_TRANSPARENT | WS_EX_LAYERED) as isize);
+                SetWindowLongPtrW(h, GWL_EXSTYLE, next);
+            }
         }
     }
 

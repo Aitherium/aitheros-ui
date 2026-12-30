@@ -1220,10 +1220,10 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
     display: flex; flex-direction: column; overflow: hidden;
     border-radius: 16px;
     background: linear-gradient(180deg, rgba(12, 14, 19, 0.98) 0%, rgba(7, 8, 11, 0.99) 100%);
-    border: 1px solid rgba(0, 229, 255, 0.28);
+    border: 1px solid rgba(56, 189, 248, 0.28);
     box-shadow:
       0 0 0 1px rgba(255, 255, 255, 0.04) inset,
-      0 0 28px rgba(0, 229, 255, 0.12),
+      0 0 28px rgba(56, 189, 248, 0.12),
       0 14px 36px rgba(0, 0, 0, 0.72);
   }
   .header {
@@ -1233,28 +1233,28 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
     border-bottom: 1px solid #1c2538;
   }
   .glyph {
-    font-size: 18px; color: #00e5ff; line-height: 1; flex-shrink: 0;
-    text-shadow: 0 0 12px rgba(0, 229, 255, 0.55);
+    font-size: 18px; color: #38bdf8; line-height: 1; flex-shrink: 0;
+    text-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
   }
   #q {
     flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
-    color: #f8fafc; font-size: 16px; font-weight: 500; caret-color: #00e5ff;
+    color: #f8fafc; font-size: 16px; font-weight: 500; caret-color: #38bdf8;
     font-family: inherit;
   }
   #q::placeholder { color: #64748b; }
   #radialBtn {
     flex-shrink: 0; cursor: pointer;
     padding: 5px 11px; border-radius: 999px;
-    background: rgba(0, 229, 255, 0.10);
-    border: 1px solid rgba(0, 229, 255, 0.45);
-    color: #00e5ff;
+    background: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+    color: #38bdf8;
     font: 700 11.5px/1.2 "JetBrains Mono", Consolas, monospace;
     letter-spacing: 0.04em;
     transition: background 90ms ease, border-color 90ms ease, transform 90ms ease;
   }
   #radialBtn:hover {
-    background: rgba(0, 229, 255, 0.22);
-    border-color: #00e5ff;
+    background: rgba(56, 189, 248, 0.22);
+    border-color: #38bdf8;
     color: #ffffff;
     transform: translateY(-1px);
   }
@@ -1286,15 +1286,15 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
     background: rgba(148, 163, 184, 0.07);
   }
   .row.active {
-    background: rgba(0, 229, 255, 0.11);
-    border-color: rgba(0, 229, 255, 0.42);
-    box-shadow: 0 0 18px rgba(0, 229, 255, 0.08) inset;
+    background: rgba(56, 189, 248, 0.11);
+    border-color: rgba(56, 189, 248, 0.42);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.08) inset;
   }
   .icon {
     width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0;
     display: grid; place-items: center;
     background: #0c0e13; border: 1px solid #1c2538;
-    color: #00e5ff; font-size: 14px; font-weight: 700;
+    color: #38bdf8; font-size: 14px; font-weight: 700;
   }
   .row.kind-decision .icon { color: #f59e0b; border-color: rgba(245, 158, 11, 0.42); }
   .row.kind-tab .icon { color: #38bdf8; border-color: rgba(56, 189, 248, 0.36); }
@@ -1315,7 +1315,7 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
     flex-shrink: 0;
     padding: 3px 8px; border-radius: 999px;
     background: #0c0e13; border: 1px solid #243047;
-    color: #00e5ff;
+    color: #38bdf8;
     font: 700 10px/1.2 "JetBrains Mono", Consolas, monospace;
     letter-spacing: 0.06em; text-transform: uppercase;
   }
@@ -1916,7 +1916,7 @@ mod tests {
         assert!(html.contains("document.createElement"));
         assert!(html.contains("textContent"));
         assert!(html.contains("#07080b"));
-        assert!(html.contains("#00e5ff"));
+        assert!(html.contains("#38bdf8"));
 
         // Strictly forbid unsafe HTML sinks
         assert!(!html.contains("innerHTML"));

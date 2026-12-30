@@ -1054,6 +1054,7 @@ impl NativeBrowserWindow {
                     self.menu_popup = Some(ManagedSurface {
                         window: win,
                         webview: wv,
+                        transparent: false,
                     });
                 }
             }

@@ -589,7 +589,7 @@ pub fn render_downloads_page(port: u16) -> String {
     text-decoration: none; color: #94a3b8; font-size: 13px; font-weight: 600;
     padding: 6px 12px; border-radius: 8px; border: 1px solid #1c2538; background: #0c0e13;
   }}
-  .nav a.on {{ color: #00e5ff; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.10); }}
+  .nav a.on {{ color: #38bdf8; border-color: rgba(56,189,248,0.55); background: rgba(56,189,248,0.10); }}
   .toolbar {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }}
   .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; }}
   .card {{
@@ -605,8 +605,8 @@ pub fn render_downloads_page(port: u16) -> String {
     background: #141925; color: #d8e2f0; border: 1px solid #26324a; border-radius: 6px;
     padding: 6px 11px; font-size: 12px; cursor: pointer;
   }}
-  button:hover {{ border-color: #00e5ff; color: #ffffff; }}
-  .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #00e5ff; text-transform: uppercase; }}
+  button:hover {{ border-color: #38bdf8; color: #ffffff; }}
+  .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #38bdf8; text-transform: uppercase; }}
   .badge.completed {{ color: #22c55e; border-color: rgba(34,197,94,0.45); }}
   .badge.failed {{ color: #f87171; border-color: rgba(248,113,113,0.45); }}
   .badge.cancelled {{ color: #fbbf24; border-color: rgba(251,191,36,0.45); }}
@@ -1362,7 +1362,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   .tabs-list::-webkit-scrollbar { display: none; }
   .brand-mark {
     width: 22px; height: 28px; margin-bottom: 2px; display: grid; place-items: center;
-    color: #00e5ff; font-size: 13px; flex-shrink: 0; cursor: grab;
+    color: #38bdf8; font-size: 13px; flex-shrink: 0; cursor: grab;
   }
   .drag-spacer {
     flex: 1 1 36px; min-width: 28px; height: 34px; cursor: grab;
@@ -1386,8 +1386,8 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   }
   .tab:hover { background: #141b29; color: #e2e8f0; }
   .tab.active {
-    background: #0c0e13; color: #ffffff; border-color: rgba(0,229,255,0.45);
-    box-shadow: inset 0 2px 0 #00e5ff;
+    background: #0c0e13; color: #ffffff; border-color: rgba(56,189,248,0.45);
+    box-shadow: inset 0 2px 0 #38bdf8;
   }
   .tab.agent { border-color: rgba(245,158,11,0.35); }
   .tab.agent.active { border-color: rgba(245,158,11,0.75); box-shadow: inset 0 2px 0 #f59e0b; }
@@ -1397,7 +1397,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     font: 700 9px/1 "JetBrains Mono", Consolas, monospace; padding: 2px 4px; border-radius: 4px;
     flex-shrink: 0;
   }
-  .tab.human .badge { color: #00e5ff; background: rgba(0,229,255,0.10); }
+  .tab.human .badge { color: #38bdf8; background: rgba(56,189,248,0.10); }
   .tab.agent .badge { color: #fbbf24; background: rgba(245,158,11,0.14); }
   .tab.private .badge { color: #c084fc; background: rgba(168,85,247,0.16); }
   .tab .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1410,7 +1410,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     height: 24px; margin-bottom: 3px; padding: 0 8px; border-radius: 6px; font-size: 11px; font-weight: 600;
     background: #111622; color: #cbd5e1; border: 1px solid #1e293b; cursor: pointer; flex-shrink: 0;
   }
-  .tab-add:hover { border-color: #00e5ff; color: #ffffff; }
+  .tab-add:hover { border-color: #38bdf8; color: #ffffff; }
   .tab-add.plus-btn { width: 26px; padding: 0; font-size: 14px; font-weight: 700; }
   .tab-add.agent-btn { color: #fbbf24; border-color: rgba(245,158,11,0.35); }
   .tab-add.agent-btn:hover { border-color: #f59e0b; color: #fef3c7; }
@@ -1419,7 +1419,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   .profile-pill {
     margin-bottom: 5px; margin-right: 4px;
     font: 700 9.5px/1 "JetBrains Mono", Consolas, monospace; padding: 4px 8px; border-radius: 999px;
-    border: 1px solid rgba(0,229,255,0.32); color: #00e5ff; background: rgba(0,229,255,0.08);
+    border: 1px solid rgba(56,189,248,0.32); color: #38bdf8; background: rgba(56,189,248,0.08);
     white-space: nowrap; flex-shrink: 0;
   }
   .profile-pill.agent {
@@ -1442,9 +1442,9 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     border-radius: 7px; padding: 0 8px; font-size: 11.5px; line-height: 1; cursor: pointer;
     white-space: nowrap; flex-shrink: 0;
   }
-  button:hover { border-color: #00e5ff; color: #ffffff; }
+  button:hover { border-color: #38bdf8; color: #ffffff; }
   button.active-toggle {
-    border-color: #00e5ff; color: #00e5ff; background: rgba(0,229,255,0.12);
+    border-color: #38bdf8; color: #38bdf8; background: rgba(56,189,248,0.12);
   }
   .nav-btn { width: 28px; padding: 0; font-size: 12.5px; font-weight: 600; }
   .omnibox {
@@ -1453,7 +1453,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     padding: 0 4px 0 10px; border-radius: 9px;
     background: #07080b; border: 1px solid #26324a;
   }
-  .omnibox:focus-within { border-color: #00e5ff; box-shadow: 0 0 0 1px rgba(0,229,255,0.18); }
+  .omnibox:focus-within { border-color: #38bdf8; box-shadow: 0 0 0 1px rgba(56,189,248,0.18); }
   #urlIn {
     flex: 1 1 auto; min-width: 120px; height: 28px; border: none; background: transparent;
     color: #f1f5f9; font-family: "JetBrains Mono", Consolas, monospace; font-size: 12px; outline: none;
@@ -1470,14 +1470,14 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     color: #94a3b8; border-color: #1e293b; border-radius: 6px; background: #111622;
   }
   .shield-btn.on {
-    color: #00e5ff; border-color: rgba(0,229,255,0.45); background: rgba(0,229,255,0.10);
+    color: #38bdf8; border-color: rgba(56,189,248,0.45); background: rgba(56,189,248,0.10);
   }
   .eng-pill {
     height: 28px; display: inline-flex; align-items: center; gap: 6px;
     padding: 0 8px; border-radius: 7px; background: #111622; border: 1px solid #1c2538;
     font-size: 11px; color: #94a3b8; cursor: pointer;
   }
-  .eng-pill:hover { border-color: #00e5ff; color: #ffffff; }
+  .eng-pill:hover { border-color: #38bdf8; color: #ffffff; }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: #475569; display: inline-block; flex-shrink: 0; }
   .dot.on { background: #22c55e; box-shadow: 0 0 6px #22c55e; }
   .dot.warn { background: #f59e0b; box-shadow: 0 0 6px #f59e0b; }
@@ -1489,7 +1489,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
   #findWrap.open { display: flex; }
   #findIn {
     flex: 0 1 240px; height: 26px; padding: 0 9px; border-radius: 6px;
-    background: #07080b; color: #f8fafc; border: 1px solid #00e5ff;
+    background: #07080b; color: #f8fafc; border: 1px solid #38bdf8;
     font: 11.5px "JetBrains Mono", Consolas, monospace; outline: none;
   }
   #bmBar {
@@ -1504,8 +1504,8 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     background: #101521; border: 1px solid #1c2538; color: #cbd5e1;
     font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  .bm-chip:hover { border-color: #00e5ff; color: #fff; background: #161e2e; }
-  .bm-add { color: #00e5ff; border-color: rgba(0,229,255,0.32); }
+  .bm-chip:hover { border-color: #38bdf8; color: #fff; background: #161e2e; }
+  .bm-add { color: #38bdf8; border-color: rgba(56,189,248,0.32); }
   #moreMenu {
     display: none; position: fixed; top: 86px; right: 8px; width: 256px; z-index: 9999;
     background: #0c0e13; border: 1px solid #26324a; border-radius: 10px;
@@ -1518,7 +1518,7 @@ pub const AITHER_BROWSER_CHROME_V2_HTML: &str = r##"<!doctype html>
     background: transparent; border: 1px solid transparent; border-radius: 6px;
     font-size: 11.5px; color: #d8e2f0;
   }
-  .menu-item:hover { background: #141b29; border-color: rgba(0,229,255,0.35); color: #ffffff; }
+  .menu-item:hover { background: #141b29; border-color: rgba(56,189,248,0.35); color: #ffffff; }
   .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; }
   .menu-row {
     display: flex; align-items: center; justify-content: space-between; gap: 4px;
@@ -1972,7 +1972,7 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
     padding: 0 9px; background: transparent; border: 1px solid transparent; border-radius: 6px;
     font-size: 11.5px; color: #d8e2f0; cursor: pointer;
   }
-  .menu-item:hover { background: #141b29; border-color: rgba(0,229,255,0.35); color: #ffffff; }
+  .menu-item:hover { background: #141b29; border-color: rgba(56,189,248,0.35); color: #ffffff; }
   .menu-item .k { font: 600 10px/1 "JetBrains Mono", Consolas, monospace; color: #64748b; }
   .menu-sep { height: 1px; background: #1c2538; margin: 3px 2px; flex: none; }
   .menu-row {
@@ -1984,7 +1984,7 @@ pub const AITHER_BROWSER_MENU_HTML: &str = r##"<!doctype html>
     height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11px; cursor: pointer;
     background: #141925; color: #d8e2f0; border: 1px solid #1c2538;
   }
-  .menu-z:hover { border-color: #00e5ff; color: #ffffff; }
+  .menu-z:hover { border-color: #38bdf8; color: #ffffff; }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -2127,25 +2127,25 @@ pub const AITHER_BROWSER_TERMINAL_HTML: &str = r##"<!doctype html>
     padding: 0 8px; background: #0c0e13; border-bottom: 1px solid #1c2538;
     font-size: 11px; color: #94a3b8; user-select: none;
   }
-  .term-title { color: #00e5ff; font-weight: 700; letter-spacing: 0.04em; }
+  .term-title { color: #38bdf8; font-weight: 700; letter-spacing: 0.04em; }
   .term-bar .sp { flex: 1; }
   .tbtn {
     height: 20px; padding: 0 7px; border-radius: 5px; cursor: pointer;
     background: #141925; color: #cbd5e1; border: 1px solid #1e293b;
     font: 600 10.5px/1 Inter, "Segoe UI", sans-serif;
   }
-  .tbtn:hover { border-color: #00e5ff; color: #ffffff; }
+  .tbtn:hover { border-color: #38bdf8; color: #ffffff; }
   #termOut {
     flex: 1; min-height: 0; overflow-y: auto; padding: 8px 10px;
     white-space: pre-wrap; word-break: break-word; font-size: 11.5px; color: #cbd5e1;
   }
-  .line-cmd { color: #00e5ff; margin-top: 4px; }
+  .line-cmd { color: #38bdf8; margin-top: 4px; }
   .line-err { color: #f87171; }
   .term-in-row {
     height: 32px; flex: none; display: flex; align-items: center; gap: 6px;
     padding: 0 10px; background: #0a0d14; border-top: 1px solid #1c2538;
   }
-  .prompt { color: #00e5ff; font-weight: 700; }
+  .prompt { color: #38bdf8; font-weight: 700; }
   #termIn {
     flex: 1; height: 26px; background: transparent; border: none; outline: none;
     color: #f8fafc; font: 12px "JetBrains Mono", Consolas, monospace;
@@ -2272,13 +2272,13 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
   }
   .rail-brand {
     display: inline-flex; align-items: center; gap: 6px;
-    font: 700 11.5px/1 "JetBrains Mono", Consolas, monospace; color: #00e5ff; letter-spacing: 0.04em;
+    font: 700 11.5px/1 "JetBrains Mono", Consolas, monospace; color: #38bdf8; letter-spacing: 0.04em;
   }
   .rail-close {
     width: 22px; height: 22px; border-radius: 6px; border: 1px solid #1c2538;
     background: #141925; color: #94a3b8; cursor: pointer; font-size: 11px;
   }
-  .rail-close:hover { border-color: #00e5ff; color: #fff; }
+  .rail-close:hover { border-color: #38bdf8; color: #fff; }
   .rail-scroll { flex: 1 1 auto; overflow-y: auto; padding: 8px 7px; display: flex; flex-direction: column; gap: 10px; }
   .rail-scroll::-webkit-scrollbar { width: 5px; }
   .rail-scroll::-webkit-scrollbar-thumb { background: #1c2538; border-radius: 99px; }
@@ -2292,9 +2292,9 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
     padding: 0 8px; border-radius: 7px; border: 1px solid transparent;
     background: transparent; color: #cbd5e1; font-size: 12px; text-align: left; cursor: pointer;
   }
-  .r-item:hover { background: #131926; border-color: rgba(0,229,255,0.28); color: #fff; }
-  .r-item.active { background: rgba(0,229,255,0.12); border-color: rgba(0,229,255,0.45); color: #fff; }
-  .r-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #00e5ff; }
+  .r-item:hover { background: #131926; border-color: rgba(56,189,248,0.28); color: #fff; }
+  .r-item.active { background: rgba(56,189,248,0.12); border-color: rgba(56,189,248,0.45); color: #fff; }
+  .r-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: #38bdf8; }
   .r-dot.agent { background: #fbbf24; }
   .r-dot.private { background: #c084fc; }
   .r-txt { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -2311,8 +2311,8 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
     height: 28px; border-radius: 7px; border: 1px solid #1c2538; background: #131926;
     color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;
   }
-  .l-btn:hover { border-color: #00e5ff; color: #fff; }
-  .l-btn.on { border-color: #00e5ff; color: #00e5ff; background: rgba(0,229,255,0.12); }
+  .l-btn:hover { border-color: #38bdf8; color: #fff; }
+  .l-btn.on { border-color: #38bdf8; color: #38bdf8; background: rgba(56,189,248,0.12); }
 </style>
 </head>
 <body>
@@ -2584,7 +2584,7 @@ mod tests {
         assert!(html.contains("http://127.0.0.1:47931"));
         assert!(html.contains("/api/browser/downloads"));
         assert!(html.contains("#07080b"));
-        assert!(html.contains("#00e5ff"));
+        assert!(html.contains("#38bdf8"));
         assert!(html.contains("/aither-page/start"));
         assert!(html.contains("/aither-page/extensions"));
         assert!(html.contains("/aither-page/passwords"));

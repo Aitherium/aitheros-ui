@@ -830,7 +830,7 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
     text-decoration: none; color: #94a3b8; font-size: 13px; font-weight: 600;
     padding: 6px 12px; border-radius: 8px; border: 1px solid #1c2538; background: #0c0e13;
   }}
-  .nav a.on {{ color: #00e5ff; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.10); }}
+  .nav a.on {{ color: #38bdf8; border-color: rgba(56,189,248,0.55); background: rgba(56,189,248,0.10); }}
   .search-box {{
     display: flex; gap: 8px; margin-bottom: 18px; background: #0c0e13; border: 1px solid #26324a;
     border-radius: 12px; padding: 10px 12px;
@@ -839,13 +839,13 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
     flex: 1; background: #07080b; color: #f8fafc; border: 1px solid #1c2538; border-radius: 8px;
     padding: 10px 14px; font-size: 13.5px; outline: none;
   }}
-  .search-box input:focus {{ border-color: #00e5ff; }}
+  .search-box input:focus {{ border-color: #38bdf8; }}
   .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; margin-bottom: 16px; }}
   .pin-card {{
     background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 12px 14px;
     cursor: pointer; display: flex; flex-direction: column; gap: 4px; text-align: left;
   }}
-  .pin-card:hover {{ border-color: #00e5ff; background: #101520; }}
+  .pin-card:hover {{ border-color: #38bdf8; background: #101520; }}
   .card {{
     background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 14px 16px;
     margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -858,8 +858,8 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
     background: #141925; color: #d8e2f0; border: 1px solid #26324a; border-radius: 6px;
     padding: 6px 11px; font-size: 12px; cursor: pointer;
   }}
-  button:hover {{ border-color: #00e5ff; color: #ffffff; }}
-  .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #00e5ff; }}
+  button:hover {{ border-color: #38bdf8; color: #ffffff; }}
+  .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #38bdf8; }}
   .badge.off {{ color: #94a3b8; }}
   .badge.live {{ color: #22c55e; border-color: rgba(34,197,94,0.45); }}
   .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; margin-bottom: 10px; }}

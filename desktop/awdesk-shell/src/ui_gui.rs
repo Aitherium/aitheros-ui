@@ -77,6 +77,7 @@ pub(crate) enum UserEvent {
 pub(crate) struct ManagedSurface {
     pub(crate) window: Window,
     pub(crate) webview: WebView,
+    pub(crate) transparent: bool,
 }
 
 impl ManagedSurface {
@@ -90,6 +91,10 @@ impl ManagedSurface {
     pub(crate) fn set_visible(&self, visible: bool) {
         self.window.set_visible(visible);
         let _ = self.webview.set_visible(visible);
+        #[cfg(windows)]
+        if self.transparent {
+            win32_ops::appbar::set_transparent_frameless_chrome(self.window.hwnd());
+        }
     }
 }
 
@@ -177,14 +182,14 @@ fn build_aither_icon_rgba(waiting: usize) -> Vec<u8> {
 
             if dist <= 14.5 {
                 if dist >= 12.2 {
-                    rgba[idx] = 0x00;
-                    rgba[idx + 1] = 0xE5;
-                    rgba[idx + 2] = 0xFF;
+                    rgba[idx] = 0x38;
+                    rgba[idx + 1] = 0xBD;
+                    rgba[idx + 2] = 0xF8;
                     rgba[idx + 3] = 0xFF;
                 } else if manhattan <= 6.2 {
-                    rgba[idx] = 0x00;
-                    rgba[idx + 1] = 0xE5;
-                    rgba[idx + 2] = 0xFF;
+                    rgba[idx] = 0x38;
+                    rgba[idx + 1] = 0xBD;
+                    rgba[idx + 2] = 0xF8;
                     rgba[idx + 3] = 0xFF;
                 } else if manhattan <= 8.2 {
                     rgba[idx] = 0x8B;
@@ -338,7 +343,12 @@ pub(crate) fn spawn_surface_with_options(
         .map_err(|e| format!("Failed to build window {role}: {e}"))?;
 
     let url = format!("http://127.0.0.1:{port}{path}");
-    let init_js = build_awdesk_init_script_with_cap(role, port, sidecar_cap);
+    let mut init_js = build_awdesk_init_script_with_cap(role, port, sidecar_cap);
+    if transparent {
+        init_js.push_str(
+            "\n(function(){try{var s=document.createElement('style');s.textContent='html,body{background:transparent!important;border:none!important;outline:none!important;box-shadow:none!important;}';(document.head||document.documentElement).appendChild(s);}catch(_){}})();",
+        );
+    }
     let sender_wid = window.id();
 
     let mut builder = match web_ctx {
@@ -358,6 +368,10 @@ pub(crate) fn spawn_surface_with_options(
 
     let webview = build_window_webview(builder, &window)
         .map_err(|e| format!("Failed to build webview {role}: {e}"))?;
+    #[cfg(windows)]
+    if transparent {
+        win32_ops::appbar::set_transparent_frameless_chrome(window.hwnd());
+    }
     window.set_outer_position(PhysicalPosition::new(x_phys, y_phys));
     window.set_inner_size(PhysicalSize::new(
         w_phys.max(1) as u32,
@@ -365,7 +379,11 @@ pub(crate) fn spawn_surface_with_options(
     ));
     let _ = webview.zoom(base_webview_zoom());
 
-    Ok(ManagedSurface { window, webview })
+    Ok(ManagedSurface {
+        window,
+        webview,
+        transparent,
+    })
 }
 
 /// Spawn a clean, standalone native desktop application window (decorated dark titlebar,
@@ -420,7 +438,7 @@ pub(crate) fn spawn_native_app_window(
     style.textContent = [
       "#__aither_native_nav{{position:sticky;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:6px;padding:0 10px;background:#090B10;border-bottom:1px solid rgba(148,163,184,0.18);font:600 11.5px/1 'Inter','Segoe UI',system-ui,sans-serif;color:#CBD5E1;user-select:none;}}",
       "#__aither_native_nav button{{all:unset;cursor:pointer;padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.18);background:#121620;color:#CBD5E1;font:700 12px/1 'JetBrains Mono',monospace;}}",
-      "#__aither_native_nav button:hover{{border-color:#22D3EE;color:#FFF;background:rgba(34,211,238,0.14);}}",
+      "#__aither_native_nav button:hover{{border-color:#38BDF8;color:#FFF;background:rgba(56,189,248,0.14);}}",
       "#__aither_native_nav .nav-loc{{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11px/1.2 'JetBrains Mono',monospace;color:#94A3B8;padding:0 6px;}}",
       ".win-controls, #btn-win-min, #btn-win-max, #btn-win-close{{display:none !important;}}",
       ".topbar{{top:30px !important;}}",
@@ -522,7 +540,11 @@ pub(crate) fn spawn_native_app_window(
     ));
     let _ = webview.zoom(base_webview_zoom());
 
-    Ok(ManagedSurface { window, webview })
+    Ok(ManagedSurface {
+        window,
+        webview,
+        transparent: false,
+    })
 }
 
 fn resolve_surface_role(
@@ -4669,18 +4691,16 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                 if let Some(av) = surfaces.get("avatar") {
                     av.dispatch_js("avatar:badge", &json!({ "waiting": waiting, "mode": av_mode }));
                     // Self-heal WebView2 renderer if Chromium hit RESULT_CODE_KILLED under GPU load
+                    // (only when the 3D VRM avatar stage is actually active and visible).
                     if avatar_fairy.avatar_visible
+                        && crate::daemon::resolve_desk_dist_dir().is_some()
                         && last_avatar_alive.elapsed() > Duration::from_secs(16)
                         && last_avatar_reload.elapsed() > Duration::from_secs(20)
                     {
                         last_avatar_reload = Instant::now();
-                        let reload_url = if crate::daemon::resolve_desk_dist_dir().is_some() {
-                            format!(
-                                "http://127.0.0.1:{port}/desk-vrm/index.html?model=http%3A%2F%2F127.0.0.1%3A{port}%2Fdesk-vrm%2Fassets%2Fmodel-avreg-aither-v2.vrm&v=2"
-                            )
-                        } else {
-                            format!("http://127.0.0.1:{port}/avatar")
-                        };
+                        let reload_url = format!(
+                            "http://127.0.0.1:{port}/desk-vrm/index.html?model=http%3A%2F%2F127.0.0.1%3A{port}%2Fdesk-vrm%2Fassets%2Fmodel-avreg-aither-v2.vrm&v=2"
+                        );
                         crate::log_startup("Avatar WebView2 heartbeat stale (>16s); self-healing renderer reload");
                         let _ = av.webview.load_url(&reload_url);
                     }

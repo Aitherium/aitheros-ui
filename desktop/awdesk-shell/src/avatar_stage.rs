@@ -978,7 +978,8 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    width: 100%; height: 100%; overflow: hidden; background: transparent;
+    width: 100%; height: 100%; overflow: hidden; background: transparent !important;
+    border: none !important; outline: none !important; box-shadow: none !important;
     font-family: Inter, "Segoe UI", system-ui, sans-serif; user-select: none;
     display: grid; place-items: center; color: #e2e8f0;
   }
@@ -992,7 +993,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   }
   .voice-ring, .voice-ring-2 {
     position: absolute; inset: 4px; border-radius: 50%; pointer-events: none;
-    border: 1.5px solid rgba(0, 229, 255, 0.0); z-index: 1;
+    border: 1.5px solid rgba(56, 189, 248, 0.0); z-index: 1;
     transform: scale(0.92); opacity: 0;
     transition: opacity 160ms ease, transform 160ms ease, border-color 160ms ease;
   }
@@ -1000,8 +1001,8 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     inset: 0px; border-color: rgba(139, 92, 246, 0.0);
   }
   .stage.speaking .voice-ring {
-    border-color: rgba(0, 229, 255, 0.88);
-    box-shadow: 0 0 20px rgba(0, 229, 255, 0.5);
+    border-color: rgba(56, 189, 248, 0.88);
+    box-shadow: 0 0 20px rgba(56, 189, 248, 0.5);
     opacity: 1;
     animation: voicePulse 1.1s ease-out infinite;
   }
@@ -1018,17 +1019,17 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   }
   .halo {
     position: absolute; inset: 10px; border-radius: 50%; pointer-events: none; z-index: 0;
-    background: radial-gradient(circle, rgba(0,229,255,0.34) 0%, rgba(139,92,246,0.16) 54%, transparent 74%);
+    background: radial-gradient(circle, rgba(56,189,248,0.34) 0%, rgba(139,92,246,0.16) 54%, transparent 74%);
     animation: breathe 3.4s ease-in-out infinite;
   }
   .stage[data-mode="fairy"] .halo {
     background: radial-gradient(circle, rgba(56,189,248,0.44) 0%, rgba(168,85,247,0.24) 55%, transparent 76%);
   }
   .stage[data-mode="avatar"] .halo {
-    background: radial-gradient(circle, rgba(16,185,129,0.34) 0%, rgba(0,229,255,0.18) 56%, transparent 76%);
+    background: radial-gradient(circle, rgba(96,165,250,0.34) 0%, rgba(56,189,248,0.18) 56%, transparent 76%);
   }
   .stage[data-mode="swarm"] .halo {
-    background: radial-gradient(circle, rgba(245,158,11,0.34) 0%, rgba(0,229,255,0.20) 56%, transparent 76%);
+    background: radial-gradient(circle, rgba(245,158,11,0.34) 0%, rgba(56,189,248,0.20) 56%, transparent 76%);
   }
   .orbit {
     position: absolute; inset: 12px; border-radius: 50%; pointer-events: none; z-index: 1;
@@ -1037,7 +1038,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   .stage.gl-ready .orbit { opacity: 0.25; }
   .spark {
     position: absolute; width: 6px; height: 6px; border-radius: 50%;
-    background: #7dd3fc; box-shadow: 0 0 10px #00e5ff;
+    background: #93c5fd; box-shadow: 0 0 10px #38bdf8;
     top: -2px; left: 50%; margin-left: -3px;
     opacity: 0.85;
   }
@@ -1054,26 +1055,26 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   .orb-btn {
     position: relative; z-index: 3; width: 66px; height: 66px; border-radius: 50%;
     cursor: pointer; border: 1.5px solid rgba(255,255,255,0.58);
-    background: radial-gradient(circle at 36% 30%, #ffffff 0%, #7dd3fc 30%, #00e5ff 58%, #101628 100%);
-    box-shadow: 0 0 24px rgba(0,229,255,0.52), inset 0 0 12px rgba(255,255,255,0.62);
+    background: radial-gradient(circle at 36% 30%, #ffffff 0%, #93c5fd 30%, #38bdf8 58%, #101628 100%);
+    box-shadow: 0 0 24px rgba(56,189,248,0.52), inset 0 0 12px rgba(255,255,255,0.62);
     display: grid; place-items: center; color: #070a12; font-size: 22px; font-weight: 800;
     transition: transform 140ms ease, box-shadow 140ms ease, border-color 140ms ease, background 140ms ease;
     outline: none;
   }
   .stage.gl-ready .orb-btn {
     background: transparent;
-    border-color: rgba(125, 211, 252, 0.22);
+    border-color: rgba(147, 197, 253, 0.22);
     box-shadow: none;
     color: transparent;
   }
   .stage.gl-ready .orb-btn:hover {
-    border-color: rgba(0, 229, 255, 0.72);
-    box-shadow: 0 0 18px rgba(0, 229, 255, 0.35);
+    border-color: rgba(56, 189, 248, 0.72);
+    box-shadow: 0 0 18px rgba(56, 189, 248, 0.35);
     transform: scale(1.04);
   }
   .stage[data-mode="avatar"]:not(.gl-ready) .orb-btn {
-    background: radial-gradient(circle at 38% 30%, #ecfeff 0%, #34d399 36%, #0284c7 68%, #0b1020 100%);
-    box-shadow: 0 0 22px rgba(52,211,153,0.52), inset 0 0 10px rgba(255,255,255,0.55);
+    background: radial-gradient(circle at 38% 30%, #e4e8f0 0%, #60a5fa 36%, #2563eb 68%, #0b1020 100%);
+    box-shadow: 0 0 22px rgba(96,165,250,0.52), inset 0 0 10px rgba(255,255,255,0.55);
   }
   .stage[data-mode="swarm"]:not(.gl-ready) .orb-btn {
     background: radial-gradient(circle at 38% 30%, #fef3c7 0%, #38bdf8 38%, #6366f1 70%, #0b1020 100%);
@@ -1081,7 +1082,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   .orb-btn:hover { transform: scale(1.06); border-color: #ffffff; }
   .orb-btn:active { transform: scale(0.95); }
   .stage.speaking:not(.gl-ready) .orb-btn {
-    box-shadow: 0 0 30px rgba(0,229,255,0.9), inset 0 0 14px rgba(255,255,255,0.85);
+    box-shadow: 0 0 30px rgba(56,189,248,0.9), inset 0 0 14px rgba(255,255,255,0.85);
   }
   .badge {
     position: absolute; top: 2px; right: 2px; z-index: 5;
@@ -1105,13 +1106,13 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     outline: none;
   }
   .micro-btn:hover {
-    border-color: #00e5ff; color: #ffffff; background: rgba(0, 229, 255, 0.18);
+    border-color: #38bdf8; color: #ffffff; background: rgba(56, 189, 248, 0.18);
     transform: scale(1.06);
   }
   .dock-btn { top: 2px; left: 2px; }
   .dock-btn.docked {
-    border-color: rgba(0, 229, 255, 0.8); color: #00e5ff;
-    background: rgba(0, 229, 255, 0.16);
+    border-color: rgba(56, 189, 248, 0.8); color: #38bdf8;
+    background: rgba(56, 189, 248, 0.16);
   }
   .vrm-btn {
     bottom: 22px; right: 1px; display: none;
@@ -1129,7 +1130,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   .model-pill.ready { display: inline-flex; }
   .model-select {
     width: 100%; max-width: 58px; border: none; background: transparent;
-    color: #bae6fd; outline: none; cursor: pointer;
+    color: #bfdbfe; outline: none; cursor: pointer;
     font: 700 8.5px/1 "JetBrains Mono", Consolas, monospace;
     text-overflow: ellipsis;
   }
@@ -1156,12 +1157,12 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     position: absolute; bottom: 1px; left: 50%; transform: translateX(-50%); z-index: 5;
     padding: 2px 8px; border-radius: 999px; cursor: pointer;
     background: rgba(7, 9, 14, 0.92);
-    border: 1px solid rgba(0,229,255,0.42); color: #cbd5e1;
+    border: 1px solid rgba(56,189,248,0.42); color: #cbd5e1;
     font: 700 8.5px/1.25 "JetBrains Mono", Consolas, monospace;
     letter-spacing: 0.08em; text-transform: uppercase; white-space: nowrap;
     outline: none; transition: border-color 120ms ease, color 120ms ease;
   }
-  .mode-chip:hover { border-color: #00e5ff; color: #ffffff; }
+  .mode-chip:hover { border-color: #38bdf8; color: #ffffff; }
   @keyframes breathe {
     0%, 100% { transform: scale(0.95); opacity: 0.85; }
     50% { transform: scale(1.08); opacity: 1; }
@@ -1203,10 +1204,10 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
   const MODES = ["both", "avatar", "fairy", "swarm"];
   const GLYPHS = { both: "✦", avatar: "◎", fairy: "✧", swarm: "❖" };
   const MODE_PALETTES = {
-    both:   { a: [0.00, 0.90, 1.00], b: [0.55, 0.36, 0.96], eye: [0.92, 0.99, 1.00] },
-    avatar: { a: [0.16, 0.85, 0.62], b: [0.02, 0.65, 0.92], eye: [0.90, 1.00, 0.96] },
-    fairy:  { a: [0.22, 0.78, 0.98], b: [0.70, 0.36, 0.98], eye: [0.95, 0.94, 1.00] },
-    swarm:  { a: [0.96, 0.68, 0.16], b: [0.39, 0.42, 0.96], eye: [1.00, 0.97, 0.88] },
+    both:   { a: [0.22, 0.74, 0.97], b: [0.38, 0.65, 0.98], eye: [0.91, 0.95, 1.00] },
+    avatar: { a: [0.38, 0.65, 0.98], b: [0.55, 0.36, 0.96], eye: [0.91, 0.95, 1.00] },
+    fairy:  { a: [0.22, 0.74, 0.97], b: [0.55, 0.36, 0.96], eye: [0.95, 0.94, 1.00] },
+    swarm:  { a: [0.96, 0.68, 0.16], b: [0.38, 0.65, 0.98], eye: [1.00, 0.97, 0.88] },
   };
 
   const stage = document.getElementById("stage");
@@ -2209,11 +2210,11 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   :root {
-    --bg: #07090f;
-    --panel: #0e1320;
+    --bg: #07080b;
+    --panel: #0c0e13;
     --border: rgba(148, 163, 184, 0.22);
-    --cyan: #00e5ff;
-    --text: #e2e8f0;
+    --accent: #38bdf8;
+    --text: #e4e8f0;
     --muted: #94a3b8;
   }
   html, body {
@@ -2229,7 +2230,7 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
   }
   .brand {
     font: 700 12px/1 "JetBrains Mono", Consolas, monospace;
-    letter-spacing: 0.08em; text-transform: uppercase; color: var(--cyan);
+    letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent);
     margin-right: 6px;
   }
   .group {
@@ -2244,12 +2245,12 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
     display: inline-flex; align-items: center; gap: 5px;
     transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
   }
-  .btn:hover { border-color: var(--cyan); color: #ffffff; }
+  .btn:hover { border-color: var(--accent); color: #ffffff; }
   .btn.active {
-    background: rgba(0, 229, 255, 0.16); border-color: var(--cyan); color: var(--cyan);
+    background: rgba(56, 189, 248, 0.16); border-color: var(--accent); color: var(--accent);
   }
   .btn.primary {
-    background: rgba(0, 229, 255, 0.18); border-color: rgba(0, 229, 255, 0.65); color: #ecfeff;
+    background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.65); color: #e4e8f0;
   }
   .btn.danger:hover { border-color: #ef4444; color: #fecaca; }
   .swatch {
@@ -2257,17 +2258,17 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
     border: 2px solid transparent; outline: none;
   }
   .swatch.active { border-color: #ffffff; transform: scale(1.1); }
-  .size-range { width: 74px; accent-color: var(--cyan); cursor: pointer; }
+  .size-range { width: 74px; accent-color: var(--accent); cursor: pointer; }
   .workspace {
     flex: 1; position: relative; overflow: auto;
     display: grid; place-items: center; padding: 18px;
     background:
-      radial-gradient(circle at 20% 20%, rgba(0, 229, 255, 0.05), transparent 45%),
+      radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.05), transparent 45%),
       repeating-conic-gradient(#0b101b 0% 25%, #0f1624 0% 50%) 50% / 20px 20px;
   }
   canvas {
     max-width: 100%; max-height: 100%;
-    border-radius: 10px; border: 1px solid rgba(0, 229, 255, 0.28);
+    border-radius: 10px; border: 1px solid rgba(56, 189, 248, 0.28);
     box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
     cursor: crosshair; touch-action: none; background: #0c111d;
   }
@@ -2318,7 +2319,7 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
 </div>
 <script>
 (() => {
-  const SWATCHES = ["#00e5ff", "#f59e0b", "#ef4444", "#10b981", "#f8fafc", "#0b0e14"];
+  const SWATCHES = ["#38bdf8", "#f59e0b", "#ef4444", "#60a5fa", "#e4e8f0", "#07080b"];
   const MAX_HISTORY = 32;
 
   const canvas = document.getElementById("canvas");
@@ -2520,7 +2521,7 @@ pub const AITHER_CAPTURE_STUDIO_HTML: &str = r##"<!doctype html>
       } else if (activeTool === "redact") {
         applyPixelateRedact(startX, startY, pt.x, pt.y);
         ctx.save();
-        ctx.strokeStyle = "rgba(0, 229, 255, 0.7)";
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.7)";
         ctx.setLineDash([5, 4]);
         ctx.lineWidth = 1.5;
         ctx.strokeRect(startX, startY, pt.x - startX, pt.y - startY);
@@ -2674,6 +2675,7 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   html, body {
     width: 100%; height: 100%; overflow: hidden;
     background: transparent !important;
+    border: none !important; outline: none !important; box-shadow: none !important;
     user-select: none;
     font-family: Inter, "Segoe UI", system-ui, sans-serif;
   }

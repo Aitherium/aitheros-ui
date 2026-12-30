@@ -695,7 +695,7 @@ pub fn build_awdesk_init_script_with_cap(
             "body {{ display: flex !important; flex-direction: column !important; border-left: 1px solid #26324A !important; box-sizing: border-box !important; }}",
             "#root {{ flex: 1 1 0 !important; min-height: 0 !important; height: auto !important; max-height: " + (barH > 0 ? ("calc(100vh - " + barH + "px)") : "100%") + " !important; overflow: hidden !important; display: flex !important; flex-direction: column !important; }}",
             "#root > .awc-app, .awc-app {{ height: 100% !important; max-height: 100% !important; min-height: 0 !important; flex: 1 1 0 !important; overflow: hidden !important; }}",
-            "#aither-awc-autohide-btn.active {{ color: #00E5FF !important; border-color: rgba(0,229,255,0.65) !important; background: rgba(0,229,255,0.14) !important; }}",
+            "#aither-awc-autohide-btn.active {{ color: #38BDF8 !important; border-color: rgba(56,189,248,0.65) !important; background: rgba(56,189,248,0.14) !important; }}",
           ].join("\n");
           (document.head || document.documentElement).appendChild(st);
         }}
@@ -759,7 +759,7 @@ pub fn build_awdesk_init_script_with_cap(
 
         const dot = document.createElement("span");
         dot.textContent = "✦";
-        dot.style.cssText = "color:#00E5FF;font-size:10.5px;pointer-events:none;";
+        dot.style.cssText = "color:#38BDF8;font-size:10.5px;pointer-events:none;";
 
         const title = document.createElement("span");
         title.textContent = "awcopilot";

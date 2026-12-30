@@ -565,9 +565,9 @@ pub fn load_theme() -> Value {
         "fg_dim": "#b8c6db",
         "muted": "#7c88a6",
         "border": "#1c2538",
-        "accent_primary": "#00E5FF",
+        "accent_primary": "#38BDF8",
         "accent_secondary": "#8B5CF6",
-        "accent": "#00E5FF",
+        "accent": "#38BDF8",
         "accent_alt": "#8B5CF6"
     })
 }
@@ -601,7 +601,7 @@ pub fn load_workspaces() -> Value {
                 "portal_url": "https://app.aitherium.com",
                 "api_base_url": "https://api.aitherium.com",
                 "oidc_issuer": "https://idp.aitherium.com",
-                "accent": "#00E5FF"
+                "accent": "#38BDF8"
             })
         });
 
@@ -2352,8 +2352,8 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
   #beam {
     position: absolute; left: 50%; top: 50%; width: 2px; height: 142px;
     margin: -142px 0 0 -1px; transform-origin: 50% 100%;
-    background: linear-gradient(to top, rgba(110,168,254,0) 0%, rgba(0,229,255,0.95) 100%);
-    box-shadow: 0 0 12px rgba(0,229,255,0.65); opacity: 0; pointer-events: none;
+    background: linear-gradient(to top, rgba(110,168,254,0) 0%, rgba(56,189,248,0.95) 100%);
+    box-shadow: 0 0 12px rgba(56,189,248,0.65); opacity: 0; pointer-events: none;
     transition: opacity 60ms ease;
   }
   #beam.on { opacity: 1; }
@@ -2364,7 +2364,7 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     background: radial-gradient(circle at 50% 35%, rgba(20,26,38,0.97), rgba(7,9,14,0.99));
     border: 1px solid rgba(255,255,255,0.16); text-align: center;
   }
-  #hub .g { font-size: 20px; color: #00e5ff; line-height: 1; }
+  #hub .g { font-size: 20px; color: #38bdf8; line-height: 1; }
   #hub .t { font-size: 11px; font-weight: 600; color: #cbd5e1; max-width: 84px; overflow: hidden; text-overflow: ellipsis; }
   #pageTag {
     position: absolute; left: 50%; top: calc(50% + 60px); transform: translateX(-50%);
@@ -2380,15 +2380,15 @@ const AITHER_QUICK_RADIAL_HTML: &str = r#"<!doctype html>
     box-shadow: 0 8px 20px rgba(0,0,0,0.55); transition: transform 65ms ease, border-color 65ms ease;
   }
   .slice:hover, .slice.hot {
-    transform: scale(1.14); border-color: #00e5ff; color: #ffffff; z-index: 4;
-    background: radial-gradient(circle at 50% 30%, rgba(0,229,255,0.24), rgba(15,18,26,0.98));
-    box-shadow: 0 0 20px rgba(0,229,255,0.40), 0 10px 24px rgba(0,0,0,0.65);
+    transform: scale(1.14); border-color: #38bdf8; color: #ffffff; z-index: 4;
+    background: radial-gradient(circle at 50% 30%, rgba(56,189,248,0.24), rgba(15,18,26,0.98));
+    box-shadow: 0 0 20px rgba(56,189,248,0.40), 0 10px 24px rgba(0,0,0,0.65);
   }
   .slice .g { font-size: 19px; line-height: 1; }
   .slice .l { font-size: 10.5px; font-weight: 600; white-space: nowrap; }
   .slice .k {
     position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px;
-    border-radius: 999px; background: #101622; color: #00e5ff; border: 1px solid rgba(0,229,255,0.45);
+    border-radius: 999px; background: #101622; color: #38bdf8; border: 1px solid rgba(56,189,248,0.45);
     font: 700 9px/14px "JetBrains Mono", monospace; text-align: center;
   }
 </style>

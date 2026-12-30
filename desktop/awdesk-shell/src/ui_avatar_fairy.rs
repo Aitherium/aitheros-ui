@@ -76,6 +76,27 @@ pub(crate) fn compute_avatar_hit(
     true
 }
 
+/// Pure visibility resolver for Avatar + Fairy companion windows.
+/// When `has_desk_vrm` is `false` (no 3D VRM dist stage mounted), never show the fallback
+/// `/avatar` orb alongside `/fairy` — keep ONE clean single companion (`fairy_orb`).
+pub(crate) fn resolve_companion_visibility(
+    mode: &str,
+    has_desk_vrm: bool,
+    docked: bool,
+) -> (bool, bool) {
+    if docked {
+        return (false, false);
+    }
+    if !has_desk_vrm {
+        return (false, true);
+    }
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "avatar" => (true, false),
+        "fairy" => (false, true),
+        _ => (true, true),
+    }
+}
+
 pub(crate) fn spawn_avatar_and_fairy(
     event_loop: &EventLoopWindowTarget<UserEvent>,
     proxy: EventLoopProxy<UserEvent>,
@@ -117,6 +138,7 @@ pub(crate) fn spawn_avatar_and_fairy(
     }
 
     // 4b. Native WebView2 Real 3D VRM Avatar Host (bottom-right, frameless transparent, right-click -> Alt+Space Radial)
+    // When `has_desk_vrm` is false, keep `avatar_host` hidden so only ONE clean companion (`fairy_orb`) sits at bottom-right.
     let has_desk_vrm = resolve_desk_dist_dir().is_some();
     let (av_w_phys, av_h_phys, av_path) = if has_desk_vrm {
         (
@@ -145,7 +167,7 @@ pub(crate) fn spawn_avatar_and_fairy(
         av_h_phys,
         true,
         true,
-        true,
+        has_desk_vrm,
         false,
     )?;
     #[cfg(windows)]
@@ -158,10 +180,18 @@ pub(crate) fn spawn_avatar_and_fairy(
         win32_ops::appbar::set_click_through(h, true);
     }
 
-    // 4c. Floating White-Gold Winged Fairy Orb (beside Aither, always interactive, draggable, right-click -> Alt+Space Radial)
+    // 4c. Floating White-Gold Winged Fairy Orb (clean single companion when !has_desk_vrm, or beside Aither VRM)
     let fairy_size_phys = dip(92.0);
-    let fairy_x_phys = (av_x_phys - dip(74.0)).max(mon_x_phys + dip(16.0));
-    let fairy_y_phys = (av_y_phys + dip(36.0)).max(mon_y_phys + top_h_phys + dip(12.0));
+    let fairy_x_phys = if has_desk_vrm {
+        (av_x_phys - dip(74.0)).max(mon_x_phys + dip(16.0))
+    } else {
+        (mon_x_phys + mon_w_phys - fairy_size_phys - dip(18.0)).max(mon_x_phys + dip(16.0))
+    };
+    let fairy_y_phys = if has_desk_vrm {
+        (av_y_phys + dip(36.0)).max(mon_y_phys + top_h_phys + dip(12.0))
+    } else {
+        (work_bottom_phys - fairy_size_phys - dip(12.0)).max(mon_y_phys + top_h_phys + dip(12.0))
+    };
     let fairy_orb = spawn_surface(
         event_loop,
         proxy,
@@ -194,7 +224,7 @@ pub(crate) fn spawn_avatar_and_fairy(
 
     let state = AvatarFairyState {
         radial_open: false,
-        avatar_visible: true,
+        avatar_visible: has_desk_vrm,
         fairy_visible: true,
         avatar_docked: false,
         #[cfg(windows)]
@@ -268,11 +298,23 @@ pub(crate) fn reflow_avatar_and_fairy(
             av_w_phys.max(1) as u32,
             av_h_phys.max(1) as u32,
         ));
+        if !has_desk_vrm {
+            st.avatar_visible = false;
+            av.set_visible(false);
+        }
         let _ = av.webview.zoom(base_zoom);
     }
     let fairy_size_phys = dip(92.0);
-    let fairy_x_phys = (st.av_x_phys - dip(74.0)).max(mon_x_phys + dip(16.0));
-    let fairy_y_phys = (st.av_y_phys + dip(36.0)).max(mon_y_phys + top_h_phys + dip(12.0));
+    let fairy_x_phys = if has_desk_vrm {
+        (st.av_x_phys - dip(74.0)).max(mon_x_phys + dip(16.0))
+    } else {
+        (mon_x_phys + mon_w_phys - fairy_size_phys - dip(18.0)).max(mon_x_phys + dip(16.0))
+    };
+    let fairy_y_phys = if has_desk_vrm {
+        (st.av_y_phys + dip(36.0)).max(mon_y_phys + top_h_phys + dip(12.0))
+    } else {
+        (work_bottom_phys - fairy_size_phys - dip(12.0)).max(mon_y_phys + top_h_phys + dip(12.0))
+    };
     if let Some(fy) = surfaces.get("fairy") {
         fy.window
             .set_outer_position(PhysicalPosition::new(fairy_x_phys, fairy_y_phys));
@@ -315,8 +357,11 @@ pub(crate) fn align_avatar_to_box(
     };
     st.av_x_phys = (inner_right - clamped_w - dip(14.0)).max(inner_left + dip(8.0));
     st.av_y_phys = (inner_bottom - clamped_h - dip(4.0)).max(inner_top + dip(4.0));
+    if !has_desk_vrm {
+        st.avatar_visible = false;
+    }
     if let Some(av) = surfaces.get("avatar") {
-        let should_show = st.avatar_visible && !st.avatar_docked;
+        let should_show = has_desk_vrm && st.avatar_visible && !st.avatar_docked;
         av.window
             .set_outer_position(PhysicalPosition::new(st.av_x_phys, st.av_y_phys));
         av.window.set_inner_size(PhysicalSize::new(
@@ -342,11 +387,22 @@ pub(crate) fn align_avatar_to_box(
         let _ = av.webview.zoom(base_zoom);
     }
     let fairy_size_phys = dip(92.0);
-    let fairy_x_phys = (st.av_x_phys - dip(74.0)).max(inner_left + dip(12.0));
-    let fairy_y_phys = (st.av_y_phys + dip(36.0)).clamp(
-        inner_top + dip(8.0),
-        (inner_bottom - fairy_size_phys - dip(8.0)).max(inner_top + dip(8.0)),
-    );
+    let fairy_x_phys = if has_desk_vrm {
+        (st.av_x_phys - dip(74.0)).max(inner_left + dip(12.0))
+    } else {
+        (inner_right - fairy_size_phys - dip(14.0)).max(inner_left + dip(12.0))
+    };
+    let fairy_y_phys = if has_desk_vrm {
+        (st.av_y_phys + dip(36.0)).clamp(
+            inner_top + dip(8.0),
+            (inner_bottom - fairy_size_phys - dip(8.0)).max(inner_top + dip(8.0)),
+        )
+    } else {
+        (inner_bottom - fairy_size_phys - dip(8.0)).clamp(
+            inner_top + dip(8.0),
+            (inner_bottom - fairy_size_phys - dip(8.0)).max(inner_top + dip(8.0)),
+        )
+    };
     if let Some(fy) = surfaces.get("fairy") {
         let should_show = st.fairy_visible && !st.avatar_docked;
         fy.window
@@ -426,10 +482,15 @@ pub(crate) fn set_display_mode(
     } else {
         None
     };
-    st.avatar_visible = normalized == "avatar" || normalized == "both" || normalized == "swarm";
-    st.fairy_visible = normalized == "fairy" || normalized == "both" || normalized == "swarm";
+    let has_desk_vrm = resolve_desk_dist_dir().is_some();
+    let (show_av, show_fy) = resolve_companion_visibility(normalized, has_desk_vrm, st.avatar_docked);
+    st.avatar_visible = has_desk_vrm
+        && (normalized == "avatar" || normalized == "both" || normalized == "swarm");
+    st.fairy_visible = !has_desk_vrm
+        || normalized == "fairy"
+        || normalized == "both"
+        || normalized == "swarm";
     if let Some(av) = surfaces.get("avatar") {
-        let show_av = st.avatar_visible && !st.avatar_docked;
         av.set_visible(show_av);
         #[cfg(windows)]
         if !show_av {
@@ -441,7 +502,6 @@ pub(crate) fn set_display_mode(
         av.dispatch_js("avatar:mode", &json!({ "mode": normalized }));
     }
     if let Some(fy) = surfaces.get("fairy") {
-        let show_fy = st.fairy_visible && !st.avatar_docked;
         fy.set_visible(show_fy);
         fy.dispatch_js("avatar:badge", &json!({ "waiting": waiting, "mode": normalized }));
         fy.dispatch_js("avatar:mode", &json!({ "mode": normalized }));
@@ -453,17 +513,19 @@ pub(crate) fn toggle_avatar_fairy(
     surfaces: &HashMap<String, ManagedSurface>,
     st: &mut AvatarFairyState,
 ) -> bool {
+    let has_desk_vrm = resolve_desk_dist_dir().is_some();
     let currently_shown = !st.avatar_docked && (st.avatar_visible || st.fairy_visible);
     let next = !currently_shown;
     if next {
         st.avatar_docked = false;
     }
-    st.avatar_visible = next;
+    let show_av = next && has_desk_vrm;
+    st.avatar_visible = show_av;
     st.fairy_visible = next;
     if let Some(av) = surfaces.get("avatar") {
-        av.set_visible(next);
+        av.set_visible(show_av);
         #[cfg(windows)]
-        if !next {
+        if !show_av {
             use tao::platform::windows::WindowExtWindows;
             st.avatar_click_through = true;
             win32_ops::appbar::set_click_through(av.window.hwnd(), true);
@@ -486,9 +548,10 @@ pub(crate) fn apply_avatar_dock_state(
     _scale: f64,
     _mon_x_phys: i32,
 ) {
+    let has_desk_vrm = resolve_desk_dist_dir().is_some();
     st.avatar_docked = docked;
     if !docked {
-        st.avatar_visible = true;
+        st.avatar_visible = has_desk_vrm;
         st.fairy_visible = true;
     }
     let state_json = if let Ok(mut s) = state_arc.lock() {
@@ -499,7 +562,7 @@ pub(crate) fn apply_avatar_dock_state(
         None
     };
     if let Some(av) = surfaces.get("avatar") {
-        let show_av = !docked && st.avatar_visible;
+        let show_av = has_desk_vrm && !docked && st.avatar_visible;
         if show_av {
             av.window
                 .set_outer_position(PhysicalPosition::new(st.av_x_phys, st.av_y_phys));
@@ -825,5 +888,24 @@ mod tests {
         assert_eq!(parse_zoom_delta(&json!({ "delta": 120.0 })), 120.0);
         assert_eq!(parse_zoom_delta(&json!({ "deltaY": -120.0, "pinch": false })), 120.0);
         assert_eq!(parse_zoom_delta(&json!({ "deltaY": 120.0 })), -120.0);
+    }
+
+    #[test]
+    fn single_companion_visibility_suppresses_avatar_orb_without_vrm_dist() {
+        for mode in ["both", "avatar", "fairy", "swarm"] {
+            assert_eq!(
+                resolve_companion_visibility(mode, false, false),
+                (false, true),
+                "mode={mode} without VRM dist must show ONLY fairy_orb"
+            );
+            assert_eq!(
+                resolve_companion_visibility(mode, false, true),
+                (false, false),
+                "mode={mode} when docked must hide floating companions"
+            );
+        }
+        assert_eq!(resolve_companion_visibility("both", true, false), (true, true));
+        assert_eq!(resolve_companion_visibility("avatar", true, false), (true, false));
+        assert_eq!(resolve_companion_visibility("fairy", true, false), (false, true));
     }
 }

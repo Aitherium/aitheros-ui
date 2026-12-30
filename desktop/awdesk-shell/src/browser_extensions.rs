@@ -1523,7 +1523,7 @@ pub fn render_extensions_page(port: u16) -> String {
     text-decoration: none; color: #94a3b8; font-size: 13px; font-weight: 600;
     padding: 6px 12px; border-radius: 8px; border: 1px solid #1c2538; background: #0c0e13;
   }}
-  .nav a.on {{ color: #00e5ff; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.10); }}
+  .nav a.on {{ color: #38bdf8; border-color: rgba(56,189,248,0.55); background: rgba(56,189,248,0.10); }}
   .toolbar {{ display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }}
   .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; }}
   .fallback-bar {{
@@ -1545,16 +1545,16 @@ pub fn render_extensions_page(port: u16) -> String {
   .desc {{ font-size: 12.5px; color: #94a3b8; margin-top: 4px; }}
   .path {{ font: 11px "JetBrains Mono", Consolas, monospace; color: #64748b; margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
   .chips {{ display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }}
-  .chip {{ font: 10.5px "JetBrains Mono", Consolas, monospace; color: #00e5ff; background: rgba(0,229,255,0.08); border: 1px solid rgba(0,229,255,0.28); border-radius: 999px; padding: 2px 8px; }}
+  .chip {{ font: 10.5px "JetBrains Mono", Consolas, monospace; color: #38bdf8; background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.28); border-radius: 999px; padding: 2px 8px; }}
   .acts {{ display: flex; gap: 8px; align-items: center; flex-shrink: 0; }}
   button {{
     background: #141925; color: #d8e2f0; border: 1px solid #26324a; border-radius: 6px;
     padding: 6px 11px; font-size: 12px; cursor: pointer;
   }}
-  button:hover {{ border-color: #00e5ff; color: #ffffff; }}
+  button:hover {{ border-color: #38bdf8; color: #ffffff; }}
   .badge {{ font: 700 10px "JetBrains Mono", Consolas, monospace; padding: 3px 7px; border-radius: 999px; border: 1px solid #26324a; color: #22c55e; border-color: rgba(34,197,94,0.45); }}
   .badge.off {{ color: #94a3b8; border-color: #26324a; }}
-  .status {{ font: 11.5px "JetBrains Mono", Consolas, monospace; color: #00e5ff; margin-bottom: 10px; min-height: 16px; }}
+  .status {{ font: 11.5px "JetBrains Mono", Consolas, monospace; color: #38bdf8; margin-bottom: 10px; min-height: 16px; }}
 </style>
 </head>
 <body>
@@ -2038,9 +2038,9 @@ pub fn render_passwords_page(port: u16) -> String {
     text-decoration: none; color: #94a3b8; font-size: 13px; font-weight: 600;
     padding: 6px 12px; border-radius: 8px; border: 1px solid #1c2538; background: #0c0e13;
   }}
-  .nav a.on {{ color: #00e5ff; border-color: rgba(0,229,255,0.55); background: rgba(0,229,255,0.10); }}
+  .nav a.on {{ color: #38bdf8; border-color: rgba(56,189,248,0.55); background: rgba(56,189,248,0.10); }}
   .notice {{
-    background: rgba(0,229,255,0.06); border: 1px solid rgba(0,229,255,0.28); border-radius: 10px;
+    background: rgba(56,189,248,0.06); border: 1px solid rgba(56,189,248,0.28); border-radius: 10px;
     padding: 10px 14px; font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; margin-bottom: 16px;
   }}
   .form-card {{
@@ -2053,7 +2053,7 @@ pub fn render_passwords_page(port: u16) -> String {
   }}
   .toolbar {{ display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }}
   .summary {{ font: 12px "JetBrains Mono", Consolas, monospace; color: #94a3b8; }}
-  .status {{ font: 11.5px "JetBrains Mono", Consolas, monospace; color: #00e5ff; margin-bottom: 10px; min-height: 16px; }}
+  .status {{ font: 11.5px "JetBrains Mono", Consolas, monospace; color: #38bdf8; margin-bottom: 10px; min-height: 16px; }}
   .card {{
     background: #0c0e13; border: 1px solid #1c2538; border-radius: 10px; padding: 14px 16px;
     margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
@@ -2067,7 +2067,7 @@ pub fn render_passwords_page(port: u16) -> String {
     background: #141925; color: #d8e2f0; border: 1px solid #26324a; border-radius: 6px;
     padding: 6px 11px; font-size: 12px; cursor: pointer;
   }}
-  button:hover {{ border-color: #00e5ff; color: #ffffff; }}
+  button:hover {{ border-color: #38bdf8; color: #ffffff; }}
   button.danger:hover {{ border-color: #f87171; color: #f87171; }}
   @media (max-width: 720px) {{ .form-card {{ grid-template-columns: 1fr; }} }}
 </style>
