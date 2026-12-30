@@ -12,20 +12,42 @@
   <main id="hearth-app" class="hearth-shell">
     <!-- Top headline zone (clears 32px transparent Waybar cleanly) -->
     <header class="hearth-header">
-      <h1 id="hearth-headline" class="hearth-headline">An empty canvas. Nothing here until you ask.</h1>
+      <div class="hearth-headline-row">
+        <h1 id="hearth-headline" class="hearth-headline">An empty canvas. Nothing here until you ask.</h1>
+        <button type="button" id="adaptive-off-chip" class="adaptive-off-chip" data-adaptive-reenable="true" hidden>✦ Adaptive (Off)</button>
+      </div>
       <p id="hearth-subhead" class="hearth-subhead" hidden></p>
-      <!-- HomeOS (Tier 1) — Real OpenAW personal capabilities in warm Hearth theme -->
-      <div id="homeos-starter-bar" class="tier-quick-bar" data-tier-scope="hearth-only" role="region" aria-label="HomeOS OpenAW Personal Workspace">
+      <!-- HomeOS (Tier 1) Life Verbs Bar (ONLY visible in data-shell="hearth"; zero scrollbar) -->
+      <nav id="home-verbs-bar" class="home-verbs-bar" data-tier-scope="hearth-only" aria-label="HomeOS Life Verbs">
+        <button type="button" class="home-verb-btn active" data-home-verb="home" aria-pressed="true">Home</button>
+        <button type="button" class="home-verb-btn" data-home-verb="shop" aria-pressed="false">Shop</button>
+        <button type="button" class="home-verb-btn" data-home-verb="create" aria-pressed="false">Create</button>
+        <button type="button" class="home-verb-btn" data-home-verb="research" aria-pressed="false">Research</button>
+        <button type="button" class="home-verb-btn" data-home-verb="news" aria-pressed="false">News</button>
+        <button type="button" class="home-verb-btn" data-home-verb="watch" aria-pressed="false">Watch</button>
+        <button type="button" class="home-verb-btn" data-home-verb="listen" aria-pressed="false">Listen</button>
+        <button type="button" class="home-verb-btn" data-home-verb="read" aria-pressed="false">Read</button>
+        <button type="button" class="home-verb-btn" data-home-verb="fix" aria-pressed="false">Fix</button>
+        <button type="button" class="home-verb-btn" data-home-verb="locate" aria-pressed="false">Locate</button>
+        <button type="button" class="home-verb-btn" data-home-verb="social" aria-pressed="false">Social</button>
+        <button type="button" class="home-verb-btn" data-home-verb="finance" aria-pressed="false">Finance</button>
+      </nav>
+      <!-- HomeOS (Tier 1) — Real working personal workspace & OpenAW capabilities in warm Hearth theme -->
+      <div id="homeos-starter-bar" class="tier-quick-bar" data-tier-scope="hearth-only" role="region" aria-label="HomeOS Personal Workspace">
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="family-hearth">🏠 Family Hearth</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="personal-mail">✉ Personal Mail</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="notes-calendar">📅 Notes &amp; Calendar</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="files-homestead">▤ Files &amp; Homestead</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="media-sound">🎵 Media &amp; Sound</button>
         <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="ask">✦ Ask &amp; Search</button>
         <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="chat">💬 Chat</button>
         <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="feed">◈ Feed</button>
         <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="spaces">⊞ Spaces</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="messages">✉ Messaging</button>
-        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="notes">▤ Files &amp; Notes</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="messages">💬 Messages</button>
+        <button type="button" class="tier-quick-chip tier-quick-warm" data-homeos-view="notes">✎ Quick Notes</button>
         <button type="button" class="tier-quick-chip" data-family-guide="true">◎ Guide Me Safely</button>
         <button type="button" class="tier-quick-chip" data-family-app="browser">🌐 Browser</button>
         <button type="button" class="tier-quick-chip" data-family-app="photos">🖼 Photos</button>
-        <button type="button" class="tier-quick-chip" data-family-app="calendar">📅 Calendar</button>
         <button type="button" class="tier-quick-chip" data-family-app="calm">🌙 Calm</button>
       </div>
       <!-- AitherOS (Tier 2) single-row OpenCopilot & Dev Platform quick-launch bar -->
@@ -68,6 +90,13 @@
       <!-- Center Stage: Grown Interactive Cards Canvas -->
       <div id="focus-backdrop" class="focus-backdrop" aria-hidden="true" hidden></div>
       <section id="cards-stage" class="cards-stage" aria-label="Grown spaces" hidden></section>
+
+      <!-- Unified In-OS Window Manager (HomeOS & AitherOS interactive workspaces) -->
+      <section id="in-os-wm" class="in-os-wm" aria-label="In-OS Application Windows" hidden>
+        <div id="in-os-topbar" class="in-os-topbar" data-in-os-topbar></div>
+        <div id="in-os-wm-windows" class="in-os-wm-windows"></div>
+        <div id="hearth-modal-host" class="hearth-modal-host" hidden></div>
+      </section>
 
       <!-- HomeOS Tier 1 In-OS OpenAW Personal Surface (Ask/Search, Chat, Feed, Spaces, Messaging, Files/Notes) -->
       <section id="homeos-openaw-panel" class="homeos-openaw-panel" aria-label="HomeOS OpenAW Personal Workspace" hidden>
@@ -233,8 +262,12 @@
       </aside>
     </section>
 
-    <!-- Minimal Bottom Row: Local Menu + Home↔Pro↔Spatial Pill | Prompt Pill | Privacy Caption -->
+    <!-- Unified Bottom Adaptive Action Bar + Open/Minimized Windows + Minimal Bottom Row -->
     <footer class="hearth-footer">
+      <div class="in-os-dock-wrap">
+        <div id="in-os-dock" class="in-os-dock" data-adaptive-bar="true" role="region" aria-label="Adaptive Action Bar and Open Windows" hidden></div>
+        <div id="adaptive-bar-popover" class="adaptive-bar-popover" role="dialog" aria-label="Adaptive Action Bar Settings" hidden></div>
+      </div>
       <div class="footer-left-group">
         <div class="local-menu-anchor">
           <button type="button" id="btn-local-menu" class="local-badge" aria-haspopup="menu" aria-expanded="false">

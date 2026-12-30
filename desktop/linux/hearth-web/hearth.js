@@ -156,6 +156,7 @@
   const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(window.location.hostname || "");
   const OPENAW_WEB_ORIGIN = "https://www.openaw.org";
   const _pendingParentAi = new Map();
+  const _pendingWorkspaceFetches = new Map();
 
   const COMPOSER_MODES = {
     grow: {
@@ -193,6 +194,13 @@
     devicesList: document.getElementById("devices-list"),
     focusBackdrop: document.getElementById("focus-backdrop"),
     cardsStage: document.getElementById("cards-stage"),
+    inOsWm: document.getElementById("in-os-wm"),
+    inOsTopbar: document.getElementById("in-os-topbar"),
+    inOsWmWindows: document.getElementById("in-os-wm-windows"),
+    inOsDock: document.getElementById("in-os-dock"),
+    adaptivePopover: document.getElementById("adaptive-bar-popover"),
+    adaptiveOffChip: document.getElementById("adaptive-off-chip"),
+    hearthModalHost: document.getElementById("hearth-modal-host"),
     homeosPanel: document.getElementById("homeos-openaw-panel"),
     btnHomeosClose: document.getElementById("btn-homeos-openaw-close"),
     homeosForm: document.getElementById("homeos-openaw-form"),
@@ -449,6 +457,79 @@
     return queryOpenAwWebCors(promptText, opts);
   }
 
+  let _cachedWsSlug = null;
+
+  async function workspaceFetch(path, opts = {}) {
+    const cleanPath = String(path || "").trim();
+    if (!cleanPath) return { ok: false, status: 400, error: "Empty path" };
+    if (IS_LOCALHOST && !state.localServerOffline) {
+      const localRes = await api(cleanPath, opts);
+      if (localRes && !localRes.offline) {
+        return { ok: localRes.ok !== false, status: localRes.status || 200, data: localRes };
+      }
+    }
+    if (window.parent && window.parent !== window.self) {
+      const requestId = `wsf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const timeoutMs = Number(opts.timeoutMs) || 10000;
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          _pendingWorkspaceFetches.delete(requestId);
+          resolve({ ok: false, status: 408, error: "workspace_fetch timeout" });
+        }, timeoutMs);
+        _pendingWorkspaceFetches.set(requestId, (msg) => {
+          clearTimeout(timer);
+          _pendingWorkspaceFetches.delete(requestId);
+          resolve(msg || { ok: false, status: 0 });
+        });
+        try {
+          let bodyVal = opts.body;
+          if (typeof bodyVal === "string") {
+            try { bodyVal = JSON.parse(bodyVal); } catch (_) {}
+          }
+          window.parent.postMessage({
+            type: "openaw:workspace_fetch",
+            requestId,
+            path: cleanPath,
+            method: String(opts.method || "GET").toUpperCase(),
+            headers: opts.headers || {},
+            body: bodyVal !== undefined ? bodyVal : null,
+          }, "*");
+        } catch (err) {
+          clearTimeout(timer);
+          _pendingWorkspaceFetches.delete(requestId);
+          resolve({ ok: false, status: 0, error: String((err && err.message) || err) });
+        }
+      });
+    }
+    return { ok: false, status: 0, offline: true, error: "No local or parent workspace bridge" };
+  }
+
+  async function resolveActiveWorkspaceSlug(forceRefresh = false) {
+    if (_cachedWsSlug !== null && !forceRefresh) return _cachedWsSlug;
+    const res = await workspaceFetch("/api/projects", { method: "GET" });
+    const d = (res && res.data) || res || {};
+    const ws = d.active_workspace || (Array.isArray(d.workspaces) && d.workspaces[0]) || null;
+    _cachedWsSlug = (ws && ws.slug) ? String(ws.slug) : "";
+    return _cachedWsSlug;
+  }
+
+  function lsGetJson(key, fallback) {
+    try {
+      const raw = window.localStorage && window.localStorage.getItem(key);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw);
+      return parsed !== undefined && parsed !== null ? parsed : fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function lsSetJson(key, val) {
+    try {
+      if (window.localStorage) window.localStorage.setItem(key, JSON.stringify(val));
+    } catch (_) {}
+  }
+
   async function api(path, opts = {}) {
     if (!IS_LOCALHOST && String(path || "").startsWith("/api/")) {
       state.localServerOffline = true;
@@ -660,6 +741,7 @@
 
     updateStageControls();
     updateHeadline();
+    if (typeof renderInOsDock === "function") renderInOsDock();
 
     if (nextSig !== anim.themeSig) {
       anim.themeSig = nextSig;
@@ -6146,23 +6228,98 @@
       showHearthToast(APP_TOAST_LABELS["workos-fleet"]);
     });
   }
-  const DEV_WORKSPACE_TAB_MAP = {
-    opencopilot:   { tab: "ws:__dev__",    title: "OpenCopilot & ForgeIDE",     prompt: "Open OpenCopilot IDE, CodeGraph, and local Fusion workspace" },
-    "forge-ide":   { tab: "ws:__dev__",    title: "OpenCopilot & ForgeIDE",     prompt: "Open OpenCopilot IDE, CodeGraph, and local Fusion workspace" },
-    terminal:      { tab: "Linux OS",      title: "AitherShell & awnix",        prompt: "Open AitherShell PTY harness and awnix terminal" },
-    "mcp-portal":  { tab: "ws:__agents__", title: "MCP Portal & awpack",        prompt: "Inspect 336 MCP modules, 2,568 tools, 37 awpack toolpacks & 102 aw* bricks" },
-    router:        { tab: "ws:__swarms__", title: "Aither Router & awzeal",     prompt: "Inspect AitherZeal-35B / AitherApex-284B, LoRA cartridges & $0 routing" },
-    microsec:      { tab: "ws:__docs__",   title: "AitherMicroSec & awseal",    prompt: "Run zero-libc AitherMicroSec triage, Ed25519 receipts & Plane-2 audit" },
-    "build-app":   { tab: "Build",         title: "Build App · WFP Deploy",     prompt: "Create and deploy a new app through OpenAW Workers for Platforms" },
-    repos:         { tab: "ws:__dev__",    title: "Repos & PRs · Gidora",       prompt: "Inspect active git repos, pull requests, and Gidora issues" },
-    files:         { tab: "Files",         title: "Strata Mesh Files",          prompt: "Browse indexed files across sovereign nodes" },
-    aitherbench:   { tab: "ws:__swarms__", title: "AitherBench Silicon",        prompt: "Inspect batch=1 TPS, TTFT, and SWE-Atlas-QnA benchmarks" },
-    "dev-docs":    { tab: "ws:__docs__",   title: "AitherOS Dev Docs",          prompt: "Open AitherOS, awdk, and awsh developer documentation" },
+  const IN_OS_POPOUT_TABS = {
+    opencopilot: { tab: "ws:__dev__", title: "OpenCopilot", prompt: "OpenCopilot IDE" },
+    terminal:    { tab: "Linux OS",   title: "awnix Linux", prompt: "Open awnix terminal" },
+    "mcp-portal":{ tab: "ws:__agents__", title: "Agents & MCP", prompt: "Open MCP Portal" },
+    router:      { tab: "ws:__swarms__", title: "Swarms & Models", prompt: "Open Router" },
+    microsec:    { tab: "ws:__docs__", title: "Docs & Security", prompt: "Open MicroSec" },
+    "build-app": { tab: "Build",      title: "Build",       prompt: "Open Build App" },
   };
+
   document.addEventListener("click", (e) => {
+    const winBackBtn = e.target.closest("[data-win-back]");
+    if (winBackBtn) {
+      backInOsWindow(winBackBtn.dataset.winBack);
+      return;
+    }
+    const winMinBtn = e.target.closest("[data-win-min]");
+    if (winMinBtn) {
+      minimizeInOsWindow(winMinBtn.dataset.winMin);
+      return;
+    }
+    const winCloseBtn = e.target.closest("[data-win-close]");
+    if (winCloseBtn) {
+      closeInOsWindow(winCloseBtn.dataset.winClose);
+      return;
+    }
+    const winDockCloseBtn = e.target.closest("[data-win-dock-close]");
+    if (winDockCloseBtn) {
+      e.stopPropagation();
+      closeInOsWindow(winDockCloseBtn.dataset.winDockClose);
+      return;
+    }
+    const winRestoreBtn = e.target.closest("[data-win-restore]");
+    if (winRestoreBtn) {
+      openInOsWindow(winRestoreBtn.dataset.winRestore, { restore: true });
+      return;
+    }
+    const spawnChildBtn = e.target.closest("[data-spawn-child]");
+    if (spawnChildBtn) {
+      const targetChild = spawnChildBtn.dataset.spawnChild;
+      if (targetChild) openDevAppInOs(targetChild);
+      return;
+    }
+    const adaptiveItemBtn = e.target.closest("[data-adaptive-item]");
+    if (adaptiveItemBtn) {
+      launchAdaptiveItem(adaptiveItemBtn.dataset.adaptiveItem);
+      return;
+    }
+    const adaptiveToggleBtn = e.target.closest("[data-adaptive-toggle]");
+    if (adaptiveToggleBtn) {
+      e.stopPropagation();
+      toggleAdaptivePopover();
+      return;
+    }
+    const adaptiveReenableBtn = e.target.closest("[data-adaptive-reenable]");
+    if (adaptiveReenableBtn) {
+      setAdaptiveBarEnabled(true);
+      return;
+    }
+    if (dom.adaptivePopover && !dom.adaptivePopover.hidden && !e.target.closest("#adaptive-bar-popover")) {
+      dom.adaptivePopover.hidden = true;
+    }
+    const winPopoutBtn = e.target.closest("[data-win-popout]");
+    if (winPopoutBtn) {
+      const wid = winPopoutBtn.dataset.winPopout;
+      if ((IS_EMBEDDED || isRemoteWebRuntime()) && window.parent && window.parent !== window.self) {
+        const spec = IN_OS_POPOUT_TABS[wid];
+        if (spec) {
+          try {
+            window.parent.postMessage({
+              type: "openaw:open_workspace_tab",
+              tab: spec.tab,
+              title: spec.title,
+              prompt: spec.prompt,
+              app: wid,
+            }, "*");
+          } catch (_) {}
+        }
+      } else {
+        invokeNativeAction("app.open", { app: wid });
+      }
+      return;
+    }
+    const homeVerbBtn = e.target.closest("[data-home-verb]");
+    if (homeVerbBtn) {
+      togglePopover(false);
+      activateHomeVerb(homeVerbBtn.dataset.homeVerb || "home");
+      return;
+    }
     const homeosViewBtn = e.target.closest("[data-homeos-view]");
     if (homeosViewBtn) {
-      openHomeOsView(homeosViewBtn.dataset.homeosView || "ask");
+      togglePopover(false);
+      openHomeOsView(homeosViewBtn.dataset.homeosView || "family-hearth");
       return;
     }
     const launchDepBtn = e.target.closest(".homeos-launch-deployed");
@@ -6171,8 +6328,12 @@
       const sl = launchDepBtn.dataset.depSlug || "openaw-app";
       const nm = launchDepBtn.dataset.depName || sl;
       if (u) {
-        invokeNativeAction("app.open", { app: "openaw-deployed", url: u, slug: sl, name: nm });
-        showHearthToast(`Launching ${nm} on desktop…`);
+        if (IS_LOCALHOST && !state.localServerOffline) {
+          invokeNativeAction("app.open", { app: "openaw-deployed", url: u, slug: sl, name: nm });
+          showHearthToast(`Launching ${nm} on desktop…`);
+        } else {
+          openInOsWindow("build-app", { subtab: "build", previewUrl: u, title: nm });
+        }
       }
       return;
     }
@@ -6185,42 +6346,25 @@
     if (famApp) {
       const appName = famApp.dataset.familyApp;
       togglePopover(false);
-      invokeNativeAction("app.open", { app: appName });
-      showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
+      openFamilyAppInOs(appName);
       return;
     }
     const famGuide = e.target.closest("[data-family-guide]");
     if (famGuide) {
-      setComposerMode("guide");
-      dispatchDriveAction("guide");
-      showHearthToast("Guide Mode ready — ask a question below");
-      if (dom.promptInput) dom.promptInput.focus();
+      togglePopover(false);
+      openInOsWindow("family-hearth", { subtab: "guide" });
       return;
     }
     const opApp = e.target.closest("[data-op-app]");
     if (opApp) {
       const appName = opApp.dataset.opApp;
       togglePopover(false);
-      const devSpec = DEV_WORKSPACE_TAB_MAP[appName];
-      if ((IS_EMBEDDED || isRemoteWebRuntime()) && devSpec) {
-        if (window.parent && window.parent !== window.self) {
-          try {
-            window.parent.postMessage({
-              type: "openaw:open_workspace_tab",
-              tab: devSpec.tab,
-              title: devSpec.title,
-              prompt: devSpec.prompt,
-              app: appName,
-            }, "*");
-            setTemporaryHeadline(`Opening ${devSpec.title}…`, 1800);
-            return;
-          } catch (_) {}
-        }
-        growFromPrompt(devSpec.prompt);
+      if (appName === "vault" && String(state.activeTheme || "").toLowerCase() === "fairies") {
+        invokeNativeAction("app.open", { app: appName });
+        showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
         return;
       }
-      invokeNativeAction("app.open", { app: appName });
-      showHearthToast(APP_TOAST_LABELS[appName] || `Opening ${appName}…`);
+      openDevAppInOs(appName);
       return;
     }
     const fCmd = e.target.closest("[data-fairies-cmd]");
@@ -6331,144 +6475,1847 @@
   }
 
 
-  // --- HomeOS (Tier 1) Real OpenAW Personal Capabilities ---
-  const homeosState = {
-    view: "ask",
+  // --- Unified In-OS Window Manager (HomeOS Personal + AitherOS Dev & Platform) ---
+  const inOsWmState = {
+    openOrder: [],
+    minimized: {},
+    activeId: "",
+    subtabs: {},
+    historyStack: [],
     chatHistory: [],
+    consoleLogs: [
+      "AitherShell Interactive Console ready. Type `help`, `status`, `projects`, `mcp`, `models`, or `ask <prompt>`.",
+    ],
+    cmdHistory: [],
+    cmdCursor: -1,
+    activeAudio: null,
+    calmBreathTimer: 0,
   };
 
-  function closeHomeOsPanel() {
-    if (dom.homeosPanel) dom.homeosPanel.hidden = true;
+  const IN_OS_WINDOW_META = {
+    // HomeOS Personal Windows
+    "family-hearth":   { title: "Family Hearth",               shell: "hearth",   badge: "HOMEOS · HEARTH",  nativeApp: "gobbonet" },
+    "personal-mail":   { title: "Personal Mail & Messages",    shell: "hearth",   badge: "HOMEOS · MAIL",    nativeApp: "mail" },
+    "notes-calendar":  { title: "Notes & Calendar",            shell: "hearth",   badge: "HOMEOS · PLAN",    nativeApp: "calendar" },
+    "files-homestead": { title: "Files & Homestead Vault",     shell: "hearth",   badge: "HOMEOS · VAULT",   nativeApp: "files" },
+    "media-sound":     { title: "Media, Photos & Sound",       shell: "hearth",   badge: "HOMEOS · MEDIA",   nativeApp: "photos" },
+    "browser":         { title: "HomeOS Web Reader",           shell: "hearth",   badge: "HOMEOS · WEB",     nativeApp: "browser" },
+    "verb-shop":       { title: "HomeOS · Shop & Compare",     shell: "hearth",   badge: "LIFE · SHOP",      nativeApp: "browser" },
+    "verb-create":     { title: "HomeOS · Create Studio",      shell: "hearth",   badge: "LIFE · CREATE",    nativeApp: "artcraft" },
+    "verb-research":   { title: "HomeOS · Deep Research",      shell: "hearth",   badge: "LIFE · RESEARCH",  nativeApp: "browser" },
+    "verb-news":       { title: "HomeOS · News Briefing",      shell: "hearth",   badge: "LIFE · NEWS",      nativeApp: "browser" },
+    "verb-watch":      { title: "HomeOS · Watch & Guides",     shell: "hearth",   badge: "LIFE · WATCH",     nativeApp: "photos" },
+    "verb-read":       { title: "HomeOS · Reading Room",       shell: "hearth",   badge: "LIFE · READ",      nativeApp: "browser" },
+    "verb-fix":        { title: "HomeOS · Fix & Troubleshoot", shell: "hearth",   badge: "LIFE · FIX",       nativeApp: "gobbonet" },
+    "verb-locate":     { title: "HomeOS · Locate & Weather",   shell: "hearth",   badge: "LIFE · LOCATE",    nativeApp: "browser" },
+    "verb-finance":    { title: "HomeOS · Finance & Budget",   shell: "hearth",   badge: "LIFE · FINANCE",   nativeApp: "aitherone" },
+    // AitherOS Dev & Platform Windows
+    "opencopilot":     { title: "OpenCopilot & ForgeIDE",      shell: "aitheros", badge: "IDE · FUSION",     nativeApp: "opencopilot" },
+    "terminal":        { title: "AitherShell & awnix",         shell: "aitheros", badge: "SHELL · AWSH",     nativeApp: "terminal" },
+    "mcp-portal":      { title: "MCP Portal & awpack",         shell: "aitheros", badge: "GATEWAY · :8182",  nativeApp: "mcp-portal" },
+    "router":          { title: "Aither Router & awzeal",      shell: "aitheros", badge: "MODELS · :8150",   nativeApp: "router" },
+    "microsec":        { title: "AitherMicroSec & awseal",     shell: "aitheros", badge: "SECURITY · :8240", nativeApp: "microsec" },
+    "build-app":       { title: "Build App · Repos & Strata",  shell: "aitheros", badge: "DEPLOY · WFP",     nativeApp: "build-app" },
+  };
+
+  function openFamilyAppInOs(appName) {
+    const a = String(appName || "").toLowerCase();
+    if (a === "browser") return openInOsWindow("browser");
+    if (a === "photos" || a === "artcraft") return openInOsWindow("media-sound", { subtab: "photos" });
+    if (a === "calm") {
+      invokeNativeAction("app.open", { app: "calm" });
+      return openInOsWindow("media-sound", { subtab: "sound" });
+    }
+    if (a === "calendar") return openInOsWindow("notes-calendar", { subtab: "calendar" });
+    if (a === "gobbonet") return openInOsWindow("family-hearth", { subtab: "chat" });
+    if (a === "aitherone") return openInOsWindow("files-homestead");
+    if (a === "files") return openInOsWindow("files-homestead");
+    if (a === "mail" || a === "proton-mail") return openInOsWindow("personal-mail");
+    return openInOsWindow("family-hearth");
+  }
+
+  function openDevAppInOs(appName) {
+    const a = String(appName || "").toLowerCase();
+    if (a === "opencopilot" || a === "forge-ide") return openInOsWindow("opencopilot");
+    if (a === "terminal") return openInOsWindow("terminal");
+    if (a === "mcp-portal" || a === "extensions") return openInOsWindow("mcp-portal");
+    if (a === "router") { recordAdaptiveUsage("router"); return openInOsWindow("router", { subtab: "playground" }); }
+    if (a === "aitherbench") { recordAdaptiveUsage("aitherbench"); return openInOsWindow("router", { subtab: "bench" }); }
+    if (a === "microsec" || a === "vault") return openInOsWindow("microsec");
+    if (a === "build-app") return openInOsWindow("build-app", { subtab: "build" });
+    if (a === "repos") { recordAdaptiveUsage("repos"); return openInOsWindow("build-app", { subtab: "repos" }); }
+    if (a === "files" || a === "dev-docs") { recordAdaptiveUsage("dev-docs"); return openInOsWindow("build-app", { subtab: "docs" }); }
+    if (a === "mission-control") return openInOsWindow("router", { subtab: "fleet" });
+    if (a === "expeditions" || a === "decisions") return openInOsWindow("opencopilot");
+    return openInOsWindow("opencopilot");
+  }
+
+  const HOME_VERB_META = {
+    home:     { label: "Home",     placeholder: "What would you like to do at home today?" },
+    shop:     { label: "Shop",     placeholder: "Compare products, specs, prices, or gift ideas…" },
+    create:   { label: "Create",   placeholder: "Describe a story, flyer, checklist, or page to create…" },
+    research: { label: "Research", placeholder: "Ask a deep research question with sources…" },
+    news:     { label: "News",     placeholder: "News topic or press Go for today's briefing…" },
+    watch:    { label: "Watch",    placeholder: "Find talks, tutorials, documentaries, or films…" },
+    listen:   { label: "Listen",   placeholder: "Play ambient sound or find podcasts & music…" },
+    read:     { label: "Read",     placeholder: "Topic, book summary, or article to read calmly…" },
+    fix:      { label: "Fix",      placeholder: "Describe a household, tech, or device issue to fix…" },
+    locate:   { label: "Locate",   placeholder: "Search weather, places, directions, or local services…" },
+    social:   { label: "Social",   placeholder: "Explore OpenAW Spaces & community chat…" },
+    finance:  { label: "Finance",  placeholder: "Track budget items or ask a finance question…" },
+  };
+
+  function detectHomeVerbFromText(raw) {
+    const t = String(raw || "").trim();
+    if (!t) return "";
+    if (/\b(shop|buy|price|deal|deals|compare\s+products?|gift|cart|purchase)\b/i.test(t)) return "shop";
+    if (/\b(create|draw|design|write|draft|sketch|compose|make\s+a)\b/i.test(t)) return "create";
+    if (/\b(research|study|compare|analyze|deep\s+dive|citations?)\b/i.test(t)) return "research";
+    if (/\b(news|headline|headlines|today|briefing|breaking|world\s+update)\b/i.test(t)) return "news";
+    if (/\b(watch|movie|movies|video|videos|stream|tv|film|trailer)\b/i.test(t)) return "watch";
+    if (/\b(listen|music|audio|podcast|podcasts|rain|soundscape|song|playlist)\b/i.test(t)) return "listen";
+    if (/\b(read|article|articles|book|books|digest|essay|paper)\b/i.test(t)) return "read";
+    if (/\b(fix|repair|debug|troubleshoot|broken|solve|won'?t\s+start|isn'?t\s+working)\b/i.test(t)) return "fix";
+    if (/\b(locate|map|maps|place|places|near\s+me|weather|directions|forecast)\b/i.test(t)) return "locate";
+    if (/\b(social|friends|community|feed|spaces|hangout)\b/i.test(t)) return "social";
+    if (/\b(finance|budget|money|stock|stocks|tax|taxes|savings|mortgage|expense)\b/i.test(t)) return "finance";
+    return "";
+  }
+
+  function setActiveHomeVerbPill(verb) {
+    const v = HOME_VERB_META[verb] ? verb : "home";
+    document.querySelectorAll(".home-verb-btn[data-home-verb]").forEach((btn) => {
+      const active = btn.dataset.homeVerb === v;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", String(active));
+    });
+  }
+
+  async function activateHomeVerb(verbName, initialQuery = "") {
+    const v = HOME_VERB_META[String(verbName || "").toLowerCase()] ? String(verbName).toLowerCase() : "home";
+    setActiveHomeVerbPill(v);
+    if (v === "home") {
+      if (inOsWmState.activeId) minimizeInOsWindow(inOsWmState.activeId);
+      setScene(state.cards && state.cards.length ? "cards" : "seed");
+      if (dom.promptInput) dom.promptInput.placeholder = COMPOSER_MODES.grow.homePlaceholder;
+      return;
+    }
+    if (v === "listen") {
+      recordAdaptiveUsage("media-sound");
+      return openInOsWindow("media-sound", { subtab: "sound", initialQuery });
+    }
+    if (v === "social") {
+      recordAdaptiveUsage("family-hearth");
+      return openInOsWindow("family-hearth", { subtab: initialQuery ? "spaces" : "feed", initialQuery });
+    }
+    recordAdaptiveUsage(`verb-${v}`);
+    return openInOsWindow(`verb-${v}`, { verb: v, initialQuery });
   }
 
   async function openHomeOsView(viewName, initialQuery = "") {
-    const v = ["ask", "chat", "feed", "spaces", "messages", "notes"].includes(String(viewName))
-      ? String(viewName)
-      : "ask";
-    homeosState.view = v;
-    if (!dom.homeosPanel) return;
-    dom.homeosPanel.hidden = false;
-    document.querySelectorAll(".homeos-tab-btn").forEach((b) => {
-      const active = b.dataset.homeosTab === v;
-      b.classList.toggle("active", active);
-      b.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    const placeholders = {
-      ask: "Ask anything or search OpenAW & the web…",
-      chat: "Chat with HomeOS (local $0 or OpenAW)…",
-      feed: "Filter or refresh OpenAW feed…",
-      spaces: "Describe a new personal space to grow…",
-      messages: "Send a personal message…",
-      notes: "Write a note to save on this PC…",
-    };
-    const btnLabels = {
-      ask: "Search",
-      chat: "Send",
-      feed: "Refresh",
-      spaces: "+ Grow",
-      messages: "Send",
-      notes: "Save Note",
-    };
-    if (dom.homeosInput) {
-      dom.homeosInput.placeholder = placeholders[v] || "Ask anything…";
-      if (initialQuery) dom.homeosInput.value = initialQuery;
+    const v = String(viewName || "family-hearth").toLowerCase();
+    if (v === "family-hearth" || v === "ask" || v === "chat" || v === "feed" || v === "spaces" || v === "guide") {
+      return openInOsWindow("family-hearth", { subtab: v === "family-hearth" ? "ask" : v, initialQuery });
     }
-    if (dom.btnHomeosGo) {
-      dom.btnHomeosGo.textContent = btnLabels[v] || "Go";
+    if (v === "personal-mail" || v === "messages" || v === "mail") {
+      return openInOsWindow("personal-mail", { subtab: v === "messages" ? "messages" : "mail" });
     }
-    await loadHomeOsViewData(v, initialQuery);
+    if (v === "notes-calendar" || v === "notes" || v === "calendar") {
+      return openInOsWindow("notes-calendar", { subtab: v === "calendar" ? "calendar" : "notes" });
+    }
+    if (v === "files-homestead" || v === "files") {
+      return openInOsWindow("files-homestead");
+    }
+    if (v === "media-sound" || v === "media" || v === "sound" || v === "photos") {
+      return openInOsWindow("media-sound", { subtab: v === "photos" ? "photos" : "sound" });
+    }
+    return openInOsWindow("family-hearth", { subtab: "ask", initialQuery });
   }
 
-  async function loadHomeOsViewData(v, queryText = "") {
-    if (!dom.homeosBody) return;
-    if (v === "ask") {
-      if (!queryText) {
-        dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-title">HomeOS Ask &amp; Search</div><div class="homeos-item-body">Search your local spaces, AitherSearch, and live OpenAW from one calm view.</div></div>`;
+  function closeHomeOsPanel() {
+    if (dom.homeosPanel) dom.homeosPanel.hidden = true;
+    if (inOsWmState.activeId) minimizeInOsWindow(inOsWmState.activeId);
+  }
+
+  function closeHearthModal() {
+    if (!dom.hearthModalHost) return;
+    dom.hearthModalHost.hidden = true;
+    dom.hearthModalHost.innerHTML = "";
+  }
+
+  function openHearthModal(cfg = {}) {
+    if (!dom.hearthModalHost) return;
+    const fields = Array.isArray(cfg.fields) ? cfg.fields : [];
+    const vals = cfg.initialValues || {};
+    const extraBtns = Array.isArray(cfg.actions) ? cfg.actions : [];
+    dom.hearthModalHost.hidden = false;
+    dom.hearthModalHost.innerHTML = `
+      <div class="hearth-modal-card" data-hearth-modal="true" role="dialog" aria-modal="true" aria-label="${escapeHtml(cfg.title || "Details")}">
+        <div class="win-row" style="justify-content:space-between">
+          <strong>${escapeHtml(cfg.title || "Details")}</strong>
+          <button type="button" class="win-ctl-btn win-ctl-close" data-modal-close aria-label="Close modal">✕</button>
+        </div>
+        ${cfg.subtitle ? `<small style="opacity:0.78">${escapeHtml(cfg.subtitle)}</small>` : ""}
+        ${cfg.detailHtml ? `<div class="win-list">${cfg.detailHtml}</div>` : ""}
+        ${fields.length ? `
+          <form class="win-list" data-modal-form autocomplete="off">
+            ${fields.map((f) => {
+              const v = vals[f.name] !== undefined ? String(vals[f.name]) : "";
+              if (f.type === "textarea") {
+                return `<label style="display:flex;flex-direction:column;gap:4px"><small>${escapeHtml(f.label || f.name)}</small><textarea class="win-textarea" rows="4" name="${escapeHtml(f.name)}" placeholder="${escapeHtml(f.placeholder || "")}">${escapeHtml(v)}</textarea></label>`;
+              }
+              return `<label style="display:flex;flex-direction:column;gap:4px"><small>${escapeHtml(f.label || f.name)}</small><input class="win-input" type="${escapeHtml(f.type || "text")}" name="${escapeHtml(f.name)}" value="${escapeHtml(v)}" placeholder="${escapeHtml(f.placeholder || "")}" /></label>`;
+            }).join("")}
+            <div class="win-row" style="justify-content:flex-end;margin-top:4px">
+              <button type="button" class="win-btn win-btn-ghost" data-modal-close>Cancel</button>
+              <button type="submit" class="win-btn">${escapeHtml(cfg.submitLabel || "Save")}</button>
+            </div>
+          </form>
+        ` : `<div class="win-row" style="justify-content:flex-end">${extraBtns.map((a, idx) => `<button type="button" class="win-btn" data-modal-act="${idx}">${escapeHtml(a.label)}</button>`).join("")}<button type="button" class="win-btn win-btn-ghost" data-modal-close>Close</button></div>`}
+      </div>
+    `;
+    dom.hearthModalHost.querySelectorAll("[data-modal-close]").forEach((b) => b.addEventListener("click", closeHearthModal));
+    dom.hearthModalHost.addEventListener("click", (ev) => {
+      if (ev.target === dom.hearthModalHost) closeHearthModal();
+    }, { once: true });
+    dom.hearthModalHost.querySelectorAll("[data-modal-act]").forEach((b) => b.addEventListener("click", () => {
+      const act = extraBtns[Number(b.dataset.modalAct)];
+      closeHearthModal();
+      if (act && typeof act.onClick === "function") act.onClick();
+    }));
+    const mForm = dom.hearthModalHost.querySelector("[data-modal-form]");
+    if (mForm && typeof cfg.onSubmit === "function") {
+      mForm.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const out = {};
+        fields.forEach((f) => {
+          const inp = mForm.elements[f.name];
+          if (inp) out[f.name] = inp.value;
+        });
+        await cfg.onSubmit(out);
+        closeHearthModal();
+      });
+    }
+  }
+
+  function syncInOsWmVisibility() {
+    const visibleWins = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
+    const active = visibleWins.includes(inOsWmState.activeId) ? inOsWmState.activeId : (visibleWins[visibleWins.length - 1] || "");
+    inOsWmState.activeId = active;
+    const hasVisible = Boolean(active);
+    if (dom.inOsWm) dom.inOsWm.hidden = !hasVisible;
+    if (hasVisible) {
+      dom.body.dataset.inOsWin = "1";
+    } else {
+      delete dom.body.dataset.inOsWin;
+    }
+    if (dom.inOsTopbar && hasVisible) {
+      const meta = IN_OS_WINDOW_META[active] || { title: active };
+      const wsText = _cachedWsSlug ? `s/${_cachedWsSlug}` : (isRemoteWebRuntime() ? "OpenAW Workspace" : "Local Workspace");
+      const tierLbl = String(state.activeTheme || "hearth") === "aitheros" ? "AitherOS Dev" : "HomeOS";
+      const adStore = loadAdaptiveStore();
+      const offChip = adStore.enabled === false ? `<button type="button" class="win-ctl-btn" data-adaptive-reenable="true">✦ Adaptive (Off)</button>` : "";
+      dom.inOsTopbar.innerHTML = `
+        <span>👤 operator · ${escapeHtml(wsText)} · ${escapeHtml(tierLbl)}</span>
+        <span class="win-row">${offChip}<span>Active App: <strong>${escapeHtml(meta.title)}</strong> (${inOsWmState.openOrder.length} open)</span></span>
+      `;
+    }
+    if (dom.inOsWmWindows) {
+      Array.from(dom.inOsWmWindows.children).forEach((el) => {
+        const wid = el.getAttribute("data-hearth-window");
+        el.hidden = wid !== active;
+      });
+    }
+    renderInOsDock();
+  }
+
+  const ADAPTIVE_CATALOG = {
+    hearth: [
+      { id: "family-hearth",   label: "🏠 Family Hearth" },
+      { id: "personal-mail",   label: "✉ Personal Mail" },
+      { id: "notes-calendar",  label: "📅 Notes & Cal" },
+      { id: "files-homestead", label: "▤ Files" },
+      { id: "media-sound",     label: "🎵 Media" },
+      { id: "verb-shop",       label: "Shop" },
+      { id: "verb-create",     label: "Create" },
+      { id: "verb-research",   label: "Research" },
+      { id: "verb-news",       label: "News" },
+      { id: "verb-watch",      label: "Watch" },
+      { id: "verb-read",       label: "Read" },
+      { id: "verb-fix",        label: "Fix" },
+      { id: "verb-locate",     label: "Locate" },
+      { id: "verb-finance",    label: "Finance" },
+    ],
+    aitheros: [
+      { id: "opencopilot", label: "◈ OpenCopilot" },
+      { id: "terminal",    label: "▸_ AitherShell" },
+      { id: "mcp-portal",  label: "⬡ MCP Portal" },
+      { id: "router",      label: "⚡ Router" },
+      { id: "microsec",    label: "🛡 MicroSec" },
+      { id: "build-app",   label: "✦ Build App" },
+      { id: "repos",       label: "⎇ Repos & PRs" },
+      { id: "aitherbench", label: "◎ AitherBench" },
+      { id: "dev-docs",    label: "▤ Dev Docs" },
+    ],
+  };
+
+  function getAdaptiveScopeKey() {
+    const sh = String(state.activeTheme || "hearth").toLowerCase() === "aitheros" ? "aitheros" : "hearth";
+    const ws = _cachedWsSlug || "local";
+    return `${sh}:${ws}`;
+  }
+
+  function loadAdaptiveStore() {
+    const raw = lsGetJson("aither_adaptive_bar_v1", null);
+    if (raw && typeof raw === "object") {
+      if (typeof raw.enabled !== "boolean") raw.enabled = true;
+      if (!raw.scopes || typeof raw.scopes !== "object") raw.scopes = {};
+      return raw;
+    }
+    return { enabled: true, scopes: {} };
+  }
+
+  function getAdaptiveScopeEntry(store, scopeKey) {
+    const sh = scopeKey.startsWith("aitheros:") ? "aitheros" : "hearth";
+    const defaultPins = sh === "aitheros"
+      ? ["opencopilot", "terminal", "mcp-portal", "router"]
+      : ["family-hearth", "personal-mail", "notes-calendar", "media-sound"];
+    if (!store.scopes[scopeKey] || typeof store.scopes[scopeKey] !== "object") {
+      store.scopes[scopeKey] = { pinned: [...defaultPins], counts: {} };
+    }
+    const ent = store.scopes[scopeKey];
+    if (!Array.isArray(ent.pinned)) ent.pinned = [...defaultPins];
+    if (!ent.counts || typeof ent.counts !== "object") ent.counts = {};
+    return ent;
+  }
+
+  function saveAdaptiveStore(store) {
+    lsSetJson("aither_adaptive_bar_v1", store);
+  }
+
+  function recordAdaptiveUsage(itemId) {
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    if (sh !== "hearth" && sh !== "aitheros") return;
+    const id = String(itemId || "").trim();
+    if (!id) return;
+    const store = loadAdaptiveStore();
+    const key = getAdaptiveScopeKey();
+    const ent = getAdaptiveScopeEntry(store, key);
+    const prev = ent.counts[id] || { count: 0, lastTs: 0 };
+    ent.counts[id] = { count: Number(prev.count || 0) + 1, lastTs: Date.now() };
+    saveAdaptiveStore(store);
+    renderInOsDock();
+  }
+
+  function getRankedAdaptiveItems(store, scopeKey) {
+    const sh = scopeKey.startsWith("aitheros:") ? "aitheros" : "hearth";
+    const cat = ADAPTIVE_CATALOG[sh] || ADAPTIVE_CATALOG.hearth;
+    const ent = getAdaptiveScopeEntry(store, scopeKey);
+    const pinSet = new Set(ent.pinned);
+    return cat
+      .map((item) => {
+        const stat = ent.counts[item.id] || { count: 0, lastTs: 0 };
+        const pinned = pinSet.has(item.id);
+        return { ...item, pinned, count: Number(stat.count || 0), lastTs: Number(stat.lastTs || 0) };
+      })
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        if (b.count !== a.count) return b.count - a.count;
+        return b.lastTs - a.lastTs;
+      });
+  }
+
+  function launchAdaptiveItem(itemId) {
+    const id = String(itemId || "").trim();
+    if (!id) return;
+    if (id.startsWith("verb-")) {
+      return activateHomeVerb(id.slice(5));
+    }
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    if (sh === "aitheros" || ADAPTIVE_CATALOG.aitheros.some((x) => x.id === id)) {
+      return openDevAppInOs(id);
+    }
+    return openInOsWindow(id);
+  }
+
+  function setAdaptiveBarEnabled(enabled) {
+    const store = loadAdaptiveStore();
+    store.enabled = Boolean(enabled);
+    saveAdaptiveStore(store);
+    if (!store.enabled && dom.adaptivePopover) dom.adaptivePopover.hidden = true;
+    renderInOsDock();
+    syncInOsWmVisibility();
+  }
+
+  function toggleAdaptivePopover() {
+    if (!dom.adaptivePopover) return;
+    if (!dom.adaptivePopover.hidden) {
+      dom.adaptivePopover.hidden = true;
+      return;
+    }
+    renderAdaptivePopover();
+    dom.adaptivePopover.hidden = false;
+  }
+
+  function renderAdaptivePopover() {
+    if (!dom.adaptivePopover) return;
+    const store = loadAdaptiveStore();
+    const scopeKey = getAdaptiveScopeKey();
+    const ranked = getRankedAdaptiveItems(store, scopeKey);
+    dom.adaptivePopover.innerHTML = `
+      <div class="win-row" style="justify-content:space-between">
+        <strong>✦ Adaptive Action Bar</strong>
+        <div class="win-row">
+          <button type="button" class="win-btn" data-adaptive-power>${store.enabled ? "Adaptive Bar: ON" : "Adaptive Bar: OFF"}</button>
+          <button type="button" class="win-ctl-btn" data-adaptive-reset>Reset Learned</button>
+        </div>
+      </div>
+      <div class="win-list">
+        ${ranked.map((it) => `
+          <div class="win-list-item">
+            <div class="win-row" style="justify-content:space-between">
+              <span><strong>${escapeHtml(it.label)}</strong> · <small>${it.pinned ? "Pinned" : `Frequent · ${it.count}×`}</small></span>
+              <button type="button" class="win-ctl-btn" data-adaptive-pin="${escapeHtml(it.id)}">${it.pinned ? "Unpin" : "Pin"}</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    `;
+    dom.adaptivePopover.querySelector("[data-adaptive-power]").addEventListener("click", () => {
+      setAdaptiveBarEnabled(!store.enabled);
+    });
+    dom.adaptivePopover.querySelector("[data-adaptive-reset]").addEventListener("click", () => {
+      const s = loadAdaptiveStore();
+      const ent = getAdaptiveScopeEntry(s, scopeKey);
+      ent.counts = {};
+      saveAdaptiveStore(s);
+      renderAdaptivePopover();
+      renderInOsDock();
+      showHearthToast("Adaptive learned usage reset");
+    });
+    dom.adaptivePopover.querySelectorAll("[data-adaptive-pin]").forEach((btn) => btn.addEventListener("click", () => {
+      const pid = btn.dataset.adaptivePin;
+      const s = loadAdaptiveStore();
+      const ent = getAdaptiveScopeEntry(s, scopeKey);
+      if (ent.pinned.includes(pid)) {
+        ent.pinned = ent.pinned.filter((x) => x !== pid);
+      } else {
+        ent.pinned = [...ent.pinned, pid].slice(0, 6);
+      }
+      saveAdaptiveStore(s);
+      renderAdaptivePopover();
+      renderInOsDock();
+    }));
+  }
+
+  function renderInOsDock() {
+    if (!dom.inOsDock) return;
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    const supportsAdaptive = sh === "hearth" || sh === "aitheros";
+    const store = loadAdaptiveStore();
+    const showAdaptive = supportsAdaptive && store.enabled !== false;
+    if (dom.adaptiveOffChip) {
+      dom.adaptiveOffChip.hidden = !(supportsAdaptive && store.enabled === false);
+    }
+    if (!showAdaptive && inOsWmState.openOrder.length === 0) {
+      dom.inOsDock.hidden = true;
+      dom.inOsDock.innerHTML = "";
+      return;
+    }
+    dom.inOsDock.hidden = false;
+    const scopeKey = getAdaptiveScopeKey();
+    const shortcuts = showAdaptive ? getRankedAdaptiveItems(store, scopeKey).slice(0, 5) : [];
+    const shortcutHtml = shortcuts.map((it) =>
+      `<button type="button" class="in-os-dock-pill" data-adaptive-item="${escapeHtml(it.id)}" title="${it.pinned ? "Pinned" : `Frequent · ${it.count}×`}">${escapeHtml(it.label)}</button>`
+    ).join("");
+    const winsHtml = inOsWmState.openOrder.map((wid) => {
+      const meta = IN_OS_WINDOW_META[wid] || { title: wid };
+      const isMin = Boolean(inOsWmState.minimized[wid]);
+      const isAct = wid === inOsWmState.activeId && !isMin;
+      return `<button type="button" class="in-os-dock-pill${isAct ? " active" : ""}${isMin ? " minimized" : ""}" data-win-restore="${escapeHtml(wid)}">
+        <span>${isMin ? "▁" : "●"}</span>
+        <span>${escapeHtml(meta.title)}</span>
+        <span class="in-os-dock-x" data-win-dock-close="${escapeHtml(wid)}" title="Close window">×</span>
+      </button>`;
+    }).join("");
+    const dividerHtml = (shortcutHtml && winsHtml) ? `<span class="in-os-dock-divider" aria-hidden="true"></span>` : "";
+    const rightHtml = supportsAdaptive
+      ? `<button type="button" class="in-os-dock-pill adaptive-toggle-pill" data-adaptive-toggle="true" aria-haspopup="dialog">✦ Adaptive</button>`
+      : "";
+    dom.inOsDock.innerHTML = `<div class="in-os-dock-items">${shortcutHtml}${dividerHtml}${winsHtml}</div>${rightHtml}`;
+  }
+
+  function minimizeInOsWindow(winId) {
+    if (!winId || !inOsWmState.openOrder.includes(winId)) return;
+    inOsWmState.minimized[winId] = true;
+    const remaining = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
+    inOsWmState.activeId = remaining[remaining.length - 1] || "";
+    syncInOsWmVisibility();
+  }
+
+  function closeInOsWindow(winId) {
+    if (!winId) return;
+    if (winId === "media-sound" && inOsWmState.activeAudio) {
+      try { inOsWmState.activeAudio.stop(); } catch (_) {}
+      inOsWmState.activeAudio = null;
+    }
+    inOsWmState.openOrder = inOsWmState.openOrder.filter((id) => id !== winId);
+    delete inOsWmState.minimized[winId];
+    inOsWmState.historyStack = inOsWmState.historyStack.filter((id) => id !== winId);
+    if (dom.inOsWmWindows) {
+      const el = dom.inOsWmWindows.querySelector(`[data-hearth-window="${CSS.escape(winId)}"]`);
+      if (el) el.remove();
+    }
+    const remaining = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
+    inOsWmState.activeId = remaining[remaining.length - 1] || "";
+    syncInOsWmVisibility();
+  }
+
+  function backInOsWindow(winId) {
+    if (inOsWmState.historyStack.length > 1) {
+      inOsWmState.historyStack.pop();
+      const prev = inOsWmState.historyStack[inOsWmState.historyStack.length - 1];
+      if (prev && inOsWmState.openOrder.includes(prev)) {
+        inOsWmState.minimized[prev] = false;
+        inOsWmState.activeId = prev;
+        syncInOsWmVisibility();
         return;
       }
-      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Searching OpenAW &amp; local spaces…</div></div>`;
-      let res = isRemoteWebRuntime()
-        ? { ok: false, offline: true }
-        : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: queryText }) });
-      if (!res || res.offline || res.ok === false) {
-        res = await askRemoteOrParentAi(queryText, { mode: "ask", needWebSearch: true });
-      }
-      const cards = [];
-      if (res && res.answer) {
-        cards.push(`<div class="homeos-item-card"><div class="homeos-item-title">✦ Answer (${escapeHtml(res.engine || "local")})</div><div class="homeos-item-body">${escapeHtml(res.answer)}</div></div>`);
-      }
-      (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
-        cards.push(`<div class="homeos-item-card"><div class="homeos-item-title">${escapeHtml(r.title || "Result")}</div><div class="homeos-item-meta">${escapeHtml(r.source || "openAW")}${r.url ? " · " + escapeHtml(r.url) : ""}</div><div class="homeos-item-body">${escapeHtml(r.snippet || "")}</div></div>`);
+    }
+    minimizeInOsWindow(winId);
+  }
+
+  async function openInOsWindow(winId, opts = {}) {
+    const meta = IN_OS_WINDOW_META[winId];
+    if (!meta || !dom.inOsWmWindows) return;
+    if (dom.homeosPanel) dom.homeosPanel.hidden = true;
+    if (!opts.restore && !winId.startsWith("verb-")) {
+      recordAdaptiveUsage(winId);
+    }
+    if (!inOsWmState.openOrder.includes(winId)) {
+      inOsWmState.openOrder.push(winId);
+    }
+    inOsWmState.minimized[winId] = false;
+    inOsWmState.activeId = winId;
+    if (opts.subtab) inOsWmState.subtabs[winId] = opts.subtab;
+    if (inOsWmState.historyStack[inOsWmState.historyStack.length - 1] !== winId) {
+      inOsWmState.historyStack.push(winId);
+    }
+
+    let winEl = dom.inOsWmWindows.querySelector(`[data-hearth-window="${CSS.escape(winId)}"]`);
+    if (!winEl) {
+      winEl = document.createElement("section");
+      winEl.className = "in-os-win";
+      winEl.setAttribute("data-hearth-window", winId);
+      winEl.setAttribute("data-win-shell", meta.shell);
+      const showPopout = (IS_EMBEDDED || isRemoteWebRuntime()) ? Boolean(IN_OS_POPOUT_TABS[winId]) : Boolean(meta.nativeApp);
+      const popLabel = (IS_EMBEDDED || isRemoteWebRuntime())
+        ? (winId === "terminal" ? "Pop out >_ awnix tab ↗" : "Open in OpenAW tab ↗")
+        : "Pop out native ↗";
+      winEl.innerHTML = `
+        <header class="in-os-win-head">
+          <div class="in-os-win-head-left">
+            <button type="button" class="win-ctl-btn" data-win-back="${escapeHtml(winId)}">← Back</button>
+            <strong class="win-title">${escapeHtml(opts.title || meta.title)}</strong>
+            <span class="win-badge" data-win-badge>${escapeHtml(meta.badge)}</span>
+          </div>
+          <div class="in-os-win-head-right">
+            ${showPopout ? `<button type="button" class="win-ctl-btn win-ctl-popout" data-win-popout="${escapeHtml(winId)}">${escapeHtml(popLabel)}</button>` : ""}
+            <button type="button" class="win-ctl-btn" data-win-min="${escapeHtml(winId)}" title="Minimize window">—</button>
+            <button type="button" class="win-ctl-btn win-ctl-close" data-win-close="${escapeHtml(winId)}" title="Close window">✕</button>
+          </div>
+        </header>
+        <div class="in-os-win-body" data-win-body></div>
+      `;
+      dom.inOsWmWindows.appendChild(winEl);
+    }
+    syncInOsWmVisibility();
+    const bodyEl = winEl.querySelector("[data-win-body]");
+    const badgeEl = winEl.querySelector("[data-win-badge]");
+    await mountInOsWindowContent(winId, bodyEl, badgeEl, opts);
+  }
+
+  async function mountInOsWindowContent(winId, bodyEl, badgeEl, opts = {}) {
+    if (!bodyEl) return;
+
+    // ─── HomeOS: Family Hearth (Ask & Search, Chat, Feed, Spaces, Guide) ───
+    if (winId === "family-hearth") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "ask";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "ask" ? " active" : ""}" data-fh-tab="ask">✦ Ask &amp; Search</button>
+          <button type="button" class="win-tab-btn${sub === "chat" ? " active" : ""}" data-fh-tab="chat">💬 Chat</button>
+          <button type="button" class="win-tab-btn${sub === "feed" ? " active" : ""}" data-fh-tab="feed">◈ Feed</button>
+          <button type="button" class="win-tab-btn${sub === "spaces" ? " active" : ""}" data-fh-tab="spaces">⊞ Spaces</button>
+          <button type="button" class="win-tab-btn${sub === "guide" ? " active" : ""}" data-fh-tab="guide">◎ Guide</button>
+        </div>
+        <form class="win-row" data-fh-form autocomplete="off">
+          <input class="win-input" style="flex:1 1 auto" data-fh-input type="text" value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(
+            sub === "chat" ? "Chat with Family Hearth…" : sub === "spaces" ? "Describe a new space to grow…" : sub === "guide" ? "What would you like help doing step by step?" : "Ask anything or search OpenAW & local spaces…"
+          )}" />
+          <button type="submit" class="win-btn">${sub === "chat" ? "Send" : sub === "spaces" ? "+ Grow" : sub === "feed" ? "Refresh" : "Go"}</button>
+        </form>
+        <div class="win-list" data-fh-results></div>
+      `;
+      bodyEl.querySelectorAll("[data-fh-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          inOsWmState.subtabs[winId] = btn.dataset.fhTab;
+          mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+        });
       });
-      dom.homeosBody.innerHTML = cards.join("") || `<div class="homeos-item-card"><div class="homeos-item-body">No matches found.</div></div>`;
+      const resEl = bodyEl.querySelector("[data-fh-results]");
+      const inpEl = bodyEl.querySelector("[data-fh-input]");
+      const renderFh = async (qText = "") => {
+        if (sub === "ask" || sub === "guide") {
+          if (!qText) {
+            resEl.innerHTML = `<div class="win-list-item"><strong>${sub === "guide" ? "◎ Step-by-Step Safe Guide" : "✦ HomeOS Ask &amp; Search"}</strong><span>Ask any question, research a topic, or search your local spaces right inside HomeOS.</span></div>`;
+            return;
+          }
+          resEl.innerHTML = `<div class="win-list-item"><span>Thinking &amp; searching…</span></div>`;
+          let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: qText }) });
+          if (!res || res.offline || res.ok === false) {
+            res = await askRemoteOrParentAi(sub === "guide" ? `Give clear beginner-friendly step-by-step guidance for: ${qText}` : qText, { mode: sub, needWebSearch: true });
+          }
+          const blocks = [];
+          if (res && res.answer) blocks.push(`<div class="win-list-item"><strong>✦ ${escapeHtml(res.engine || "HomeOS")}</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+          (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
+            blocks.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || "Source")}</strong><span>${escapeHtml(r.snippet || r.url || "")}</span></div>`);
+          });
+          resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>No answer returned right now.</span></div>`;
+        } else if (sub === "chat") {
+          if (inOsWmState.chatHistory.length === 0) {
+            inOsWmState.chatHistory = lsGetJson("hearth.homeos.chat", []);
+          }
+          if (qText) {
+            inOsWmState.chatHistory.push({ role: "user", content: qText });
+            lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
+            resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="win-list-item"><strong>${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</strong><span style="white-space:pre-wrap">${escapeHtml(m.content)}</span></div>`).join("") + `<div class="win-list-item"><span>Replying…</span></div>`;
+            let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: qText, history: inOsWmState.chatHistory.slice(-6) }) });
+            if (!res || res.offline || res.ok === false) {
+              const aiRes = await askRemoteOrParentAi(qText, { mode: "chat", needWebSearch: true });
+              res = { ok: Boolean(aiRes && aiRes.ok), reply: (aiRes && aiRes.answer) || "Saved locally. Connect OpenAW AI for live reply.", model: (aiRes && aiRes.engine) || "OpenAW" };
+            }
+            inOsWmState.chatHistory.push({ role: "assistant", content: res.reply || res.answer || "Ready.", model: res.model || "HomeOS" });
+            lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
+          }
+          resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="win-list-item"><strong>${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</strong><span style="white-space:pre-wrap">${escapeHtml(m.content)}</span></div>`).join("") || `<div class="win-list-item"><span>Start a conversation in HomeOS Chat — messages persist locally and route through $0 local or OpenAW.</span></div>`;
+        } else if (sub === "feed") {
+          resEl.innerHTML = `<div class="win-list-item"><span>Loading feed…</span></div>`;
+          let items = [];
+          if (!isRemoteWebRuntime()) {
+            const res = await api("/api/openaw/feed");
+            if (res && Array.isArray(res.items)) items = res.items;
+          } else {
+            const slug = await resolveActiveWorkspaceSlug();
+            if (slug) {
+              const wr = await workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/tasks`, { method: "GET" });
+              const tasks = (wr && wr.data && Array.isArray(wr.data.tasks)) ? wr.data.tasks : [];
+              items = tasks.map((t) => ({ title: t.title || t.name || "Activity", author: slug, kind: t.status || "task", body: t.description || "" }));
+            }
+            if (!items.length) {
+              const pub = await fetch(`${OPENAW_WEB_ORIGIN}/api/spaces?limit=8`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+              if (pub && Array.isArray(pub.spaces)) {
+                items = pub.spaces.map((s) => ({ title: s.display_name || s.handle || "Space", author: `@${s.handle || "openaw"}`, kind: s.entity_type || "space", body: (s.mood && s.mood.text) || "Live OpenAW community space" }));
+              }
+            }
+          }
+          resEl.innerHTML = items.map((it) => `<div class="win-list-item"><strong>${escapeHtml(it.title || "Feed")}</strong><small>${escapeHtml(it.author || "openaw")} · ${escapeHtml(it.kind || "item")}</small><span>${escapeHtml(it.body || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No feed items yet — try creating a Space or asking a question.</span></div>`;
+        } else if (sub === "spaces") {
+          if (qText) await growFromPrompt(qText);
+          let localCards = [...(state.cards || [])];
+          let remoteSpaces = [];
+          if (!isRemoteWebRuntime()) {
+            const [res, depRes] = await Promise.all([
+              api("/api/openaw/spaces"),
+              api("/api/openaw/deployed-apps").catch(() => ({ apps: [] })),
+            ]);
+            if (res && Array.isArray(res.personal_spaces)) localCards = res.personal_spaces;
+            if (res && Array.isArray(res.openaw_spaces)) remoteSpaces = res.openaw_spaces;
+            const depApps = (depRes && Array.isArray(depRes.apps)) ? depRes.apps : [];
+            depApps.forEach((da) => remoteSpaces.unshift({ display_name: `Project · ${da.name || da.slug}`, handle: da.source || "openaw", mood: da.description || da.url || "" }));
+          } else {
+            const pub = await fetch(`${OPENAW_WEB_ORIGIN}/api/spaces?limit=12`).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+            if (pub && Array.isArray(pub.spaces)) remoteSpaces = pub.spaces;
+          }
+          const blocks = localCards.map((sp) => `<div class="win-list-item"><strong>✿ ${escapeHtml(sp.title || "Space")}</strong><span>${escapeHtml(sp.summary || sp.prompt || "")}</span></div>`);
+          remoteSpaces.forEach((sp) => blocks.push(`<div class="win-list-item"><strong>⊞ ${escapeHtml(sp.display_name || sp.handle || "Space")}</strong><span>@${escapeHtml(sp.handle || "")}</span></div>`));
+          resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>Describe a new space above to grow it right inside HomeOS.</span></div>`;
+        }
+      };
+      bodyEl.querySelector("[data-fh-form]").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        const val = (inpEl && inpEl.value.trim()) || "";
+        if (sub === "chat" || sub === "spaces") inpEl.value = "";
+        renderFh(val);
+      });
+      await renderFh(opts.initialQuery || "");
       return;
     }
 
-    if (v === "chat") {
-      if (homeosState.chatHistory.length === 0) {
-        dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-title">HomeOS Personal Chat</div><div class="homeos-item-body">Ask a question or start a conversation — powered by local Aither or OpenAW.</div></div>`;
+    // ─── HomeOS: Personal Mail & Messages ───
+    if (winId === "personal-mail") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "mail";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "mail" ? " active" : ""}" data-pm-tab="mail">✉ Mail Inbox &amp; Compose</button>
+          <button type="button" class="win-tab-btn${sub === "messages" ? " active" : ""}" data-pm-tab="messages">💬 Personal Messages</button>
+        </div>
+        <div data-pm-pane></div>
+      `;
+      bodyEl.querySelectorAll("[data-pm-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.pmTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const pane = bodyEl.querySelector("[data-pm-pane]");
+      if (sub === "mail") {
+        pane.innerHTML = `
+          <div class="win-split">
+            <div class="win-pane">
+              <strong>Compose Mail</strong>
+              <input class="win-input" data-mail-to placeholder="To (e.g. family@example.com)" />
+              <input class="win-input" data-mail-subj placeholder="Subject" />
+              <textarea class="win-textarea" rows="5" data-mail-body placeholder="Write your message…"></textarea>
+              <button type="button" class="win-btn" data-mail-send>Send Mail</button>
+            </div>
+            <div class="win-pane">
+              <strong>Inbox &amp; Sent</strong>
+              <div class="win-list" data-mail-list></div>
+            </div>
+          </div>
+        `;
+        const renderMailList = async () => {
+          const listEl = pane.querySelector("[data-mail-list]");
+          let inbox = [];
+          let sent = lsGetJson("hearth.homeos.sentMail", []);
+          if (!isRemoteWebRuntime()) {
+            const r = await api("/api/openaw/mail");
+            if (r && r.ok) {
+              inbox = r.inbox || [];
+              sent = (r.sent || []).concat(sent);
+            }
+          }
+          const rows = [
+            ...sent.slice(-10).reverse().map((m) => `<div class="win-list-item"><strong>↗ To: ${escapeHtml(m.to || "")} · ${escapeHtml(m.subject || "")}</strong><span>${escapeHtml(m.body || "")}</span></div>`),
+            ...inbox.slice(0, 10).map((m) => `<div class="win-list-item"><strong>📥 ${escapeHtml(m.subject || "(No Subject)")}</strong><small>${escapeHtml(m.from || "Inbox")}</small><span>${escapeHtml(m.snippet || m.body || "")}</span></div>`),
+          ];
+          listEl.innerHTML = rows.join("") || `<div class="win-list-item"><span>No messages yet — compose a note on the left.</span></div>`;
+        };
+        pane.querySelector("[data-mail-send]").addEventListener("click", async () => {
+          const to = pane.querySelector("[data-mail-to]").value.trim();
+          const subject = pane.querySelector("[data-mail-subj]").value.trim() || "(No Subject)";
+          const body = pane.querySelector("[data-mail-body]").value.trim();
+          if (!to || !body) { showHearthToast("Enter recipient and message body"); return; }
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/mail", { method: "POST", body: JSON.stringify({ to, subject, body }) });
+          } else {
+            const sent = lsGetJson("hearth.homeos.sentMail", []);
+            sent.push({ id: `m_${Date.now()}`, to, subject, body, ts: Date.now() });
+            lsSetJson("hearth.homeos.sentMail", sent.slice(-30));
+          }
+          pane.querySelector("[data-mail-subj]").value = "";
+          pane.querySelector("[data-mail-body]").value = "";
+          showHearthToast(`Mail saved/sent to ${to}`);
+          await renderMailList();
+        });
+        await renderMailList();
       } else {
-        dom.homeosBody.innerHTML = homeosState.chatHistory.map((m) =>
-          `<div class="homeos-item-card"><div class="homeos-item-meta">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</div><div class="homeos-item-body">${escapeHtml(m.content)}</div></div>`
-        ).join("");
+        pane.innerHTML = `
+          <form class="win-row" data-msg-form autocomplete="off">
+            <input class="win-input" style="flex:1 1 auto" data-msg-input placeholder="Send a personal or household message…" />
+            <button type="submit" class="win-btn">Send</button>
+          </form>
+          <div class="win-list" data-msg-list></div>
+        `;
+        const renderMsgs = async () => {
+          const listEl = pane.querySelector("[data-msg-list]");
+          let msgs = lsGetJson("hearth.homeos.messages", []);
+          if (!isRemoteWebRuntime()) {
+            const r = await api("/api/openaw/messages");
+            if (r && Array.isArray(r.messages)) msgs = r.messages;
+          } else {
+            const rm = await workspaceFetch("/api/my/rooms", { method: "GET" });
+            const rooms = (rm && rm.data && Array.isArray(rm.data.rooms)) ? rm.data.rooms : [];
+            if (rooms.length && !msgs.length) {
+              msgs = rooms.slice(0, 6).map((x) => ({ sender: x.name || "Room", channel: "openaw", text: x.description || "Joined OpenAW room" }));
+            }
+          }
+          listEl.innerHTML = msgs.slice(-20).reverse().map((m) => `<div class="win-list-item"><strong>${escapeHtml(m.sender || "You")} · #${escapeHtml(m.channel || "personal")}</strong><span>${escapeHtml(m.text || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No personal messages yet.</span></div>`;
+        };
+        pane.querySelector("[data-msg-form]").addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const inp = pane.querySelector("[data-msg-input]");
+          const txt = inp.value.trim();
+          if (!txt) return;
+          inp.value = "";
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/messages", { method: "POST", body: JSON.stringify({ text: txt, channel: "personal" }) });
+          } else {
+            const msgs = lsGetJson("hearth.homeos.messages", []);
+            msgs.push({ id: `msg_${Date.now()}`, sender: "You", channel: "personal", text: txt });
+            lsSetJson("hearth.homeos.messages", msgs.slice(-40));
+          }
+          await renderMsgs();
+        });
+        await renderMsgs();
       }
       return;
     }
 
-    if (v === "feed") {
-      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Loading OpenAW feed…</div></div>`;
-      const res = await api("/api/openaw/feed");
-      const items = (res && Array.isArray(res.items)) ? res.items : [];
-      dom.homeosBody.innerHTML = items.map((it) =>
-        `<div class="homeos-item-card"><div class="homeos-item-title">${escapeHtml(it.title || "Feed item")}</div><div class="homeos-item-meta">${escapeHtml(it.author || "openaw")} · ${escapeHtml(it.kind || "post")}</div><div class="homeos-item-body">${escapeHtml(it.body || "")}</div></div>`
-      ).join("") || `<div class="homeos-item-card"><div class="homeos-item-body">Feed is empty right now.</div></div>`;
+    // ─── HomeOS: Notes & Calendar ───
+    if (winId === "notes-calendar") {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      bodyEl.innerHTML = `
+        <div class="win-split">
+          <div class="win-pane">
+            <div class="win-row" style="justify-content:space-between">
+              <strong>✎ Personal Notes</strong>
+              <button type="button" class="win-btn" data-nc-nmodal>+ New Note</button>
+            </div>
+            <div class="win-list" data-nc-nlist></div>
+          </div>
+          <div class="win-pane">
+            <div class="win-row" style="justify-content:space-between">
+              <strong>📅 Family Calendar</strong>
+              <button type="button" class="win-btn" data-nc-cmodal>+ New Event</button>
+            </div>
+            <div class="win-list" data-nc-clist></div>
+          </div>
+        </div>
+      `;
+      const loadNotesCal = async () => {
+        let notes = lsGetJson("hearth.homeos.notes", []);
+        let events = lsGetJson("hearth.homeos.calendar", []);
+        if (!isRemoteWebRuntime()) {
+          const [rn, rc] = await Promise.all([api("/api/openaw/notes"), api("/api/openaw/calendar")]);
+          if (rn && Array.isArray(rn.notes)) notes = rn.notes;
+          if (rc && Array.isArray(rc.events)) events = rc.events;
+        } else {
+          const slug = await resolveActiveWorkspaceSlug();
+          if (slug) {
+            const [rd, rt] = await Promise.all([
+              workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/docs`, { method: "GET" }),
+              workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/tasks`, { method: "GET" }),
+            ]);
+            if (rd && rd.data && Array.isArray(rd.data.docs) && !notes.length) {
+              notes = rd.data.docs.slice(0, 8).map((d) => ({ id: d.slug || d.id, title: d.title || d.slug, content: d.summary || "" }));
+            }
+            if (rt && rt.data && Array.isArray(rt.data.tasks) && !events.length) {
+              events = rt.data.tasks.slice(0, 8).map((t) => ({ id: t.id, title: t.title || t.name, date: (t.due_at || todayIso).slice(0, 10), time: "09:00", done: t.status === "done" }));
+            }
+          }
+        }
+        const nList = bodyEl.querySelector("[data-nc-nlist]");
+        nList.innerHTML = notes.map((n, idx) => `
+          <div class="win-list-item" style="cursor:pointer" data-nc-ndrill="${idx}">
+            <div class="win-row" style="justify-content:space-between">
+              <strong>${escapeHtml(n.title || "Note")}</strong>
+              <button type="button" class="win-ctl-btn" data-nc-ndel="${escapeHtml(n.id || "")}">✕</button>
+            </div>
+            <small style="opacity:0.78">${escapeHtml(String(n.content || "").slice(0, 90))}</small>
+          </div>
+        `).join("") || `<div class="win-list-item"><span>No notes saved yet — click + New Note.</span></div>`;
+        nList.querySelectorAll("[data-nc-ndel]").forEach((btn) => btn.addEventListener("click", async (ev) => {
+          ev.stopPropagation();
+          const nid = btn.dataset.ncNdel;
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ action: "delete", id: nid }) });
+          } else {
+            lsSetJson("hearth.homeos.notes", lsGetJson("hearth.homeos.notes", []).filter((x) => String(x.id) !== nid));
+          }
+          await loadNotesCal();
+        }));
+        nList.querySelectorAll("[data-nc-ndrill]").forEach((el) => el.addEventListener("click", () => {
+          const n = notes[Number(el.dataset.ncNdrill)];
+          if (!n) return;
+          openHearthModal({
+            title: `Note · ${n.title || "Untitled"}`,
+            subtitle: "Deep drill-down & edit",
+            fields: [
+              { name: "title", label: "Title", placeholder: "Note title" },
+              { name: "content", label: "Content", type: "textarea", placeholder: "Note content…" },
+            ],
+            initialValues: { title: n.title || "", content: n.content || "" },
+            submitLabel: "Save Changes",
+            onSubmit: async (vals) => {
+              if (!isRemoteWebRuntime()) {
+                await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ title: vals.title, content: vals.content }) });
+              } else {
+                const cur = lsGetJson("hearth.homeos.notes", []).map((x) => String(x.id) === String(n.id) ? { ...x, title: vals.title, content: vals.content } : x);
+                lsSetJson("hearth.homeos.notes", cur);
+              }
+              await loadNotesCal();
+            },
+          });
+        }));
+
+        const cList = bodyEl.querySelector("[data-nc-clist]");
+        cList.innerHTML = events.map((ev, idx) => `
+          <div class="win-list-item" style="cursor:pointer" data-nc-cdrill="${idx}">
+            <div class="win-row" style="justify-content:space-between">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+                <input type="checkbox" ${ev.done ? "checked" : ""} data-nc-ctog="${escapeHtml(ev.id || "")}" />
+                <span style="${ev.done ? "text-decoration:line-through;opacity:0.6" : ""}">${escapeHtml(ev.date || "")} ${escapeHtml(ev.time || "")} · <strong>${escapeHtml(ev.title || "")}</strong></span>
+              </label>
+              <button type="button" class="win-ctl-btn" data-nc-cdel="${escapeHtml(ev.id || "")}">✕</button>
+            </div>
+          </div>
+        `).join("") || `<div class="win-list-item"><span>No calendar events scheduled — click + New Event.</span></div>`;
+        cList.querySelectorAll("[data-nc-ctog]").forEach((cb) => cb.addEventListener("click", (e) => e.stopPropagation()));
+        cList.querySelectorAll("[data-nc-ctog]").forEach((cb) => cb.addEventListener("change", async () => {
+          const eid = cb.dataset.ncCtog;
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ action: "toggle", id: eid }) });
+          } else {
+            const list = lsGetJson("hearth.homeos.calendar", []).map((x) => String(x.id) === eid ? { ...x, done: !x.done } : x);
+            lsSetJson("hearth.homeos.calendar", list);
+          }
+          await loadNotesCal();
+        }));
+        cList.querySelectorAll("[data-nc-cdel]").forEach((btn) => btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const eid = btn.dataset.ncCdel;
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ action: "delete", id: eid }) });
+          } else {
+            lsSetJson("hearth.homeos.calendar", lsGetJson("hearth.homeos.calendar", []).filter((x) => String(x.id) !== eid));
+          }
+          await loadNotesCal();
+        }));
+        cList.querySelectorAll("[data-nc-cdrill]").forEach((el) => el.addEventListener("click", () => {
+          const ev = events[Number(el.dataset.ncCdrill)];
+          if (!ev) return;
+          openHearthModal({
+            title: `Event · ${ev.title || "Schedule"}`,
+            subtitle: `${ev.date || todayIso} at ${ev.time || "09:00"} · ${ev.done ? "Completed" : "Upcoming"}`,
+            detailHtml: `<div class="win-list-item"><strong>${escapeHtml(ev.title || "")}</strong><span>Date: ${escapeHtml(ev.date || "")} · Time: ${escapeHtml(ev.time || "")}</span></div>`,
+            actions: [{
+              label: ev.done ? "Mark Upcoming" : "Mark Done",
+              onClick: async () => {
+                if (!isRemoteWebRuntime()) {
+                  await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ action: "toggle", id: ev.id }) });
+                } else {
+                  lsSetJson("hearth.homeos.calendar", lsGetJson("hearth.homeos.calendar", []).map((x) => String(x.id) === String(ev.id) ? { ...x, done: !x.done } : x));
+                }
+                await loadNotesCal();
+              },
+            }],
+          });
+        }));
+      };
+      bodyEl.querySelector("[data-nc-nmodal]").addEventListener("click", () => {
+        openHearthModal({
+          title: "New Personal Note",
+          fields: [
+            { name: "title", label: "Title", placeholder: "Note title" },
+            { name: "content", label: "Content", type: "textarea", placeholder: "Write your note…" },
+          ],
+          submitLabel: "Save Note",
+          onSubmit: async (vals) => {
+            if (!vals.title && !vals.content) return;
+            if (!isRemoteWebRuntime()) {
+              await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ title: vals.title, content: vals.content }) });
+            } else {
+              const cur = lsGetJson("hearth.homeos.notes", []);
+              cur.unshift({ id: `n_${Date.now()}`, title: vals.title || vals.content.slice(0, 32), content: vals.content });
+              lsSetJson("hearth.homeos.notes", cur.slice(0, 40));
+            }
+            await loadNotesCal();
+          },
+        });
+      });
+      bodyEl.querySelector("[data-nc-cmodal]").addEventListener("click", () => {
+        openHearthModal({
+          title: "New Calendar Event",
+          fields: [
+            { name: "title", label: "Event Title", placeholder: "e.g. Dentist 3pm" },
+            { name: "date", label: "Date", type: "date" },
+            { name: "time", label: "Time", type: "time" },
+          ],
+          initialValues: { date: todayIso, time: "09:00" },
+          submitLabel: "+ Add Event",
+          onSubmit: async (vals) => {
+            if (!vals.title) return;
+            if (!isRemoteWebRuntime()) {
+              await api("/api/openaw/calendar", { method: "POST", body: JSON.stringify({ title: vals.title, date: vals.date || todayIso, time: vals.time || "09:00" }) });
+            } else {
+              const cur = lsGetJson("hearth.homeos.calendar", []);
+              cur.push({ id: `ev_${Date.now()}`, title: vals.title, date: vals.date || todayIso, time: vals.time || "09:00", done: false });
+              lsSetJson("hearth.homeos.calendar", cur);
+            }
+            await loadNotesCal();
+          },
+        });
+      });
+      await loadNotesCal();
       return;
     }
 
-    if (v === "spaces") {
-      dom.homeosBody.innerHTML = `<div class="homeos-item-card"><div class="homeos-item-meta">Loading Personal &amp; OpenAW spaces…</div></div>`;
-      const [res, depRes] = await Promise.all([
-        api("/api/openaw/spaces"),
-        api("/api/openaw/deployed-apps").catch(() => ({ apps: [] })),
-      ]);
-      const depApps = (depRes && Array.isArray(depRes.apps)) ? depRes.apps : [];
-      const pSpaces = (res && Array.isArray(res.personal_spaces)) ? res.personal_spaces : [];
-      const oSpaces = (res && Array.isArray(res.openaw_spaces)) ? res.openaw_spaces : [];
-      const blocks = [];
-      pSpaces.forEach((sp) => {
-        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">✿ ${escapeHtml(sp.title || "Space")}</div><div class="homeos-item-meta">On This PC</div><div class="homeos-item-body">${escapeHtml(sp.summary || sp.prompt || "")}</div></div>`);
+    // ─── HomeOS: Files & Homestead ───
+    if (winId === "files-homestead") {
+      bodyEl.innerHTML = `
+        <div class="win-split">
+          <div class="win-pane">
+            <strong>▤ Homestead Files</strong>
+            <div class="win-list" data-fh-filelist></div>
+          </div>
+          <div class="win-pane">
+            <strong>Create / Edit File</strong>
+            <input class="win-input" data-fh-fname placeholder="filename.md (e.g. home-checklist.md)" />
+            <textarea class="win-code-editor" data-fh-fcontent placeholder="File contents…"></textarea>
+            <div class="win-row">
+              <button type="button" class="win-btn" data-fh-fsave>Save File</button>
+              <button type="button" class="win-btn win-btn-ghost" data-fh-fnew>New File</button>
+            </div>
+          </div>
+        </div>
+      `;
+      const loadFiles = async () => {
+        let files = lsGetJson("hearth.homeos.files", [
+          { name: "homestead-welcome.md", content: "# Homestead Vault\n\nKeep household checklists, recipes, and personal docs private on your device.", size_bytes: 94 },
+        ]);
+        if (!isRemoteWebRuntime()) {
+          const rf = await api("/api/openaw/files");
+          if (rf && Array.isArray(rf.files)) files = rf.files;
+        }
+        const fList = bodyEl.querySelector("[data-fh-filelist]");
+        fList.innerHTML = files.map((f) => `
+          <button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-fh-openfile="${escapeHtml(f.name)}">
+            <strong>📄 ${escapeHtml(f.name)}</strong>
+            <small>${Number(f.size_bytes || (f.content || "").length).toLocaleString()} bytes · ${escapeHtml(f.location || "Homestead")}</small>
+          </button>
+        `).join("");
+        fList.querySelectorAll("[data-fh-openfile]").forEach((b) => b.addEventListener("click", async () => {
+          const name = b.dataset.fhOpenfile;
+          bodyEl.querySelector("[data-fh-fname]").value = name;
+          if (!isRemoteWebRuntime()) {
+            const rd = await api(`/api/openaw/files?name=${encodeURIComponent(name)}`);
+            bodyEl.querySelector("[data-fh-fcontent]").value = (rd && rd.file && rd.file.content) || "";
+          } else {
+            const match = files.find((x) => x.name === name);
+            bodyEl.querySelector("[data-fh-fcontent]").value = (match && match.content) || "";
+          }
+        }));
+      };
+      bodyEl.querySelector("[data-fh-fnew]").addEventListener("click", () => {
+        bodyEl.querySelector("[data-fh-fname]").value = "";
+        bodyEl.querySelector("[data-fh-fcontent]").value = "";
       });
-      depApps.forEach((da) => {
-        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">◈ Project · ${escapeHtml(da.name || da.slug || "OpenAW App")}</div><div class="homeos-item-meta">${escapeHtml(da.source || "openaw")} · Deployed to Desktop</div><div class="homeos-item-body">${escapeHtml(da.description || da.url || "")}</div><div class="brain-hit-actions"><button type="button" class="drawer-primary-btn homeos-launch-deployed" data-dep-url="${escapeHtml(da.url || "")}" data-dep-slug="${escapeHtml(da.slug || da.id || "")}" data-dep-name="${escapeHtml(da.name || "")}">Open on Desktop</button></div></div>`);
+      bodyEl.querySelector("[data-fh-fsave]").addEventListener("click", async () => {
+        const name = bodyEl.querySelector("[data-fh-fname]").value.trim() || `note-${Date.now()}.md`;
+        const content = bodyEl.querySelector("[data-fh-fcontent]").value;
+        if (!isRemoteWebRuntime()) {
+          await api("/api/openaw/files", { method: "POST", body: JSON.stringify({ name, content }) });
+        } else {
+          const files = lsGetJson("hearth.homeos.files", []).filter((x) => x.name !== name);
+          files.unshift({ name, content, size_bytes: content.length, location: "Homestead" });
+          lsSetJson("hearth.homeos.files", files.slice(0, 40));
+        }
+        showHearthToast(`Saved ${name}`);
+        await loadFiles();
       });
-      oSpaces.forEach((sp) => {
-        blocks.push(`<div class="homeos-item-card"><div class="homeos-item-title">⊞ ${escapeHtml(sp.display_name || sp.handle || "Space")}</div><div class="homeos-item-meta">@${escapeHtml(sp.handle || "")} · ${escapeHtml(sp.entity_type || "space")}</div><div class="homeos-item-body">${escapeHtml(sp.mood || "")}</div></div>`);
-      });
-      dom.homeosBody.innerHTML = blocks.join("") || `<div class="homeos-item-card"><div class="homeos-item-body">No spaces yet — describe one above to grow it locally.</div></div>`;
+      await loadFiles();
       return;
     }
 
-    if (v === "messages") {
-      const res = await api("/api/openaw/messages");
-      const msgs = (res && Array.isArray(res.messages)) ? res.messages : [];
-      dom.homeosBody.innerHTML = msgs.map((m) =>
-        `<div class="homeos-item-card"><div class="homeos-item-meta">${escapeHtml(m.sender || "You")} · #${escapeHtml(m.channel || "personal")}</div><div class="homeos-item-body">${escapeHtml(m.text || "")}</div></div>`
-      ).join("") || `<div class="homeos-item-card"><div class="homeos-item-title">Personal Messaging</div><div class="homeos-item-body">Send a message above to save to your local personal thread.</div></div>`;
+    // ─── HomeOS: Media & Sound (WebAudio Ambient Hearth + Photo Preview) ───
+    if (winId === "media-sound") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "sound";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "sound" ? " active" : ""}" data-ms-tab="sound">🎵 Ambient Sound &amp; Calm</button>
+          <button type="button" class="win-tab-btn${sub === "photos" ? " active" : ""}" data-ms-tab="photos">🖼 Photos &amp; Media Preview</button>
+        </div>
+        <div data-ms-pane></div>
+      `;
+      bodyEl.querySelectorAll("[data-ms-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.msTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const pane = bodyEl.querySelector("[data-ms-pane]");
+      if (sub === "sound") {
+        pane.innerHTML = `
+          <div class="win-pane">
+            <strong>Calm Hearth &amp; Focus Soundscape (Local WebAudio)</strong>
+            <div class="win-row">
+              <button type="button" class="win-btn" data-sound-play="hearth">▶ Warm Hearth Drone</button>
+              <button type="button" class="win-btn" data-sound-play="rain">▶ Soft Rain</button>
+              <button type="button" class="win-btn win-btn-ghost" data-sound-stop>■ Stop Audio</button>
+            </div>
+            <label class="win-row"><span>Volume</span><input type="range" min="1" max="100" value="30" data-sound-vol /></label>
+            <div class="win-list-item" data-sound-status>Idle · Click a soundscape to play gently right inside HomeOS.</div>
+            <form class="win-row" data-listen-form autocomplete="off">
+              <input class="win-input" style="flex:1 1 auto" data-listen-q value="${escapeHtml(opts.initialQuery || "")}" placeholder="Search podcasts, albums, or calm audio topics…" />
+              <button type="submit" class="win-btn">Find Audio</button>
+            </form>
+            <div class="win-list" data-listen-results></div>
+          </div>
+        `;
+        const stopSound = () => {
+          if (inOsWmState.activeAudio) {
+            try { inOsWmState.activeAudio.stop(); } catch (_) {}
+            inOsWmState.activeAudio = null;
+          }
+          const st = pane.querySelector("[data-sound-status]");
+          if (st) st.textContent = "Audio stopped.";
+        };
+        pane.querySelector("[data-sound-stop]").addEventListener("click", stopSound);
+        pane.querySelectorAll("[data-sound-play]").forEach((btn) => btn.addEventListener("click", () => {
+          stopSound();
+          const kind = btn.dataset.soundPlay;
+          const AudioCtor = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtor) { pane.querySelector("[data-sound-status]").textContent = "WebAudio unavailable in this browser."; return; }
+          const ac = new AudioCtor();
+          const gain = ac.createGain();
+          const vol = Number(pane.querySelector("[data-sound-vol]").value || 30) / 400;
+          gain.gain.value = vol;
+          gain.connect(ac.destination);
+          if (kind === "hearth") {
+            const osc1 = ac.createOscillator();
+            const osc2 = ac.createOscillator();
+            osc1.type = "sine"; osc1.frequency.value = 110;
+            osc2.type = "triangle"; osc2.frequency.value = 165;
+            osc1.connect(gain); osc2.connect(gain);
+            osc1.start(); osc2.start();
+            inOsWmState.activeAudio = { stop: () => { osc1.stop(); osc2.stop(); ac.close(); }, gain };
+          } else {
+            const buf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+            const data = buf.getChannelData(0);
+            let last = 0;
+            for (let i = 0; i < data.length; i++) { last = (last + 0.03 * (Math.random() * 2 - 1)) / 1.03; data[i] = last * 2.5; }
+            const src = ac.createBufferSource();
+            src.buffer = buf; src.loop = true; src.connect(gain); src.start();
+            inOsWmState.activeAudio = { stop: () => { src.stop(); ac.close(); }, gain };
+          }
+          pane.querySelector("[data-sound-status]").textContent = `Playing ${kind === "hearth" ? "Warm Hearth Drone" : "Soft Rain"} locally…`;
+        }));
+        pane.querySelector("[data-sound-vol]").addEventListener("input", (ev) => {
+          if (inOsWmState.activeAudio && inOsWmState.activeAudio.gain) {
+            inOsWmState.activeAudio.gain.gain.value = Number(ev.target.value) / 400;
+          }
+        });
+        const runAudioFind = async (qTxt) => {
+          const q = String(qTxt || "").trim();
+          const rEl = pane.querySelector("[data-listen-results]");
+          if (!q || !rEl) return;
+          rEl.innerHTML = `<div class="win-list-item"><span>Finding audio for "${escapeHtml(q)}"…</span></div>`;
+          let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: `Recommend music, podcasts, or audio for: ${q}` }) });
+          if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(`Recommend music, podcasts, or audio for: ${q}`, { mode: "listen", needWebSearch: true });
+          const rows = [];
+          if (res && res.answer) rows.push(`<div class="win-list-item"><strong>🎵 Audio Picks</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+          (res && Array.isArray(res.results) ? res.results : []).forEach((it) => rows.push(`<div class="win-list-item"><strong>${escapeHtml(it.title || it.url || "Audio")}</strong><span>${escapeHtml(it.snippet || "")}</span></div>`));
+          rEl.innerHTML = rows.join("") || `<div class="win-list-item"><span>No matches found.</span></div>`;
+        };
+        pane.querySelector("[data-listen-form]").addEventListener("submit", (ev) => {
+          ev.preventDefault();
+          runAudioFind(pane.querySelector("[data-listen-q]").value);
+        });
+        if (opts.initialQuery) runAudioFind(opts.initialQuery);
+      } else {
+        pane.innerHTML = `
+          <div class="win-pane">
+            <strong>Photo &amp; Media Preview</strong>
+            <input type="file" accept="image/*,audio/*,video/*" class="win-input" data-media-pick />
+            <div class="win-list" data-media-preview></div>
+          </div>
+        `;
+        pane.querySelector("[data-media-pick]").addEventListener("change", (ev) => {
+          const f = ev.target.files && ev.target.files[0];
+          const prev = pane.querySelector("[data-media-preview]");
+          if (!f || !prev) return;
+          const url = URL.createObjectURL(f);
+          if (f.type.startsWith("image/")) {
+            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><img src="${url}" alt="${escapeHtml(f.name)}" style="max-width:100%;max-height:220px;border-radius:10px;object-fit:contain" /></div>`;
+          } else if (f.type.startsWith("audio/")) {
+            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><audio controls src="${url}" style="width:100%"></audio></div>`;
+          } else {
+            prev.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(f.name)}</strong><video controls src="${url}" style="max-width:100%;max-height:220px;border-radius:10px"></video></div>`;
+          }
+        });
+      }
       return;
     }
 
-    if (v === "notes") {
-      const res = await api("/api/openaw/notes");
-      const notes = (res && Array.isArray(res.notes)) ? res.notes : [];
-      const files = (res && Array.isArray(res.files)) ? res.files : [];
-      const parts = [];
-      notes.forEach((n) => {
-        parts.push(`<div class="homeos-item-card"><div class="homeos-item-title">▤ ${escapeHtml(n.title || "Note")}</div><div class="homeos-item-meta">Saved locally</div><div class="homeos-item-body">${escapeHtml(n.content || "")}</div></div>`);
+    // ─── HomeOS: Life Verb Workspaces (Shop, Create, Research, News, Watch, Read, Fix, Locate, Finance) ───
+    if (winId.startsWith("verb-")) {
+      const verb = winId.slice(5);
+      const vMeta = HOME_VERB_META[verb] || HOME_VERB_META.research;
+      const defaultQueries = {
+        news: "Today's top world, science, and technology headlines",
+        watch: "Top recommended talks, science explainers, and documentaries",
+        locate: "Check local weather forecast or search a place",
+      };
+      const isCreate = verb === "create";
+      const isFinance = verb === "finance";
+      bodyEl.innerHTML = `
+        <form class="win-row" data-hv-form autocomplete="off">
+          <input class="win-input" style="flex:1 1 auto" data-hv-input value="${escapeHtml(opts.initialQuery || "")}" placeholder="${escapeHtml(vMeta.placeholder)}" />
+          <button type="submit" class="win-btn">${isCreate ? "Create" : isFinance ? "Ask / Analyze" : "Go"}</button>
+        </form>
+        ${isFinance ? `
+          <div class="win-pane">
+            <strong>Monthly Budget &amp; Expense Tracker (Saved in HomeOS)</strong>
+            <div class="win-row">
+              <input class="win-input" style="flex:2 1 160px" data-fin-label placeholder="Item (e.g. Groceries, Electric)" />
+              <input class="win-input" style="flex:1 1 90px" type="number" step="0.01" data-fin-amt placeholder="Amount ($)" />
+              <button type="button" class="win-btn" data-fin-add>+ Add</button>
+            </div>
+            <div class="win-list" data-fin-list></div>
+          </div>
+        ` : ""}
+        ${isCreate ? `
+          <div class="win-pane">
+            <strong>Draft &amp; Save to Homestead Vault</strong>
+            <input class="win-input" data-cr-name placeholder="creation.md" />
+            <textarea class="win-textarea" rows="5" data-cr-body placeholder="Generated draft appears here — edit freely and save…"></textarea>
+            <div class="win-row"><button type="button" class="win-btn" data-cr-save>Save to Homestead Files</button></div>
+          </div>
+        ` : ""}
+        <div class="win-list" data-hv-results></div>
+      `;
+      const resEl = bodyEl.querySelector("[data-hv-results]");
+      const inpEl = bodyEl.querySelector("[data-hv-input]");
+
+      if (isFinance) {
+        const renderBudget = () => {
+          const rows = lsGetJson("hearth.homeos.budget", []);
+          const total = rows.reduce((acc, r) => acc + Number(r.amount || 0), 0);
+          const listEl = bodyEl.querySelector("[data-fin-list]");
+          listEl.innerHTML = `<div class="win-list-item"><strong>Total Tracked: $${total.toFixed(2)}</strong></div>` + rows.map((r, idx) => `
+            <div class="win-list-item">
+              <div class="win-row" style="justify-content:space-between">
+                <span>${escapeHtml(r.label)} — <strong>$${Number(r.amount || 0).toFixed(2)}</strong></span>
+                <button type="button" class="win-ctl-btn" data-fin-del="${idx}">✕</button>
+              </div>
+            </div>
+          `).join("");
+          listEl.querySelectorAll("[data-fin-del]").forEach((b) => b.addEventListener("click", () => {
+            const cur = lsGetJson("hearth.homeos.budget", []);
+            cur.splice(Number(b.dataset.finDel), 1);
+            lsSetJson("hearth.homeos.budget", cur);
+            renderBudget();
+          }));
+        };
+        bodyEl.querySelector("[data-fin-add]").addEventListener("click", () => {
+          const lbl = bodyEl.querySelector("[data-fin-label]").value.trim();
+          const amt = parseFloat(bodyEl.querySelector("[data-fin-amt]").value);
+          if (!lbl || Number.isNaN(amt)) return;
+          const cur = lsGetJson("hearth.homeos.budget", []);
+          cur.unshift({ label: lbl, amount: amt });
+          lsSetJson("hearth.homeos.budget", cur.slice(0, 50));
+          bodyEl.querySelector("[data-fin-label]").value = "";
+          bodyEl.querySelector("[data-fin-amt]").value = "";
+          renderBudget();
+        });
+        renderBudget();
+      }
+
+      if (isCreate) {
+        bodyEl.querySelector("[data-cr-save]").addEventListener("click", async () => {
+          const name = bodyEl.querySelector("[data-cr-name]").value.trim() || `creation-${Date.now()}.md`;
+          const content = bodyEl.querySelector("[data-cr-body]").value;
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/files", { method: "POST", body: JSON.stringify({ name, content }) });
+          } else {
+            const files = lsGetJson("hearth.homeos.files", []).filter((x) => x.name !== name);
+            files.unshift({ name, content, size_bytes: content.length, location: "Homestead" });
+            lsSetJson("hearth.homeos.files", files.slice(0, 40));
+          }
+          showHearthToast(`Saved ${name} to Homestead Vault`);
+        });
+      }
+
+      const runVerbQuery = async (rawQ) => {
+        const q = String(rawQ || "").trim() || defaultQueries[verb] || "";
+        if (!q) {
+          resEl.innerHTML = `<div class="win-list-item"><strong>${escapeHtml(vMeta.label)}</strong><span>${escapeHtml(vMeta.placeholder)}</span></div>`;
+          return;
+        }
+        resEl.innerHTML = `<div class="win-list-item"><span>Working on ${escapeHtml(vMeta.label)}: "${escapeHtml(q)}"…</span></div>`;
+        const verbPromptMap = {
+          shop: `Compare top options, pros/cons, and typical prices for: ${q}`,
+          create: `Create a clean, well-structured draft for: ${q}`,
+          research: `Provide a thorough research synthesis with key facts for: ${q}`,
+          news: `Summarize key verified developments and headlines for: ${q}`,
+          watch: `Recommend specific high-quality talks, guides, or films with summaries for: ${q}`,
+          read: `Provide a clear, engaging long-form summary and reading picks for: ${q}`,
+          fix: `Give clear, safe step-by-step troubleshooting steps to fix: ${q}`,
+          locate: `Provide clear location, weather, or place information for: ${q}`,
+          finance: `Answer clearly with practical financial breakdown for: ${q}`,
+        };
+        const promptToSend = verbPromptMap[verb] || q;
+        let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: promptToSend }) });
+        if (!res || res.offline || res.ok === false) {
+          res = await askRemoteOrParentAi(promptToSend, { mode: verb, needWebSearch: verb !== "create" });
+        }
+        if (isCreate && res && res.answer) {
+          const crBody = bodyEl.querySelector("[data-cr-body]");
+          const crName = bodyEl.querySelector("[data-cr-name]");
+          if (crBody) crBody.value = res.answer;
+          if (crName && !crName.value) crName.value = `${q.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 36) || "draft"}.md`;
+        }
+        const blocks = [];
+        if (res && res.answer) {
+          blocks.push(`<div class="win-list-item"><strong>✦ ${escapeHtml(vMeta.label)} Result</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+        }
+        (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
+          blocks.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || r.url || "Source")}</strong><small>${escapeHtml(r.url || "")}</small><span>${escapeHtml(r.snippet || "")}</span></div>`);
+        });
+        resEl.innerHTML = blocks.join("") || `<div class="win-list-item"><span>No results returned right now — try refining your query above.</span></div>`;
+      };
+
+      bodyEl.querySelector("[data-hv-form]").addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        runVerbQuery(inpEl ? inpEl.value : "");
       });
-      files.forEach((f) => {
-        parts.push(`<div class="homeos-item-card"><div class="homeos-item-title">📄 ${escapeHtml(f.name || "File")}</div><div class="homeos-item-meta">${Number(f.size_bytes || 0).toLocaleString()} bytes · ~/Documents</div></div>`);
+      await runVerbQuery(opts.initialQuery || "");
+      return;
+    }
+
+    // ─── HomeOS: Web Reader ───
+    if (winId === "browser") {
+      bodyEl.innerHTML = `
+        <form class="win-row" data-br-form autocomplete="off">
+          <input class="win-input" style="flex:1 1 auto" data-br-q placeholder="Enter a topic or question to read calmly without tabs…" />
+          <button type="submit" class="win-btn">Read</button>
+        </form>
+        <div class="win-list" data-br-out><div class="win-list-item"><span>Ask a topic above to get a clean, ad-free summary &amp; links right inside HomeOS.</span></div></div>
+      `;
+      bodyEl.querySelector("[data-br-form]").addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        const q = bodyEl.querySelector("[data-br-q]").value.trim();
+        if (!q) return;
+        const out = bodyEl.querySelector("[data-br-out]");
+        out.innerHTML = `<div class="win-list-item"><span>Reading "${escapeHtml(q)}"…</span></div>`;
+        let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: q }) });
+        if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(q, { mode: "search", needWebSearch: true });
+        const cards = [];
+        if (res && res.answer) cards.push(`<div class="win-list-item"><strong>Summary</strong><span style="white-space:pre-wrap">${escapeHtml(res.answer)}</span></div>`);
+        (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
+          cards.push(`<div class="win-list-item"><strong>${escapeHtml(r.title || r.url || "Link")}</strong><span>${escapeHtml(r.snippet || "")}</span></div>`);
+        });
+        out.innerHTML = cards.join("") || `<div class="win-list-item"><span>No summary returned.</span></div>`;
       });
-      dom.homeosBody.innerHTML = parts.join("") || `<div class="homeos-item-card"><div class="homeos-item-title">Files &amp; Notes</div><div class="homeos-item-body">Write a quick note above — stored privately on this PC.</div></div>`;
+      return;
+    }
+
+    // ─── AitherOS: OpenCopilot & ForgeIDE ───
+    if (winId === "opencopilot") {
+      bodyEl.innerHTML = `
+        <div class="win-row">
+          <select class="win-select" style="max-width:200px" data-ide-ws><option value="">Loading projects…</option></select>
+          <input class="win-input" style="flex:1 1 140px" data-ide-fname value="scratch.ts" placeholder="file / doc name" />
+          <button type="button" class="win-btn" data-ide-save>Save Doc</button>
+          <button type="button" class="win-btn win-btn-ghost" data-ide-refresh>↻ Sync</button>
+          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
+          <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
+        </div>
+        <div class="win-split">
+          <div class="win-pane">
+            <strong>Workspace Files &amp; Docs</strong>
+            <div class="win-list" data-ide-files><div class="win-list-item"><span>Loading workspace…</span></div></div>
+          </div>
+          <div class="win-pane">
+            <strong>Code &amp; Spec Editor</strong>
+            <textarea class="win-code-editor" data-ide-editor placeholder="// Write or inspect code, specs, or patches here…"></textarea>
+            <div class="win-row">
+              <input class="win-input" style="flex:1 1 auto" data-ide-ai-q placeholder="Ask OpenCopilot to generate code, review, or create a diff…" />
+              <button type="button" class="win-btn" data-ide-ai-go>Generate</button>
+              <button type="button" class="win-btn win-btn-ghost" data-ide-ai-apply>Apply</button>
+            </div>
+            <div class="win-console-out" style="min-height:90px" data-ide-ai-out>OpenCopilot ready — select a workspace doc or run an AI code task.</div>
+          </div>
+        </div>
+      `;
+      let lastAiCode = "";
+      const wsSel = bodyEl.querySelector("[data-ide-ws]");
+      const filesEl = bodyEl.querySelector("[data-ide-files]");
+      const editorEl = bodyEl.querySelector("[data-ide-editor]");
+      const fnameEl = bodyEl.querySelector("[data-ide-fname]");
+      const aiOutEl = bodyEl.querySelector("[data-ide-ai-out]");
+
+      const loadIde = async () => {
+        const prRes = await workspaceFetch("/api/projects", { method: "GET" });
+        const prData = (prRes && prRes.data) || {};
+        const wsList = Array.isArray(prData.workspaces) ? prData.workspaces : [];
+        const activeSlug = wsSel.value || (prData.active_workspace && prData.active_workspace.slug) || (wsList[0] && wsList[0].slug) || "";
+        if (badgeEl && activeSlug) badgeEl.textContent = `s/${activeSlug}`;
+        wsSel.innerHTML = wsList.length
+          ? wsList.map((w) => `<option value="${escapeHtml(w.slug)}" ${w.slug === activeSlug ? "selected" : ""}>${escapeHtml(w.name || w.slug)}</option>`).join("")
+          : `<option value="">Local Scratch Workspace</option>`;
+        if (activeSlug) {
+          const [devR, docsR] = await Promise.all([
+            workspaceFetch(`/api/projects/${encodeURIComponent(activeSlug)}/dev/overview`, { method: "GET" }),
+            workspaceFetch(`/api/projects/${encodeURIComponent(activeSlug)}/docs`, { method: "GET" }),
+          ]);
+          const docs = (docsR && docsR.data && Array.isArray(docsR.data.docs)) ? docsR.data.docs : [];
+          const repos = (devR && devR.data && Array.isArray(devR.data.repos)) ? devR.data.repos : ((prData.repos) || []);
+          const items = [
+            ...docs.map((d) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-ide-doc="${escapeHtml(d.slug || d.id || "")}"><strong>📄 ${escapeHtml(d.title || d.slug || "Doc")}</strong><small>${escapeHtml(d.status || "doc")}</small></button>`),
+            ...repos.map((r) => `<div class="win-list-item"><strong>⎇ ${escapeHtml(r.name || r.slug || "repo")}</strong><small>${escapeHtml(r.path || r.default_branch || "git")}</small></div>`),
+          ];
+          filesEl.innerHTML = items.join("") || `<div class="win-list-item"><span>No docs yet in ${escapeHtml(activeSlug)} — save one from the editor.</span></div>`;
+          filesEl.querySelectorAll("[data-ide-doc]").forEach((b) => b.addEventListener("click", async () => {
+            const ds = b.dataset.ideDoc;
+            fnameEl.value = ds;
+            const dRes = await workspaceFetch(`/api/projects/${encodeURIComponent(activeSlug)}/docs/${encodeURIComponent(ds)}`, { method: "GET" });
+            const docObj = (dRes && dRes.data && (dRes.data.doc || dRes.data)) || {};
+            editorEl.value = String(docObj.content || docObj.body || docObj.summary || "");
+          }));
+        } else {
+          const localDocs = lsGetJson("hearth.aitheros.ideFiles", { "scratch.ts": "// AitherOS ForgeIDE Scratchpad\nexport const status = 'sovereign';\n" });
+          filesEl.innerHTML = Object.keys(localDocs).map((fn) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-ide-local="${escapeHtml(fn)}"><strong>📄 ${escapeHtml(fn)}</strong></button>`).join("");
+          filesEl.querySelectorAll("[data-ide-local]").forEach((b) => b.addEventListener("click", () => {
+            fnameEl.value = b.dataset.ideLocal;
+            editorEl.value = localDocs[b.dataset.ideLocal] || "";
+          }));
+          if (!editorEl.value) editorEl.value = localDocs[fnameEl.value] || "";
+        }
+      };
+      wsSel.addEventListener("change", () => loadIde());
+      bodyEl.querySelector("[data-ide-refresh]").addEventListener("click", () => loadIde());
+      bodyEl.querySelector("[data-ide-save]").addEventListener("click", async () => {
+        const slug = wsSel.value;
+        const name = fnameEl.value.trim() || "scratch.ts";
+        const content = editorEl.value;
+        if (slug && (IS_EMBEDDED || isRemoteWebRuntime())) {
+          await workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/docs`, { method: "POST", body: JSON.stringify({ title: name, slug: name, content }) });
+        } else if (!isRemoteWebRuntime()) {
+          await api("/api/openaw/files", { method: "POST", body: JSON.stringify({ name, content }) });
+        } else {
+          const localDocs = lsGetJson("hearth.aitheros.ideFiles", {});
+          localDocs[name] = content;
+          lsSetJson("hearth.aitheros.ideFiles", localDocs);
+        }
+        showHearthToast(`Saved ${name}`);
+        await loadIde();
+      });
+      bodyEl.querySelector("[data-ide-ai-go]").addEventListener("click", async () => {
+        const q = bodyEl.querySelector("[data-ide-ai-q]").value.trim();
+        if (!q) return;
+        aiOutEl.textContent = "OpenCopilot thinking…";
+        const fullPrompt = `${q}\n\nFile: ${fnameEl.value}\nCurrent code:\n${editorEl.value.slice(0, 2000)}`;
+        let res = !isRemoteWebRuntime() ? await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: fullPrompt }) }) : null;
+        if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(fullPrompt, { mode: "code", needWebSearch: false });
+        lastAiCode = String((res && (res.reply || res.answer)) || "No response.");
+        aiOutEl.textContent = lastAiCode;
+      });
+      bodyEl.querySelector("[data-ide-ai-apply]").addEventListener("click", () => {
+        if (lastAiCode) { editorEl.value = lastAiCode; showHearthToast("Applied AI output to editor"); }
+      });
+      await loadIde();
+      return;
+    }
+
+    // ─── AitherOS: AitherShell & awnix ───
+    if (winId === "terminal") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "console";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "console" ? " active" : ""}" data-sh-tab="console">▸_ Interactive Console</button>
+          <button type="button" class="win-tab-btn${sub === "kernel" ? " active" : ""}" data-sh-tab="kernel">🐧 Live Linux Kernel (awnix)</button>
+        </div>
+        <div data-sh-pane></div>
+      `;
+      bodyEl.querySelectorAll("[data-sh-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.shTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const pane = bodyEl.querySelector("[data-sh-pane]");
+      if (sub === "kernel") {
+        pane.innerHTML = `
+          <div class="win-row" style="justify-content:space-between">
+            <small>Running embedded awnix Linux runtime (https://www.openaw.org/linux?embed=1)</small>
+            <button type="button" class="win-btn win-btn-ghost" data-sh-back-console>Switch to Interactive Console</button>
+          </div>
+          <iframe class="win-preview-frame" style="height:290px" src="https://www.openaw.org/linux?embed=1" title="awnix Linux Shell"></iframe>
+        `;
+        pane.querySelector("[data-sh-back-console]").addEventListener("click", () => {
+          inOsWmState.subtabs[winId] = "console";
+          mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+        });
+      } else {
+        pane.innerHTML = `
+          <div class="win-console-out" data-sh-out>${escapeHtml(inOsWmState.consoleLogs.join("\n"))}</div>
+          <form class="win-row" data-sh-form autocomplete="off">
+            <span style="font-family:var(--font-mono);color:#38BDF8">$</span>
+            <input class="win-input" style="flex:1 1 auto;font-family:var(--font-mono)" data-sh-in placeholder="help · status · projects · fleet · mcp · models · apps · ask <prompt> · clear" />
+            <button type="submit" class="win-btn">Run</button>
+          </form>
+        `;
+        const outEl = pane.querySelector("[data-sh-out]");
+        const inEl = pane.querySelector("[data-sh-in]");
+        const appendLog = (line) => {
+          inOsWmState.consoleLogs.push(line);
+          inOsWmState.consoleLogs = inOsWmState.consoleLogs.slice(-80);
+          outEl.textContent = inOsWmState.consoleLogs.join("\n");
+          outEl.scrollTop = outEl.scrollHeight;
+        };
+        inEl.addEventListener("keydown", (ev) => {
+          if (ev.key === "ArrowUp" && inOsWmState.cmdHistory.length) {
+            inOsWmState.cmdCursor = Math.min(inOsWmState.cmdHistory.length - 1, inOsWmState.cmdCursor + 1);
+            inEl.value = inOsWmState.cmdHistory[inOsWmState.cmdHistory.length - 1 - inOsWmState.cmdCursor] || "";
+            ev.preventDefault();
+          } else if (ev.key === "ArrowDown") {
+            inOsWmState.cmdCursor = Math.max(-1, inOsWmState.cmdCursor - 1);
+            inEl.value = inOsWmState.cmdCursor >= 0 ? (inOsWmState.cmdHistory[inOsWmState.cmdHistory.length - 1 - inOsWmState.cmdCursor] || "") : "";
+            ev.preventDefault();
+          }
+        });
+        pane.querySelector("[data-sh-form]").addEventListener("submit", async (ev) => {
+          ev.preventDefault();
+          const cmd = inEl.value.trim();
+          if (!cmd) return;
+          inEl.value = "";
+          inOsWmState.cmdHistory.push(cmd);
+          inOsWmState.cmdCursor = -1;
+          appendLog(`$ ${cmd}`);
+          if (cmd === "clear") {
+            inOsWmState.consoleLogs = [];
+            outEl.textContent = "";
+            return;
+          }
+          if (!isRemoteWebRuntime()) {
+            const r = await api("/api/aitheros/terminal", { method: "POST", body: JSON.stringify({ command: cmd }) });
+            appendLog((r && r.output) || JSON.stringify(r));
+            return;
+          }
+          const head = cmd.split(/\s+/)[0].toLowerCase();
+          if (head === "help") {
+            appendLog("Commands: help, status, projects, fleet, mcp, models, apps, tasks, docs, ask <prompt>, clear");
+          } else if (head === "projects") {
+            const r = await workspaceFetch("/api/projects");
+            appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
+          } else if (head === "fleet" || head === "status") {
+            const r = await workspaceFetch("/api/my/fleet");
+            appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
+          } else if (head === "apps") {
+            const r = await workspaceFetch("/api/store/apps");
+            appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
+          } else if (head === "mcp" || head === "tasks" || head === "docs") {
+            const slug = await resolveActiveWorkspaceSlug();
+            if (!slug) { appendLog("No active OpenAW workspace selected (sign in to openaw.org or run locally)."); return; }
+            const ep = head === "mcp" ? `/api/workspaces/${encodeURIComponent(slug)}/mcp-servers` : `/api/projects/${encodeURIComponent(slug)}/${head}`;
+            const r = await workspaceFetch(ep);
+            appendLog(JSON.stringify((r && r.data) || r, null, 2).slice(0, 1200));
+          } else {
+            const q = head === "ask" ? cmd.slice(3).trim() : cmd;
+            const r = await askRemoteOrParentAi(q, { mode: "shell", needWebSearch: false });
+            appendLog((r && r.answer) || "Unable to evaluate command.");
+          }
+        });
+      }
+      return;
+    }
+
+    // ─── AitherOS: MCP Portal & awpack ───
+    if (winId === "mcp-portal") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "servers";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "servers" ? " active" : ""}" data-mp-tab="servers">⬡ MCP Servers</button>
+          <button type="button" class="win-tab-btn${sub === "store" ? " active" : ""}" data-mp-tab="store">⊞ awpack &amp; Store</button>
+          <button type="button" class="win-tab-btn${sub === "agents" ? " active" : ""}" data-mp-tab="agents">◈ Agents &amp; Templates</button>
+        </div>
+        <div class="win-list" data-mp-list><div class="win-list-item"><span>Loading MCP Portal…</span></div></div>
+      `;
+      bodyEl.querySelectorAll("[data-mp-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.mpTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const listEl = bodyEl.querySelector("[data-mp-list]");
+      const slug = await resolveActiveWorkspaceSlug();
+      if (sub === "servers") {
+        let servers = [];
+        if (!isRemoteWebRuntime()) {
+          const r = await api("/api/aitheros/mcp");
+          servers = (r && r.servers) || [];
+        } else if (slug) {
+          const [mr, cp] = await Promise.all([
+            workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`),
+            workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/control-plane`),
+          ]);
+          servers = (mr && mr.data && (mr.data.servers || mr.data.mcp_servers)) || [];
+          if (cp && cp.data && cp.data.mcp_count) badgeEl.textContent = `${cp.data.mcp_count} MCP`;
+        }
+        listEl.innerHTML = `
+          <div class="win-row" style="justify-content:space-between">
+            <strong>Workspace MCP Servers</strong>
+            <button type="button" class="win-btn" data-mp-modal-add>+ Add MCP Server</button>
+          </div>
+        ` + (servers.map((s, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-mp-drill="${idx}"><strong>⬡ ${escapeHtml(s.name || s.id || "MCP Server")}</strong><small>${escapeHtml(s.status || s.transport || "configured")}${s.tools ? ` · ${escapeHtml(String(s.tools))} tools` : ""}</small></button>`).join("") || `<div class="win-list-item"><span>No workspace MCP servers registered yet.</span></div>`);
+        listEl.querySelector("[data-mp-modal-add]").addEventListener("click", () => {
+          openHearthModal({
+            title: "Add MCP Server",
+            fields: [
+              { name: "name", label: "Server Name", placeholder: "local-mcp" },
+              { name: "url", label: "Endpoint URL", placeholder: "https://mcp.example.com/sse" },
+            ],
+            submitLabel: "+ Add MCP",
+            onSubmit: async (vals) => {
+              if (!vals.name || !vals.url) return;
+              if (slug) {
+                await workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/mcp-servers`, { method: "POST", body: JSON.stringify({ name: vals.name, url: vals.url }) });
+              }
+              showHearthToast(`Registered MCP server ${vals.name}`);
+              mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+            },
+          });
+        });
+        listEl.querySelectorAll("[data-mp-drill]").forEach((btn) => btn.addEventListener("click", () => {
+          const s = servers[Number(btn.dataset.mpDrill)];
+          if (!s) return;
+          openHearthModal({
+            title: `MCP · ${s.name || s.id || "Server"}`,
+            subtitle: `${s.transport || "http-mcp"} · Status: ${s.status || "configured"}`,
+            detailHtml: `<div class="win-list-item"><strong>Tools</strong><span>${escapeHtml(String(s.tools || "Auto-discovered on connect"))}</span></div>${s.url ? `<div class="win-list-item"><strong>Endpoint</strong><span>${escapeHtml(s.url)}</span></div>` : ""}`,
+            actions: [{ label: "Open >_ Shell", onClick: () => openDevAppInOs("terminal") }],
+          });
+        }));
+      } else if (sub === "store") {
+        const sr = await workspaceFetch("/api/store/apps");
+        const apps = (sr && sr.data && Array.isArray(sr.data.apps)) ? sr.data.apps : [];
+        listEl.innerHTML = apps.slice(0, 24).map((a) => `
+          <div class="win-list-item">
+            <div class="win-row" style="justify-content:space-between">
+              <strong>${escapeHtml(a.name || a.slug || "Pack")}</strong>
+              <button type="button" class="win-btn" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install"}</button>
+            </div>
+            <span>${escapeHtml(a.description || "")}</span>
+          </div>
+        `).join("") || `<div class="win-list-item"><span>Store catalog unavailable right now.</span></div>`;
+        listEl.querySelectorAll("[data-mp-install]").forEach((b) => b.addEventListener("click", async () => {
+          const aid = b.dataset.mpInstall;
+          await workspaceFetch("/api/store/install", { method: "POST", body: JSON.stringify({ app_id: aid, workspace_id: slug || "local" }) });
+          b.textContent = "Installed";
+          showHearthToast(`Installed ${aid}`);
+        }));
+      } else {
+        const [tr, ar] = await Promise.all([
+          workspaceFetch("/api/agent-portal/templates"),
+          slug ? workspaceFetch(`/api/workspaces/${encodeURIComponent(slug)}/agents`) : workspaceFetch("/api/agent-portal/agents"),
+        ]);
+        const tpl = (tr && tr.data && (tr.data.templates || tr.data.apps)) || [];
+        const ags = (ar && ar.data && (ar.data.agents || ar.data.apps)) || [];
+        listEl.innerHTML = [...ags, ...tpl].slice(0, 24).map((x) => `<div class="win-list-item"><strong>${escapeHtml(x.name || x.slug || "Agent")}</strong><span>${escapeHtml(x.description || x.role || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No agents or templates found.</span></div>`;
+      }
+      return;
+    }
+
+    // ─── AitherOS: Aither Router & awzeal ───
+    if (winId === "router") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "playground";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-tabs">
+          <button type="button" class="win-tab-btn${sub === "playground" ? " active" : ""}" data-rt-tab="playground">⚡ Inference Playground</button>
+          <button type="button" class="win-tab-btn${sub === "fleet" ? " active" : ""}" data-rt-tab="fleet">◈ Model Fleet &amp; Swarms</button>
+          <button type="button" class="win-tab-btn${sub === "bench" ? " active" : ""}" data-rt-tab="bench">◎ AitherBench Silicon</button>
+        </div>
+        <div data-rt-pane></div>
+      `;
+      bodyEl.querySelectorAll("[data-rt-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.rtTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const pane = bodyEl.querySelector("[data-rt-pane]");
+      if (sub === "playground") {
+        pane.innerHTML = `
+          <div class="win-row">
+            <select class="win-select" style="max-width:220px" data-rt-model>
+              <option value="aitherzeal-35b">AitherZeal-35B ($0 Local)</option>
+              <option value="aitherapex-284b">AitherApex-284B (Spark)</option>
+              <option value="openaw-auto">OpenAW Sovereign Router</option>
+            </select>
+            <span class="win-badge" data-rt-lat>Ready · $0.00</span>
+          </div>
+          <textarea class="win-textarea" rows="3" data-rt-prompt placeholder="Run a live prompt against Aither Router / awzeal / OpenAW…"></textarea>
+          <div class="win-row"><button type="button" class="win-btn" data-rt-run>Run Inference</button></div>
+          <div class="win-console-out" data-rt-out>Model output will appear here with latency metrics.</div>
+        `;
+        pane.querySelector("[data-rt-run]").addEventListener("click", async () => {
+          const pTxt = pane.querySelector("[data-rt-prompt]").value.trim();
+          const mod = pane.querySelector("[data-rt-model]").value;
+          if (!pTxt) return;
+          const out = pane.querySelector("[data-rt-out]");
+          const lat = pane.querySelector("[data-rt-lat]");
+          out.textContent = `Running ${mod}…`;
+          const t0 = performance.now();
+          let res = !isRemoteWebRuntime() ? await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: pTxt, model: mod }) }) : null;
+          if (!res || res.offline || res.ok === false) res = await askRemoteOrParentAi(pTxt, { mode: "infer", needWebSearch: false });
+          const ms = Math.round(performance.now() - t0);
+          lat.textContent = `${ms} ms · $0.00`;
+          out.textContent = String((res && (res.reply || res.answer)) || "No response.");
+        });
+      } else if (sub === "fleet") {
+        const [fl, bk] = await Promise.all([
+          workspaceFetch("/api/my/fleet"),
+          !isRemoteWebRuntime() ? api("/api/backends") : Promise.resolve(null),
+        ]);
+        const nodes = (fl && fl.data && (fl.data.nodes || fl.data.servers)) || [];
+        const bks = (bk && bk.backends) || [];
+        pane.innerHTML = `<div class="win-list">${
+          [...bks.map((b) => `<div class="win-list-item"><strong>${escapeHtml(b.id || b.name)}</strong><small>${escapeHtml(b.model || "")} · ${escapeHtml(b.status || "ready")}</small></div>`),
+           ...nodes.map((n) => `<div class="win-list-item"><strong>${escapeHtml(n.hostname || n.name || "Node")}</strong><small>${escapeHtml(n.status || "online")}</small></div>`)].join("")
+          || `<div class="win-list-item"><strong>RTX 5090 · DGX Spark · OpenAW Router</strong><span>$0 Sovereign local-first pool ready.</span></div>`
+        }</div>`;
+      } else {
+        pane.innerHTML = `<div class="win-list">
+          <div class="win-list-item"><strong>RTX 5090 (awzeal CUDA · batch=1)</strong><span>174.4 tok/s decode · AitherZeal-35B QAT</span></div>
+          <div class="win-list-item"><strong>DGX Spark (Cluster Mesh · batch=1)</strong><span>121.1 tok/s decode · AitherZeal-35B-Engineer / AitherApex-284B</span></div>
+          <div class="win-list-item"><strong>2× H100 Fleet Node (batch=1)</strong><span>68.9 tok/s decode · 1.04M ctx 3FS Tiered KV (7.76×)</span></div>
+        </div>`;
+      }
+      return;
+    }
+
+    // ─── AitherOS: AitherMicroSec & awseal ───
+    if (winId === "microsec") {
+      bodyEl.innerHTML = `
+        <div class="win-pane">
+          <strong>🛡 AitherMicroSec Payload &amp; URL Triage + awseal Receipt</strong>
+          <textarea class="win-code-editor" style="min-height:110px" data-ms-in placeholder="Paste a URL, JSON config, HTTP header, or code snippet to audit for SSRF, secret leaks, and injection sinks…"></textarea>
+          <div class="win-row">
+            <button type="button" class="win-btn" data-ms-scan>Run MicroSec Scan</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ms-ai>AI Security Review</button>
+          </div>
+          <div class="win-console-out" data-ms-out>MicroSec scanner ready (zero-libc deterministic rules + awseal SHA-256 verification).</div>
+        </div>
+      `;
+      const outEl = bodyEl.querySelector("[data-ms-out]");
+      bodyEl.querySelector("[data-ms-scan]").addEventListener("click", async () => {
+        const payload = bodyEl.querySelector("[data-ms-in]").value.trim();
+        if (!payload) return;
+        if (!isRemoteWebRuntime()) {
+          const r = await api("/api/aitheros/microsec", { method: "POST", body: JSON.stringify({ payload }) });
+          outEl.textContent = JSON.stringify(r, null, 2);
+          return;
+        }
+        const findings = [];
+        if (/(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+[A-Za-z0-9._-]{20,})/.test(payload)) findings.push("HIGH: Potential secret/API token exposure");
+        if (/(?:169\.254\.169\.254|http:\/\/100\.64\.[a-zA-Z]|file:\/\/|gopher:\/\/)/i.test(payload)) findings.push("HIGH: SSRF / unsafe URL / CIDR host bypass");
+        if (/(?:innerHTML\s*=|eval\(|dangerouslySetInnerHTML|<script\b)/i.test(payload)) findings.push("MEDIUM: Dynamic XSS / code evaluation sink");
+        outEl.textContent = JSON.stringify({ ok: true, engine: "AitherMicroSec + awseal", risk: findings.length ? "FINDINGS" : "CLEAN", findings }, null, 2);
+      });
+      bodyEl.querySelector("[data-ms-ai]").addEventListener("click", async () => {
+        const payload = bodyEl.querySelector("[data-ms-in]").value.trim();
+        if (!payload) return;
+        outEl.textContent = "Running AI security triage…";
+        const r = await askRemoteOrParentAi(`Perform a concise security audit on this payload/code:\n${payload.slice(0, 2500)}`, { mode: "security", needWebSearch: false });
+        outEl.textContent = (r && r.answer) || "Audit complete.";
+      });
+      return;
+    }
+
+    // ─── AitherOS: Build App · Repos & Strata ───
+    if (winId === "build-app") {
+      const sub = inOsWmState.subtabs[winId] || opts.subtab || "build";
+      inOsWmState.subtabs[winId] = sub;
+      bodyEl.innerHTML = `
+        <div class="win-row" style="justify-content:space-between">
+          <div class="win-tabs">
+            <button type="button" class="win-tab-btn${sub === "build" ? " active" : ""}" data-ba-tab="build">✦ Build App (WFP)</button>
+            <button type="button" class="win-tab-btn${sub === "repos" ? " active" : ""}" data-ba-tab="repos">⎇ Repos &amp; PRs</button>
+            <button type="button" class="win-tab-btn${sub === "docs" ? " active" : ""}" data-ba-tab="docs">▤ Docs &amp; Strata</button>
+          </div>
+          <div class="win-row">
+            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="terminal">Open &gt;_ Shell</button>
+            <button type="button" class="win-btn win-btn-ghost" data-spawn-child="mcp-portal">Open MCP</button>
+          </div>
+        </div>
+        <div data-ba-pane></div>
+      `;
+      bodyEl.querySelectorAll("[data-ba-tab]").forEach((b) => b.addEventListener("click", () => {
+        inOsWmState.subtabs[winId] = b.dataset.baTab;
+        mountInOsWindowContent(winId, bodyEl, badgeEl, {});
+      }));
+      const pane = bodyEl.querySelector("[data-ba-pane]");
+      const slug = await resolveActiveWorkspaceSlug();
+      if (sub === "build") {
+        pane.innerHTML = `
+          <div class="win-row">
+            <input class="win-input" style="flex:1 1 auto" data-ba-prompt placeholder="Describe an interactive web app to generate &amp; preview inside AitherOS…" />
+            <button type="button" class="win-btn" data-ba-gen>Generate App</button>
+            <button type="button" class="win-btn win-btn-ghost" data-ba-deploy>Save / Deploy</button>
+          </div>
+          <div class="win-split">
+            <div class="win-pane">
+              <strong>App Source</strong>
+              <textarea class="win-code-editor" data-ba-src><!doctype html><html><body style="background:#07080b;color:#e4e8f0;font-family:sans-serif;padding:20px"><h2>AitherOS App Preview</h2><p>Edit code or generate an app above to live-preview right here.</p></body></html></textarea>
+            </div>
+            <div class="win-pane">
+              <strong>Live Sandboxed Preview</strong>
+              <iframe class="win-preview-frame" sandbox="allow-scripts" data-ba-frame${opts.previewUrl ? ` src="${escapeHtml(opts.previewUrl)}"` : ""}></iframe>
+            </div>
+          </div>
+        `;
+        const srcEl = pane.querySelector("[data-ba-src]");
+        const frameEl = pane.querySelector("[data-ba-frame]");
+        const syncFrame = () => { if (!opts.previewUrl) frameEl.srcdoc = srcEl.value; };
+        if (!opts.previewUrl) syncFrame();
+        srcEl.addEventListener("input", () => { opts.previewUrl = ""; frameEl.srcdoc = srcEl.value; });
+        pane.querySelector("[data-ba-gen]").addEventListener("click", async () => {
+          const p = pane.querySelector("[data-ba-prompt]").value.trim();
+          if (!p) return;
+          showHearthToast("Generating interactive app…");
+          const aiRes = await askRemoteOrParentAi(`Return a complete single-file HTML/CSS/JS interactive app in a \`\`\`html code block for: ${p}`, { mode: "build", needWebSearch: false });
+          const raw = String((aiRes && aiRes.answer) || "");
+          const m = raw.match(/```html\s*([\s\S]*?)```/i);
+          srcEl.value = m ? m[1].trim() : `<!doctype html><html><body style="background:#07080b;color:#e4e8f0;font-family:sans-serif;padding:18px"><h2 style="color:#38bdf8">${escapeHtml(p)}</h2><pre style="white-space:pre-wrap">${escapeHtml(raw || "Interactive prototype ready.")}</pre></body></html>`;
+          frameEl.srcdoc = srcEl.value;
+        });
+        pane.querySelector("[data-ba-deploy]").addEventListener("click", async () => {
+          const title = pane.querySelector("[data-ba-prompt]").value.trim() || "aither-app";
+          if (!isRemoteWebRuntime()) {
+            await api("/api/openaw/files", { method: "POST", body: JSON.stringify({ name: `${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.html`, content: srcEl.value }) });
+          } else {
+            lsSetJson("hearth.aitheros.builtApp", { title, html: srcEl.value });
+          }
+          showHearthToast("App source saved in workspace");
+        });
+      } else if (sub === "repos") {
+        let repoItems = [];
+        if (slug) {
+          const [gh, av, dv] = await Promise.all([
+            workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/github/overview`),
+            workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/github/available-repos`),
+            workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/dev/workspaces`),
+          ]);
+          const repos = (gh && gh.data && gh.data.repos) || (av && av.data && av.data.repos) || [];
+          const wss = (dv && dv.data && dv.data.workspaces) || [];
+          repoItems = [
+            ...repos.map((r) => ({ kind: "repo", title: r.full_name || r.name || "Repo", meta: `branch: ${r.default_branch || "main"}`, detail: r.description || r.html_url || "GitHub repository" })),
+            ...wss.map((w) => ({ kind: "workspace", title: w.name || w.id || "Dev Workspace", meta: w.status || "ready", detail: w.image || "Isolated workspace container" })),
+          ];
+        } else {
+          const pr = await workspaceFetch("/api/projects");
+          const repos = (pr && pr.data && pr.data.repos) || [];
+          repoItems = repos.map((r) => ({ kind: "repo", title: r.name || r.slug, meta: "local git", detail: r.path || "Local repository" }));
+        }
+        pane.innerHTML = `<div class="win-list">${repoItems.map((it, idx) => `<button type="button" class="win-list-item" style="text-align:left;cursor:pointer" data-rp-drill="${idx}"><strong>${it.kind === "workspace" ? "▣" : "⎇"} ${escapeHtml(it.title)}</strong><small>${escapeHtml(it.meta)}</small></button>`).join("") || `<div class="win-list-item"><span>No connected repos found yet.</span></div>`}</div>`;
+        pane.querySelectorAll("[data-rp-drill]").forEach((btn) => btn.addEventListener("click", () => {
+          const it = repoItems[Number(btn.dataset.rpDrill)];
+          if (!it) return;
+          openHearthModal({
+            title: it.title,
+            subtitle: it.meta,
+            detailHtml: `<div class="win-list-item"><span>${escapeHtml(it.detail)}</span></div>`,
+            actions: [
+              { label: "Open in ForgeIDE", onClick: () => openDevAppInOs("opencopilot") },
+              { label: "Open >_ Shell", onClick: () => openDevAppInOs("terminal") },
+            ],
+          });
+        }));
+      } else {
+        const docsR = slug ? await workspaceFetch(`/api/projects/${encodeURIComponent(slug)}/docs`) : await api("/api/openaw/notes");
+        const docs = (docsR && docsR.data && docsR.data.docs) || (docsR && docsR.notes) || [];
+        pane.innerHTML = `<div class="win-list">${docs.map((d) => `<div class="win-list-item"><strong>▤ ${escapeHtml(d.title || d.slug || "Doc")}</strong><span>${escapeHtml(d.summary || d.content || "")}</span></div>`).join("") || `<div class="win-list-item"><span>No workspace docs yet.</span></div>`}</div>`;
+      }
+      return;
     }
   }
 
@@ -6478,56 +8325,10 @@
   if (dom.homeosForm) {
     dom.homeosForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const val = dom.homeosInput ? dom.homeosInput.value.trim() : "";
-      const v = homeosState.view;
-      if (v === "ask") {
-        if (!val) return;
-        await loadHomeOsViewData("ask", val);
-      } else if (v === "chat") {
-        if (!val) return;
-        if (dom.homeosInput) dom.homeosInput.value = "";
-        homeosState.chatHistory.push({ role: "user", content: val });
-        await loadHomeOsViewData("chat");
-        let res = isRemoteWebRuntime()
-          ? { ok: false, offline: true }
-          : await api("/api/openaw/chat", {
-              method: "POST",
-              body: JSON.stringify({ message: val, history: homeosState.chatHistory.slice(-6) }),
-            });
-        if (!res || res.offline || res.ok === false) {
-          const aiRes = await askRemoteOrParentAi(val, { mode: "chat", needWebSearch: true });
-          if (aiRes && aiRes.ok) {
-            res = { ok: true, reply: aiRes.answer || (aiRes.results && aiRes.results[0]?.snippet) || "", model: aiRes.engine || "OpenAW" };
-          }
-        }
-        homeosState.chatHistory.push({
-          role: "assistant",
-          content: (res && (res.reply || res.answer)) || "Unable to reach OpenAW chat.",
-          model: (res && res.model) || "HomeOS",
-        });
-        await loadHomeOsViewData("chat");
-      } else if (v === "feed") {
-        await loadHomeOsViewData("feed", val);
-      } else if (v === "spaces") {
-        if (val) {
-          if (dom.homeosInput) dom.homeosInput.value = "";
-          await growFromPrompt(val);
-        }
-        await loadHomeOsViewData("spaces");
-      } else if (v === "messages") {
-        if (!val) return;
-        if (dom.homeosInput) dom.homeosInput.value = "";
-        await api("/api/openaw/messages", { method: "POST", body: JSON.stringify({ text: val, channel: "personal" }) });
-        await loadHomeOsViewData("messages");
-      } else if (v === "notes") {
-        if (!val) return;
-        if (dom.homeosInput) dom.homeosInput.value = "";
-        await api("/api/openaw/notes", { method: "POST", body: JSON.stringify({ content: val }) });
-        await loadHomeOsViewData("notes");
-      }
+      const q = (dom.homeosInput && dom.homeosInput.value.trim()) || "";
+      await openHomeOsView("ask", q);
     });
   }
-
   dom.promptForm.addEventListener("submit", (e) => {
     e.preventDefault();
     const val = dom.promptInput.value.trim();
@@ -6558,6 +8359,13 @@
     } else if (String(state.activeTheme || "").toLowerCase() === "fairies") {
       dispatchFairiesLocalAction("conductor_dispatch", { goal: val });
     } else {
+      if (String(state.activeTheme || "").toLowerCase() === "hearth") {
+        const matchedVerb = detectHomeVerbFromText(val);
+        if (matchedVerb && matchedVerb !== "home") {
+          activateHomeVerb(matchedVerb, val);
+          return;
+        }
+      }
       growFromPrompt(val);
     }
   });
@@ -6570,7 +8378,13 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      if (dom.homeosPanel && !dom.homeosPanel.hidden) {
+      if (dom.adaptivePopover && !dom.adaptivePopover.hidden) {
+        dom.adaptivePopover.hidden = true;
+      } else if (dom.hearthModalHost && !dom.hearthModalHost.hidden) {
+        closeHearthModal();
+      } else if (inOsWmState.activeId && dom.inOsWm && !dom.inOsWm.hidden) {
+        minimizeInOsWindow(inOsWmState.activeId);
+      } else if (dom.homeosPanel && !dom.homeosPanel.hidden) {
         closeHomeOsPanel();
       } else if (dom.extDrawer && !dom.extDrawer.hidden) {
         closeExtensionsDrawer();
@@ -6933,6 +8747,9 @@
     if (d.type === "openaw:ai_result" && d.requestId && _pendingParentAi.has(d.requestId)) {
       const cb = _pendingParentAi.get(d.requestId);
       if (cb) cb(d);
+    } else if (d.type === "openaw:workspace_fetch_result" && d.requestId && _pendingWorkspaceFetches.has(d.requestId)) {
+      const cb = _pendingWorkspaceFetches.get(d.requestId);
+      if (cb) cb(d);
     } else if (d.type === "openaw:tier" && d.tier) {
       show(d.tier, d.theme ? { color_scheme: d.theme } : {});
     }
@@ -6945,6 +8762,7 @@
   if (INITIAL_SHELL) {
     show(INITIAL_SHELL);
   }
+  renderInOsDock();
   resizeCanvas();
   initSwarmMotes(48);
   hydrateFromServer(false);

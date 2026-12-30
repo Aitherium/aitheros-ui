@@ -809,5 +809,28 @@ def test_hearth_web_desktop_to_web_embed_and_openaw_bridge() -> None:
     assert "OpenCopilot · AitherOS Platform (318 Services) · awdk · awsh · awnix" in hjs
     assert "awcopilot" not in hjs.split("OpenCopilot · AitherOS Platform")[1][:120]
     assert "Aitherium Cloud" in hjs and "OpenAW Cloud" not in hjs
-    assert "openaw:open_workspace_tab" in hjs and "DEV_WORKSPACE_TAB_MAP" in hjs
     assert "body.is-embedded .stage-toggle" in hcss and "body.is-embedded .copilot-edge-handle" in hcss
+
+    # 6. Unified In-OS Window Manager (HomeOS + AitherOS real work inside OS; never ejecting cards to OpenAW tabs)
+    assert 'id="in-os-wm"' in idx and 'id="in-os-dock"' in idx
+    assert "data-hearth-window" in hjs and "data-win-back" in hjs and "data-win-min" in hjs and "data-win-close" in hjs and "data-win-restore" in hjs
+    op_block = hjs.split('const opApp = e.target.closest("[data-op-app]")')[1][:420]
+    assert "openDevAppInOs(" in op_block and "openaw:open_workspace_tab" not in op_block
+    assert "openaw:workspace_fetch" in hjs and "openaw:workspace_fetch_result" in hjs
+    for ep in ("/api/projects", "/api/store/apps", "/api/my/fleet", "/api/agent-portal/templates"):
+        assert ep in hjs
+    for hv in ("family-hearth", "personal-mail", "notes-calendar", "files-homestead", "media-sound"):
+        assert f'data-homeos-view="{hv}"' in idx
+        assert f'"{hv}"' in hjs
+
+    # 7. Life Verbs & Keyword Intent Engine owned exclusively by HomeOS (shell=hearth), NEVER AitherOS
+    assert 'id="home-verbs-bar"' in idx and 'data-tier-scope="hearth-only"' in idx
+    for lv in ("home", "shop", "create", "research", "news", "watch", "listen", "read", "fix", "locate", "social", "finance"):
+        assert f'data-home-verb="{lv}"' in idx
+    assert 'body[data-shell="hearth"] .home-verbs-bar[data-tier-scope="hearth-only"]' in hcss
+    assert "scrollbar-width: none" in hcss and ".home-verbs-bar::-webkit-scrollbar" in hcss
+    assert "detectHomeVerbFromText" in hjs and "activateHomeVerb" in hjs
+    assert 'id="in-os-topbar"' in idx and 'id="hearth-modal-host"' in idx
+    assert 'data-spawn-child' in hjs and 'data-hearth-modal="true"' in hjs and "openHearthModal" in hjs
+    assert 'data-adaptive-bar="true"' in idx and 'id="adaptive-bar-popover"' in idx and 'id="adaptive-off-chip"' in idx
+    assert "aither_adaptive_bar_v1" in hjs and 'data-adaptive-item="' in hjs and 'data-adaptive-toggle="true"' in hjs
