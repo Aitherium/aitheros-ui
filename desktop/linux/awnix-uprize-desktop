@@ -1187,7 +1187,7 @@ def collect_os_snapshot() -> Dict[str, Any]:
         "uiShell": active_tier,
         "stage": active_tier,
         "colorScheme": color_scheme,
-        "isLight": (color_scheme == "light"),
+        "isLight": (color_scheme == "stone"),
         "services": services,
         "drive": drive_st,
         "ts": round(time.time(), 2),
@@ -7182,13 +7182,23 @@ if _WEBKIT_AVAILABLE:
             self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
 
         def _dispatch_appearance_js(self, scheme: str) -> None:
-            s = "light" if str(scheme or "").strip().lower() == "light" else "dark"
+            s = _normalize_theme_mode(scheme)
             if self.webview is None:
                 return
+            bg_map = {
+                "stone": "#e2dcd0",
+                "nordic": "#1f3339",
+                "forest": "#12241b",
+                "contrast": "#000000",
+                "obsidian": "#030508",
+            }
             rgba = Gdk.RGBA()
-            rgba.parse("#f5f8f6" if s == "light" else "#030508")
+            rgba.parse(bg_map.get(s, "#030508"))
             self.webview.set_background_color(rgba)
-            js = f"window.dispatchEvent(new CustomEvent('uprize:appearance', {{ detail: {json.dumps({'appearance': s})} }}));"
+            js = (
+                f"document.documentElement.dataset.appearance = {json.dumps(s)};"
+                f"window.dispatchEvent(new CustomEvent('uprize:appearance', {{ detail: {json.dumps({'appearance': s})} }}));"
+            )
             self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
 
         def _dispatch_visibility_js(self, hidden: bool) -> None:
