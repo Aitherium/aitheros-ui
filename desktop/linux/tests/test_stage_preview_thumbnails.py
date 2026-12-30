@@ -305,3 +305,9 @@ def test_stage_strip_uses_contain_fit_and_nanosecond_mtime():
     assert "build_other_desktop_stacks(" in src
     assert "stage-desk-card" in src
     assert "stage-stack-peek-1" in src
+    assert "desk_scroller" in src
+    # Guard against tofu glyphs (U+26E8 / U+270E) missing in Inter/JetBrains Mono
+    st = _load_stage()
+    glyphs = {g for _, g in st.APP_GLYPHS}
+    assert "\u26e8" not in glyphs
+    assert "\u270e" not in glyphs
