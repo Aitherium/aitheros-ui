@@ -534,6 +534,8 @@ function denyUnlessBearer(request, response, token) {
 const DECISIONS_READ_ORIGINS = new Set([
   "https://aitherium.com",
   "https://www.aitherium.com",
+  "https://openaw.org",
+  "https://www.openaw.org",
 ]);
 
 function decisionsReadOriginAllowed(origin) {

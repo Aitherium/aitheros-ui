@@ -4817,6 +4817,17 @@ function createEncasingShell({
           id: c.id || "",
           title: c.title || c.summary || String(c),
           summary: c.summary || "",
+          detail: c.detail || "",
+          agent: c.agent || (c.source && typeof c.source === "object" ? c.source.agent : "") || "aither",
+          source: typeof c.source === "string"
+            ? c.source
+            : ((c.source && (c.source.surface || c.source.agent || c.source.host)) || "awdesk"),
+          host: String(c.host || (c.source && typeof c.source === "object" ? (c.source.host || c.source.node) : "") || ""),
+          priority: String(c.priority || c.urgency || (c.urgent ? "high" : "normal")).toLowerCase(),
+          urgency: String(c.urgency || c.priority || (c.urgent ? "high" : "normal")).toLowerCase(),
+          facts: Array.isArray(c.facts) ? c.facts : [],
+          links: Array.isArray(c.links) ? c.links : [],
+          createdAt: c.createdAt || c.created_at || null,
           status: c.status || "waiting",
           urgent: Boolean(c.urgent || /^(urgent|high|critical)$/i.test(String(c.priority || c.urgency || ""))),
           have: Number.isFinite(Number(c.have ?? c.quorum_have)) ? Number(c.have ?? c.quorum_have) : 0,
@@ -5078,26 +5089,34 @@ function createEncasingShell({
         }
       } catch { /* non-fatal */ }
       let reply = "";
-      // On awnix Linux, prefer persistent awsh-agent (:10001/chat with X-Aither-Local-Token) over stateless :10000
+      // On awnix Linux, prefer persistent awsh-agent (:10001/chat with X-Aither-Local-Token, failover :10011/chat) over stateless :10000
       if (platform === "linux") {
-        try {
-          const tokPath = path.join(os.homedir(), ".aither", "daemon-token");
-          const localTok = fs.existsSync(tokPath) ? fs.readFileSync(tokPath, "utf8").trim() : "";
-          const headers = localTok ? { "X-Aither-Local-Token": localTok } : {};
-          const agentRes = await postJson("http://127.0.0.1:10001/chat", {
-            message: prompt,
-            session_id: "awkit-shell-copilot",
-          }, headers, 20000);
-          const ans = agentRes?.reply || agentRes?.response || agentRes?.text || agentRes?.message;
-          if (typeof ans === "string" && ans.trim()) reply = ans.trim();
-        } catch { /* fall through to local inference endpoints */ }
+        const tokPath = path.join(os.homedir(), ".aither", "daemon-token");
+        const localTok = fs.existsSync(tokPath) ? fs.readFileSync(tokPath, "utf8").trim() : "";
+        const headers = localTok ? { "X-Aither-Local-Token": localTok } : {};
+        for (const agentUrl of ["http://127.0.0.1:10001/chat", "http://127.0.0.1:10011/chat"]) {
+          if (reply) break;
+          try {
+            const agentRes = await postJson(agentUrl, {
+              message: prompt,
+              session_id: "awkit-shell-copilot",
+            }, headers, 45000);
+            const ans = agentRes?.reply || agentRes?.response || agentRes?.text || agentRes?.message;
+            if (typeof ans === "string" && ans.trim()) {
+              reply = ans.trim();
+              break;
+            }
+          } catch { /* fall through */ }
+        }
       }
       const endpoints = [
         { url: "http://127.0.0.1:8126/v1/chat/completions", model: "aitherzeal-35b" },
         { url: "https://127.0.0.1:8150/v1/chat/completions", model: "aitherzeal-35b" },
         { url: "http://127.0.0.1:8150/v1/chat/completions", model: "aitherzeal-35b" },
         { url: "http://127.0.0.1:8098/v1/chat/completions", model: "bonsai2.5-27b-5090" },
-        { url: "http://127.0.0.1:10000/v1/chat/completions", model: "bonsai-selfhost" },
+        { url: "http://127.0.0.1:10000/v1/chat/completions", model: "default" },
+        { url: "http://100.64.0.2:8126/v1/chat/completions", model: "aitherzeal-35b" },
+        { url: "http://100.64.0.1:8124/v1/chat/completions", model: "aitherzeal-35b-engineer-mixed" },
         { url: "http://127.0.0.1:8000/v1/chat/completions", model: "aither-orchestrator" },
       ];
       for (const ep of endpoints) {
