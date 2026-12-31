@@ -1,0 +1,19 @@
+[Unit]
+Description=AitherOS Signed Package Sync & Update Check (awpack)
+ConditionUser=!root
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/awnix-awpack-sync sync --quiet
+# Exit 2 means offline / repo unreachable or awpack absent — never mark failed on offline laptops.
+SuccessExitStatus=2
+TimeoutStartSec=90
+Nice=15
+IOSchedulingClass=idle
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTHONUNBUFFERED=1
+MemoryHigh=128M
+MemoryMax=180M
+NoNewPrivileges=yes

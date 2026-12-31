@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -74,6 +75,12 @@ SETTINGS_SECTIONS: Tuple[Dict[str, str], ...] = (
         "subtitle": "Desktop mode, default browser, and game mode",
         "icon": "▦",
     },
+    {
+        "id": "updates",
+        "title": "Updates & Stack",
+        "subtitle": "Signed awpack updates, aw* packages, and AwCode",
+        "icon": "↻",
+    },
 )
 
 SECTION_ALIASES: Dict[str, str] = {
@@ -117,6 +124,12 @@ SECTION_ALIASES: Dict[str, str] = {
     "apps": "workspace",
     "gaming": "workspace",
     "browser": "workspace",
+    "updates": "updates",
+    "update": "updates",
+    "awpack": "updates",
+    "packages": "updates",
+    "awcode": "updates",
+    "stack-updates": "updates",
 }
 
 LID_ACTION_OPTIONS: Tuple[Tuple[str, str], ...] = (
@@ -154,6 +167,8 @@ SETTINGS_DESCRIPTIONS: Dict[str, str] = {
     "hearth_calendar": "Allow read-only calendar summaries inside Hearth without letting apps edit events.",
     "hearth_mail": "Allow read-only inbox triage inside Hearth without sending mail automatically.",
     "auto_relisten": "Stay ready for a quick follow-up voice reply right after Aither speaks.",
+    "awpack_updates": "Review and apply Ed25519-verified signed Aither updates without interrupting active work.",
+    "awcode_ide": "Native Aither coding environment with signed updates and instant workspace handoff.",
 }
 
 
@@ -230,6 +245,86 @@ def _launch_detached(cmd: List[str]) -> None:
         )
     except Exception:
         pass
+
+
+def _load_awpack_manager() -> Any:
+    return _load_sibling_module("awnix_awpack_manager", "awnix_awpack_manager.py")
+
+
+def read_awpack_updates_view(
+    *,
+    home: Optional[Path] = None,
+    tier: Optional[str] = None,
+    live: bool = False,
+    sync: bool = False,
+) -> Dict[str, Any]:
+    """Read tier-aware signed `awpack` updates & `aw*` stack inventory for Settings."""
+    awm = _load_awpack_manager()
+    if awm is None:
+        return {
+            "ok": False,
+            "awpack_available": False,
+            "tier": str(tier or "aitheros"),
+            "repo_signed_verified": False,
+            "total_packages": 0,
+            "installed_count": 0,
+            "updates_count": 0,
+            "held_count": 0,
+            "yanked_count": 0,
+            "updates": [],
+            "packages": [],
+            "by_kind": {},
+            "holds": {},
+            "awcode": {"name": "awcode", "installed": False, "status": "not_installed"},
+            "developer_stack_visible": str(tier or "").lower() not in ("hearth", "homeos", "home"),
+            "awcode_visible": str(tier or "").lower() not in ("hearth", "homeos", "home"),
+            "badge": {
+                "state": "unavailable",
+                "label": "Updates",
+                "badge": "Offline",
+                "detail": "Package manager module unavailable on this device",
+                "count": 0,
+                "actionable": False,
+            },
+        }
+    status = awm.get_awpack_status(home=home, live=live, sync=sync, tier=tier)
+    status["badge"] = awm.format_updates_badge(status)
+    return status
+
+
+def build_updates_section_summary(status: Dict[str, Any]) -> Dict[str, Any]:
+    """Build plain-English tier-aware presentation metadata for the Updates section."""
+    tier = str(status.get("tier") or "aitheros").strip().lower()
+    is_homeos = tier == "hearth"
+    badge = status.get("badge") if isinstance(status.get("badge"), dict) else {}
+    repos = [r for r in (status.get("repos") or []) if isinstance(r, dict) and r.get("enabled", True)]
+    repo_names = ", ".join(str(r.get("id") or "aitherium-official") for r in repos) or "aitherium-official"
+    verified = bool(status.get("repo_signed_verified", False))
+    total = int(status.get("total_packages") or 0)
+    installed = int(status.get("installed_count") or 0)
+    upd_cnt = int(status.get("updates_count") or 0)
+    held_cnt = int(status.get("held_count") or 0)
+    return {
+        "tier": tier,
+        "title": "System Updates" if is_homeos else "Updates & aw* Stack (awpack)",
+        "subtitle": (
+            "Signed OS and interface updates verified automatically."
+            if is_homeos
+            else "Signed repositories, installed aw* packages, AwCode, and rollback safety."
+        ),
+        "repo_label": repo_names,
+        "repo_badge": "Ed25519 Verified" if verified else ("Sync Needed" if status.get("awpack_available") else "Unavailable"),
+        "repo_verified": verified,
+        "counts_summary": (
+            f"{upd_cnt} ready · {installed} installed"
+            if is_homeos
+            else f"{installed} installed · {total} signed · {upd_cnt} ready · {held_cnt} held"
+        ),
+        "badge_label": str(badge.get("label") or ("Up to Date" if upd_cnt == 0 else f"{upd_cnt} ready")),
+        "badge_state": str(badge.get("state") or "ok"),
+        "show_awcode": bool(status.get("awcode_visible", not is_homeos)),
+        "show_stack_catalog": bool(status.get("developer_stack_visible", not is_homeos)),
+    }
 
 
 def read_reduce_motion(home: Optional[Path] = None) -> bool:
@@ -570,6 +665,33 @@ def build_settings_css(theme: Optional[Dict[str, Any]] = None) -> bytes:
         background-color: rgba({ur}, {ug}, {ub}, 0.24);
         border-color: rgba({ur}, {ug}, {ub}, 0.72);
         color: #FFFFFF;
+    }}
+    .st-pill.compact {{
+        border-radius: 6px;
+        padding: 4px 10px;
+        font-size: 11px;
+    }}
+    .st-pkg-row {{
+        background-color: {bg_elevated};
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 8px;
+        padding: 9px 12px;
+    }}
+    .st-kind-tag {{
+        background-color: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 6px;
+        padding: 2px 7px;
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    .st-delta {{
+        color: {accent};
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 11px;
+        font-weight: 700;
     }}
     .st-badge {{
         background-color: rgba({gr}, {gg}, {gb}, 0.12);
@@ -1296,6 +1418,302 @@ def run_settings_ui(initial_section: str = "care") -> int:
                     card.append(_make_setting_row(tname, tdesc, tb))
                 content_box.append(card)
 
+            elif sec_id == "updates":
+                awm = _load_awpack_manager()
+                upd_view = read_awpack_updates_view(live=False)
+                meta = build_updates_section_summary(upd_view)
+                page_title.set_text(meta["title"])
+                page_sub.set_text(meta["subtitle"])
+
+                avail = bool(upd_view.get("awpack_available", False))
+                updates_list = [u for u in (upd_view.get("updates") or []) if isinstance(u, dict)]
+                pkgs_list = [p for p in (upd_view.get("packages") or []) if isinstance(p, dict)]
+
+                def _run_awpack_bg(busy_msg: str, fn: Callable[[], Dict[str, Any]], ok_msg_fn: Callable[[Dict[str, Any]], str]) -> None:
+                    if awm is None:
+                        _show_toast("Package manager helper is unavailable on this device.", "warn")
+                        return
+                    _show_toast(busy_msg, "good")
+
+                    def _worker() -> None:
+                        try:
+                            res = fn()
+                        except Exception as exc:
+                            res = {"ok": False, "error": str(exc)}
+
+                        def _done() -> bool:
+                            if res.get("ok"):
+                                _show_toast(ok_msg_fn(res), "good")
+                            else:
+                                _show_toast(str(res.get("error") or res.get("last_error") or "Update action failed."), "warn")
+                            _render_section()
+                            return False
+
+                        GLib.idle_add(_done)
+
+                    threading.Thread(target=_worker, daemon=True).start()
+
+                # Card 1: Signed Repository Status + Primary Actions
+                top_card = _make_card()
+                repo_badge = Gtk.Label(label=meta["repo_badge"])
+                repo_badge.add_css_class("st-badge")
+                if not meta["repo_verified"]:
+                    repo_badge.add_css_class("warn")
+                top_card.append(
+                    _make_setting_row(
+                        f"Signed Repository · {meta['repo_label']}",
+                        f"{meta['counts_summary']} · {SETTINGS_DESCRIPTIONS['awpack_updates']}",
+                        repo_badge,
+                    )
+                )
+
+                act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                chk_btn = Gtk.Button(label="Check Now")
+                chk_btn.add_css_class("st-pill")
+                chk_btn.set_sensitive(avail)
+                chk_btn.connect(
+                    "clicked",
+                    lambda *_: _run_awpack_bg(
+                        "Syncing signed Aither repositories…",
+                        lambda: awm.check_updates(sync=True, notify=True, save_cache=True),
+                        lambda r: (
+                            f"Verified — {int(r.get('updates_count') or 0)} signed update(s) ready."
+                            if int(r.get("updates_count") or 0) > 0
+                            else "All signed Aither packages are up to date."
+                        ),
+                    ),
+                )
+                apply_all_btn = Gtk.Button(
+                    label=f"Apply All Updates ({len(updates_list)})" if updates_list else "Up to Date"
+                )
+                apply_all_btn.add_css_class("st-pill")
+                if updates_list:
+                    apply_all_btn.add_css_class("accent")
+                apply_all_btn.set_sensitive(avail and bool(updates_list) and not child_res)
+                apply_all_btn.connect(
+                    "clicked",
+                    lambda *_: _run_awpack_bg(
+                        f"Applying {len(updates_list)} signed update(s)…",
+                        lambda: awm.upgrade_packages(apply=True, execute=True),
+                        lambda r: f"Applied {int(r.get('applied_count') or 0)} signed update(s).",
+                    ),
+                )
+                act_row.append(chk_btn)
+                act_row.append(apply_all_btn)
+                top_card.append(act_row)
+                content_box.append(top_card)
+
+                # Card 2: AwCode Native IDE (Tiers 2-4 only; hidden on Tier 1 HomeOS)
+                if meta["show_awcode"]:
+                    awcode = upd_view.get("awcode") if isinstance(upd_view.get("awcode"), dict) else {}
+                    awc_card = _make_card()
+                    awc_inst = bool(awcode.get("installed"))
+                    awc_upd = bool(awcode.get("update_available"))
+                    awc_ver = str(awcode.get("installed_version") or "")
+                    awc_lat = str(awcode.get("latest_version") or "")
+                    awc_desc = SETTINGS_DESCRIPTIONS["awcode_ide"]
+                    if awc_inst and awc_upd and awc_ver and awc_lat:
+                        awc_desc = f"Installed {awc_ver} -> {awc_lat} available · {awc_desc}"
+                    elif awc_inst:
+                        awc_desc = f"Installed{f' ({awc_ver})' if awc_ver else ''} · {awc_desc}"
+                    elif awc_lat:
+                        awc_desc = f"Release {awc_lat} available via signed Aither updates · {awc_desc}"
+
+                    awc_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    launch_awc = Gtk.Button(label="Open AwCode" if awc_inst else "Install AwCode")
+                    launch_awc.add_css_class("st-pill")
+                    launch_awc.add_css_class("accent")
+                    if awc_inst:
+                        launch_awc.connect(
+                            "clicked",
+                            lambda *_: (
+                                _launch_detached([_resolve_bin("awnix-awcode")]),
+                                _show_toast("Opening AwCode…"),
+                            ),
+                        )
+                    else:
+                        launch_awc.connect(
+                            "clicked",
+                            lambda *_: (
+                                _launch_detached([_resolve_bin("awnix-awcode"), "--install"]),
+                                _show_toast("Installing AwCode from signed release…"),
+                            ),
+                        )
+                    awc_btns.append(launch_awc)
+                    if awc_inst and awc_upd and avail and not child_res:
+                        upd_awc = Gtk.Button(label="Update")
+                        upd_awc.add_css_class("st-pill")
+                        upd_awc.connect(
+                            "clicked",
+                            lambda *_: _run_awpack_bg(
+                                "Updating AwCode…",
+                                lambda: awm.upgrade_packages(package="awcode", apply=True, execute=True),
+                                lambda _r: "AwCode updated to the latest signed release.",
+                            ),
+                        )
+                        awc_btns.append(upd_awc)
+                    awc_card.append(_make_setting_row("AwCode Native IDE", awc_desc, awc_btns))
+                    content_box.append(awc_card)
+
+                # Card 3: Available Updates with Version Deltas + Per-Package Apply / Hold
+                if updates_list:
+                    up_card = _make_card()
+                    up_hdr = Gtk.Label(label=f"Available Updates ({len(updates_list)})")
+                    up_hdr.add_css_class("st-row-title")
+                    up_hdr.set_xalign(0.0)
+                    up_card.append(up_hdr)
+                    for item in updates_list[:20]:
+                        pname = str(item.get("name") or "")
+                        pkind = str(item.get("kind") or "package")
+                        pdelta = str(item.get("version_delta") or item.get("target_version") or "")
+                        psummary = str(item.get("summary") or "")
+                        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                        prow.add_css_class("st-pkg-row")
+                        ptxt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                        ptxt.set_hexpand(True)
+                        top_line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        pnl = Gtk.Label(label=pname)
+                        pnl.add_css_class("st-row-title")
+                        pnl.set_xalign(0.0)
+                        pkl = Gtk.Label(label=pkind)
+                        pkl.add_css_class("st-kind-tag")
+                        pdl = Gtk.Label(label=pdelta)
+                        pdl.add_css_class("st-delta")
+                        top_line.append(pnl)
+                        top_line.append(pkl)
+                        top_line.append(pdl)
+                        ptxt.append(top_line)
+                        if psummary:
+                            psl = Gtk.Label(label=psummary)
+                            psl.add_css_class("st-row-desc")
+                            psl.set_xalign(0.0)
+                            psl.set_wrap(True)
+                            ptxt.append(psl)
+
+                        pacts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        pacts.set_valign(Gtk.Align.CENTER)
+                        ap_b = Gtk.Button(label="Apply")
+                        ap_b.add_css_class("st-pill")
+                        ap_b.add_css_class("accent")
+                        ap_b.add_css_class("compact")
+                        ap_b.set_sensitive(avail and not child_res)
+                        ap_b.connect(
+                            "clicked",
+                            lambda _b, _n=pname: _run_awpack_bg(
+                                f"Applying {_n}…",
+                                lambda: awm.upgrade_packages(package=_n, apply=True, execute=True),
+                                lambda _r, _nm=_n: f"Updated {_nm} cleanly.",
+                            ),
+                        )
+                        hd_b = Gtk.Button(label="Hold")
+                        hd_b.add_css_class("st-pill")
+                        hd_b.add_css_class("compact")
+                        hd_b.set_sensitive(avail and not child_res)
+                        hd_b.connect(
+                            "clicked",
+                            lambda _b, _n=pname: _run_awpack_bg(
+                                f"Holding {_n}…",
+                                lambda: awm.hold_package(_n, hold=True),
+                                lambda _r, _nm=_n: f"Pinned {_nm} — skipped by automatic updates.",
+                            ),
+                        )
+                        pacts.append(ap_b)
+                        pacts.append(hd_b)
+                        prow.append(ptxt)
+                        prow.append(pacts)
+                        up_card.append(prow)
+                    content_box.append(up_card)
+
+                # Card 4: Signed Package Inventory with Per-Package Hold / Unhold & Rollback
+                inv_card = _make_card()
+                inv_title = "Installed OS Packages" if not meta["show_stack_catalog"] else f"Signed aw* Stack ({len(pkgs_list)})"
+                inv_hdr = Gtk.Label(label=inv_title)
+                inv_hdr.add_css_class("st-row-title")
+                inv_hdr.set_xalign(0.0)
+                inv_card.append(inv_hdr)
+                if not pkgs_list:
+                    empty_l = Gtk.Label(
+                        label=(
+                            "Click Check Now to sync the signed Aither repository index."
+                            if avail
+                            else "awpack is not installed yet on this device."
+                        )
+                    )
+                    empty_l.add_css_class("st-row-desc")
+                    empty_l.set_xalign(0.0)
+                    inv_card.append(empty_l)
+                else:
+                    # Show installed & held packages first, then remaining catalog items
+                    ordered_pkgs = sorted(
+                        pkgs_list,
+                        key=lambda p: (
+                            0 if p.get("installed_version") else 1,
+                            0 if p.get("held") else 1,
+                            str(p.get("name") or ""),
+                        ),
+                    )
+                    for pkg in ordered_pkgs[:30]:
+                        pname = str(pkg.get("name") or "")
+                        pkind = str(pkg.get("kind") or "package")
+                        inst_v = pkg.get("installed_version")
+                        lat_v = str(pkg.get("latest_version") or pkg.get("version") or "")
+                        is_held = bool(pkg.get("held"))
+                        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                        prow.add_css_class("st-pkg-row")
+                        ptxt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                        ptxt.set_hexpand(True)
+                        line = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        pnl = Gtk.Label(label=pname)
+                        pnl.add_css_class("st-row-title")
+                        pnl.set_xalign(0.0)
+                        pkl = Gtk.Label(label=pkind)
+                        pkl.add_css_class("st-kind-tag")
+                        ver_txt = f"v{inst_v}" if inst_v else f"avail {lat_v}"
+                        if is_held:
+                            ver_txt += " · Held"
+                        pvl = Gtk.Label(label=ver_txt)
+                        pvl.add_css_class("st-muted")
+                        line.append(pnl)
+                        line.append(pkl)
+                        line.append(pvl)
+                        ptxt.append(line)
+
+                        pacts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        pacts.set_valign(Gtk.Align.CENTER)
+                        h_btn = Gtk.Button(label="Unhold" if is_held else "Hold")
+                        h_btn.add_css_class("st-pill")
+                        h_btn.add_css_class("compact")
+                        h_btn.set_sensitive(avail and not child_res)
+                        h_btn.connect(
+                            "clicked",
+                            lambda _b, _n=pname, _h=is_held: _run_awpack_bg(
+                                f"{'Unholding' if _h else 'Holding'} {_n}…",
+                                lambda: awm.hold_package(_n, hold=not _h),
+                                lambda _r, _nm=_n, _was_h=_h: (
+                                    f"Removed hold on {_nm}." if _was_h else f"Pinned {_nm}."
+                                ),
+                            ),
+                        )
+                        pacts.append(h_btn)
+                        if inst_v:
+                            rb_btn = Gtk.Button(label="Rollback")
+                            rb_btn.add_css_class("st-pill")
+                            rb_btn.add_css_class("compact")
+                            rb_btn.set_sensitive(avail and not child_res)
+                            rb_btn.connect(
+                                "clicked",
+                                lambda _b, _n=pname: _run_awpack_bg(
+                                    f"Rolling back {_n}…",
+                                    lambda: awm.rollback_package(_n, execute=True),
+                                    lambda _r, _nm=_n: f"Rolled back {_nm} to previous version.",
+                                ),
+                            )
+                            pacts.append(rb_btn)
+                        prow.append(ptxt)
+                        prow.append(pacts)
+                        inv_card.append(prow)
+                content_box.append(inv_card)
+
         for sec in SETTINGS_SECTIONS:
             sid = sec["id"]
             nav_btns[sid].connect("clicked", lambda _b, _s=sid: (state.update({"section": _s}), _render_section()))
@@ -1335,7 +1753,7 @@ def run_settings_ui(initial_section: str = "care") -> int:
                     return True
                 _close_clean()
                 return True
-            num_keys = (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3, Gdk.KEY_4, Gdk.KEY_5, Gdk.KEY_6, Gdk.KEY_7)
+            num_keys = (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3, Gdk.KEY_4, Gdk.KEY_5, Gdk.KEY_6, Gdk.KEY_7, Gdk.KEY_8)
             if keyval in num_keys:
                 idx = num_keys.index(keyval)
                 if idx < len(SETTINGS_SECTIONS):
@@ -1369,6 +1787,9 @@ def run_self_test() -> int:
     assert normalize_settings_section("power") == "power"
     assert normalize_settings_section("privacy") == "privacy"
     assert normalize_settings_section("aither") == "workspace"
+    assert normalize_settings_section("updates") == "updates"
+    assert normalize_settings_section("awpack") == "updates"
+    assert normalize_settings_section("awcode") == "updates"
 
     with tempfile.TemporaryDirectory(prefix="awnix-settings-test-") as td:
         h = Path(td)
@@ -1391,7 +1812,7 @@ def run_self_test() -> int:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="awnix-settings", description="AitherOS System Settings")
-    ap.add_argument("--tab", default="care", help="Section to open (care, appearance, display, network, power, privacy, workspace)")
+    ap.add_argument("--tab", default="care", help="Section to open (care, appearance, display, network, power, privacy, workspace, updates)")
     ap.add_argument("--quick", action="store_true", help="Open compact Quick Control Center flyout instead")
     ap.add_argument("--console", action="store_true", help="Open legacy appliance web console")
     ap.add_argument("--reset-defaults", action="store_true", help="Safely restore default settings")

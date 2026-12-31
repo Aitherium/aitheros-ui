@@ -27,7 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+for _wm_dir in (Path.home() / ".local" / "bin", Path(__file__).resolve().parent):
     _wm_s = str(_wm_dir)
     if _wm_dir.is_dir() and _wm_s not in sys.path:
         sys.path.insert(0, _wm_s)
@@ -35,6 +35,11 @@ try:
     import awnix_wm as _awnix_wm  # type: ignore
 except Exception:
     _awnix_wm = None  # type: ignore
+
+try:
+    import awnix_awpack_manager as _awpack_mgr  # type: ignore
+except Exception:
+    _awpack_mgr = None  # type: ignore
 
 AWDESK_URL = (os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}").rstrip("/")
 HARNESS_URL = (os.environ.get("AITHER_HARNESS_URL") or "http://127.0.0.1:8362").rstrip("/")
@@ -1369,6 +1374,135 @@ def run_browser_action(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
     return 400, {"ok": False, "error": f"unknown browser action '{action}'"}
 
 
+def _get_awpack_mgr() -> Any:
+    global _awpack_mgr
+    if _awpack_mgr is not None:
+        return _awpack_mgr
+    try:
+        import awnix_awpack_manager as mod  # type: ignore
+        _awpack_mgr = mod
+    except Exception:
+        _awpack_mgr = None
+    return _awpack_mgr
+
+
+def get_awpack_status_payload(
+    *,
+    live: bool = False,
+    sync: bool = False,
+    tier: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Return signed `awpack` status, `aw*` stack inventory, and `awcode` presence."""
+    mgr = _get_awpack_mgr()
+    if mgr is None:
+        return {
+            "ok": False,
+            "awpack_available": False,
+            "updates_count": 0,
+            "updates": [],
+            "packages": [],
+            "awcode": {"name": "awcode", "installed": False, "status": "not_installed"},
+            "error": "awnix_awpack_manager module not available",
+        }
+    return mgr.get_awpack_status(live=bool(live), sync=bool(sync), tier=tier)
+
+
+def run_awpack_check(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    mgr = _get_awpack_mgr()
+    if mgr is None:
+        return 503, {"ok": False, "error": "awnix_awpack_manager module not available"}
+    sync = bool(payload.get("sync", True))
+    pkg = str(payload.get("package") or "").strip() or None
+    kind = str(payload.get("kind") or "").strip() or None
+    notify = bool(payload.get("notify", True))
+    tier = str(payload.get("tier") or "").strip() or None
+    res = mgr.check_updates(sync=sync, package=pkg, kind=kind, notify=notify, save_cache=True)
+    if tier:
+        res = mgr.filter_status_for_tier(res, tier=tier)
+    if not res.get("ok") and not res.get("awpack_available", True):
+        return 503, res
+    return (200 if res.get("ok") else 502), res
+
+
+def run_awpack_upgrade(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    mgr = _get_awpack_mgr()
+    if mgr is None:
+        return 503, {"ok": False, "error": "awnix_awpack_manager module not available"}
+    raw_pkgs = payload.get("packages")
+    pkgs: Optional[List[str]] = None
+    if isinstance(raw_pkgs, list):
+        pkgs = [str(p).strip() for p in raw_pkgs if str(p).strip()]
+    pkg = str(payload.get("package") or "").strip() or None
+    kind = str(payload.get("kind") or "").strip() or None
+    apply_flag = bool(payload.get("apply", False))
+    dry_run = payload.get("dry_run")
+    if dry_run is not None:
+        dry_run = bool(dry_run)
+    execute = bool(payload.get("execute", True))
+    res = mgr.upgrade_packages(
+        packages=pkgs,
+        package=pkg,
+        kind=kind,
+        apply=apply_flag,
+        dry_run=dry_run,
+        execute=execute,
+    )
+    if not res.get("ok"):
+        err = str(res.get("error") or "")
+        if "Invalid package" in err or "required" in err:
+            return 400, res
+        if not res.get("available", True):
+            return 503, res
+        return 500, res
+    return 200, res
+
+
+def run_awpack_hold(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    mgr = _get_awpack_mgr()
+    if mgr is None:
+        return 503, {"ok": False, "error": "awnix_awpack_manager module not available"}
+    pkg = str(payload.get("package") or payload.get("name") or "").strip()
+    if not pkg:
+        return 400, {"ok": False, "error": "package is required"}
+    action = str(payload.get("action") or "").strip().lower()
+    if action == "unhold":
+        want_hold = False
+    elif action == "hold":
+        want_hold = True
+    else:
+        want_hold = bool(payload.get("hold", True))
+    version = str(payload.get("version") or "*").strip()
+    res = mgr.hold_package(pkg, hold=want_hold, version=version)
+    if not res.get("ok"):
+        err = str(res.get("error") or "")
+        if "Invalid" in err or "required" in err:
+            return 400, res
+        if not res.get("available", True):
+            return 503, res
+        return 500, res
+    return 200, res
+
+
+def run_awpack_rollback(payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+    mgr = _get_awpack_mgr()
+    if mgr is None:
+        return 503, {"ok": False, "error": "awnix_awpack_manager module not available"}
+    pkg = str(payload.get("package") or payload.get("name") or "").strip()
+    if not pkg:
+        return 400, {"ok": False, "error": "package is required"}
+    dry_run = bool(payload.get("dry_run", False))
+    execute = bool(payload.get("execute", True))
+    res = mgr.rollback_package(pkg, dry_run=dry_run, execute=execute)
+    if not res.get("ok"):
+        err = str(res.get("error") or "")
+        if "Invalid" in err or "required" in err:
+            return 400, res
+        if not res.get("available", True):
+            return 503, res
+        return 500, res
+    return 200, res
+
+
 def get_stack_summary() -> Dict[str, Any]:
     """Single aggregated snapshot of the unified AitherOS local stack for all desktop & browser surfaces."""
     desk_ok, desk_health = _http_json("GET", f"{AWDESK_URL}/health", timeout=1.5)
@@ -1382,6 +1516,7 @@ def get_stack_summary() -> Dict[str, Any]:
     lease = read_attention_lease()
     settings = get_settings_payload()
     browser = read_browser_status()
+    awpack_snap = get_awpack_status_payload(live=False)
     rails = reconcile_right_mode_live(read_rails_config())
     zen_mode, zen_dock = _read_zen_state()
     rails_running = _desktop_rails_running()
@@ -1401,6 +1536,18 @@ def get_stack_summary() -> Dict[str, Any]:
             "desk_avatar": desk_health.get("avatar") if isinstance(desk_health, dict) else None,
             "on_stage": stage.get("onStage") or [],
             "speaking": bool(stage.get("speaking")),
+        },
+        "awcode": awpack_snap.get("awcode") or {"name": "awcode", "installed": False, "status": "not_installed"},
+        "awpack": {
+            "available": bool(awpack_snap.get("awpack_available", False)),
+            "repo_signed_verified": bool(awpack_snap.get("repo_signed_verified", False)),
+            "total_packages": int(awpack_snap.get("total_packages") or 0),
+            "installed_count": int(awpack_snap.get("installed_count") or 0),
+            "updates_count": int(awpack_snap.get("updates_count") or 0),
+            "held_count": int(awpack_snap.get("held_count") or 0),
+            "yanked_count": int(awpack_snap.get("yanked_count") or 0),
+            "by_kind": awpack_snap.get("by_kind") or {},
+            "updated_at": awpack_snap.get("updated_at") or 0.0,
         },
         "decisions": {
             "open_count": decs["count"],
@@ -1488,10 +1635,28 @@ def dispatch_get(path: str, query: str = "") -> Optional[Tuple[int, Dict[str, An
         return 200, read_browser_status()
     if path == "/api/stack/rails":
         return 200, {"ok": True, **reconcile_right_mode_live(read_rails_config()), "running": _desktop_rails_running()}
+    if path == "/api/stack/awpack/status":
+        import urllib.parse as _up
+        qs = _up.parse_qs(query or "")
+        live = str((qs.get("live") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+        sync = str((qs.get("sync") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+        tier = (qs.get("tier") or [""])[0].strip() or None
+        return 200, get_awpack_status_payload(live=live, sync=sync, tier=tier)
+    if path == "/api/stack/awcode":
+        st = get_awpack_status_payload(live=False)
+        return 200, {"ok": True, **(st.get("awcode") or {"name": "awcode", "installed": False, "status": "not_installed"})}
     return None
 
 
 def dispatch_post(path: str, data: Dict[str, Any]) -> Optional[Tuple[int, Dict[str, Any]]]:
+    if path == "/api/stack/awpack/check":
+        return run_awpack_check(data)
+    if path == "/api/stack/awpack/upgrade":
+        return run_awpack_upgrade(data)
+    if path == "/api/stack/awpack/hold":
+        return run_awpack_hold(data)
+    if path == "/api/stack/awpack/rollback":
+        return run_awpack_rollback(data)
     if path == "/api/stack/attention/lease":
         return set_attention_lease(data)
     if path == "/api/stack/attention/ack":

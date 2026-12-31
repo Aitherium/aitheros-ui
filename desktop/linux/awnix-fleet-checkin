@@ -114,6 +114,8 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-artcraft",
     "awnix-widget-rail",
     "awnix-atlas",
+    "awnix-awcode",
+    "awnix-awpack-sync",
     "awnix-bars-sync",
     "awnix-browser",
     "awnix-browser-menu",
@@ -153,10 +155,12 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix-keyhud",
     "awnix-kids-draw",
     "awnix-mic-fix",
+    "awnix_a30_search_bridge.py",
     "awnix_activity_rings.py",
     "awnix_agent_apps.py",
     "awnix_agent_apps_ui.py",
     "awnix_audio_fix.py",
+    "awnix_awpack_manager.py",
     "awnix_calendar_store.py",
     "awnix_capture_settings.py",
     "awnix_card_format.py",
@@ -164,6 +168,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_hello_core.py",
     "awnix_hello_neural.py",
     "awnix_hello_sync.py",
+    "awnix_platform_bridge.py",
     "awnix_stack_api.py",
     "awnix_studio_native.py",
     "awnix_window_classify.py",
@@ -260,6 +265,8 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "aither-search.service",
     "awnix-a2ui-host.service",
     "awnix-aac.service",
+    "awnix-awpack-sync.service",
+    "awnix-awpack-sync.timer",
     "awnix-calm.service",
     "awnix-clipboard-images.service",
     "awnix-clipboard-sync.service",
@@ -1066,6 +1073,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
                 "awnix-mission-control.service",
                 "awnix_agent_apps.py",
                 "awnix_agent_apps_ui.py",
+                "awnix_awpack_manager.py",
                 "awnix_calendar_store.py",
                 "awnix_mesh_controller.py",
                 "awnix_stack_api.py",
@@ -1080,7 +1088,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-strata-files.service", frozenset({"awnix-strata-server", "awnix-strata-files.service"})),
     ("awnix-stt-shim.service", frozenset({"awnix-stt-shim", "awnix-stt-shim.service"})),
     ("aither-nexus.service", frozenset({"awnix-nexus-server", "aither-nexus.service"})),
-    ("aither-search.service", frozenset({"awnix-aithersearch", "aither-search.service"})),
+    ("aither-search.service", frozenset({"awnix-aithersearch", "aither-search.service", "awnix_a30_search_bridge.py"})),
     ("awnix-fairy-voice.service", frozenset({"awnix-fairy-voice", "awnix_card_format.py", "awnix_vision_predict.py", "awnix_hello_sync.py", "awnix_os_control.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-voice-remote.service", frozenset({"awnix-voice-remote", "05-local-bin.conf", "awnix_os_control.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-remote.service", frozenset({"awnix-remote", "awnix-remote.service", "awnix_xr_input.py"})),
@@ -1107,18 +1115,18 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
     ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service", "awnix_hearth_telemetry.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "hearth-web"})),
-    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_workos_bridge.py", "awnix_occupysaas_suite.py", "awnix_server_manager.py", "awnix_hydra_a2a.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "uprizeos-web"})),
+    ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_a30_search_bridge.py", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_workos_bridge.py", "awnix_occupysaas_suite.py", "awnix_server_manager.py", "awnix_hydra_a2a.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service", "awnix_enterprise_stack.py", "awnix_context_envelope.py", "awnix_model_router.py"})),
     ("aither-execd.service", frozenset({"awnix-execd", "aither-execd.service"})),
     ("awnix-calm.service", frozenset({"awnix-calm", "awnix-calm.service"})),
     ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
     ("awnix-clipboard-sync.service", frozenset({"awnix-clipboard", "awnix-clipboard-sync.service"})),
     ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"})),
-    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_mesh_controller.py", "awnix_workspace_sync.py", "awnix_os_control.py", "awnix_tier_profiles.py", "shell-contract"})),
+    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_mesh_controller.py", "awnix_workspace_sync.py", "awnix_os_control.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
     ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
-    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
+    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_a30_search_bridge.py", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service", "awnix_window_classify.py", "awnix_wm.py"})),
@@ -1158,6 +1166,7 @@ SYSTEM_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
                 "awnix-mission-control.service",
                 "awnix_agent_apps.py",
                 "awnix_agent_apps_ui.py",
+                "awnix_awpack_manager.py",
                 "awnix_calendar_store.py",
                 "awnix_mesh_controller.py",
                 "awnix_stack_api.py",
@@ -7294,6 +7303,69 @@ def _is_systemd_bus_error(text: str) -> bool:
     )
 
 
+AWPACK_SYNC_TIMER_UNIT = "awnix-awpack-sync.timer"
+AWPACK_SYNC_SERVICE_UNIT = "awnix-awpack-sync.service"
+
+
+def ensure_awpack_sync_timer(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    enabled: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Ensure `awnix-awpack-sync.timer` is enabled & active on Linux user systemd nodes.
+
+    Never fails fleet-checkin on non-systemd, root, or offline hosts, and respects
+    an explicit `awpack_sync_enabled: false` user opt-out.
+    """
+    unit_dir = home / ".config" / "systemd" / "user"
+    timer_p = unit_dir / AWPACK_SYNC_TIMER_UNIT
+    service_p = unit_dir / AWPACK_SYNC_SERVICE_UNIT
+    if not enabled:
+        return {"status": "disabled_by_config", "enabled": False, "active": False, "changed": False}
+    if os.geteuid() == 0:
+        return {"status": "skipped_root", "enabled": False, "active": False, "changed": False}
+    if not (timer_p.is_file() and service_p.is_file()):
+        return {"status": "skipped_unit_missing", "enabled": False, "active": False, "changed": False}
+    if not manage_services or (run_cmd is _default_run_cmd and not shutil.which("systemctl")):
+        return {"status": "skipped_no_systemctl", "enabled": False, "active": False, "changed": False}
+
+    s_env = systemd_env if systemd_env is not None else _systemd_env()
+    rc_en, out_en, err_en = run_cmd(["systemctl", "--user", "is-enabled", AWPACK_SYNC_TIMER_UNIT], timeout=10, env=s_env)
+    if _is_systemd_bus_error(f"{err_en}\n{out_en}"):
+        return {"status": "skipped_no_systemd_bus", "enabled": False, "active": False, "changed": False}
+    rc_act, out_act, err_act = run_cmd(["systemctl", "--user", "is-active", AWPACK_SYNC_TIMER_UNIT], timeout=10, env=s_env)
+    if _is_systemd_bus_error(f"{err_act}\n{out_act}"):
+        return {"status": "skipped_no_systemd_bus", "enabled": False, "active": False, "changed": False}
+
+    is_en = rc_en == 0 and out_en.strip() == "enabled"
+    is_act = rc_act == 0 and out_act.strip() in ("active", "waiting")
+    if is_en and is_act:
+        return {"status": "active", "enabled": True, "active": True, "changed": False}
+    if dry_run:
+        return {"status": "would_enable", "enabled": is_en, "active": is_act, "changed": True}
+
+    rc_go, out_go, err_go = run_cmd(
+        ["systemctl", "--user", "enable", "--now", AWPACK_SYNC_TIMER_UNIT],
+        timeout=15,
+        env=s_env,
+    )
+    if rc_go == 0:
+        return {"status": "started", "enabled": True, "active": True, "changed": True}
+    if _is_systemd_bus_error(f"{err_go}\n{out_go}"):
+        return {"status": "skipped_no_systemd_bus", "enabled": False, "active": False, "changed": False}
+    return {
+        "status": "unavailable",
+        "enabled": is_en,
+        "active": is_act,
+        "changed": False,
+        "detail": (err_go or out_go).strip()[:120],
+    }
+
+
 def _bootstrap_aither_hello_and_audio(
     home: Path,
     bin_dir: Path,
@@ -8327,6 +8399,18 @@ def run_checkin(
                     rc_tz_en, _, _ = run_cmd(["systemctl", "--user", "enable", "--now", "awnix-timezone-sync.timer"], timeout=15, env=s_env)
                     if rc_tz_en == 0:
                         reloaded_units.append("awnix-timezone-sync.timer(started)")
+
+        # Auto-enable awnix-awpack-sync.timer so every awnix node detects signed awpack updates every 30m
+        awpack_timer_res = ensure_awpack_sync_timer(
+            h,
+            dry_run=dry_run,
+            manage_services=True,
+            enabled=bool(cfg.get("awpack_sync_enabled", True)),
+            run_cmd=run_cmd,
+            systemd_env=s_env,
+        )
+        if awpack_timer_res.get("changed"):
+            reloaded_units.append(f"{AWPACK_SYNC_TIMER_UNIT}({awpack_timer_res.get('status')})")
 
         # Auto-enable awnix-decision-mesh-sync.timer so spoke nodes mirror cards <-> hub every 20s
         if (

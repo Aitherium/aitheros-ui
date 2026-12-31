@@ -26,6 +26,74 @@ from typing import Any, Dict, List, Optional, Tuple
 
 CANONICAL_TIER_ORDER: Tuple[str, ...] = ("hearth", "aitheros", "uprizeos", "fairies")
 
+# Canonical Progressive 4-Tier OS Capability Ladder (HomeOS -> AitherOS -> UprizeOS -> Fairies)
+TIER_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "tier": "hearth",
+        "stage": 1,
+        "label": "HomeOS",
+        "summary": "Hearth (openaw.org) + Local AitherSearch ($0)",
+        "hearth_openaw": True,
+        "aithersearch_local": True,
+        "opencopilot": False,
+        "hydra_business": False,
+        "a30_specialists": False,
+        "fairies_cluster": False,
+        "neuralnet_universe": False,
+        "all_unlocked": False,
+        "engines": ["hearth", "openaw", "aithersearch"],
+        "allowed_specialists": [],
+    },
+    "aitheros": {
+        "tier": "aitheros",
+        "stage": 2,
+        "label": "AitherOS",
+        "summary": "HomeOS + openCopilot.dev Fully Integrated",
+        "hearth_openaw": True,
+        "aithersearch_local": True,
+        "opencopilot": True,
+        "hydra_business": False,
+        "a30_specialists": False,
+        "fairies_cluster": False,
+        "neuralnet_universe": False,
+        "all_unlocked": False,
+        "engines": ["hearth", "openaw", "aithersearch", "opencopilot"],
+        "allowed_specialists": [],
+    },
+    "uprizeos": {
+        "tier": "uprizeos",
+        "stage": 3,
+        "label": "UprizeOS",
+        "summary": "AitherOS + Hydra Business Suite + a30.sh 5-Specialist Workforce",
+        "hearth_openaw": True,
+        "aithersearch_local": True,
+        "opencopilot": True,
+        "hydra_business": True,
+        "a30_specialists": True,
+        "fairies_cluster": False,
+        "neuralnet_universe": False,
+        "all_unlocked": False,
+        "engines": ["hearth", "openaw", "aithersearch", "opencopilot", "hydra", "a30"],
+        "allowed_specialists": ["plutus", "themis", "lyra", "hera", "vera"],
+    },
+    "fairies": {
+        "tier": "fairies",
+        "stage": 4,
+        "label": "FAIRIES",
+        "summary": "All Tiers + Fairies Cluster, Beadspace, NeuralNet Universe & HPC Fully Unlocked",
+        "hearth_openaw": True,
+        "aithersearch_local": True,
+        "opencopilot": True,
+        "hydra_business": True,
+        "a30_specialists": True,
+        "fairies_cluster": True,
+        "neuralnet_universe": True,
+        "all_unlocked": True,
+        "engines": ["hearth", "openaw", "aithersearch", "opencopilot", "hydra", "a30", "fairies", "neuralnet", "hpc"],
+        "allowed_specialists": ["plutus", "themis", "lyra", "hera", "vera"],
+    },
+}
+
 _FALLBACK_TIERS: Dict[str, Dict[str, Any]] = {
     "hearth": {
         "stage": 1,
@@ -510,12 +578,23 @@ def normalize_tier_id(raw: Any, *, default: str = "aitheros", current: Optional[
     return default if default in CANONICAL_TIER_ORDER else "aitheros"
 
 
+def get_tier_capabilities(tier_id: Any = None, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Return a deepcopy of the canonical progressive capability flags for a tier."""
+    if tier_id is None or str(tier_id).strip() == "":
+        tid = read_active_tier(home=home)["tier"]
+    else:
+        tid = normalize_tier_id(tier_id)
+    return copy.deepcopy(TIER_CAPABILITIES.get(tid, TIER_CAPABILITIES["aitheros"]))
+
+
 def get_tier_profile(tier_id: Any, *, home: Optional[Path] = None) -> Dict[str, Any]:
     """Return a deepcopy of the canonical Tier Profile dict."""
     tid = normalize_tier_id(tier_id)
     c = load_tier_contract(home=home)
     tiers = c.get("tiers") if isinstance(c.get("tiers"), dict) else _FALLBACK_TIERS
-    return copy.deepcopy(tiers.get(tid) or _FALLBACK_TIERS[tid])
+    prof = copy.deepcopy(tiers.get(tid) or _FALLBACK_TIERS[tid])
+    prof["tier_capabilities"] = copy.deepcopy(TIER_CAPABILITIES.get(tid, TIER_CAPABILITIES["aitheros"]))
+    return prof
 
 
 def get_all_tier_profiles(*, home: Optional[Path] = None) -> List[Dict[str, Any]]:
@@ -639,6 +718,8 @@ def build_tiers_payload(*, cfg: Optional[Dict[str, Any]] = None, home: Optional[
         "zen": is_zen,
         "order": list(CANONICAL_TIER_ORDER),
         "current": get_tier_profile(active_id, home=h),
+        "capabilities": get_tier_capabilities(active_id, home=h),
+        "tier_capabilities": copy.deepcopy(TIER_CAPABILITIES),
         "tiers": get_all_tier_profiles(home=h),
         "config_paths": c.get("config_paths", {}),
         "task_classes": c.get("task_classes", {}),

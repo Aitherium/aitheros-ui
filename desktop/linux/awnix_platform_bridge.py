@@ -5197,6 +5197,679 @@ def mutate_connect_stack(
     }
 
 
+# ── Deliverable 10: Sovereign Trinity Bridge (openAW · openCopilot · a30.sh) ──
+
+OPENAW_DEFAULT_ORIGIN = "https://www.openaw.org"
+OPENCOPILOT_DEFAULT_ORIGIN = "https://opencopilot.dev"
+A30_DEFAULT_ORIGIN = "https://a30.sh"
+
+OPENCOPILOT_LANES: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "sovereign",
+        "label": "Sovereign Local",
+        "tier": "Local First",
+        "cost_hint": "$0 local",
+        "summary": "Runs on local workstation silicon with zero cloud egress.",
+    },
+    {
+        "id": "balanced",
+        "label": "Fusion Balanced",
+        "tier": "Hybrid",
+        "cost_hint": "Local + Burst",
+        "summary": "Pairs fast local edits with cited review only when needed.",
+    },
+    {
+        "id": "byok-starter",
+        "label": "BYOK Coding",
+        "tier": "Bring Your Key",
+        "cost_hint": "BYOK",
+        "summary": "Direct coding & diff synthesis via user-owned credentials.",
+    },
+    {
+        "id": "pr-verify",
+        "label": "PR Verification",
+        "tier": "Audit Gate",
+        "cost_hint": "Fail-Closed",
+        "summary": "Diff hygiene, security audit, and test-gap verification before merge.",
+    },
+    {
+        "id": "max",
+        "label": "Deep Refactor",
+        "tier": "Multi-File",
+        "cost_hint": "High Context",
+        "summary": "Extended-context architecture planning and cross-module verification.",
+    },
+)
+OPENCOPILOT_LANE_IDS = frozenset(ln["id"] for ln in OPENCOPILOT_LANES)
+
+A30_SPECIALIST_IDS: Tuple[str, ...] = ("plutus", "themis", "lyra", "hera", "vera")
+
+_TIER_ALIASES: Dict[str, str] = {
+    "hearth": "hearth",
+    "homeos": "hearth",
+    "home": "hearth",
+    "family": "hearth",
+    "seed": "hearth",
+    "aither-hearth": "hearth",
+    "1": "hearth",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "aitherium": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "2": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "business": "uprizeos",
+    "enterprise": "uprizeos",
+    "org": "uprizeos",
+    "activity": "uprizeos",
+    "3": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "cluster": "fairies",
+    "hpc": "fairies",
+    "supercomputer": "fairies",
+    "awnix-hpc": "fairies",
+    "4": "fairies",
+}
+
+SOVEREIGN_TIER_CAPABILITIES: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "tier": "hearth",
+        "stage": 1,
+        "label": "HomeOS",
+        "hearth": True,
+        "openaw": True,
+        "aithersearch": True,
+        "opencopilot": False,
+        "hydra_business": False,
+        "a30_specialists": False,
+        "fairies_hpc": False,
+        "all_unlocked": False,
+        "visible_engines": ["openaw", "aithersearch"],
+    },
+    "aitheros": {
+        "tier": "aitheros",
+        "stage": 2,
+        "label": "AitherOS",
+        "hearth": True,
+        "openaw": True,
+        "aithersearch": True,
+        "opencopilot": True,
+        "hydra_business": False,
+        "a30_specialists": False,
+        "fairies_hpc": False,
+        "all_unlocked": False,
+        "visible_engines": ["openaw", "opencopilot", "aithersearch"],
+    },
+    "uprizeos": {
+        "tier": "uprizeos",
+        "stage": 3,
+        "label": "UprizeOS",
+        "hearth": True,
+        "openaw": True,
+        "aithersearch": True,
+        "opencopilot": True,
+        "hydra_business": True,
+        "a30_specialists": True,
+        "fairies_hpc": False,
+        "all_unlocked": False,
+        "visible_engines": ["openaw", "opencopilot", "a30"],
+    },
+    "fairies": {
+        "tier": "fairies",
+        "stage": 4,
+        "label": "Fairies",
+        "hearth": True,
+        "openaw": True,
+        "aithersearch": True,
+        "opencopilot": True,
+        "hydra_business": True,
+        "a30_specialists": True,
+        "fairies_hpc": True,
+        "all_unlocked": True,
+        "visible_engines": ["openaw", "opencopilot", "a30"],
+    },
+}
+
+
+def normalize_sovereign_tier(raw: Optional[str], default: str = "uprizeos") -> str:
+    clean = str(raw or "").strip().lower()
+    if clean in _TIER_ALIASES:
+        return _TIER_ALIASES[clean]
+    return default if default in SOVEREIGN_TIER_CAPABILITIES else "uprizeos"
+
+
+def detect_active_os_tier(*, home: Optional[Path] = None, default: str = "uprizeos") -> str:
+    """Resolve the active OS tier from env or local awnix desktop/theme config."""
+    env_tier = os.environ.get("AWNIX_OS_TIER") or os.environ.get("AITHER_OS_TIER") or ""
+    if env_tier.strip():
+        return normalize_sovereign_tier(env_tier, default=default)
+    h = _home_dir(home)
+    for cfg_path in (
+        h / ".config" / "awnix" / "theme" / "darkglass-live.json",
+        h / ".config" / "awnix" / "desktop.json",
+        h / ".aither" / "os-tier.json",
+    ):
+        doc = _read_json_file(cfg_path, {})
+        if not isinstance(doc, dict):
+            continue
+        for key in ("ui_shell", "tier", "os_tier", "preset"):
+            val = str(doc.get(key) or "").strip().lower()
+            if val in _TIER_ALIASES:
+                return _TIER_ALIASES[val]
+    return normalize_sovereign_tier(default, default="uprizeos")
+
+
+def get_sovereign_tier_capabilities(
+    tier: Optional[str] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Return the canonical 4-tier progressive capability ladder flags."""
+    resolved = (
+        normalize_sovereign_tier(tier)
+        if tier is not None and str(tier).strip()
+        else detect_active_os_tier(home=home)
+    )
+    caps = copy.deepcopy(SOVEREIGN_TIER_CAPABILITIES[resolved])
+    caps["visible_engines"] = list(caps["visible_engines"])
+    return caps
+
+
+_INLINE_SECRET_RE = re.compile(
+    r"(?i)(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:sk|pk|rk|ghp|gho|ghu|xox[abps]|AIza)[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret|password|passwd)\s*[:=]\s*\S+)"
+)
+
+
+def _scrub_prompt_text(text: str) -> str:
+    """Redact inline credentials/tokens before persisting any prompt preview to disk."""
+    return _INLINE_SECRET_RE.sub("[REDACTED]", str(text or ""))
+
+
+def _detect_byok_providers_configured(home: Optional[Path] = None) -> List[str]:
+    """Return names of BYOK providers that appear configured (booleans/names ONLY, zero secret values)."""
+    h = _home_dir(home)
+    found: List[str] = []
+    env_map = (
+        ("anthropic", ("ANTHROPIC_API_KEY",)),
+        ("openai", ("OPENAI_API_KEY",)),
+        ("gemini", ("GEMINI_API_KEY", "GOOGLE_API_KEY")),
+        ("openrouter", ("OPENROUTER_API_KEY",)),
+    )
+    for name, keys in env_map:
+        if any(bool(os.environ.get(k, "").strip()) for k in keys):
+            found.append(name)
+    for cfg_path in (h / ".aither" / "opencopilot.json", h / ".config" / "aither" / "opencopilot.json"):
+        doc = _read_json_file(cfg_path, {})
+        if isinstance(doc, dict):
+            providers = doc.get("providers")
+            if isinstance(providers, dict):
+                for pname, pval in providers.items():
+                    clean_name = str(pname).strip().lower()
+                    if clean_name and clean_name not in found and bool(pval):
+                        found.append(clean_name)
+    return found
+
+
+def get_opencopilot_status(
+    *,
+    tier: Optional[str] = None,
+    force: bool = False,
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Dict[str, Any]:
+    """GET /api/opencopilot/status — non-blocking health & lane readiness for opencopilot.dev."""
+    h = _home_dir(home)
+    caps = get_sovereign_tier_capabilities(tier=tier, home=h)
+    cache_key = f"trinity_opencopilot:{h}:{caps['tier']}"
+    if not force and probe_fn is None:
+        state, cached = _cache_get_swr(cache_key)
+        if state == "fresh" and isinstance(cached, dict):
+            cached["cached"] = True
+            return cached
+        if state == "stale" and isinstance(cached, dict):
+            _schedule_swr_refresh(cache_key, lambda: get_opencopilot_status(tier=caps["tier"], force=True, home=h))
+            cached["cached"] = True
+            return cached
+
+    local_silicon_live = False
+    awsh_live = False
+    active_model = ""
+    if probe_fn is not None or not _is_test_offline():
+        def _probe(url: str) -> Tuple[bool, int, Dict[str, Any], Optional[str]]:
+            if probe_fn is not None:
+                return probe_fn(url, min(PROBE_TIMEOUT_S, 1.0))
+            return _http_probe_json(url, timeout=min(PROBE_TIMEOUT_S, 1.0))
+
+        ok_models, _c1, doc_models, _e1 = _probe("http://127.0.0.1:8150/v1/models")
+        if ok_models:
+            local_silicon_live = True
+            rows = doc_models.get("data") if isinstance(doc_models.get("data"), list) else []
+            if rows and isinstance(rows[0], dict):
+                active_model = str(rows[0].get("id") or "")
+        else:
+            ok_zeal, _c2, doc_zeal, _e2 = _probe("http://127.0.0.1:8126/health")
+            if ok_zeal:
+                local_silicon_live = True
+                active_model = str(doc_zeal.get("model") or "aitherzeal-local")
+
+        ok_awsh, _c3, _doc_awsh, _e3 = _probe("http://127.0.0.1:8362/health")
+        awsh_live = bool(ok_awsh)
+
+    byok_providers = _detect_byok_providers_configured(home=h)
+    cfg = _read_json_file(h / ".aither" / "opencopilot.json", {})
+    pref_lane = str(cfg.get("default_lane") or "sovereign").strip().lower() if isinstance(cfg, dict) else "sovereign"
+    if pref_lane not in OPENCOPILOT_LANE_IDS:
+        pref_lane = "sovereign"
+
+    adk_installed = bool((h / ".local" / "bin" / "adk").is_file() or shutil.which("adk"))
+    awsh_installed = bool((h / ".local" / "bin" / "awsh").is_file() or shutil.which("awsh"))
+    pr_verify_ready = bool(local_silicon_live or awsh_live or adk_installed or byok_providers)
+
+    if local_silicon_live:
+        status = "live"
+        status_label = "Sovereign Fusion Live"
+        detail = f"Local coding lane live ({active_model or 'local silicon'}) · PR verification ready"
+    elif awsh_live or byok_providers:
+        status = "ready"
+        status_label = "Fusion & BYOK Ready"
+        detail = "openCopilot coding & PR verification ready via local harness or BYOK"
+    else:
+        status = "ready" if (adk_installed or awsh_installed) else "offline"
+        status_label = "Fusion Ready" if status == "ready" else "Local Idle"
+        detail = "openCopilot coding & PR verification available on opencopilot.dev or local node"
+
+    res: Dict[str, Any] = {
+        "ok": True,
+        "id": "opencopilot",
+        "name": "openCopilot",
+        "domain": "opencopilot.dev",
+        "primary_url": OPENCOPILOT_DEFAULT_ORIGIN,
+        "tier": caps["tier"],
+        "tier_allowed": bool(caps["opencopilot"]),
+        "required_tier": "aitheros",
+        "status": status,
+        "status_label": status_label,
+        "detail": detail,
+        "active_lane": pref_lane,
+        "lanes": [dict(ln) for ln in OPENCOPILOT_LANES],
+        "local_silicon_live": local_silicon_live,
+        "awsh_live": awsh_live,
+        "active_model": active_model,
+        "byok_configured": bool(byok_providers),
+        "byok_providers": byok_providers,
+        "pr_verify_ready": pr_verify_ready,
+        "cost_usd": 0.0,
+        "cached": False,
+        "checked_at": round(time.time(), 2),
+    }
+    if probe_fn is None:
+        _cache_set(cache_key, res)
+    return res
+
+
+def dispatch_opencopilot(
+    prompt: str,
+    *,
+    lane: str = "sovereign",
+    repo: str = "",
+    workspace: str = "",
+    tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+    spawner: Optional[Callable[[List[str]], Tuple[bool, Optional[int], Optional[str]]]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST /api/opencopilot/dispatch — run coding or PR verification task via sovereign local lane."""
+    del spawner
+    h = _home_dir(home)
+    caps = get_sovereign_tier_capabilities(tier=tier, home=h)
+    if not caps["opencopilot"]:
+        return 403, {
+            "ok": False,
+            "error": "tier_locked",
+            "required_tier": "aitheros",
+            "tier": caps["tier"],
+            "capabilities": caps,
+            "detail": "openCopilot coding and PR verification lanes unlock in AitherOS (Tier 2) and above.",
+        }
+
+    clean_prompt = " ".join(str(prompt or "").split()).strip()[:2000]
+    if not clean_prompt:
+        return 400, {
+            "ok": False,
+            "error": "prompt_required",
+            "detail": "Describe a coding task, diff review, or PR verification request.",
+        }
+
+    norm_lane = str(lane or "sovereign").strip().lower()
+    if norm_lane not in OPENCOPILOT_LANE_IDS:
+        return 400, {
+            "ok": False,
+            "error": "invalid_lane",
+            "valid_lanes": sorted(OPENCOPILOT_LANE_IDS),
+        }
+
+    clean_repo = str(repo or "").strip()[:160]
+    ok_ws, clean_ws = _validate_strict_workspace_slug(workspace or "aitherium", allow_empty=True)
+    ws = clean_ws if ok_ws and clean_ws else "aitherium"
+    lane_meta = next((ln for ln in OPENCOPILOT_LANES if ln["id"] == norm_lane), OPENCOPILOT_LANES[0])
+
+    sys_instruction = (
+        "You are openCopilot PR Verification Gate. Audit diffs for correctness, security, secret leaks, and missing tests."
+        if norm_lane == "pr-verify"
+        else f"You are openCopilot ({lane_meta['label']}). Provide crisp, verified engineering guidance and clean code."
+    )
+    req_body = {
+        "model": "aitherzeal-35b",
+        "messages": [
+            {"role": "system", "content": sys_instruction},
+            {"role": "user", "content": clean_prompt},
+        ],
+        "max_tokens": 640,
+        "temperature": 0.15,
+    }
+
+    if probe_fn is not None or not _is_test_offline():
+        endpoints = ["http://127.0.0.1:8150/v1/chat/completions"]
+        for url in endpoints:
+            host = _host_from_url(url)
+            if probe_fn is None and _is_host_cooled_down(host):
+                continue
+            if probe_fn is not None:
+                ok, code, data, _err = probe_fn(url, PROBE_TIMEOUT_S)
+            else:
+                ok, code, data, _err = _http_probe_json(url, method="POST", payload=req_body, timeout=PROBE_TIMEOUT_S)
+            if ok:
+                if probe_fn is None:
+                    _clear_host_cooldown(host)
+                safe_data = _scrub_secrets(data)
+                answer = ""
+                if isinstance(safe_data, dict):
+                    answer = str(safe_data.get("answer") or safe_data.get("summary") or safe_data.get("reply") or "").strip()
+                    if not answer and isinstance(safe_data.get("choices"), list) and safe_data["choices"]:
+                        ch0 = safe_data["choices"][0]
+                        if isinstance(ch0, dict):
+                            msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+                            answer = str(msg.get("content") or ch0.get("text") or "").strip()
+                if not answer:
+                    answer = f"openCopilot ({lane_meta['label']}) completed local dispatch for workspace {ws}."
+                return 200, {
+                    "ok": True,
+                    "engine": "opencopilot",
+                    "lane": norm_lane,
+                    "lane_label": lane_meta["label"],
+                    "workspace": ws,
+                    "repo": clean_repo,
+                    "status": "completed",
+                    "method": "opencopilot-sovereign-live",
+                    "answer": answer,
+                    "summary": answer,
+                    "citations": [],
+                    "cost_usd": 0.0,
+                    "response": safe_data,
+                }
+            if probe_fn is None and code == 0:
+                _mark_host_cooldown(host)
+
+    job_id = f"ocp_{uuid.uuid4().hex[:10]}"
+    queue_dir = h / ".aither" / "opencopilot_queue"
+    queued_record = _scrub_secrets({
+        "job_id": job_id,
+        "lane": norm_lane,
+        "workspace": ws,
+        "repo": clean_repo,
+        "prompt_preview": _scrub_prompt_text(clean_prompt[:240]),
+        "status": "queued",
+        "created_at": round(time.time(), 2),
+    })
+    try:
+        _atomic_write_json(queue_dir / f"{job_id}.json", queued_record, mode=0o600)
+    except OSError:
+        pass
+
+    plan_text = (
+        f"openCopilot ({lane_meta['label']}) staged local task {job_id} for workspace {ws}. "
+        f"Start your local model router for instant $0 sovereign execution or continue on opencopilot.dev."
+    )
+    return 200, {
+        "ok": True,
+        "engine": "opencopilot",
+        "lane": norm_lane,
+        "lane_label": lane_meta["label"],
+        "workspace": ws,
+        "repo": clean_repo,
+        "job_id": job_id,
+        "status": "queued",
+        "method": "opencopilot-local-queue",
+        "answer": plan_text,
+        "summary": plan_text,
+        "citations": [],
+        "cost_usd": 0.0,
+    }
+
+
+def get_openaw_workspace_status(
+    *,
+    force: bool = False,
+    home: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Dict[str, Any]:
+    """GET /api/openaw/status — openaw.org workspace sync & AitherOne status (zero secrets leaked)."""
+    h = _home_dir(home)
+    cache_key = f"trinity_openaw:{h}"
+    if not force and probe_fn is None:
+        state, cached = _cache_get_swr(cache_key)
+        if state == "fresh" and isinstance(cached, dict):
+            cached["cached"] = True
+            return cached
+        if state == "stale" and isinstance(cached, dict):
+            _schedule_swr_refresh(cache_key, lambda: get_openaw_workspace_status(force=True, home=h))
+            cached["cached"] = True
+            return cached
+
+    ws_slug = "aitherium"
+    ws_name = "Aitherium"
+    for cand in (
+        h / ".config" / "awnix" / "workspace.json",
+        h / ".aither" / "workspace.json",
+        h / ".aither" / "tenant.json",
+    ):
+        doc = _read_json_file(cand, {})
+        if not isinstance(doc, dict):
+            continue
+        for key in ("slug", "workspace", "active_slug", "org"):
+            val = str(doc.get(key) or "").strip().lower()
+            if val and _SAFE_ID_RE.fullmatch(val):
+                ws_slug = re.sub(r"^tnt_", "", val)
+                break
+        if doc.get("name") or doc.get("brand"):
+            ws_name = str(doc.get("name") or doc.get("brand")).strip()[:80]
+        if ws_slug != "aitherium":
+            break
+
+    auth_doc = _read_json_file(h / ".aither" / "auth.json", {})
+    signed_in = bool(
+        isinstance(auth_doc, dict)
+        and (auth_doc.get("access_token") or auth_doc.get("token") or auth_doc.get("session_token") or auth_doc.get("email") or auth_doc.get("sub"))
+    )
+
+    bindings = _load_stack_bindings(home=h)
+    ws_bind = (bindings.get("workspaces") or {}).get(ws_slug) if isinstance(bindings.get("workspaces"), dict) else {}
+    comps = ws_bind.get("components") if isinstance(ws_bind, dict) and isinstance(ws_bind.get("components"), dict) else {}
+    synced_components = [k for k, v in comps.items() if isinstance(v, dict) and v.get("connected")]
+
+    aitherone_live = False
+    if probe_fn is not None or not _is_test_offline():
+        if probe_fn is not None:
+            aitherone_live, _c, _d, _e = probe_fn("http://127.0.0.1:8224/health", min(PROBE_TIMEOUT_S, 1.0))
+        else:
+            aitherone_live, _c, _d, _e = _http_probe_json("http://127.0.0.1:8224/health", timeout=min(PROBE_TIMEOUT_S, 1.0))
+
+    if aitherone_live or (signed_in and synced_components):
+        status = "live"
+        status_label = f"Live · s/{ws_slug}"
+    elif signed_in:
+        status = "ready"
+        status_label = f"Signed In · s/{ws_slug}"
+    else:
+        status = "ready"
+        status_label = f"Ready · s/{ws_slug}"
+
+    res: Dict[str, Any] = {
+        "ok": True,
+        "id": "openaw",
+        "name": "openAW Commons",
+        "domain": "openaw.org",
+        "primary_url": f"{OPENAW_DEFAULT_ORIGIN}/s/{ws_slug}",
+        "status": status,
+        "status_label": status_label,
+        "detail": (
+            f"Workspace s/{ws_slug} connected · AitherOne live"
+            if aitherone_live
+            else f"Workspace s/{ws_slug} · App Store & AitherOne ready"
+        ),
+        "workspace": ws_slug,
+        "workspace_name": ws_name,
+        "signed_in": signed_in,
+        "aitherone_live": bool(aitherone_live),
+        "synced_components": synced_components,
+        "cached": False,
+        "checked_at": round(time.time(), 2),
+    }
+    if probe_fn is None:
+        _cache_set(cache_key, res)
+    return res
+
+
+def _get_a30_aithersearch_pillar_status(
+    *,
+    force: bool = False,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Dict[str, Any]:
+    """Resolve local AitherSearch + a30.sh pillar status, delegating to awnix_a30_search_bridge when available."""
+    if probe_fn is None:
+        try:
+            sdir = _script_dir(script_dir)
+            if str(sdir) not in sys.path:
+                sys.path.insert(0, str(sdir))
+            import awnix_a30_search_bridge as _a30_mod  # type: ignore
+
+            health = _a30_mod.get_search_bridge_health(force=force, home=home)
+            local_up = bool(health.get("local_online"))
+            a30_up = bool(health.get("a30_ready"))
+            status = "live" if (local_up or a30_up) else "ready"
+            return {
+                "ok": True,
+                "id": "a30",
+                "name": "a30.sh · AitherSearch",
+                "domain": "a30.sh",
+                "primary_url": A30_DEFAULT_ORIGIN,
+                "status": status,
+                "status_label": str(health.get("status_label") or ("Local Search Live" if local_up else "5 Specialists Ready")),
+                "detail": (
+                    "Local AitherSearch online with seamless a30.sh specialist escalation"
+                    if local_up
+                    else "a30.sh 5-specialist A2A engine ready"
+                ),
+                "local_online": local_up,
+                "a30_ready": a30_up,
+                "specialists": list(A30_SPECIALIST_IDS),
+                "checked_at": round(time.time(), 2),
+            }
+        except Exception:
+            pass
+
+    local_up = False
+    if probe_fn is not None or not _is_test_offline():
+        if probe_fn is not None:
+            local_up, _c, _d, _e = probe_fn("http://127.0.0.1:8114/health", min(PROBE_TIMEOUT_S, 1.0))
+        else:
+            local_up, _c, _d, _e = _http_probe_json("http://127.0.0.1:8114/health", timeout=min(PROBE_TIMEOUT_S, 1.0))
+
+    return {
+        "ok": True,
+        "id": "a30",
+        "name": "a30.sh · AitherSearch",
+        "domain": "a30.sh",
+        "primary_url": A30_DEFAULT_ORIGIN,
+        "status": "live" if local_up else "ready",
+        "status_label": "Local Search Live" if local_up else "5 Specialists Ready",
+        "detail": (
+            "Local AitherSearch online with seamless a30.sh escalation"
+            if local_up
+            else "Local AitherSearch idle · a30.sh 5-specialist engine ready"
+        ),
+        "local_online": bool(local_up),
+        "a30_ready": True,
+        "specialists": list(A30_SPECIALIST_IDS),
+        "checked_at": round(time.time(), 2),
+    }
+
+
+def get_sovereign_trinity_status(
+    *,
+    tier: Optional[str] = None,
+    force: bool = False,
+    home: Optional[Path] = None,
+    script_dir: Optional[Path] = None,
+    probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
+) -> Dict[str, Any]:
+    """GET /api/trinity/status — unified tier-aware status for openAW, openCopilot, and a30.sh / AitherSearch."""
+    h = _home_dir(home)
+    caps = get_sovereign_tier_capabilities(tier=tier, home=h)
+    resolved_tier = caps["tier"]
+
+    openaw_st = get_openaw_workspace_status(force=force, home=h, probe_fn=probe_fn)
+    a30_st = _get_a30_aithersearch_pillar_status(force=force, home=h, script_dir=script_dir, probe_fn=probe_fn)
+    opencopilot_st = get_opencopilot_status(tier=resolved_tier, force=force, home=h, probe_fn=probe_fn)
+
+    # Filter visible engines strictly by the canonical 4-tier ladder
+    a30_view = dict(a30_st)
+    if not caps["a30_specialists"]:
+        a30_view["name"] = "AitherSearch"
+        a30_view["status_label"] = "Local Search Live" if a30_st.get("local_online") else "Search Ready"
+        a30_view["detail"] = "Calm local-first cited web search"
+        a30_view["specialists"] = []
+
+    visible_engines: List[Dict[str, Any]] = [openaw_st]
+    if caps["opencopilot"]:
+        visible_engines.append(opencopilot_st)
+    visible_engines.append(a30_view)
+
+    live_count = sum(1 for e in visible_engines if e.get("status") == "live")
+    ready_count = sum(1 for e in visible_engines if e.get("status") in ("live", "ready"))
+
+    return {
+        "ok": True,
+        "ts": round(time.time(), 2),
+        "tier": resolved_tier,
+        "tier_label": caps["label"],
+        "capabilities": caps,
+        "status_label": (
+            f"{caps['label']} · {live_count}/{len(visible_engines)} Live"
+            if live_count > 0
+            else f"{caps['label']} · {ready_count}/{len(visible_engines)} Ready"
+        ),
+        "pillars": {
+            "openaw": openaw_st,
+            "opencopilot": opencopilot_st,
+            "a30": a30_view,
+        },
+        "engines": visible_engines,
+        "summary": {
+            "live_count": live_count,
+            "ready_count": ready_count,
+            "total": len(visible_engines),
+        },
+    }
+
+
 # ── Unified HTTP Router Entry Point (Mounted by Hearth :47942 & Uprize :47940) ──
 
 BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
@@ -5218,6 +5891,10 @@ BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
     "/api/connect/mcp",
     "/api/connect/agent",
     "/api/connect/remove",
+    "/api/trinity/status",
+    "/api/opencopilot/status",
+    "/api/opencopilot/dispatch",
+    "/api/openaw/status",
     "/api/neuralnet/frame",
     "/api/neuralnet/snapshot",
     "/api/neuralnet/delta",
@@ -5432,6 +6109,45 @@ def dispatch_bridge_http(
             str(b.get("kind") or ""),
             str(b.get("id") or ""),
             home=home,
+        )
+
+    if p == "/api/trinity/status" and m == "GET":
+        force = q1("force", "0").strip().lower() in ("1", "true", "yes")
+        return 200, get_sovereign_trinity_status(
+            tier=q1("tier") or None,
+            force=force,
+            home=home,
+            script_dir=script_dir,
+            probe_fn=probe_fn,
+        )
+
+    if p == "/api/opencopilot/status" and m == "GET":
+        force = q1("force", "0").strip().lower() in ("1", "true", "yes")
+        return 200, get_opencopilot_status(
+            tier=q1("tier") or None,
+            force=force,
+            home=home,
+            probe_fn=probe_fn,
+        )
+
+    if p == "/api/opencopilot/dispatch" and m == "POST":
+        return dispatch_opencopilot(
+            str(b.get("prompt") or ""),
+            lane=str(b.get("lane") or "sovereign"),
+            repo=str(b.get("repo") or ""),
+            workspace=str(b.get("workspace") or ""),
+            tier=str(b.get("tier") or q1("tier") or "") or None,
+            home=home,
+            probe_fn=probe_fn,
+            spawner=spawner,
+        )
+
+    if p == "/api/openaw/status" and m == "GET":
+        force = q1("force", "0").strip().lower() in ("1", "true", "yes")
+        return 200, get_openaw_workspace_status(
+            force=force,
+            home=home,
+            probe_fn=probe_fn,
         )
 
     if p in ("/api/neuralnet/frame", "/api/neuralnet/snapshot", "/api/neuralnet/delta", "/api/neuralnet/pulse") and m == "GET":
