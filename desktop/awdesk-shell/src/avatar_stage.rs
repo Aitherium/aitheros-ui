@@ -442,6 +442,7 @@ pub fn voice_candidate_urls() -> Vec<String> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn resolve_voice_base_url() -> String {
     let candidates = voice_candidate_urls();
     for url in &candidates {
@@ -453,6 +454,28 @@ pub fn resolve_voice_base_url() -> String {
         .into_iter()
         .next()
         .unwrap_or_else(|| DEFAULT_VOICE_URL.to_string())
+}
+
+pub fn normalize_chatterbox_voice(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return DEFAULT_VOICE.to_string();
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let bare = lowered
+        .strip_prefix("chatterbox:")
+        .or_else(|| lowered.strip_prefix("local:"))
+        .unwrap_or(&lowered)
+        .trim();
+    match bare {
+        "aither" | "atlas" | "demi" | "demiurge" | "lyra" | "iris" | "vera" | "hera"
+        | "plutus" | "themis" | "saga" | "chaos" | "prometheus" | "athena" | "apollo"
+        | "scribe" => {
+            let canonical = if bare == "demiurge" { "demi" } else { bare };
+            format!("chatterbox:{canonical}")
+        }
+        _ => DEFAULT_VOICE.to_string(),
+    }
 }
 
 pub fn apply_tts_phonetics(text: &str) -> String {
@@ -854,10 +877,8 @@ pub fn voice_status() -> Value {
 /// Never fabricates success: returns honest `{ ok: false, offline: true, endpoint }` when offline.
 pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value {
     let base = base_url.trim().trim_end_matches('/');
-    let chosen_voice = voice
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_VOICE);
+    let chosen_voice = normalize_chatterbox_voice(voice);
+    let chosen_voice = chosen_voice.as_str();
     let clean_text = text.trim();
 
     if clean_text.is_empty() {
@@ -1075,6 +1096,15 @@ pub fn speak_aither(text: &str, voice: Option<&str>) -> Value {
         let res = speak_aither_at(base, text, voice);
         if res.get("ok").and_then(|x| x.as_bool()) == Some(true) {
             return res;
+        }
+        // If a non-default spirit voice failed on an online server, retry with chatterbox:aither
+        if res.get("offline").and_then(|x| x.as_bool()) == Some(false)
+            && normalize_chatterbox_voice(voice) != DEFAULT_VOICE
+        {
+            let retry = speak_aither_at(base, text, Some(DEFAULT_VOICE));
+            if retry.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+                return retry;
+            }
         }
         if first_err.is_none() {
             first_err = Some(res);
@@ -3596,6 +3626,11 @@ mod tests {
 
     #[test]
     fn plane1_audio_speech_json_and_phonetics_are_extracted() {
+        assert_eq!(normalize_chatterbox_voice(Some("claude-code")), "chatterbox:aither");
+        assert_eq!(normalize_chatterbox_voice(Some("chatterbox:claude-code")), "chatterbox:aither");
+        assert_eq!(normalize_chatterbox_voice(Some("atlas")), "chatterbox:atlas");
+        assert_eq!(normalize_chatterbox_voice(Some("demiurge")), "chatterbox:demi");
+        assert_eq!(normalize_chatterbox_voice(None), "chatterbox:aither");
         assert_eq!(
             apply_tts_phonetics("Aitherium a30.sh opencopilot.dev"),
             "Eigh-therium A thirty dot S H Open Copilot dot dev"

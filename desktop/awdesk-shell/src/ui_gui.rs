@@ -4977,11 +4977,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         .chars()
                         .take(240)
                         .collect();
-                        let voice_hint = if spirit.eq_ignore_ascii_case("aither") {
-                            "chatterbox:aither".to_string()
-                        } else {
-                            format!("chatterbox:{}", spirit.to_ascii_lowercase())
-                        };
+                        let voice_hint = avatar_stage::normalize_chatterbox_voice(Some(spirit));
                         let bus = cp_bus.clone();
                         let audio_store = latest_voice_audio_arc.clone();
                         std::thread::spawn(move || {
