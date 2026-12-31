@@ -563,9 +563,11 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
     linux_dir = Path(__file__).resolve().parent.parent
     repo_root = linux_dir.parent.parent
 
-    # 1. fairy_pin=True + avatar-dock.json explicit swarm / both MUST keep AWDESK_DISABLE_ORB=1,
-    # AWDESK_DISABLE_AVATAR=1, orb.json visible=False, desk-companion.json avatarHidden=True.
-    for mode in ("swarm", "both"):
+    # 1. fairy_pin=True + avatar-dock.json explicit swarm / both keeps persistent floating fairy orb
+    # enabled (AWDESK_DISABLE_ORB=0, orb.json visible=True) while silencing duplicate Desk cards/avatars
+    # (AWDESK_DISABLE_AVATAR=1, AWDESK_DISABLE_CARD_TOASTS=1, card.mode="off", avatarHidden=True);
+    # displayMode="off" puts Desk into fully headless mode (AWDESK_DISABLE_ORB=1, visible=False).
+    for mode in ("swarm", "both", "off"):
         home = tmp_path / f"home_{mode}"
         (home / ".config" / "awnix").mkdir(parents=True)
         (home / ".config" / "Desk").mkdir(parents=True)
@@ -591,11 +593,14 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         assert ch["orb_json"] is True and ch["companion_json"] is True
         orb_cfg = json.loads((home / ".config" / "Desk" / "orb.json").read_text(encoding="utf-8"))
         comp_cfg = json.loads((home / ".aither" / "desk-companion.json").read_text(encoding="utf-8"))
-        assert orb_cfg["visible"] is False and orb_cfg["swarm"] is False and orb_cfg["cluster"] is False
+        expect_visible = mode in ("swarm", "both")
+        expect_swarm = mode == "swarm"
+        assert orb_cfg["visible"] is expect_visible and orb_cfg["swarm"] is expect_swarm and orb_cfg["cluster"] is False
+        assert orb_cfg["card"]["mode"] == "off"
         assert comp_cfg["avatarHidden"] is True and comp_cfg["companion"] == "fairy"
 
         env = ad._awdesk_env(home=home, base_env={"HOME": str(home)})
-        assert env["AWDESK_DISABLE_ORB"] == "1"
+        assert env["AWDESK_DISABLE_ORB"] == ("0" if expect_visible else "1")
         assert env["AWDESK_DISABLE_AVATAR"] == "1"
         assert env["AWDESK_DISABLE_CARD_TOASTS"] == "1"
 

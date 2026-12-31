@@ -538,7 +538,7 @@ def test_p11_environment_conf_nvidia_wayland_guards():
     txt = raw.decode("utf-8")
     assert LEGACY_HOME not in txt
     assert "GDK_DISABLE=vulkan" in txt
-    assert "AWDESK_DISABLE_ORB=1" in txt
+    assert "AWDESK_DISABLE_ORB=0" in txt
     assert "AWDESK_DISABLE_CARD_TOASTS=1" in txt
 
 
@@ -577,21 +577,32 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
         json.dumps({"avatarHidden": False, "companion": "avatar"}),
         encoding="utf-8",
     )
+    # Default displayMode ("both") keeps the persistent floating fairy orb visible
+    # while silencing duplicate Desk card toasts, cluster ring, and inner taskbar.
     changed = ad.converge_desk_headless_config(home=tmp_path)
     assert changed["orb_json"] is True
     assert changed["cast_json"] is True
     assert changed["browser_layout_json"] is True
     assert changed["companion_json"] is True
     comp_after = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
-    # Native awnix Linux owns the Wayland orb via awnix-fairy-voice, so Electron Desk is strictly headless
     assert comp_after["avatarHidden"] is True
     assert comp_after["companion"] == "fairy"
-    # Even explicit avatar-dock displayMode="swarm" stays suppressed on native Electron Desk
+    # Explicit avatar-dock displayMode="swarm" keeps floating spirit orb + swarm fairies visible,
+    # while card.mode="off" keeps awnix-fairy-voice as sole decision bubble owner.
     (desk_dir / "avatar-dock.json").write_text(json.dumps({"displayMode": "swarm", "displaySwarm": 6, "explicit": True}), encoding="utf-8")
     ad.converge_desk_headless_config(home=tmp_path)
     comp_fairy = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
     assert comp_fairy["avatarHidden"] is True
     assert comp_fairy["companion"] == "fairy"
+    orb_swarm = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
+    assert orb_swarm["visible"] is True
+    assert orb_swarm["swarm"] is True
+    assert orb_swarm["cluster"] is False
+    assert orb_swarm["desktopRing"] is False
+    assert orb_swarm["card"]["mode"] == "off"
+    # Explicit displayMode="off" puts Electron Desk into fully headless mode (visible=False, swarm=False).
+    (desk_dir / "avatar-dock.json").write_text(json.dumps({"displayMode": "off", "explicit": True}), encoding="utf-8")
+    ad.converge_desk_headless_config(home=tmp_path)
     orb_after = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
     assert orb_after["visible"] is False
     assert orb_after["swarm"] is False
@@ -605,11 +616,11 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     layout_after = json.loads((desk_dir / "browser-layout.json").read_text(encoding="utf-8"))
     assert layout_after["taskbar"] is False
 
-    # 3. awnix-user.conf enforces readable Aither Browser bounds and mutes Desk nudge/swarm
+    # 3. awnix-user.conf enforces readable Aither Browser bounds and mutes only Desk nudge (keeping Aither spirit & swarm visible)
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "size 1280 820, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
     assert "minsize 960 620, class:^(desk|Desk)$, title:^(.*Aither Browser.*)$" in uconf
-    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither nudge|Aither swarm|Aither spirit)$" in uconf
+    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither nudge)$" in uconf
 
     # 4. Native Decision Center (:9446/decisions) supports ?card=<id> deep-link focusing
     mc_src = (LINUX_DIR / "awnix-mission-control-server").read_text(encoding="utf-8")
@@ -636,7 +647,8 @@ def test_p14_floating_window_keyboard_focus_and_fairy_card_delivery():
     # 3. awnix-user.conf must never pin Desk Aither spirit across normal workspaces
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "windowrulev2 = pin, title:^(Aither spirit|" not in uconf
-    assert "nofocus, class:^(desk|Desk)$, title:^(Aither spirit.*|Aither nudge|Aither swarm)$" in uconf
+    assert "nofocus, class:^(desk|Desk)$, title:^(Aither nudge)$" in uconf
+    assert "noinitialfocus, class:^(desk|Desk)$, title:^(Aither spirit.*|Aither swarm)$" in uconf
 
     # 4. awnix-fairy-voice: _home_presence_state must never raise NameError, and
     #    _fetch_open_cards_with_status must merge local + cloud cards (never short-circuit on 1 local card).

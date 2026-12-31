@@ -132,12 +132,12 @@ def test_swarm_companion_mode_roundtrip_and_fairy_pin_unmute(tmp_path: Path):
 
     ad = _load_script("aither_desktop_swarm_mod", "aither-desktop")
     assert ad._desk_display_mode_flags(tmp_path) == (True, True, True)
-    # On native awnix Linux, converge_desk_headless_config keeps Electron awdesk headless
-    # so X11 Electron orb/swarm never duplicates native Wayland awnix-fairy-voice.
+    # On native awnix Linux, converge_desk_headless_config keeps floating spirit orb + swarm
+    # visible when displayMode="swarm" while silencing duplicate Desk cards (card.mode="off").
     ad.converge_desk_headless_config(home=tmp_path)
     orb2 = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
-    assert orb2["visible"] is False
-    assert orb2["swarm"] is False
+    assert orb2["visible"] is True
+    assert orb2["swarm"] is True
     assert orb2["cluster"] is False
     assert orb2["card"]["mode"] == "off"
 
@@ -272,8 +272,8 @@ def test_awdesk_beadspace_check_and_orb_env_respects_avatar_dock(tmp_path: Path)
     payload = json.loads(res.stdout)
     assert payload["ok"] is True
 
-    # Verify native awnix awdesk keeps AWDESK_DISABLE_ORB=1 & AWDESK_DISABLE_AVATAR=1
-    # even when avatar-dock.json has displayMode="swarm" + explicit=true!
+    # Verify native awnix awdesk sets AWDESK_DISABLE_ORB=0 when avatar-dock.json has displayMode="swarm"
+    # and AWDESK_DISABLE_ORB=1 when displayMode="off", while keeping AWDESK_DISABLE_AVATAR=1.
     fake_home = tmp_path / "home"
     (fake_home / ".config" / "Desk").mkdir(parents=True)
     (fake_home / ".config" / "Desk" / "avatar-dock.json").write_text(
@@ -290,7 +290,19 @@ def test_awdesk_beadspace_check_and_orb_env_respects_avatar_dock(tmp_path: Path)
         text=True,
         check=True,
     )
-    assert probe.stdout.strip() == "1|1"
+    assert probe.stdout.strip() == "0|1"
+    (fake_home / ".config" / "Desk" / "avatar-dock.json").write_text(
+        json.dumps({"displayMode": "off", "explicit": True}),
+        encoding="utf-8",
+    )
+    probe_off = subprocess.run(
+        ["sh", "-c", f'HOME="$1" XDG_CONFIG_HOME="$1/.config"; unset AWDESK_DISABLE_ORB AWDESK_DISABLE_AVATAR; {awdesk_head}\nprintf "%s|%s\n" "$AWDESK_DISABLE_ORB" "$AWDESK_DISABLE_AVATAR"',
+         "_", str(fake_home)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe_off.stdout.strip() == "1|1"
 
 
 def test_awdesk_avatar_animate_normalizes_clips_emotions_and_vrma():

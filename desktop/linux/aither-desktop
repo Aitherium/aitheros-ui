@@ -3811,19 +3811,20 @@ def _desk_avatar_explicitly_enabled(home: Optional[Path] = None) -> bool:
 
 
 def _awdesk_env(home: Optional[Path] = None, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """Build headless `:47931` bridge env for Electron `awdesk` on native awnix Linux.
+    """Build `:47931` bridge env for Electron `awdesk` on native awnix Linux.
 
-    Native `awnix-fairy-voice.service` owns the Wayland layer-shell fairy orb on awnix
-    (even when `desktop.json` has `fairy_pin: true` or `avatar-dock.json` has
-    `displayMode: "swarm"` / `"both"` with `explicit: true`), so Electron `awdesk` must
-    ALWAYS suppress its duplicate X11 orb/avatar overlay (`AWDESK_DISABLE_ORB=1` +
-    `AWDESK_DISABLE_AVATAR=1`).
+    Native `awnix-fairy-voice.service` owns interactive decision bubbles and voice
+    (`AWDESK_DISABLE_CARD_TOASTS=1`, `AWDESK_DISABLE_AVATAR=1`), while Electron `awdesk`
+    renders the persistent floating `Aither spirit` orb and optional `Aither swarm`
+    whenever `avatar-dock.json` enables fairy/swarm (`AWDESK_DISABLE_ORB=0`) and stays
+    fully headless (`AWDESK_DISABLE_ORB=1`) when displayMode is `off`/`none`/`hidden`.
     """
     env = dict(base_env) if base_env is not None else _hypr_env()
     env.setdefault("DISPLAY", ":0")
     env["AWDESK_NO_UPDATE"] = "1"
     env.setdefault("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000")
-    env["AWDESK_DISABLE_ORB"] = "1"
+    _want_av, _want_f, _want_sw = _desk_display_mode_flags(home)
+    env["AWDESK_DISABLE_ORB"] = "0" if (_want_f or _want_sw) else "1"
     env["AWDESK_DISABLE_AVATAR"] = "1"
     env["AWDESK_DISABLE_CARD_TOASTS"] = "1"
     env["AWDESK_DISABLE_TRAY"] = "1"
@@ -3868,9 +3869,10 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
             raw = json.loads(orb_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
                 dirty = False
+                _want_av_c, _want_f_c, _want_sw_c = _desk_display_mode_flags(h)
                 for k, v in (
-                    ("visible", False),
-                    ("swarm", False),
+                    ("visible", bool(_want_f_c or _want_sw_c)),
+                    ("swarm", bool(_want_sw_c)),
                     ("cluster", False),
                     ("desktopRing", False),
                     ("autoSpeak", False),
@@ -4038,8 +4040,10 @@ def _ensure_headless_awdesk_bridge() -> bool:
             )
         except OSError:
             pass
+        _want_av2, _want_f2, _want_sw2 = _desk_display_mode_flags()
+        _expected_disable_orb = not (_want_f2 or _want_sw2)
         running_orb_disabled = _awdesk_proc_disable_orb(desk_pid)
-        if running_orb_disabled is not True:
+        if running_orb_disabled is not _expected_disable_orb:
             env_orb_mismatch = True
 
     need_restart = bool(
