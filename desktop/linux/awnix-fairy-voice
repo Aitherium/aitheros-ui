@@ -7363,6 +7363,65 @@ def _extract_http_error_detail(raw: str) -> str:
     return first[:120]
 
 
+_TERMINAL_CONFLICT_PATTERNS = (
+    "already answered",
+    "already cancelled",
+    "already canceled",
+    "already resolved",
+    "already expired",
+    "already closed",
+    "no longer open",
+    "not open",
+)
+
+
+def _terminal_conflict_state(status_code: int, err_txt: str) -> str:
+    """Return settled state ('answered'|'cancelled'|'expired'|'settled') if HTTP 409/404 or CLI text
+    indicates the card is already closed and must be purged from the local inbox, else ''."""
+    low = (err_txt or "").lower()
+    if status_code == 409 or any(p in low for p in _TERMINAL_CONFLICT_PATTERNS):
+        if "cancel" in low:
+            return "cancelled"
+        if "expir" in low:
+            return "expired"
+        if "answer" in low:
+            return "answered"
+        if status_code == 409 or any(p in low for p in _TERMINAL_CONFLICT_PATTERNS):
+            return "settled"
+    return ""
+
+
+def _reconcile_local_settled_card(card_id: str, state: str = "cancelled", detail: str = "") -> bool:
+    """Close a stale local ~/.aither/decisions/<card_id>.json mirror immediately when the server
+    reports HTTP 409 (already cancelled/answered/expired) so it disappears from inbox/attention feed."""
+    cid = str(card_id or "").strip()
+    if not cid or "/" in cid or "\\" in cid or ".." in cid:
+        return False
+    norm_status = state if state in ("answered", "cancelled", "expired") else "cancelled"
+    changed = False
+    try:
+        p = Path.home() / ".aither" / "decisions" / f"{cid}.json"
+        if p.is_file():
+            doc = json.loads(p.read_text(encoding="utf-8", errors="replace") or "{}")
+            if isinstance(doc, dict) and str(doc.get("status") or "open").lower() == "open":
+                doc["status"] = norm_status
+                doc["answered_at"] = doc.get("answered_at") or time.time()
+                if detail and not doc.get("answer_note"):
+                    doc["answer_note"] = f"reconciled after HTTP 409 ({detail[:120]})"
+                tmp = p.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, p)
+                changed = True
+    except Exception:
+        pass
+    _CLOUD_CACHE["ts"] = 0.0
+    try:
+        _mark_cards_announced([cid])
+    except Exception:
+        pass
+    return changed
+
+
 def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> Tuple[bool, str]:
     cid = str(card_id or "").strip()
     ck = str(choice_key or "").strip()
@@ -7395,9 +7454,11 @@ def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> T
                     err_txt = e.read().decode("utf-8", errors="ignore")
                 except Exception:
                     pass
-                if e.code == 409 and "already answered" in err_txt.lower():
-                    _CLOUD_CACHE["ts"] = 0.0
-                    return True, "already answered"
+                term_state = _terminal_conflict_state(e.code, err_txt)
+                if term_state:
+                    _reconcile_local_settled_card(cid, term_state, _extract_http_error_detail(err_txt))
+                    print(f"[awnix-fairy-voice] card {cid} already {term_state} (local:{port} HTTP {e.code} — cleared)", flush=True)
+                    return True, f"already {term_state} — cleared from inbox"
                 detail = _extract_http_error_detail(err_txt)
                 if e.code != 404 or not last_err:
                     last_err = f"local:{port} HTTP {e.code}" + (f": {detail}" if detail else "")
@@ -7433,10 +7494,11 @@ def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> T
                 err_txt = e.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            if e.code == 409 and "already answered" in err_txt.lower():
-                print(f"[awnix-fairy-voice] card {cid} already answered (409 idempotent ok)", flush=True)
-                _CLOUD_CACHE["ts"] = 0.0
-                return True, "already answered"
+            term_state = _terminal_conflict_state(e.code, err_txt)
+            if term_state:
+                _reconcile_local_settled_card(cid, term_state, _extract_http_error_detail(err_txt))
+                print(f"[awnix-fairy-voice] card {cid} already {term_state} (cloud HTTP {e.code} — cleared)", flush=True)
+                return True, f"already {term_state} — cleared from inbox"
             detail = _extract_http_error_detail(err_txt)
             cloud_err = f"HTTP {e.code}" + (f": {detail}" if detail else "")
             print(f"[awnix-fairy-voice] cloud answer HTTP {e.code} for {cid}: {err_txt[:180]}", flush=True)
@@ -7466,8 +7528,13 @@ def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> T
                 if res_obj.get("ok"):
                     _CLOUD_CACHE["ts"] = 0.0
                     return True, "mission-control"
-                if not last_err and res_obj.get("error"):
-                    last_err = str(res_obj["error"])[:120]
+                mc_err = str(res_obj.get("error") or "")
+                term_state = _terminal_conflict_state(0, mc_err)
+                if term_state:
+                    _reconcile_local_settled_card(cid, term_state, mc_err)
+                    return True, f"already {term_state} — cleared from inbox"
+                if not last_err and mc_err:
+                    last_err = mc_err[:120]
     except Exception as exc:
         print(f"[awnix-fairy-voice] local :9446 answer fallback failed for {cid}: {exc}", flush=True)
 
@@ -7486,7 +7553,11 @@ def _submit_answer_detailed(card_id: str, choice_key: str, transcript: str) -> T
             check=False,
         )
         out_low = f"{res.stdout}\n{res.stderr}".lower()
-        if res.returncode == 0 or "already answered" in out_low:
+        term_state = _terminal_conflict_state(0, out_low)
+        if res.returncode == 0 or term_state:
+            if term_state:
+                _reconcile_local_settled_card(cid, term_state, out_low[:120])
+                return True, f"already {term_state} — cleared from inbox"
             _CLOUD_CACHE["ts"] = 0.0
             return True, "adk"
         print(f"[awnix-fairy-voice] adk decide answer rc={res.returncode} for {cid}: {out_low.strip()[:180]}", flush=True)

@@ -551,10 +551,11 @@ def test_submit_answer_detailed_surfaces_exact_http_error_and_bubble_autodismiss
     assert '"--speak-ack"' in src
     assert "fairy-bubble.log" in src
 
-    # Broken XWayland Desk Aither swarm ring must never be pinned on awnix Linux:
+    # Duplicate Electron Desk nudge + action card stay muted on awnix Linux (native awnix-fairy-voice owns bubbles):
     hypr_src = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "pin, title:^(Aither spirit|Aither swarm" not in hypr_src
-    assert "special:desk-nudge-muted silent, class:^(Desk)$, title:^(Aither nudge|Aither swarm)$" in hypr_src
+    assert "special:desk-nudge-muted silent, class:^(Desk)$, title:^(Aither nudge)$" in hypr_src
+    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither Fairy Action Card)$" in hypr_src
 
     # Parity check: encasing-shell-bubble.html clears engaged/busy before scheduling post-answer hide:
     win_bubble = (LINUX_DIR.parent / "windows" / "encasing-shell-bubble.html").read_text(encoding="utf-8")

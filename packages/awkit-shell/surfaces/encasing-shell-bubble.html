@@ -384,7 +384,7 @@
         Promise.resolve(api.getInbox()),
         new Promise((resolve) => setTimeout(() => resolve([]), 3000)),
       ]);
-      const cards = Array.isArray(inbox) ? inbox.filter((c) => c && c.id && String(c.status || "open").toLowerCase() !== "answered") : [];
+      const cards = Array.isArray(inbox) ? inbox.filter((c) => c && c.id && String(c.status || "open").toLowerCase() === "open") : [];
       if (!cards.length) return null;
       const hay = `${p.title || ""} ${p.text || ""} ${p.summary || ""}`.trim();
       const idMatch = hay.match(/\bd-[a-z0-9]{4,}\b/i);
@@ -607,6 +607,13 @@
     return div;
   }
 
+  function isTerminalCardConflict(res) {
+    if (!res || typeof res !== "object") return false;
+    if (res.alreadySettled === true || Number(res.status) === 409) return true;
+    const msg = `${res.error || ""} ${res.detail || ""} ${res.reason || ""}`.toLowerCase();
+    return /\b409\b|already\s+(?:answered|cancelled|canceled|resolved|expired|closed)|no\s+longer\s+open|\bnot\s+open\b/.test(msg);
+  }
+
   function renderOptions(payload) {
     optsRow.innerHTML = "";
     const opts = Array.isArray(payload.options) ? payload.options : [];
@@ -640,6 +647,13 @@
             didAnswer = true;
             ackDiv.textContent = `Aither: Got it — '${lbl}' submitted.`;
             subEl.textContent = `✓ Answered: ${lbl} · Closing…`;
+            answered = true;
+            engaged = false;
+            setPinned(false);
+          } else if (isTerminalCardConflict(ok)) {
+            didAnswer = true;
+            ackDiv.textContent = `Aither: This card was already cancelled or settled elsewhere — cleared from your inbox.`;
+            subEl.textContent = `✓ Already settled · Clearing…`;
             answered = true;
             engaged = false;
             setPinned(false);
@@ -857,6 +871,17 @@
               answered = true;
               engaged = false;
               setPinned(false);
+            } else if (isTerminalCardConflict(ok)) {
+              didAnswerCard = true;
+              const doneId = String(targetCard.id || "").trim();
+              if (doneId) inboxCards = inboxCards.filter((x) => String(x?.id || "") !== doneId);
+              renderQueueUi();
+              waitEl.textContent = `Card ${targetCard.id} was already cancelled or settled elsewhere — cleared from your inbox.`;
+              history.push({ role: "assistant", text: waitEl.textContent });
+              subEl.textContent = `✓ Already settled · Clearing…`;
+              answered = true;
+              engaged = false;
+              setPinned(false);
             } else {
               const errTxt = (ok && typeof ok === "object" && (ok.error || ok.detail)) ? ` (${String(ok.error || ok.detail).slice(0, 100)})` : "";
               waitEl.textContent = `Couldn't submit '${submitLbl}' for ${targetCard.id}${errTxt} — use the decision button or open app.aitherium.com/decide.`;
@@ -932,6 +957,9 @@
   // auto-hydrate from IPC inbox AND direct :47931/decisions fallback so pending decisions always appear.
   function normalizeCardItem(c) {
     if (!c || typeof c !== "object") return null;
+    if (c.status !== undefined && c.status !== null && String(c.status).trim() !== "" && String(c.status).trim().toLowerCase() !== "open") {
+      return null;
+    }
     const id = String(c.id || c.cardId || c.card_id || "").trim();
     const title = String(c.title || c.summary || c.description || "").trim();
     if (!id && !title) return null;

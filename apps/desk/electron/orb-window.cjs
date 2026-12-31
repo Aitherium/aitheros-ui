@@ -764,6 +764,122 @@ function sendPanel() {
   return open;
 }
 
+let linuxSwarmWatcherTimer = null;
+let linuxSwarmWatcherBusy = false;
+let linuxSwarmLastPassThrough = null;
+let linuxSwarmCachedBounds = { orb: null, swarm: null, at: 0 };
+
+function isLinuxElectronRuntime() {
+  return process.platform === "linux" && Boolean(process.versions && process.versions.electron);
+}
+
+function isLinuxHyprlandSession() {
+  return isLinuxElectronRuntime() && Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+}
+
+/**
+ * Electron ignores `{ forward: true }` on Linux X11/XWayland, so calling
+ * `setIgnoreMouseEvents(true, { forward: true })` permanently deafens fairy
+ * windows on awnix. Keep the tiny 72px orb always clickable in Linux Electron,
+ * and let the Hyprland cursor watcher toggle click-through for the swarm ring.
+ */
+function setFairyPassThrough(win, key, through) {
+  if (!alive(win) || typeof win.setIgnoreMouseEvents !== "function") return;
+  try {
+    if (isLinuxElectronRuntime()) {
+      if (key === "orb") {
+        win.setIgnoreMouseEvents(false);
+        return;
+      }
+      if (key === "swarm") {
+        if (isLinuxHyprlandSession()) {
+          win.setIgnoreMouseEvents(Boolean(through));
+        } else {
+          win.setIgnoreMouseEvents(false);
+        }
+        return;
+      }
+    }
+    win.setIgnoreMouseEvents(Boolean(through), { forward: true });
+  } catch { /* window mid-teardown */ }
+}
+
+function execHyprctlJson(subcmd) {
+  return new Promise((resolve) => {
+    try {
+      const { execFile } = require("child_process");
+      execFile("hyprctl", ["-j", subcmd], { timeout: 600, maxBuffer: 512 * 1024 }, (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try { resolve(JSON.parse(stdout)); } catch { resolve(null); }
+      });
+    } catch { resolve(null); }
+  });
+}
+
+function pointInHyprRect(pt, rect, pad = 0) {
+  if (!pt || !rect) return false;
+  return pt.x >= rect.x - pad && pt.x <= rect.x + rect.width + pad
+    && pt.y >= rect.y - pad && pt.y <= rect.y + rect.height + pad;
+}
+
+function stopLinuxSwarmHitWatcher() {
+  if (linuxSwarmWatcherTimer) {
+    clearInterval(linuxSwarmWatcherTimer);
+    linuxSwarmWatcherTimer = null;
+  }
+  linuxSwarmWatcherBusy = false;
+  linuxSwarmLastPassThrough = null;
+}
+
+function startLinuxSwarmHitWatcher() {
+  if (!isLinuxHyprlandSession()) return;
+  if (linuxSwarmWatcherTimer) return;
+  linuxSwarmWatcherTimer = setInterval(async () => {
+    if (linuxSwarmWatcherBusy) return;
+    if (!alive(swarmWindow) || !swarmWindow.isVisible()) {
+      stopLinuxSwarmHitWatcher();
+      return;
+    }
+    linuxSwarmWatcherBusy = true;
+    try {
+      const now = Date.now();
+      if (!linuxSwarmCachedBounds.swarm || now - linuxSwarmCachedBounds.at > 1200) {
+        const clients = await execHyprctlJson("clients");
+        if (Array.isArray(clients)) {
+          let orbRect = null;
+          let swarmRect = null;
+          for (const c of clients) {
+            if (!c || Number(c.pid) !== process.pid) continue;
+            const at = Array.isArray(c.at) ? c.at : null;
+            const sz = Array.isArray(c.size) ? c.size : null;
+            if (!at || !sz) continue;
+            const r = { x: Number(at[0]), y: Number(at[1]), width: Number(sz[0]), height: Number(sz[1]) };
+            if (c.title === "Aither spirit") orbRect = r;
+            else if (c.title === "Aither swarm") swarmRect = r;
+          }
+          linuxSwarmCachedBounds = { orb: orbRect, swarm: swarmRect, at: now };
+        }
+      }
+      const cur = await execHyprctlJson("cursorpos");
+      const swarmRect = linuxSwarmCachedBounds.swarm;
+      const orbRect = linuxSwarmCachedBounds.orb;
+      if (!cur || !swarmRect) return;
+      // Keep the center Aither spirit disc winning center clicks; make the outer
+      // swarm ring interactive when hovered, and click-through outside the ring.
+      const overOrb = Boolean(orbRect && alive(orbWindow) && orbWindow.isVisible() && pointInHyprRect(cur, orbRect, 2));
+      const overSwarm = pointInHyprRect(cur, swarmRect, 6);
+      const wantPassThrough = overOrb || !overSwarm;
+      if (wantPassThrough !== linuxSwarmLastPassThrough && alive(swarmWindow)) {
+        linuxSwarmLastPassThrough = wantPassThrough;
+        swarmWindow.setIgnoreMouseEvents(wantPassThrough);
+      }
+    } catch { /* keep last state */ } finally {
+      linuxSwarmWatcherBusy = false;
+    }
+  }, 60);
+  if (typeof linuxSwarmWatcherTimer.unref === "function") linuxSwarmWatcherTimer.unref();
+}
+
 function ensureOrb() {
   if (isOrbDisabled()) return null;
   if (alive(orbWindow)) return orbWindow;
@@ -794,10 +910,9 @@ function ensureOrb() {
   try { orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* Windows: no-op */ }
   orbWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   orbWindow.webContents.on("will-navigate", (event) => event.preventDefault());
-  // Click-through EXCEPT the orb disc itself: the page reports pointer
-  // enter/leave of the disc and main flips hit testing. The transparent
-  // corners of the 72 px box therefore pass clicks to the desktop below.
-  orbWindow.setIgnoreMouseEvents(true, { forward: true });
+  // Click-through EXCEPT the orb disc itself on Windows/macOS (forward:true);
+  // on Linux X11/XWayland, forward:true is unsupported so keep the 72px orb interactive.
+  setFairyPassThrough(orbWindow, "orb", true);
   orbWindow.on("closed", () => { orbWindow = null; });
   orbWindow.on("blur", () => { if (dragging) void endDrag(); });
   void orbWindow.loadFile(path.join(__dirname, "orb.html"), { query: { view: "orb" } });
@@ -891,10 +1006,10 @@ function ensureSwarm() {
   bgHibernation.attachWindowHibernation(swarmWindow, { allowUnthrottledVisible: true });
   swarmWindow.setAlwaysOnTop(true, "floating");
   try { swarmWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* no-op */ }
-  swarmWindow.setIgnoreMouseEvents(true, { forward: true });
+  setFairyPassThrough(swarmWindow, "swarm", true);
   swarmWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   swarmWindow.webContents.on("will-navigate", (event) => event.preventDefault());
-  swarmWindow.on("closed", () => { swarmWindow = null; });
+  swarmWindow.on("closed", () => { swarmWindow = null; stopLinuxSwarmHitWatcher(); });
   void swarmWindow.loadFile(path.join(__dirname, "orb.html"), { query: { view: "swarm" } });
   return swarmWindow;
 }
@@ -995,6 +1110,7 @@ function placeSwarm(companions = swarmCompanions, { raise = false } = {}) {
     win.showInactive();
     raise = true;
   }
+  startLinuxSwarmHitWatcher();
   // The orb disc stays above its swarm, so a press on the fairy is the fairy's and
   // its glow is never drawn under the companions.
   if (raise) raiseOrbOverSwarm();
@@ -6245,7 +6361,7 @@ function hoverGuard() {
     hideTip: () => hideTipWindow(),
     setClickThrough: (key, through) => {
       const win = hoverWin(key);
-      if (alive(win)) win.setIgnoreMouseEvents(Boolean(through), { forward: true });
+      setFairyPassThrough(win, key, through);
     },
     // The page still thinks the pointer is on it: tell it to drop its hover.
     released: (key) => {

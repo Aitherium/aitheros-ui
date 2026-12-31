@@ -7199,8 +7199,34 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
                 err_txt = e.read().decode("utf-8", errors="ignore")
             except Exception:
                 pass
-            if e.code == 409 and "already answered" in err_txt.lower():
-                ok_ans, msg_ans = True, "already answered"
+            err_low = err_txt.lower()
+            if e.code == 409 or any(
+                p in err_low
+                for p in (
+                    "already answered",
+                    "already cancelled",
+                    "already canceled",
+                    "already resolved",
+                    "already expired",
+                    "already closed",
+                    "no longer open",
+                )
+            ):
+                settled = "cancelled" if "cancel" in err_low else ("expired" if "expir" in err_low else "answered")
+                try:
+                    local_p = Path.home() / ".aither" / "decisions" / f"{card_id}.json"
+                    if local_p.is_file() and "/" not in str(card_id) and ".." not in str(card_id):
+                        ldoc = json.loads(local_p.read_text(encoding="utf-8", errors="replace") or "{}")
+                        if isinstance(ldoc, dict) and str(ldoc.get("status") or "open").lower() == "open":
+                            ldoc["status"] = settled
+                            ldoc["answered_at"] = ldoc.get("answered_at") or time.time()
+                            ldoc.setdefault("answer_note", f"reconciled after HTTP {e.code}")
+                            tmp_p = local_p.with_suffix(".json.tmp")
+                            tmp_p.write_text(json.dumps(ldoc, indent=2) + "\n", encoding="utf-8")
+                            os.replace(tmp_p, local_p)
+                except Exception:
+                    pass
+                ok_ans, msg_ans = True, f"already {settled} — cleared from inbox"
                 break
             detail = ""
             try:
@@ -7220,8 +7246,19 @@ def _answer_decision(card_id: str, choice: str) -> tuple[bool, str]:
             adk_bin = str(Path.home() / ".local/bin/adk") if (Path.home() / ".local/bin/adk").is_file() else "adk"
             res = subprocess.run([adk_bin, "decide", "answer", str(card_id), str(choice)], capture_output=True, text=True, timeout=20)
             out_low = f"{res.stdout}\n{res.stderr}".lower()
-            if res.returncode == 0 or "already answered" in out_low:
-                ok_ans, msg_ans = True, "answered via adk"
+            if res.returncode == 0 or any(
+                p in out_low
+                for p in (
+                    "already answered",
+                    "already cancelled",
+                    "already canceled",
+                    "already resolved",
+                    "already expired",
+                    "already closed",
+                    "no longer open",
+                )
+            ):
+                ok_ans, msg_ans = True, "answered via adk" if res.returncode == 0 else "already settled — cleared from inbox"
             else:
                 tail_lines = [ln.strip() for ln in (res.stderr or res.stdout or "").splitlines() if ln.strip()]
                 cli_err = (tail_lines[-1] if tail_lines else "adk decide failed")[:160]
