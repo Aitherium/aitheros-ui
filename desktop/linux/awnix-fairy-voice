@@ -3971,7 +3971,14 @@ def _try_awzeal_plane1_tts(text: str, agent: str = "aither", timeout: float = AW
     now = time.monotonic()
     if now < _AWZEAL_TTS_DOWN_UNTIL:
         return None
-    voice_tag = f"chatterbox:{(agent or 'aither').strip().lower() or 'aither'}"
+    raw_agent = (agent or "aither").strip().lower()
+    if raw_agent.startswith("chatterbox:"):
+        raw_agent = raw_agent.split(":", 1)[1].strip()
+    if raw_agent == "demi":
+        raw_agent = "demiurge"
+    if raw_agent not in ("aither", "athena", "atlas", "demiurge", "hera", "iris", "lyra", "saga", "vera"):
+        raw_agent = "aither"
+    voice_tag = f"chatterbox:{raw_agent}"
     payload = json.dumps({
         "model": "chatterbox-turbo",
         "input": text,
