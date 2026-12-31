@@ -63,6 +63,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 PORT = int(os.environ.get("AWNIX_REMOTE_PORT", "9449"))
 WIN_CLASS_HINTS = ("aither-remote", "awnix-remote")
 WIN_TITLE_HINTS = ("aither remote",)
@@ -86,9 +88,13 @@ _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
     "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
     ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    "background:transparent;color:#94A3B8;border:none;border-radius:6px;font-size:12px;cursor:pointer;padding:0;"
+    "transition:background-color 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1)}"
+    ".win-btn:hover{background:#141824;color:#F1F5F9}"
+    ".win-btn:focus-visible{outline:2px solid #38BDF8;outline-offset:1px}"
+    ".win-btn.win-close:hover{background:#F87171;color:#07080B}"
+    "@media (prefers-reduced-motion:reduce){.win-btn{transition:none}}"
+    "[data-reduce-motion=\"true\"] .win-btn{transition:none}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -153,20 +159,27 @@ _PHONE_TWIN_FALLBACK_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Virtual Phone Twin</title>
 <style>
-  body{margin:0;background:#07080B;color:#E2E8F0;font-family:Inter,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
-  .card{max-width:420px;background:#0C0E13;border:1px solid #1E2532;border-radius:12px;padding:18px 20px;text-align:center}
-  h2{margin:0 0 8px;font-size:16px}
-  p{margin:0 0 14px;font-size:12.5px;color:#94A3B8;line-height:1.5}
+  :root{--canvas:#07080B;--surface:#0C0E13;--elevated:#141824;--bd:rgba(255,255,255,0.09);--fg:#F1F5F9;--dim:#94A3B8;--accent:#38BDF8;--ease:cubic-bezier(0.22,1,0.36,1)}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--canvas);color:var(--fg);font-family:"Inter",system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
+  .card{max-width:440px;background:var(--surface);border:1px solid var(--bd);border-radius:16px;padding:22px 24px;text-align:center;box-shadow:0 20px 52px rgba(0,0,0,0.65),inset 0 1px 0 rgba(255,255,255,0.08)}
+  h2{margin:0 0 8px;font-size:16px;font-weight:700;color:var(--fg)}
+  p{margin:0 0 16px;font-size:13px;color:var(--dim);line-height:1.55}
   .row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-  .btn{background:#10141D;border:1px solid #1E2532;color:#E2E8F0;border-radius:7px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
-  .btn.primary{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.14);color:#38BDF8}
+  .btn{background:var(--elevated);border:1px solid var(--bd);color:var(--fg);border-radius:8px;padding:8px 13px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none;transition:background-color 140ms var(--ease),border-color 140ms var(--ease),color 140ms var(--ease)}
+  .btn:hover{border-color:rgba(255,255,255,0.18);color:#FFFFFF}
+  .btn.primary{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.14);color:var(--accent)}
+  .btn.primary:hover{background:rgba(56,189,248,.22);border-color:var(--accent);color:#FFFFFF}
+  .btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  @media (prefers-reduced-motion:reduce){.btn{transition:none}}
+  html[data-reduce-motion="true"] .btn{transition:none}
 </style></head><body><div class="card">
-  <h2>📱 Virtual Phone Twin</h2>
-  <p>Canonical shared UI (<code>awdk/adk/webui/phone_twin.html</code>) is starting up or unavailable right now.</p>
+  <h2>Virtual Phone Twin</h2>
+  <p title="awdk/adk/webui/phone_twin.html">The Virtual Phone Twin view is starting up or temporarily unavailable. Retry in a moment or open the desktop window.</p>
   <div class="row">
-    <button class="btn primary" onclick="location.reload()">↻ Retry</button>
-    <button class="btn" onclick="fetch('/api/phone/open',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})">Open Desktop Window</button>
-    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer">Open :8362 ↗</a>
+    <button class="btn primary" type="button" onclick="location.reload()">↻ Retry</button>
+    <button class="btn" type="button" onclick="fetch('/api/phone/open',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})">Open Desktop Window</button>
+    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer" title="Open local Phone Twin web view">Open Phone Twin ↗</a>
   </div>
 </div></body></html>"""
 
@@ -1362,36 +1375,63 @@ REMOTE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="theme-color" content="#07080B"/>
 <title>◈ Aither Remote — Desktop Anywhere &amp; Virtual Phone Twin</title>
 <style>
-  :root{--bg:#07080B;--card:#0C0E13;--card2:#10141D;--bd:#1E2532;--fg:#E2E8F0;--muted:#64748B;--blue:#38BDF8;--red:#FB7185;--green:#4ADE80;--amber:#FBBF24}
+  :root{
+    --bg:#07080B;--base:#090B10;--card:#0C0E13;--card2:#141824;
+    --bd:rgba(255,255,255,0.09);--bd-hi:rgba(255,255,255,0.18);
+    --fg:#F1F5F9;--dim:#94A3B8;--muted:#7B8BA1;
+    --blue:#38BDF8;--red:#F87171;--green:#34D399;--amber:#F5A642;
+    --ease:cubic-bezier(0.22,1,0.36,1);
+  }
   *{box-sizing:border-box;margin:0;padding:0}
-  body{background:var(--bg);color:var(--fg);font-family:Inter,system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
-  header{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap}
-  .brand{font-weight:700;font-size:13px;letter-spacing:.4px;color:#F8FAFC}
-  .pill{font-family:"JetBrains Mono",monospace;font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--bd);background:var(--card2);color:var(--muted)}
-  .pill.ok{border-color:rgba(74,222,128,.4);color:var(--green)}
-  .pill.cyan{border-color:rgba(56,189,248,.4);color:var(--blue)}
-  .pill.warn{border-color:rgba(251,191,36,.4);color:var(--amber)}
-  .btn{background:var(--card2);border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
-  .btn:hover{border-color:var(--blue);color:#fff}
+  body{background:var(--bg);color:var(--fg);font-family:"Inter",system-ui,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+  header{display:flex;align-items:center;gap:5px;padding:6px 10px;background:var(--card);border-bottom:1px solid var(--bd);box-shadow:inset 0 1px 0 rgba(255,255,255,0.08);flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
+  header::-webkit-scrollbar{display:none}
+  @media (max-width:1180px){header{flex-wrap:wrap}}
+  .brand{font-weight:700;font-size:12px;letter-spacing:.04em;color:var(--fg);white-space:nowrap;flex-shrink:0}
+  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:10.5px;padding:2px 7px;border-radius:999px;border:1px solid var(--bd);background:var(--card2);color:var(--dim);white-space:nowrap;flex-shrink:0}
+  #host-pill{max-width:170px;overflow:hidden;text-overflow:ellipsis}
+  .pill.ok{border-color:rgba(52,211,153,.42);color:var(--green)}
+  .pill.cyan{border-color:rgba(56,189,248,.42);color:var(--blue)}
+  .pill.warn{border-color:rgba(245,166,66,.45);color:var(--amber)}
+  .btn{background:var(--card2);border:1px solid var(--bd);color:var(--fg);border-radius:8px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap;flex-shrink:0;transition:background-color 140ms var(--ease),border-color 140ms var(--ease),color 140ms var(--ease)}
+  header .btn{padding:4px 7px;font-size:11.5px}
+  .btn:hover{border-color:var(--bd-hi);background:rgba(255,255,255,0.07);color:#FFFFFF}
   .btn.active,.btn.primary{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.14);color:var(--blue)}
-  .spacer{flex:1}
-  main{flex:1;display:flex;overflow:hidden;position:relative;background:#030406}
-  #desktop-pane{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;min-width:0}
-  #screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;border:1px solid #151A24;user-select:none}
+  .btn.active:hover,.btn.primary:hover{background:rgba(56,189,248,.22);border-color:var(--blue);color:#FFFFFF}
+  .ws-group{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;border:1px solid var(--bd);background:var(--bg);flex-shrink:0}
+  .ws-lbl{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:10px;font-weight:700;color:var(--muted);padding:0 4px}
+  .ws-btn{background:transparent;border:1px solid transparent;color:var(--dim);border-radius:6px;padding:2px 6px;font-size:11px;font-weight:600;cursor:pointer;transition:background-color 140ms var(--ease),border-color 140ms var(--ease),color 140ms var(--ease)}
+  .ws-btn:hover{background:var(--card2);border-color:var(--bd-hi);color:#FFFFFF}
+  .spacer{flex:1;min-width:4px}
+  main{flex:1;display:flex;overflow:hidden;position:relative;background:var(--base)}
+  #desktop-pane{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative;min-width:0;padding:12px}
+  #screen{display:none;max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;border:1px solid var(--bd);border-radius:6px;user-select:none}
+  #screen.is-live{display:block}
+  .screen-placeholder{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:420px;width:100%;padding:24px 28px;border-radius:16px;background:var(--card);border:1px solid var(--bd);box-shadow:0 20px 52px rgba(0,0,0,0.65),inset 0 1px 0 rgba(255,255,255,0.08);text-align:center}
+  #desktop-pane.has-live .screen-placeholder{display:none}
+  .sp-mark{width:40px;height:40px;border-radius:12px;display:grid;place-items:center;background:rgba(56,189,248,0.12);border:1px solid rgba(56,189,248,0.32);color:var(--blue);font-size:18px}
+  .sp-title{font-size:15px;font-weight:700;color:var(--fg)}
+  .sp-sub{font-size:12.5px;color:var(--dim);line-height:1.5}
+  .sp-actions{display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:4px}
   #phone-pane{display:none;flex:1;flex-direction:column;overflow:hidden;background:var(--bg);border-left:1px solid var(--bd);min-width:0}
   body.mode-phone #desktop-pane{display:none}
   body.mode-phone #phone-pane{display:flex;border-left:none}
   body.mode-split #desktop-pane{display:flex;flex:1.15}
   body.mode-split #phone-pane{display:flex;flex:0.85;max-width:560px}
-  .phone-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap;flex:none}
-  #phone-twin-frame{flex:1;width:100%;height:100%;border:0;background:#050609;display:block;min-height:0}
-  .mono{font-family:"JetBrains Mono",monospace}
+  .phone-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 12px;background:var(--card);border-bottom:1px solid var(--bd);box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);flex-wrap:wrap;flex:none}
+  #phone-twin-frame{flex:1;width:100%;height:100%;border:0;background:var(--bg);display:block;min-height:0}
+  .mono{font-family:"JetBrains Mono",ui-monospace,monospace}
   .wrap{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-  footer{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-top:1px solid var(--bd);flex-wrap:wrap}
-  input[type=text]{background:#07080B;border:1px solid var(--bd);color:var(--fg);border-radius:7px;padding:6px 10px;font-size:12px;font-family:"JetBrains Mono",monospace;flex:1;min-width:160px}
-  input[type=text]:focus{outline:none;border-color:var(--blue)}
+  footer{display:flex;align-items:center;gap:8px;padding:8px 14px;background:var(--card);border-top:1px solid var(--bd);box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);flex-wrap:wrap}
+  input[type=text]{background:var(--bg);border:1px solid var(--bd);color:var(--fg);border-radius:8px;padding:6px 10px;font-size:12px;font-family:"JetBrains Mono",ui-monospace,monospace;flex:1;min-width:160px;transition:border-color 140ms var(--ease)}
+  input[type=text]::placeholder{color:var(--muted)}
+  input[type=text]:focus{border-color:var(--blue)}
+  button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+  @media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none !important;animation:none !important}}
+  html[data-reduce-motion="true"] *,html[data-reduce-motion="true"] *::before,html[data-reduce-motion="true"] *::after{transition:none !important;animation:none !important}
 </style>
 </head>
 <body>
@@ -1400,24 +1440,36 @@ REMOTE_HTML = """<!doctype html>
   <span id="host-pill" class="pill cyan">connecting…</span>
   <span id="sun-pill" class="pill">Sunshine: …</span>
   <span id="phone-hdr-pill" class="pill">📱 Phone: …</span>
-  <button class="btn active" id="mode-desktop-btn" onclick="setMode('desktop')">◈ Desktop</button>
-  <button class="btn" id="mode-phone-btn" onclick="setMode('phone')">📱 Phone Twin</button>
-  <button class="btn" id="mode-split-btn" onclick="setMode('split')">◫ Split</button>
-  <a id="xr-link" class="btn" target="_blank" rel="noreferrer" href="#">🥽 XR Glass ↗</a>
+  <button class="btn active" type="button" id="mode-desktop-btn" onclick="setMode('desktop')">◈ Desktop</button>
+  <button class="btn" type="button" id="mode-phone-btn" onclick="setMode('phone')" title="Virtual Phone Twin">📱 Phone</button>
+  <button class="btn" type="button" id="mode-split-btn" onclick="setMode('split')">◫ Split</button>
+  <a id="xr-link" class="btn" target="_blank" rel="noreferrer" href="#" title="Open XR Glass HUD">🥽 XR ↗</a>
   <a id="sun-link" class="btn" target="_blank" rel="noreferrer" href="#">Sunshine ↗</a>
   <span class="spacer"></span>
-  <button class="btn" onclick="ws(1)">WS 1</button>
-  <button class="btn" onclick="ws(2)">WS 2</button>
-  <button class="btn" onclick="ws(3)">WS 3</button>
-  <button class="btn" onclick="ws(4)">WS 4</button>
-  <button class="btn" onclick="preset('terminal')">Terminal</button>
-  <button class="btn" onclick="preset('record_hud')">Record HUD</button>
-  <button class="btn" onclick="toggleStream()" id="stream-btn">Pause Stream</button>
+  <div class="ws-group" role="group" aria-label="Switch workspace">
+    <span class="ws-lbl">WS</span>
+    <button class="ws-btn" type="button" onclick="ws(1)" title="Workspace 1">1</button>
+    <button class="ws-btn" type="button" onclick="ws(2)" title="Workspace 2">2</button>
+    <button class="ws-btn" type="button" onclick="ws(3)" title="Workspace 3">3</button>
+    <button class="ws-btn" type="button" onclick="ws(4)" title="Workspace 4">4</button>
+  </div>
+  <button class="btn" type="button" onclick="preset('terminal')">Terminal</button>
+  <button class="btn" type="button" onclick="preset('record_hud')" title="Launch Record HUD">Record</button>
+  <button class="btn" type="button" onclick="toggleStream()" id="stream-btn">Pause Stream</button>
   <!--AWNIX_WIN_CONTROLS-->
 </header>
 <main>
   <section id="desktop-pane">
-    <img id="screen" src="/stream.mjpeg?fps=4&q=70" alt="Live screen"/>
+    <div id="screen-placeholder" class="screen-placeholder" role="status" aria-live="polite">
+      <div class="sp-mark" aria-hidden="true">◈</div>
+      <div class="sp-title" id="sp-title">Connecting to live screen…</div>
+      <div class="sp-sub" id="sp-sub">Waiting for AitherMesh video stream from the host display.</div>
+      <div class="sp-actions">
+        <button class="btn primary" type="button" id="sp-retry-btn" onclick="retryStream()">↻ Retry Stream</button>
+        <button class="btn" type="button" onclick="setMode('phone')">📱 Phone Twin</button>
+      </div>
+    </div>
+    <img id="screen" data-stream-src="/stream.mjpeg?fps=4&q=70" alt="Live screen"/>
   </section>
   <section id="phone-pane">
     <div class="phone-bar">
@@ -1426,10 +1478,10 @@ REMOTE_HTML = """<!doctype html>
         <span class="pill" id="ph-state-pill">○ checking</span>
       </div>
       <div class="wrap">
-        <button class="btn" onclick="setMode(currentMode==='split'?'phone':'split')" id="ph-desk-toggle">◫ Toggle Desktop View</button>
-        <button class="btn primary" onclick="phOpenNative()">📱 Pop-out Desktop</button>
+        <button class="btn" type="button" onclick="setMode(currentMode==='split'?'phone':'split')" id="ph-desk-toggle">◫ Toggle Desktop View</button>
+        <button class="btn primary" type="button" onclick="phOpenNative()">📱 Pop-out Desktop</button>
         <a class="btn" href="/phone-twin?apiBase=/api/phone&amp;wsBase=ws://127.0.0.1:8362/desk/phone" target="_blank" rel="noreferrer">↗ Full Tab</a>
-        <button class="btn" onclick="reloadPhoneFrame()">↻</button>
+        <button class="btn" type="button" onclick="reloadPhoneFrame()" title="Reload Phone Twin">↻</button>
       </div>
     </div>
     <iframe
@@ -1441,17 +1493,66 @@ REMOTE_HTML = """<!doctype html>
   </section>
 </main>
 <footer>
-  <input id="txt" type="text" placeholder="Type text or paste clipboard to remote active window (Enter to send)…" onkeydown="if(event.key==='Enter')sendText()"/>
-  <button class="btn" onclick="sendText()">Send Text</button>
-  <button class="btn" onclick="pullClip()">Pull Remote Clipboard</button>
-  <button class="btn" onclick="pushClip()">Push Local Clipboard</button>
+  <input id="txt" type="text" placeholder="Type text or paste clipboard to remote active window (Enter to send, Esc to blur)…" onkeydown="if(event.key==='Enter'){sendText()}else if(event.key==='Escape'){this.blur()}"/>
+  <button class="btn" type="button" onclick="sendText()">Send Text</button>
+  <button class="btn" type="button" onclick="pullClip()">Pull Remote Clipboard</button>
+  <button class="btn" type="button" onclick="pushClip()">Push Local Clipboard</button>
   <span id="status-msg" class="pill">ready</span>
 </footer>
 <script>
+const desktopPane = document.getElementById('desktop-pane');
 const img = document.getElementById('screen');
+const spTitle = document.getElementById('sp-title');
+const spSub = document.getElementById('sp-sub');
 const msg = document.getElementById('status-msg');
+const BLANK_GIF = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+const STREAM_BASE = img.dataset.streamSrc || '/stream.mjpeg?fps=4&q=70';
 let streaming = true;
+let streamSuspended = false;
 let currentMode = (location.pathname.startsWith('/phone') || new URLSearchParams(location.search).get('mode') === 'phone') ? 'phone' : 'desktop';
+
+function showLiveScreen(){
+  img.classList.add('is-live');
+  desktopPane.classList.add('has-live');
+}
+function showStreamPlaceholder(title, sub){
+  img.classList.remove('is-live');
+  desktopPane.classList.remove('has-live');
+  if (spTitle && title) spTitle.textContent = title;
+  if (spSub && sub) spSub.textContent = sub;
+}
+function startStream(){
+  streamSuspended = false;
+  showStreamPlaceholder('Connecting to live screen…', 'Waiting for AitherMesh video stream from the host display.');
+  img.src = STREAM_BASE + '&t=' + Date.now();
+}
+function retryStream(){
+  streaming = true;
+  document.getElementById('stream-btn').textContent = 'Pause Stream';
+  startStream();
+  refreshStatus();
+}
+img.addEventListener('load', ()=>{
+  if (img.src !== BLANK_GIF && img.naturalWidth > 1) {
+    showLiveScreen();
+  }
+});
+img.addEventListener('error', ()=>{
+  if (!streamSuspended) {
+    showStreamPlaceholder('Stream offline', 'Unable to reach the live display stream. Retry when the host is online.');
+  }
+});
+
+function syncStreamVisibility(){
+  const needStream = streaming && !document.hidden && currentMode !== 'phone';
+  if (!needStream && !streamSuspended) {
+    streamSuspended = true;
+    img.src = BLANK_GIF;
+  } else if (needStream && streamSuspended) {
+    streamSuspended = false;
+    img.src = STREAM_BASE + '&t=' + Date.now();
+  }
+}
 
 async function post(url, body){
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body||{})});
@@ -1486,6 +1587,7 @@ function setMode(mode){
     ensurePhoneFrame();
     loadPhoneStatus();
   }
+  syncStreamVisibility();
 }
 function renderPhoneStatus(p){
   const st = String((p && p.status) || 'offline').toLowerCase();
@@ -1503,6 +1605,7 @@ function renderPhoneStatus(p){
   }
 }
 async function loadPhoneStatus(){
+  if (document.hidden) return;
   try{
     const p = await fetch('/api/phone/status').then(r=>r.json());
     renderPhoneStatus(p);
@@ -1513,16 +1616,36 @@ async function phOpenNative(){
   msg.textContent = r.ok ? 'opened Virtual Phone Twin' : ('phone open: ' + (r.error || 'offline'));
 }
 async function refreshStatus(){
+  if (document.hidden) return;
   try{
-    const s = await fetch('/api/status').then(r=>r.json());
-    document.getElementById('host-pill').textContent = `${s.hostname} (${s.mesh_ip||'local'}) · ${s.monitor.width}x${s.monitor.height}`;
+    const resp = await fetch('/api/status');
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    const s = await resp.json();
+    const host = (s && s.hostname) ? String(s.hostname) : 'local';
+    const ip = (s && s.mesh_ip) ? String(s.mesh_ip) : 'local';
+    const mon = (s && s.monitor && s.monitor.width && s.monitor.height) ? ` · ${s.monitor.width}x${s.monitor.height}` : '';
+    const hp = document.getElementById('host-pill');
+    hp.textContent = `${host} (${ip})${mon}`;
+    hp.title = hp.textContent;
+    const sun = (s && s.sunshine) || {};
     const sp = document.getElementById('sun-pill');
-    sp.textContent = s.sunshine.running ? 'Sunshine NVENC: LIVE (:47989)' : 'Sunshine: stopped';
-    sp.className = 'pill ' + (s.sunshine.running ? 'ok' : '');
-    document.getElementById('sun-link').href = s.sunshine.webui_url;
-    if (s.xr && s.xr.hud_url) document.getElementById('xr-link').href = s.xr.hud_url;
-    if (s.phone) renderPhoneStatus(s.phone);
-  }catch(e){}
+    sp.textContent = sun.running ? 'Sunshine: LIVE' : 'Sunshine: stopped';
+    sp.title = sun.running ? 'Sunshine NVENC stream host active' : 'Sunshine host stopped';
+    sp.className = 'pill ' + (sun.running ? 'ok' : '');
+    if (sun.webui_url) document.getElementById('sun-link').href = sun.webui_url;
+    if (s && s.xr && s.xr.hud_url) document.getElementById('xr-link').href = s.xr.hud_url;
+    if (s && s.phone) renderPhoneStatus(s.phone);
+  }catch(e){
+    const hp = document.getElementById('host-pill');
+    if (hp) { hp.textContent = 'offline'; hp.className = 'pill warn'; }
+    const sp = document.getElementById('sun-pill');
+    if (sp) { sp.textContent = 'Sunshine: offline'; sp.className = 'pill'; }
+    const pp = document.getElementById('phone-hdr-pill');
+    if (pp) { pp.textContent = '📱 Phone: offline'; pp.className = 'pill'; }
+    if (!img.classList.contains('is-live')) {
+      showStreamPlaceholder('Stream offline', 'Unable to reach the live display stream. Retry when the host is online.');
+    }
+  }
 }
 img.addEventListener('click', async (e)=>{
   const r = img.getBoundingClientRect();
@@ -1556,12 +1679,25 @@ async function pushClip(){
 }
 function toggleStream(){
   streaming = !streaming;
-  img.src = streaming ? '/stream.mjpeg?fps=4&q=70&t='+Date.now() : '/frame.jpg?q=80&t='+Date.now();
+  streamSuspended = false;
+  if (streaming) {
+    startStream();
+  } else {
+    img.src = '/frame.jpg?q=80&t=' + Date.now();
+    if (!img.classList.contains('is-live')) {
+      showStreamPlaceholder('Stream paused', 'Resume stream or capture a fresh frame when connected.');
+    }
+  }
   document.getElementById('stream-btn').textContent = streaming ? 'Pause Stream' : 'Resume Stream';
 }
+document.addEventListener('visibilitychange', ()=>{
+  syncStreamVisibility();
+  if (!document.hidden) refreshStatus();
+});
 setMode(currentMode);
+if (streaming && currentMode !== 'phone') startStream();
 refreshStatus();
-setInterval(refreshStatus, 8000);
+setInterval(()=>{ if (!document.hidden) refreshStatus(); }, 8000);
 </script>
 </body>
 </html>
@@ -2427,7 +2563,7 @@ def detect_remote_apps() -> List[Dict[str, Any]]:
         })
     apps.append({
         "id": "awnix-remote",
-        "label": "Aither Remote Viewer (:9449)",
+        "label": "Aither Remote Viewer",
         "category": "screen_share_host",
         "description": "Zero-install AitherMesh browser screen viewer, remote input & clipboard",
         "cmd": [_resolve_local_bin("awnix-remote"), "view"],
@@ -3009,7 +3145,7 @@ def _start_bound_server(host: str, port: int) -> Optional[ThreadingHTTPServer]:
         return None
 
 
-def serve(port: int, *, mesh_poll_interval: float = 5.0) -> int:
+def serve(port: int, *, mesh_poll_interval: float = 15.0) -> int:
     # Bind strictly on loopback + AitherMesh tailnet IP (never 0.0.0.0).
     # Dynamically watches for Tailscale coming up after boot or changing IP.
     bound: Dict[str, ThreadingHTTPServer] = {}

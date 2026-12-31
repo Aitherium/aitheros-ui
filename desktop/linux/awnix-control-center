@@ -20,6 +20,7 @@ import argparse
 import fcntl
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import re
 import select
 import shlex
@@ -718,7 +719,10 @@ def parse_daemon_command(raw: str) -> Tuple[str, str]:
     arg = parts[1].strip() if len(parts) > 1 else ""
     if action in ("state", "exec"):
         return (action, arg)
-    tab = normalize_tab_or_domain(arg) if arg else "wifi"
+    if arg.strip().lower() in ("notifications", "notif", "alerts"):
+        tab = "notifications"
+    else:
+        tab = normalize_tab_or_domain(arg) if arg else "wifi"
     if action not in ("toggle", "show", "hide", "bench", "ping"):
         return ("toggle", "wifi")
     return (action, tab)
@@ -2465,10 +2469,11 @@ def toggle_dnd_mode(
     runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
     notify_daemon: bool = True,
 ) -> Dict[str, Any]:
-    """Toggle Do Not Disturb across spoken alerts (`fairy-alerts.json`) and `makoctl`."""
+    """Toggle Do Not Disturb across spoken alerts (`fairy-alerts.json`), notification center state, and `makoctl`."""
     cur = read_dnd_state(home=home)
     want_dnd = (not cur["dnd"]) if enable is None else bool(enable)
     write_fairy_alerts_cfg(not want_dnd, home=home, notify_daemon=notify_daemon)
+    _sync_dnd_into_notification_center(want_dnd, home=home)
     mako_synced = False
     if (runner is not _run_cmd) or shutil.which("makoctl"):
         rc, _ = runner(["makoctl", "mode", "-a" if want_dnd else "-r", "do-not-disturb"], 1.5)
@@ -2481,6 +2486,293 @@ def toggle_dnd_mode(
         "mako_synced": mako_synced,
         "detail": "Do Not Disturb ON — alerts and banners silenced." if want_dnd else "Do Not Disturb OFF — alerts active.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Unified Notification Center & DND History (~/.aither/state/notifications-center.json)
+# ---------------------------------------------------------------------------
+
+NOTIFICATION_CENTER_SCHEMA = 1
+MAX_NOTIFICATION_HISTORY = 120
+
+
+def notification_center_path(home: Optional[Path] = None) -> Path:
+    return (home or Path.home()).expanduser() / ".aither" / "state" / "notifications-center.json"
+
+
+def format_relative_age(ts: float, now: Optional[float] = None) -> str:
+    cur = time.time() if now is None else float(now)
+    delta = max(0, int(cur - float(ts or cur)))
+    if delta < 45:
+        return "Just now"
+    if delta < 3600:
+        return f"{max(1, delta // 60)}m ago"
+    if delta < 86400:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+def _normalize_notification_item(raw: Dict[str, Any], *, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    title = str(raw.get("title") or "").strip()
+    body = str(raw.get("body") or "").strip()
+    if not title and not body:
+        return None
+    if not title:
+        title = body[:80]
+    nid = str(raw.get("id") or "").strip()
+    cur_ts = time.time() if now is None else float(now)
+    try:
+        ts_val = float(raw.get("ts") or cur_ts)
+    except (TypeError, ValueError):
+        ts_val = cur_ts
+    if not nid:
+        nid = f"n-{int(ts_val * 1000)}-{abs(hash((title, body))) % 100000:05d}"
+    app_name = str(raw.get("app") or "AitherOS").strip() or "AitherOS"
+    category = str(raw.get("category") or "system").strip().lower() or "system"
+    urgency = str(raw.get("urgency") or "normal").strip().lower()
+    if urgency not in ("low", "normal", "critical"):
+        urgency = "normal"
+    return {
+        "id": nid[:96],
+        "app": app_name[:64],
+        "category": category[:32],
+        "title": title[:160],
+        "body": body[:320],
+        "urgency": urgency,
+        "ts": round(ts_val, 3),
+        "read": bool(raw.get("read", False)),
+        "queued_under_dnd": bool(raw.get("queued_under_dnd", False)),
+    }
+
+
+def _write_notification_center_doc(doc: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
+    path = notification_center_path(home=home)
+    items = [it for it in (doc.get("items") or []) if isinstance(it, dict)]
+    items.sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+    items = items[:MAX_NOTIFICATION_HISTORY]
+    unread = sum(1 for it in items if not it.get("read"))
+    payload = {
+        "schema": NOTIFICATION_CENTER_SCHEMA,
+        "dnd": bool(doc.get("dnd", False)),
+        "unread_count": unread,
+        "total_count": len(items),
+        "items": items,
+        "updated_at": round(time.time(), 3),
+    }
+    _atomic_write_json(path, payload)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return payload
+
+
+def _sync_dnd_into_notification_center(dnd_on: bool, *, home: Optional[Path] = None) -> None:
+    try:
+        doc = read_notification_center(home=home)
+        doc["dnd"] = bool(dnd_on)
+        _write_notification_center_doc(doc, home=home)
+    except OSError:
+        pass
+
+
+def read_notification_center(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read unified Notification Center & DND history state from `~/.aither/state/notifications-center.json`."""
+    path = notification_center_path(home=home)
+    raw = _read_json_dict(path)
+    dnd_live = bool(read_dnd_state(home=home).get("dnd", False))
+    items: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in raw.get("items") or []:
+        norm = _normalize_notification_item(entry)
+        if norm is not None and norm["id"] not in seen:
+            seen.add(norm["id"])
+            items.append(norm)
+    items.sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+    items = items[:MAX_NOTIFICATION_HISTORY]
+    unread = sum(1 for it in items if not it.get("read"))
+    return {
+        "schema": NOTIFICATION_CENTER_SCHEMA,
+        "dnd": dnd_live,
+        "unread_count": unread,
+        "total_count": len(items),
+        "items": items,
+        "updated_at": float(raw.get("updated_at") or 0.0),
+    }
+
+
+def push_notification(
+    title: str,
+    body: str = "",
+    *,
+    app: str = "AitherOS",
+    category: str = "system",
+    urgency: str = "normal",
+    notif_id: Optional[str] = None,
+    ts: Optional[float] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Append or update a notification in `~/.aither/state/notifications-center.json`."""
+    doc = read_notification_center(home=home)
+    item = _normalize_notification_item(
+        {
+            "id": notif_id or "",
+            "app": app,
+            "category": category,
+            "title": title,
+            "body": body,
+            "urgency": urgency,
+            "ts": ts if ts is not None else time.time(),
+            "read": False,
+            "queued_under_dnd": bool(doc.get("dnd", False)),
+        }
+    )
+    if item is None:
+        return {"ok": False, "error": "empty_notification", "state": doc}
+    items = [it for it in doc["items"] if it["id"] != item["id"]]
+    items.insert(0, item)
+    doc["items"] = items
+    saved = _write_notification_center_doc(doc, home=home)
+    return {"ok": True, "item": item, "unread_count": saved["unread_count"], "state": saved}
+
+
+def dismiss_notification(notif_id: str, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Dismiss a single notification by id from history."""
+    target = str(notif_id or "").strip()
+    doc = read_notification_center(home=home)
+    before = len(doc["items"])
+    doc["items"] = [it for it in doc["items"] if it["id"] != target]
+    removed = before - len(doc["items"])
+    saved = _write_notification_center_doc(doc, home=home)
+    return {"ok": True, "removed": removed, "unread_count": saved["unread_count"], "state": saved}
+
+
+def dismiss_notification_group(app: str, *, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Dismiss all notifications belonging to an app group."""
+    key = str(app or "").strip().lower()
+    doc = read_notification_center(home=home)
+    before = len(doc["items"])
+    doc["items"] = [it for it in doc["items"] if str(it.get("app") or "").strip().lower() != key]
+    removed = before - len(doc["items"])
+    saved = _write_notification_center_doc(doc, home=home)
+    return {"ok": True, "removed": removed, "unread_count": saved["unread_count"], "state": saved}
+
+
+def clear_notifications(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Clear all notifications from the Notification Center history."""
+    doc = read_notification_center(home=home)
+    cleared = len(doc["items"])
+    doc["items"] = []
+    saved = _write_notification_center_doc(doc, home=home)
+    return {"ok": True, "cleared": cleared, "unread_count": 0, "state": saved}
+
+
+def mark_notifications_read(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Mark every stored notification as read (resets unread_count to 0 while retaining history)."""
+    doc = read_notification_center(home=home)
+    for it in doc["items"]:
+        it["read"] = True
+    saved = _write_notification_center_doc(doc, home=home)
+    return {"ok": True, "unread_count": 0, "state": saved}
+
+
+def group_notifications_by_app(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Group notification items by app name, sorted by most recent notification first."""
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for raw in items or []:
+        if not isinstance(raw, dict):
+            continue
+        app_label = str(raw.get("app") or "AitherOS").strip() or "AitherOS"
+        k = app_label.lower()
+        ts_val = float(raw.get("ts") or 0.0)
+        grp = buckets.get(k)
+        if grp is None:
+            grp = {
+                "app": app_label,
+                "category": str(raw.get("category") or "system"),
+                "count": 0,
+                "unread_count": 0,
+                "latest_ts": ts_val,
+                "items": [],
+            }
+            buckets[k] = grp
+        grp["items"].append(raw)
+        grp["count"] += 1
+        if not raw.get("read"):
+            grp["unread_count"] += 1
+        if ts_val > grp["latest_ts"]:
+            grp["latest_ts"] = ts_val
+    groups = list(buckets.values())
+    for g in groups:
+        g["items"].sort(key=lambda x: float(x.get("ts") or 0.0), reverse=True)
+    groups.sort(key=lambda g: (g["latest_ts"], g["unread_count"]), reverse=True)
+    return groups
+
+
+def ingest_mako_history(
+    *,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+    home: Optional[Path] = None,
+) -> int:
+    """Import recent Wayland notifications from `makoctl history` on demand (never called while hidden)."""
+    if (runner is _run_cmd) and not shutil.which("makoctl"):
+        return 0
+    rc, out = runner(["makoctl", "history"], 1.5)
+    if rc != 0 or not (out or "").strip():
+        return 0
+    doc = read_notification_center(home=home)
+    existing_ids = {it["id"] for it in doc["items"]}
+    added = 0
+    cur_id = ""
+    cur_title = ""
+    cur_app = "System"
+    cur_urgency = "normal"
+
+    def _flush() -> None:
+        nonlocal added
+        if not cur_id or not cur_title:
+            return
+        nid = f"mako-{cur_id}"
+        if nid in existing_ids:
+            return
+        norm = _normalize_notification_item(
+            {
+                "id": nid,
+                "app": cur_app or "System",
+                "category": "desktop",
+                "title": cur_title,
+                "body": "",
+                "urgency": cur_urgency,
+                "ts": time.time(),
+                "read": False,
+                "queued_under_dnd": bool(doc.get("dnd", False)),
+            }
+        )
+        if norm is not None:
+            doc["items"].insert(0, norm)
+            existing_ids.add(nid)
+            added += 1
+
+    for raw_ln in out.splitlines():
+        m = re.match(r"^\s*Notification\s+(\d+)\s*:\s*(.+?)\s*$", raw_ln)
+        if m:
+            _flush()
+            cur_id = m.group(1)
+            cur_title = m.group(2).strip()
+            cur_app = "System"
+            cur_urgency = "normal"
+            continue
+        low = raw_ln.strip()
+        if low.startswith("App name:"):
+            cur_app = low.split(":", 1)[1].strip() or "System"
+        elif low.startswith("Urgency:"):
+            cur_urgency = low.split(":", 1)[1].strip().lower() or "normal"
+    _flush()
+    if added > 0:
+        _write_notification_center_doc(doc, home=home)
+    return added
 
 
 def cycle_gpu_posture(
@@ -3843,6 +4135,29 @@ class ControlCenterSocketServer:
             return self._on_json_command(cmd_name, payload)
         if cmd_name == "quota":
             return collect_quota_telemetry()
+        if cmd_name == "notif_list":
+            st = read_notification_center()
+            return {"ok": True, **st, "groups": group_notifications_by_app(st["items"])}
+        if cmd_name == "notif_push":
+            return push_notification(
+                str(payload.get("title") or ""),
+                str(payload.get("body") or ""),
+                app=str(payload.get("app") or "AitherOS"),
+                category=str(payload.get("category") or "system"),
+                urgency=str(payload.get("urgency") or "normal"),
+                notif_id=payload.get("id"),
+            )
+        if cmd_name == "notif_dismiss":
+            if payload.get("app"):
+                return dismiss_notification_group(str(payload.get("app") or ""))
+            return dismiss_notification(str(payload.get("id") or ""))
+        if cmd_name == "notif_clear":
+            return clear_notifications()
+        if cmd_name == "notif_mark_read":
+            return mark_notifications_read()
+        if cmd_name == "notif_dnd":
+            en = payload.get("enable")
+            return toggle_dnd_mode(None if en is None else bool(en))
         _sdir = str(Path(__file__).resolve().parent)
         if _sdir not in sys.path:
             sys.path.insert(0, _sdir)
@@ -4988,6 +5303,73 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
     }}
+    .cc-notif-btn {{
+        background-color: rgba(255, 255, 255, 0.05);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 999px;
+        padding: 3px 10px;
+        min-height: 24px;
+        color: #CBD5E1;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    .cc-notif-btn:hover {{
+        background-color: rgba(255, 255, 255, 0.10);
+        border-color: rgba(255, 255, 255, 0.22);
+        color: #FFFFFF;
+    }}
+    .cc-notif-btn.unread {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.18);
+        border-color: rgba({ar}, {ag}, {ab}, 0.56);
+        color: #F1F5F9;
+    }}
+    .cc-notif-btn.active {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.26);
+        border-color: {accent};
+        color: #FFFFFF;
+    }}
+    .cc-notif-btn.dnd {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.16);
+        border-color: rgba({wr}, {wg}, {wb}, 0.52);
+        color: {warn};
+    }}
+    .cc-notif-group {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.88);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 8px 10px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }}
+    .cc-notif-item {{
+        background-color: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.07);
+        border-radius: 8px;
+        padding: 7px 9px;
+    }}
+    .cc-notif-item.unread {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.09);
+        border-color: rgba({ar}, {ag}, {ab}, 0.34);
+    }}
+    .cc-notif-item.critical {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.12);
+        border-color: rgba({ur}, {ug}, {ub}, 0.45);
+    }}
+    .cc-notif-dnd-banner {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.13);
+        border: 1px solid rgba({wr}, {wg}, {wb}, 0.42);
+        border-radius: 8px;
+        padding: 7px 10px;
+        color: {warn};
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    .cc-notif-age {{
+        color: #7B8BA1;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+    }}
     scale {{
         padding: 6px 6px;
     }}
@@ -5265,7 +5647,18 @@ def remove_os_extension(
     return res
 
 
-def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
+def resolve_initial_show_target(active_tab: str, open_notifications: bool) -> str:
+    """Resolve initial standalone view so `--notifications` opens directly on Notification Center."""
+    if open_notifications:
+        return "notifications"
+    return active_tab if active_tab in VALID_TABS else "wifi"
+
+
+def run_control_center(
+    daemon: bool = False,
+    initial_tab: str = "wifi",
+    open_notifications: bool = False,
+) -> int:
     _ensure_wayland_hypr_env()
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
@@ -5328,6 +5721,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "syncing_sliders": False,
         "slider_dispatch": CoalescedActionDispatcher(interval_s=0.035),
         "support_timer": None,
+        "notif_open": bool(open_notifications),
+        "notif_mako_synced_ts": 0.0,
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -5406,6 +5801,11 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
         hdr_right = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hdr_right.set_valign(Gtk.Align.START)
+        notif_btn = Gtk.Button(label="◎ Alerts")
+        notif_btn.add_css_class("cc-notif-btn")
+        notif_btn.set_tooltip_text("Notification Center & DND History (N)")
+        hdr_right.append(notif_btn)
+
         status_pill = Gtk.Label(label="● READY")
         status_pill.add_css_class("cc-status-pill")
         hdr_right.append(status_pill)
@@ -5417,6 +5817,26 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         hdr_right.append(close_btn)
         hdr.append(hdr_right)
         card.append(hdr)
+
+        def _sync_notif_badge() -> Dict[str, Any]:
+            nc = read_notification_center()
+            unread = int(nc.get("unread_count") or 0)
+            dnd_on = bool(nc.get("dnd", False))
+            if unread > 0:
+                notif_btn.set_label(f"◉ {unread}")
+            elif dnd_on:
+                notif_btn.set_label("⊘ DND")
+            else:
+                notif_btn.set_label("◎ Alerts")
+            for cls in ("unread", "active", "dnd"):
+                notif_btn.remove_css_class(cls)
+            if state.get("notif_open"):
+                notif_btn.add_css_class("active")
+            elif dnd_on:
+                notif_btn.add_css_class("dnd")
+            elif unread > 0:
+                notif_btn.add_css_class("unread")
+            return nc
 
         # ── 1-Click Quick Tiles Deck & Live Sliders (instant visual confirmation) ─
         toast_lbl = Gtk.Label(label="")
@@ -5989,6 +6409,159 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     f"Worker: {'On (' + str(wl.get('parallel', 1)) + 'x)' if wl.get('worker_on') else 'Off'}"
                     f"{' · Family Safe' if child_restricted else ''}"
                 )
+
+            nc_state = _sync_notif_badge()
+            if state.get("notif_open"):
+                for tb in tab_btns.values():
+                    tb.remove_css_class("active")
+                n_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                n_title = Gtk.Label(
+                    label=f"NOTIFICATIONS ({nc_state['unread_count']} unread · {nc_state['total_count']} total)"
+                    if nc_state["unread_count"] > 0
+                    else f"NOTIFICATIONS ({nc_state['total_count']})"
+                )
+                n_title.add_css_class("cc-sec")
+                n_title.set_xalign(0.0)
+                n_title.set_hexpand(True)
+                n_hdr.append(n_title)
+
+                dnd_now = bool(nc_state.get("dnd", False))
+                dnd_btn = Gtk.Button(label="DND: On" if dnd_now else "DND: Off")
+                dnd_btn.add_css_class("cc-pill")
+                if dnd_now:
+                    dnd_btn.add_css_class("accent")
+                dnd_btn.set_tooltip_text("Toggle Do Not Disturb for spoken alerts and banners")
+                dnd_btn.connect("clicked", _on_quick_dnd)
+                n_hdr.append(dnd_btn)
+
+                if nc_state["unread_count"] > 0:
+                    mr_btn = Gtk.Button(label="Mark Read")
+                    mr_btn.add_css_class("cc-pill")
+                    mr_btn.connect(
+                        "clicked",
+                        lambda *_: (
+                            mark_notifications_read(),
+                            _flash_toast("✓ All notifications marked as read.", "good"),
+                            _render_tab(),
+                        ),
+                    )
+                    n_hdr.append(mr_btn)
+
+                if nc_state["total_count"] > 0:
+                    clr_btn = Gtk.Button(label="Clear All")
+                    clr_btn.add_css_class("cc-pill")
+                    clr_btn.add_css_class("danger")
+                    clr_btn.connect(
+                        "clicked",
+                        lambda *_: (
+                            clear_notifications(),
+                            _flash_toast("✓ Notification history cleared.", "good"),
+                            _render_tab(),
+                        ),
+                    )
+                    n_hdr.append(clr_btn)
+
+                body_box.append(n_hdr)
+
+                if dnd_now:
+                    dnd_b = Gtk.Label(label="⊘ Do Not Disturb is active — new alerts are queued silently below.")
+                    dnd_b.add_css_class("cc-notif-dnd-banner")
+                    dnd_b.set_xalign(0.0)
+                    dnd_b.set_wrap(True)
+                    body_box.append(dnd_b)
+
+                groups = group_notifications_by_app(nc_state.get("items") or [])
+                if not groups:
+                    empty_row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    empty_row.add_css_class("cc-notif-group")
+                    el1 = Gtk.Label(label="All caught up")
+                    el1.add_css_class("cc-net-title")
+                    el1.set_xalign(0.0)
+                    el2 = Gtk.Label(label="New system, AitherMesh, and app notifications will be grouped cleanly here.")
+                    el2.add_css_class("cc-net-meta")
+                    el2.set_xalign(0.0)
+                    el2.set_wrap(True)
+                    empty_row.append(el1)
+                    empty_row.append(el2)
+                    body_box.append(empty_row)
+                else:
+                    now_ts = time.time()
+                    for grp in groups[:12]:
+                        g_app = str(grp["app"])
+                        g_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                        g_box.add_css_class("cc-notif-group")
+
+                        gh = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        g_lbl = Gtk.Label(
+                            label=f"{g_app} · {grp['count']}"
+                            + (f" ({grp['unread_count']} new)" if grp["unread_count"] > 0 else "")
+                        )
+                        g_lbl.add_css_class("cc-sec")
+                        g_lbl.set_xalign(0.0)
+                        g_lbl.set_hexpand(True)
+                        g_clr = Gtk.Button(label="Dismiss Group")
+                        g_clr.add_css_class("cc-pill")
+                        g_clr.connect(
+                            "clicked",
+                            lambda _b, _a=g_app: (
+                                dismiss_notification_group(_a),
+                                _flash_toast(f"✓ Dismissed {_a} notifications.", "good"),
+                                _render_tab(),
+                            ),
+                        )
+                        gh.append(g_lbl)
+                        gh.append(g_clr)
+                        g_box.append(gh)
+
+                        for it in grp["items"][:6]:
+                            it_id = str(it["id"])
+                            irow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                            irow.add_css_class("cc-notif-item")
+                            if it.get("urgency") == "critical":
+                                irow.add_css_class("critical")
+                            elif not it.get("read"):
+                                irow.add_css_class("unread")
+
+                            ic = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                            ic.set_hexpand(True)
+                            itop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                            prefix = "● " if not it.get("read") else ""
+                            it_lbl = Gtk.Label(label=f"{prefix}{it['title']}")
+                            it_lbl.add_css_class("cc-net-title")
+                            it_lbl.set_xalign(0.0)
+                            it_lbl.set_hexpand(True)
+                            it_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                            age_lbl = Gtk.Label(label=format_relative_age(float(it.get("ts") or now_ts), now_ts))
+                            age_lbl.add_css_class("cc-notif-age")
+                            itop.append(it_lbl)
+                            itop.append(age_lbl)
+                            ic.append(itop)
+                            if it.get("body"):
+                                ib = Gtk.Label(label=str(it["body"]))
+                                ib.add_css_class("cc-net-meta")
+                                ib.set_xalign(0.0)
+                                ib.set_wrap(True)
+                                ic.append(ib)
+                            irow.append(ic)
+
+                            d_btn = Gtk.Button(label="×")
+                            d_btn.add_css_class("cc-pill")
+                            d_btn.set_valign(Gtk.Align.START)
+                            d_btn.set_tooltip_text("Dismiss notification")
+                            d_btn.connect(
+                                "clicked",
+                                lambda _b, _nid=it_id: (dismiss_notification(_nid), _render_tab()),
+                            )
+                            irow.append(d_btn)
+                            g_box.append(irow)
+
+                        body_box.append(g_box)
+
+                if state.get("support_timer") is not None:
+                    state["support_timer"].stop()
+                if vadj is not None and prev_scroll_y > 0:
+                    GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
+                return
 
             if cur == "wifi":
                 w = snap["wifi"]
@@ -8742,6 +9315,22 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             if vadj is not None and prev_scroll_y > 0:
                 GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
 
+        def _on_notif_toggle(_b: Any = None) -> None:
+            want_open = not bool(state.get("notif_open"))
+            state["notif_open"] = want_open
+            if want_open and (time.monotonic() - float(state.get("notif_mako_synced_ts") or 0.0)) > 8.0:
+                state["notif_mako_synced_ts"] = time.monotonic()
+
+                def _bg_ingest() -> None:
+                    added = ingest_mako_history()
+                    if added > 0:
+                        GLib.idle_add(lambda: (_render_tab(), False)[1])
+
+                threading.Thread(target=_bg_ingest, daemon=True).start()
+            _render_tab()
+
+        notif_btn.connect("clicked", _on_notif_toggle)
+
         for tk in VALID_TABS:
             tb = Gtk.Button()
             tb.set_tooltip_text(tab_tips[tk])
@@ -8754,7 +9343,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             trow.append(tl)
             trow.append(tc)
             tb.set_child(trow)
-            tb.connect("clicked", lambda _b, _t=tk: (state.update({"active_tab": _t}), cache.refresh_async(), _render_tab()))
+            tb.connect("clicked", lambda _b, _t=tk: (state.update({"active_tab": _t, "notif_open": False}), cache.refresh_async(), _render_tab()))
             tab_btns[tk] = tb
             tab_counts[tk] = tc
             tab_bar.append(tb)
@@ -8768,7 +9357,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         ftr_div.add_css_class("cc-divider")
         card.append(ftr_div)
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        ftr_hint = Gtk.Label(label="1-6 Tabs  ·  / Filter  ·  Esc Close")
+        ftr_hint = Gtk.Label(label="1-6 Tabs  ·  N Alerts  ·  / Filter  ·  Esc Close")
         ftr_hint.add_css_class("cc-footer-hint")
         ftr_hint.set_xalign(0.0)
         ftr_hint.set_hexpand(True)
@@ -8808,10 +9397,17 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     state["hidden_open"] = False
                     _render_tab()
                     return True
+                if state.get("notif_open"):
+                    state["notif_open"] = False
+                    _render_tab()
+                    return True
                 _hide_window()
                 return True
             if _input_widget_focused():
                 return False
+            if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+                _on_notif_toggle()
+                return True
             if keyval == Gdk.KEY_slash and state["active_tab"] == "wifi":
                 ent = state.get("search_entry")
                 if ent is not None:
@@ -8827,6 +9423,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             }
             if keyval in tab_keys:
                 state["active_tab"] = tab_keys[keyval]
+                state["notif_open"] = False
                 cache.refresh_async()
                 _render_tab()
                 return True
@@ -8906,14 +9503,17 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         win.connect("notify::visible", _on_visible_notify)
 
         def _show_tab(tab: str) -> None:
-            if tab in VALID_TABS:
+            if tab == "notifications":
+                state["notif_open"] = True
+            elif tab in VALID_TABS:
                 state["active_tab"] = tab
+                state["notif_open"] = False
             if LayerShell is not None and LayerShell.is_supported():
                 mon = _focused_gdk_monitor(Gdk.Display.get_default())
                 if mon is not None:
                     LayerShell.set_monitor(win, mon)
                 _sync_keyboard_mode()
-            if (state["active_tab"], cache.version()) != (last_render[0], last_render[1]):
+            if state.get("notif_open") or (state["active_tab"], cache.version()) != (last_render[0], last_render[1]):
                 _render_tab()
             win.set_visible(True)
             win.present()
@@ -8923,7 +9523,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 active_tab=str(state.get("active_tab") or ""),
                 support_active=bool(state.get("support_active_rendered")),
             )
-            if state["active_tab"] == "wifi" and (time.monotonic() - float(state["last_auto_rescan"])) > 12.0:
+            if not state.get("notif_open") and state["active_tab"] == "wifi" and (time.monotonic() - float(state["last_auto_rescan"])) > 12.0:
                 GLib.timeout_add(180, lambda: (_trigger_wifi_rescan(silent=True), False)[1])
 
         if daemon:
@@ -8945,7 +9545,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         elif action in ("show", "bench"):
                             _show_tab(tab)
                         else:  # toggle
-                            if win.get_visible() and state["active_tab"] == tab:
+                            if tab == "notifications":
+                                if win.get_visible() and state.get("notif_open"):
+                                    _hide_window()
+                                else:
+                                    _show_tab("notifications")
+                            elif win.get_visible() and not state.get("notif_open") and state["active_tab"] == tab:
                                 _hide_window()
                             else:
                                 _show_tab(tab)
@@ -8960,7 +9565,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             srv.start()
             state["sock_srv"] = srv
         else:
-            _show_tab(state["active_tab"])
+            _show_tab(resolve_initial_show_target(state["active_tab"], bool(state.get("notif_open"))))
 
     app.connect("activate", _on_activate)
     try:
@@ -9051,11 +9656,38 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--os-control", metavar="JSON", default=None, help="Execute aither.os_control.v1 JSON payload with read-back")
     ap.add_argument("--os-state", action="store_true", help="Print live/controlled OS control state JSON")
     ap.add_argument("--quota", action="store_true", help="Print local + cloud quota telemetry JSON")
+    ap.add_argument("--notifications", action="store_true", help="Open Control Center directly to the Notification Center")
+    ap.add_argument("--notif-list", action="store_true", help="Print Notification Center & DND history JSON")
+    ap.add_argument("--notif-push", metavar="TITLE", default=None, help="Add a notification entry to history")
+    ap.add_argument("--notif-body", default="", help="Optional body text for --notif-push")
+    ap.add_argument("--notif-app", default="AitherOS", help="Source app label for --notif-push")
+    ap.add_argument("--notif-dismiss", metavar="ID", default=None, help="Dismiss a single notification by id")
+    ap.add_argument("--notif-clear", action="store_true", help="Clear all notifications from history")
     ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
     args = ap.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if args.notif_list:
+        st = read_notification_center()
+        if not args.quiet:
+            print(json.dumps({"ok": True, **st, "groups": group_notifications_by_app(st["items"])}, indent=2))
+        return 0
+    if args.notif_push is not None:
+        res = push_notification(args.notif_push, args.notif_body, app=args.notif_app)
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.notif_dismiss is not None:
+        res = dismiss_notification(args.notif_dismiss)
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0
+    if args.notif_clear:
+        res = clear_notifications()
+        if not args.quiet:
+            print(json.dumps(res, indent=2))
+        return 0
     if args.quota:
         qres = collect_quota_telemetry()
         if not args.quiet:
@@ -9113,12 +9745,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return run_control_center(daemon=True, initial_tab=args.tab)
 
     action = "hide" if args.hide else ("show" if args.show else "toggle")
-    ok, _ = send_daemon_command(f"{action} {args.tab}")
+    target_view = "notifications" if args.notifications else args.tab
+    ok, _ = send_daemon_command(f"{action} {target_view}")
     if ok:
         return 0
     if args.hide:
         return 0
-    return run_control_center(daemon=False, initial_tab=args.tab)
+    return run_control_center(daemon=False, initial_tab=args.tab, open_notifications=bool(args.notifications))
 
 
 if __name__ == "__main__":

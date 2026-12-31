@@ -350,17 +350,30 @@ function FrameGovernor() {
         schedule();
       });
     };
+    let hibernated = false;
     const schedule = (delayMs?: number) => {
       if (timer) clearTimeout(timer);
       timer = 0;
       if (raf) return;
       const now = performance.now();
       const active = anyoneAudible() || anyVisemes() || orbitSuspend.depth > 0;
-      const fps = frameBudget(document.hidden, active, now - lastInput);
-      if (fps <= 0) return; // hidden: visibilitychange restarts it
+      const fps = frameBudget(document.hidden || hibernated, active, now - lastInput);
+      if (fps <= 0) return; // hidden or hibernated: visibilitychange / desk:event restarts it
       timer = setTimeout(tick, delayMs ?? Math.max(1, 1000 / fps - 1));
     };
     const onVisibility = () => schedule(0);
+    const unsubBridge = window.deskBridge?.subscribe?.((payload: unknown) => {
+      const ev = payload as { type?: string; hidden?: boolean } | null;
+      if (ev && ev.type === 'hibernation' && typeof ev.hidden === 'boolean') {
+        hibernated = ev.hidden;
+        if (hibernated) {
+          if (timer) { clearTimeout(timer); timer = 0; }
+          if (raf) { cancelAnimationFrame(raf); raf = 0; }
+        } else {
+          schedule(0);
+        }
+      }
+    });
     el.addEventListener('pointerdown', onInput);
     el.addEventListener('pointermove', onInput);
     el.addEventListener('wheel', onInput, { passive: true });
@@ -369,6 +382,7 @@ function FrameGovernor() {
     return () => {
       if (timer) clearTimeout(timer);
       if (raf) cancelAnimationFrame(raf);
+      if (typeof unsubBridge === 'function') unsubBridge();
       el.removeEventListener('pointerdown', onInput);
       el.removeEventListener('pointermove', onInput);
       el.removeEventListener('wheel', onInput);

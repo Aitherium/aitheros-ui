@@ -2442,30 +2442,63 @@ def proton_pass_vaults(home: Optional[Any] = None) -> Dict[str, Any]:
     pcli = _which_in("pass-cli", home_dir)
     if not pcli:
         return {"ok": True, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": [bg_vault], "error": "pass-cli not installed"}
+    env = _proton_env(home_dir)
+    env["GPG_TTY"] = ""
+    env["DISPLAY"] = ""
+    env["WAYLAND_DISPLAY"] = ""
     try:
         r = subprocess.run(
             [pcli, "vault", "list", "--output", "json"],
-            env=_proton_env(home_dir),
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=6.0,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": True,
+            "authenticated": False,
+            "auth_required": True,
+            "vaults": [],
+            "excluded_vaults": [bg_vault],
+            "error": "Proton Pass sign-in required",
+        }
     except Exception as exc:
         return {"ok": False, "authenticated": False, "auth_required": True, "vaults": [], "excluded_vaults": [bg_vault], "error": str(exc)[:200]}
 
     out_txt = (r.stdout or "").strip()
     err_txt = _strip_ansi(r.stderr or out_txt)[:240]
     if r.returncode != 0:
-        unauth = "authenticated" in err_txt.lower() or "no session" in err_txt.lower() or "login" in err_txt.lower()
+        low_err = err_txt.lower()
+        unauth = any(
+            tok in low_err
+            for tok in (
+                "authenticated",
+                "no session",
+                "login",
+                "auth",
+                "keyring",
+                "encryption key",
+                "secret service",
+                "dbus",
+                "quotaexceeded",
+                "credential",
+                "locked",
+                "not signed",
+                "pinentry",
+                "store",
+                "session",
+            )
+        )
         return {
             "ok": True if unauth else False,
             "authenticated": False,
             "auth_required": True,
             "vaults": [],
             "excluded_vaults": [bg_vault],
-            "error": "pass-cli login required" if unauth else err_txt,
+            "error": "Proton Pass sign-in or unlocked keyring required" if unauth else err_txt,
         }
     try:
         parsed = json.loads(out_txt) if out_txt else []
@@ -2507,7 +2540,7 @@ def proton_drive_list(path: Optional[str] = None, home: Optional[Any] = None) ->
             "auth_required": True,
             "path": target,
             "entries": [],
-            "error": "proton-drive auth login required",
+            "error": "Proton Drive sign-in required",
         }
     except Exception as exc:
         return {"ok": False, "authenticated": False, "auth_required": True, "path": target, "entries": [], "error": str(exc)[:200]}
@@ -2515,14 +2548,31 @@ def proton_drive_list(path: Optional[str] = None, home: Optional[Any] = None) ->
     out_txt = _strip_ansi(r.stdout or "")
     err_txt = _strip_ansi(r.stderr or out_txt)[:240]
     if r.returncode != 0:
-        unauth = any(tok in err_txt.lower() for tok in ("login", "auth", "session", "credential", "gpg", "not signed", "pinentry", "store"))
+        unauth = any(
+            tok in err_txt.lower()
+            for tok in (
+                "login",
+                "auth",
+                "session",
+                "credential",
+                "gpg",
+                "not signed",
+                "pinentry",
+                "store",
+                "keyring",
+                "secret service",
+                "dbus",
+                "quotaexceeded",
+                "locked",
+            )
+        )
         return {
             "ok": True if unauth else False,
             "authenticated": False,
             "auth_required": True,
             "path": target,
             "entries": [],
-            "error": "proton-drive auth login required" if unauth else err_txt,
+            "error": "Proton Drive sign-in required" if unauth else err_txt,
         }
     entries: List[Dict[str, Any]] = []
     for ln in out_txt.splitlines():

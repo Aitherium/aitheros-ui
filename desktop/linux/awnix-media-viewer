@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 from pathlib import Path
 import re
 import shutil
@@ -77,9 +78,9 @@ _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
     "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
     ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    "background:transparent;color:#94a3b8;border:none;border-radius:6px;font-size:12px;cursor:pointer;padding:0}"
+    ".win-btn:hover{background:#141824;color:#f1f5f9}"
+    ".win-btn.win-close:hover{background:#f87171;color:#07080b}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -176,20 +177,20 @@ def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
             "name": "AitherOS",
             "kicker_brand": "AITHEROS",
             "kicker_glyph": "◈",
-            "bg_deep": "#111214",
-            "bg_base": "#111214",
-            "bg_surface": "#16181c",
-            "bg_elevated": "#1f2228",
-            "fg": "#e6e8ec",
-            "fg_dim": "#b4bac4",
-            "muted": "#9096a2",
-            "accent": "#6ea8fe",
-            "accent_alt": "#6ea8fe",
-            "good": "#5cb874",
-            "warn": "#e5a83c",
-            "urgent": "#e06c75",
-            "border": "#272b33",
-            "radius": 10,
+            "bg_deep": "#07080b",
+            "bg_base": "#07080b",
+            "bg_surface": "#0c0e13",
+            "bg_elevated": "#141824",
+            "fg": "#f1f5f9",
+            "fg_dim": "#cbd5e1",
+            "muted": "#94a3b8",
+            "accent": "#38bdf8",
+            "accent_alt": "#38bdf8",
+            "good": "#34d399",
+            "warn": "#f5a642",
+            "urgent": "#f87171",
+            "border": "#1e2532",
+            "radius": 12,
         }
     if s == "uprizeos":
         return {
@@ -197,40 +198,40 @@ def default_theme_for_shell(shell: str = "hearth") -> Dict[str, Any]:
             "name": "UprizeOS",
             "kicker_brand": "UPRIZEOS",
             "kicker_glyph": "▲",
-            "bg_deep": "#030508",
-            "bg_base": "#050b0c",
-            "bg_surface": "#0b1617",
-            "bg_elevated": "#112224",
-            "fg": "#eefcf6",
-            "fg_dim": "#b5dcd0",
-            "muted": "#6e998c",
+            "bg_deep": "#07080b",
+            "bg_base": "#07080b",
+            "bg_surface": "#0c0e13",
+            "bg_elevated": "#141824",
+            "fg": "#f1f5f9",
+            "fg_dim": "#cbd5e1",
+            "muted": "#94a3b8",
             "accent": "#34d399",
             "accent_alt": "#38bdf8",
             "good": "#34d399",
-            "warn": "#fbbf24",
+            "warn": "#f5a642",
             "urgent": "#f87171",
             "border": "#183330",
-            "radius": 14,
+            "radius": 12,
         }
     return {
         "ui_shell": "hearth",
         "name": "Hearth",
         "kicker_brand": "HEARTH",
         "kicker_glyph": "✿",
-        "bg_deep": "#040303",
-        "bg_base": "#090706",
-        "bg_surface": "#120e0b",
-        "bg_elevated": "#1c1511",
-        "fg": "#fffaf5",
-        "fg_dim": "#decbc0",
-        "muted": "#8b776b",
+        "bg_deep": "#07080b",
+        "bg_base": "#07080b",
+        "bg_surface": "#0c0e13",
+        "bg_elevated": "#141824",
+        "fg": "#f1f5f9",
+        "fg_dim": "#cbd5e1",
+        "muted": "#94a3b8",
         "accent": "#f4a261",
-        "accent_alt": "#e07a5f",
-        "good": "#7ec8a0",
-        "warn": "#ffcf5c",
-        "urgent": "#f26d5b",
-        "border": "#2a201a",
-        "radius": 14,
+        "accent_alt": "#f5a642",
+        "good": "#34d399",
+        "warn": "#f5a642",
+        "urgent": "#f87171",
+        "border": "#1e2532",
+        "radius": 12,
     }
 
 
@@ -1304,23 +1305,23 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 <style>
   :root {
     color-scheme: dark;
-    --bg-deep: #111214;
-    --bg-base: #111214;
-    --bg-surface: #16181c;
-    --bg-elevated: #1f2228;
-    --fg: #e6e8ec;
-    --fg-dim: #b4bac4;
-    --muted: #9096a2;
-    --accent: #6ea8fe;
-    --accent-alt: #6ea8fe;
-    --good: #5cb874;
-    --warn: #e5a83c;
-    --urgent: #e06c75;
+    --bg-deep: #07080b;
+    --bg-base: #07080b;
+    --bg-surface: #0c0e13;
+    --bg-elevated: #141824;
+    --fg: #f1f5f9;
+    --fg-dim: #cbd5e1;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-alt: #38bdf8;
+    --good: #34d399;
+    --warn: #f5a642;
+    --urgent: #f87171;
     --border: rgba(255, 255, 255, 0.08);
-    --radius: 10px;
-    --accent-rgb: 110, 168, 254;
-    --glass: #16181c;
-    --glass-hi: #1f2228;
+    --radius: 12px;
+    --accent-rgb: 56, 189, 248;
+    --glass: #0c0e13;
+    --glass-hi: #141824;
     --font-sans: "Inter", "Plus Jakarta Sans", "Cantarell", system-ui, -apple-system, sans-serif;
     --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
   }
@@ -1382,11 +1383,11 @@ VIEWER_HTML = r"""<!DOCTYPE html>
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-    height: 32px; padding: 0 11px; border-radius: 10px;
+    height: 32px; padding: 0 11px; border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.09);
     background: rgba(255, 255, 255, 0.045);
     color: var(--fg-dim); font-family: inherit; font-size: 12px; font-weight: 500;
-    cursor: pointer; transition: all 140ms ease; white-space: nowrap;
+    cursor: pointer; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1); white-space: nowrap;
   }
   .btn:hover {
     background: rgba(255, 255, 255, 0.10);
@@ -1415,9 +1416,9 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     border: 1px solid rgba(255, 255, 255, 0.08);
   }
   .tab-btn {
-    height: 26px; padding: 0 11px; border-radius: 9px; border: 1px solid transparent;
+    height: 26px; padding: 0 11px; border-radius: 8px; border: 1px solid transparent;
     background: transparent; color: var(--fg-dim); font: inherit; font-size: 12px; font-weight: 500;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: all 140ms ease;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px; transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .tab-btn:hover { color: var(--fg); background: rgba(255, 255, 255, 0.06); }
   .tab-btn.active {
@@ -1447,7 +1448,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .image-stage img {
     max-width: none; max-height: none;
     transform-origin: center center;
-    border-radius: 4px;
+    border-radius: 6px;
     border: 1px solid var(--border);
     will-change: transform;
     pointer-events: none;
@@ -1464,10 +1465,10 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .nav-arrow {
     position: absolute; top: 50%; transform: translateY(-50%);
     width: 40px; height: 56px; border-radius: 12px;
-    background: rgba(12, 10, 9, 0.56); border: 1px solid rgba(255, 255, 255, 0.10);
+    background: rgba(7, 8, 11, 0.68); border: 1px solid rgba(255, 255, 255, 0.10);
     color: var(--fg); font-size: 20px; cursor: pointer;
     display: flex; align-items: center; justify-content: center;
-    backdrop-filter: blur(10px); opacity: 0.55; transition: all 150ms ease;
+    backdrop-filter: blur(10px); opacity: 0.55; transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
     z-index: 10;
   }
   .nav-arrow:hover { opacity: 1; background: rgba(var(--accent-rgb), 0.24); border-color: rgba(var(--accent-rgb), 0.55); }
@@ -1562,7 +1563,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     width: 74px; accent-color: var(--accent); cursor: pointer;
   }
   .speed-select {
-    height: 30px; padding: 0 8px; border-radius: 9px;
+    height: 30px; padding: 0 8px; border-radius: 8px;
     background: rgba(255, 255, 255, 0.06); color: var(--fg);
     border: 1px solid rgba(255, 255, 255, 0.10);
     font-family: var(--font-mono); font-size: 11.5px; cursor: pointer;
@@ -1573,14 +1574,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     flex: 0 0 auto; height: 76px;
     display: flex; align-items: center; gap: 8px;
     padding: 8px 14px; overflow-x: auto; overflow-y: hidden;
-    background: rgba(8, 6, 6, 0.88);
+    background: rgba(7, 8, 11, 0.90);
     border-top: 1px solid rgba(255, 255, 255, 0.07);
   }
   .film-item {
-    flex: 0 0 auto; width: 92px; height: 58px; border-radius: 9px;
+    flex: 0 0 auto; width: 92px; height: 58px; border-radius: 8px;
     overflow: hidden; position: relative; cursor: pointer;
     border: 1.5px solid rgba(255, 255, 255, 0.09);
-    background: var(--bg-surface); transition: all 140ms ease;
+    background: var(--bg-surface); transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
     display: flex; align-items: center; justify-content: center;
   }
   .film-item:hover { border-color: rgba(var(--accent-rgb), 0.55); transform: translateY(-1px); }
@@ -1590,7 +1591,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .film-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .film-badge {
     position: absolute; right: 4px; bottom: 4px;
-    padding: 1px 5px; border-radius: 5px;
+    padding: 1px 5px; border-radius: 6px;
     background: rgba(0, 0, 0, 0.72); color: var(--fg);
     font-family: var(--font-mono); font-size: 9px; text-transform: uppercase;
   }
@@ -1599,7 +1600,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     flex: 0 0 auto; height: 32px;
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 0 14px;
-    background: rgba(6, 5, 5, 0.94);
+    background: rgba(7, 8, 11, 0.95);
     border-top: 1px solid rgba(255, 255, 255, 0.06);
     font-family: var(--font-mono); font-size: 11px; color: var(--muted);
   }
@@ -1633,7 +1634,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
   }
   .g-thumb-wrap {
-    height: 138px; background: #070606; position: relative;
+    height: 138px; background: #07080b; position: relative;
     overflow: hidden; display: flex; align-items: center; justify-content: center;
   }
   .g-thumb-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -1672,17 +1673,17 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .toast {
     position: fixed; left: 50%; bottom: 52px; transform: translateX(-50%) translateY(14px);
     padding: 9px 16px; border-radius: 12px;
-    background: rgba(18, 14, 12, 0.94);
+    background: rgba(12, 14, 19, 0.95);
     border: 1px solid rgba(var(--accent-rgb), 0.48);
     color: var(--fg); font-size: 12.5px;
     box-shadow: 0 14px 40px rgba(0, 0, 0, 0.65);
     backdrop-filter: blur(16px);
-    opacity: 0; pointer-events: none; transition: all 180ms ease;
+    opacity: 0; pointer-events: none; transition: opacity 180ms cubic-bezier(0.22, 1, 0.36, 1), transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
     z-index: 100; display: flex; align-items: center; gap: 10px;
   }
   .toast.show { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }
   .toast-act {
-    padding: 3px 9px; border-radius: 7px; border: 1px solid rgba(var(--accent-rgb), 0.55);
+    padding: 3px 9px; border-radius: 6px; border: 1px solid rgba(var(--accent-rgb), 0.55);
     background: rgba(var(--accent-rgb), 0.22); color: var(--fg); cursor: pointer;
     font: inherit; font-size: 11.5px; font-weight: 600;
   }
@@ -1706,14 +1707,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.45); color: #6ee7b7;
   }
   .review-input {
-    height: 30px; min-width: 190px; max-width: 260px; padding: 0 10px; border-radius: 9px;
+    height: 30px; min-width: 190px; max-width: 260px; padding: 0 10px; border-radius: 8px;
     background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.12);
     color: var(--fg); font-family: var(--font-mono); font-size: 11.5px; outline: none;
   }
   .review-input:focus { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
   .review-dir-pill {
     display: inline-flex; align-items: center; gap: 6px; max-width: 260px;
-    height: 30px; padding: 0 10px; border-radius: 9px; cursor: pointer;
+    height: 30px; padding: 0 10px; border-radius: 8px; cursor: pointer;
     background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.10);
     color: var(--fg-dim); font-family: var(--font-mono); font-size: 11px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -1742,7 +1743,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     height: 30px; padding: 0 9px; border-radius: 8px;
     border: 1px solid rgba(255, 255, 255, 0.08); background: rgba(255, 255, 255, 0.04);
     color: var(--fg-dim); font: 600 11.5px var(--font-sans); cursor: pointer;
-    display: inline-flex; align-items: center; gap: 5px; transition: all 120ms ease;
+    display: inline-flex; align-items: center; gap: 5px; transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), border-color 120ms cubic-bezier(0.22, 1, 0.36, 1), color 120ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .mtool:hover { background: rgba(255, 255, 255, 0.10); color: var(--fg); border-color: rgba(var(--accent-rgb), 0.38); }
   .mtool.active { background: rgba(var(--accent-rgb), 0.16); border-color: var(--accent); color: var(--fg); }
@@ -1795,26 +1796,26 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   .set-lbl { font-family: var(--font-mono); font-size: 10.5px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; }
   .set-row { display: flex; align-items: center; gap: 6px; }
   .set-input {
-    flex: 1 1 auto; height: 32px; padding: 0 10px; border-radius: 9px;
+    flex: 1 1 auto; height: 32px; padding: 0 10px; border-radius: 8px;
     background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.11);
     color: var(--fg); font-family: var(--font-mono); font-size: 11.5px; outline: none;
   }
   .set-input:focus { border-color: var(--accent); }
   .seg-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
   .seg-btn {
-    height: 32px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.10);
+    height: 32px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.10);
     background: rgba(255, 255, 255, 0.04); color: var(--fg-dim); font: 600 11.5px var(--font-sans); cursor: pointer;
   }
   .seg-btn.active { background: rgba(var(--accent-rgb), 0.20); border-color: var(--accent); color: #fff; }
   .set-toggle {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 8px 10px; border-radius: 10px; background: rgba(255, 255, 255, 0.03);
+    padding: 8px 10px; border-radius: 8px; background: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.07); cursor: pointer; font-size: 12.5px; color: var(--fg-dim);
   }
   .set-toggle input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
   .vision-out {
     flex: 1 1 auto; white-space: pre-wrap; user-select: text; line-height: 1.55;
-    padding: 12px; border-radius: 10px; background: rgba(255, 255, 255, 0.035);
+    padding: 12px; border-radius: 8px; background: rgba(255, 255, 255, 0.035);
     border: 1px solid rgba(255, 255, 255, 0.08); color: var(--fg); font-size: 12.5px;
     overflow-y: auto; min-height: 180px;
   }
@@ -1823,6 +1824,14 @@ VIEWER_HTML = r"""<!DOCTYPE html>
   ::-webkit-scrollbar { height: 6px; width: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
   ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+
+  :focus-visible { outline: 2px solid var(--accent, #38bdf8); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+  }
+  [data-reduce-motion="true"] *, [data-reduce-motion="true"] *::before, [data-reduce-motion="true"] *::after {
+    animation-duration: 0.01ms !important; transition-duration: 0.01ms !important;
+  }
 </style>
 </head>
 <body>
@@ -1924,18 +1933,18 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       <button class="mtool" data-mtool="text" type="button" title="Text Callout (T)">T Text</button>
       <button class="mtool" data-mtool="step" type="button" title="Auto-numbered Step Badge (N)">① Step</button>
       <button class="mtool" data-mtool="blur" type="button" title="Pixelate / Redact sensitive text (B)">▦ Redact</button>
-      <button class="mtool" data-mtool="spotlight" type="button" title="Spotlight focus area (S)">◎ Spotlight</button>
+      <button class="mtool" data-mtool="spotlight" type="button" title="Focus area highlight (S)">◎ Focus Box</button>
       <button class="mtool" data-mtool="crop" type="button" title="Interactive Crop (C)">⬚ Crop</button>
     </div>
     <div class="markup-group">
-      <button class="swatch active" data-color="#6ea8fe" style="background:#6ea8fe" title="Accent Blue"></button>
+      <button class="swatch active" data-color="#38bdf8" style="background:#38bdf8" title="Obsidian Cyan"></button>
       <button class="swatch" data-color="#FB7185" style="background:#FB7185" title="Rose Red"></button>
       <button class="swatch" data-color="#FBBF24" style="background:#FBBF24" title="Amber"></button>
       <button class="swatch" data-color="#34D399" style="background:#34D399" title="Emerald"></button>
       <button class="swatch" data-color="#94A3B8" style="background:#94A3B8" title="Slate"></button>
       <button class="swatch" data-color="#FFFFFF" style="background:#FFFFFF" title="White"></button>
       <button class="swatch" data-color="#0B0E14" style="background:#0B0E14" title="Obsidian"></button>
-      <input id="markup-color-custom" type="color" value="#6ea8fe" style="width:24px;height:24px;border:none;background:transparent;cursor:pointer;" title="Custom color" />
+      <input id="markup-color-custom" type="color" value="#38bdf8" style="width:24px;height:24px;border:none;background:transparent;cursor:pointer;" title="Custom color" />
       <input id="markup-size" type="range" min="2" max="16" value="4" style="width:68px;accent-color:var(--accent);" title="Stroke width" />
       <button id="btn-markup-frame" class="mtool" type="button" title="Toggle Dark Glass presentation frame & rounded corners">✦ Frame</button>
       <button id="btn-markup-crop-apply" class="mtool active" type="button" hidden>✓ Apply Crop</button>
@@ -2914,7 +2923,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     destDir: "",
     markupOn: false,
     tool: "arrow",
-    color: "#6ea8fe",
+    color: "#38bdf8",
     strokeWidth: 4,
     frameOn: false,
     items: [],
@@ -3117,7 +3126,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       for (const sp of spotlights) {
         const rx = Math.min(sp.x1, sp.x2), ry = Math.min(sp.y1, sp.y2);
         const rw = Math.abs(sp.x2 - sp.x1), rh = Math.abs(sp.y2 - sp.y1);
-        ctx.strokeStyle = sp.color || "#6ea8fe";
+        ctx.strokeStyle = sp.color || "#38bdf8";
         ctx.lineWidth = Math.max(2, sp.width || 3);
         ctx.strokeRect(rx, ry, rw, rh);
       }
@@ -3128,8 +3137,8 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       if (it.type === "spotlight") continue;
       ctx.save();
       const sw = Math.max(2, Number(it.width || 4));
-      ctx.strokeStyle = it.color || "#6ea8fe";
-      ctx.fillStyle = it.color || "#6ea8fe";
+      ctx.strokeStyle = it.color || "#38bdf8";
+      ctx.fillStyle = it.color || "#38bdf8";
       ctx.lineWidth = sw;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -3213,7 +3222,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
         ctx.strokeStyle = "#080b12";
         ctx.lineWidth = 2.5;
         ctx.stroke();
-        ctx.fillStyle = it.color === "#FFFFFF" || it.color === "#FBBF24" || it.color === "#6ea8fe" || it.color === "#34D399" ? "#07090e" : "#ffffff";
+        ctx.fillStyle = it.color === "#FFFFFF" || it.color === "#FBBF24" || it.color === "#38bdf8" || it.color === "#34D399" ? "#07090e" : "#ffffff";
         ctx.font = `800 ${Math.round(r * 1.15)}px Inter, sans-serif`;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
@@ -3227,10 +3236,10 @@ VIEWER_HTML = r"""<!DOCTYPE html>
         ctx.beginPath();
         ctx.roundRect(it.x1 - padX, it.y1 - fs - padY + 4, tw + padX * 2, fs + padY * 2, 8);
         ctx.fill();
-        ctx.strokeStyle = it.color || "#6ea8fe";
+        ctx.strokeStyle = it.color || "#38bdf8";
         ctx.lineWidth = 2;
         ctx.stroke();
-        ctx.fillStyle = it.color || "#6ea8fe";
+        ctx.fillStyle = it.color || "#38bdf8";
         ctx.fillText(it.text, it.x1, it.y1);
       }
       ctx.restore();
@@ -3246,7 +3255,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
       ctx.rect(0, 0, cb.w, cb.h);
       ctx.rect(rx + rw, ry, -rw, rh);
       ctx.fill("evenodd");
-      ctx.strokeStyle = "#6ea8fe";
+      ctx.strokeStyle = "#38bdf8";
       ctx.lineWidth = 2.5;
       ctx.setLineDash([7, 5]);
       ctx.strokeRect(rx, ry, rw, rh);
@@ -3310,7 +3319,7 @@ VIEWER_HTML = r"""<!DOCTYPE html>
     if (studio.markupOn) {
       studio.baseImg = dom.stageImg;
       layoutMarkupCanvas();
-      dom.shortcutsHint.textContent = "A Arrow · R Rect · O Circle · P Pen · H Highlight · T Text · N Step · B Redact · S Spotlight · C Crop · Ctrl+Z Undo · Ctrl+S Save";
+      dom.shortcutsHint.textContent = "A Arrow · R Rect · O Circle · P Pen · H Highlight · T Text · N Step · B Redact · S Focus · C Crop · Ctrl+Z Undo · Ctrl+S Save";
     } else {
       dom.shortcutsHint.textContent = "E Markup · Scroll zoom · Drag pan · 0 Fit · 1 100% · R Rotate · ←/→ Step · F Fullscreen";
       resetImageFit();
@@ -4595,7 +4604,7 @@ if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
 
             webview.connect("load-changed", _on_load_changed)
             rgba = Gdk.RGBA()
-            if rgba.parse(str(theme.get("bg_deep") or "#040303")):
+            if rgba.parse(str(theme.get("bg_deep") or "#07080b")):
                 webview.set_background_color(rgba)
             webview.set_hexpand(True)
             webview.set_vexpand(True)
@@ -4608,6 +4617,8 @@ if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
             def _watch_theme() -> bool:
                 if self.webview is None:
                     return False
+                if self.win is not None and not self.win.is_visible():
+                    return True
                 th = load_active_darkglass_theme()
                 mt = float(th.get("mtime") or 0.0)
                 if mt != self._last_theme_mtime:
@@ -4620,7 +4631,7 @@ if _GTK_AVAILABLE and _WEBKIT_AVAILABLE:
                         pass
                 return True
 
-            GLib.timeout_add(2500, _watch_theme)
+            GLib.timeout_add(5000, _watch_theme)
             webview.load_uri(self.local_url)
             win.present()
 

@@ -17,12 +17,15 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
     _wm_s = str(_wm_dir)
@@ -43,22 +46,22 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
             {"id": "back", "icon": "←", "label": "Back", "hint": "Alt+←", "kind": "shortcut", "arg": "ALT, Left"},
             {"id": "forward", "icon": "→", "label": "Forward", "hint": "Alt+→", "kind": "shortcut", "arg": "ALT, Right"},
             {"id": "reload", "icon": "↻", "label": "Reload", "hint": "Ctrl+R", "kind": "shortcut", "arg": "CTRL, R"},
-            {"id": "open_full", "icon": "⬔", "label": "Open in Full Browser Window", "hint": "URL + Tabs", "kind": "open_full", "arg": ""},
-            {"id": "new_tab", "icon": "+", "label": "New Tab", "hint": "Normal Window", "kind": "browser_url", "arg": "chrome://newtab"},
-            {"id": "new_win", "icon": "□", "label": "New Window", "hint": "Full Chrome", "kind": "new_window", "arg": "chrome://newtab"},
+            {"id": "open_full", "icon": "⬔", "label": "Open in Full Browser Window", "hint": "Tabs + URL", "kind": "open_full", "arg": ""},
+            {"id": "new_tab", "icon": "+", "label": "New Tab", "hint": "Ctrl+T", "kind": "browser_url", "arg": "chrome://newtab"},
+            {"id": "new_win", "icon": "□", "label": "New Window", "hint": "Full Window", "kind": "new_window", "arg": "chrome://newtab"},
             {"id": "incognito", "icon": "◈", "label": "New Incognito Window", "hint": "Private", "kind": "incognito", "arg": "chrome://newtab"},
         ],
     ),
     (
         "BROWSER PAGES",
         [
-            {"id": "downloads", "icon": "↓", "label": "Downloads", "hint": "chrome://downloads", "kind": "browser_url", "arg": "chrome://downloads"},
-            {"id": "downloads_dir", "icon": "▤", "label": "Open ~/Downloads Folder", "hint": "File Manager", "kind": "open_downloads_dir", "arg": ""},
-            {"id": "history", "icon": "◷", "label": "History", "hint": "chrome://history", "kind": "browser_url", "arg": "chrome://history"},
-            {"id": "bookmarks", "icon": "★", "label": "Bookmarks", "hint": "chrome://bookmarks", "kind": "browser_url", "arg": "chrome://bookmarks"},
-            {"id": "extensions", "icon": "❖", "label": "Extensions", "hint": "chrome://extensions", "kind": "browser_url", "arg": "chrome://extensions"},
-            {"id": "settings", "icon": "⚙", "label": "Settings", "hint": "chrome://settings", "kind": "browser_url", "arg": "chrome://settings"},
-            {"id": "passwords", "icon": "◆", "label": "Passwords & Autofill", "hint": "Password Mgr", "kind": "browser_url", "arg": "chrome://password-manager/passwords"},
+            {"id": "downloads", "icon": "↓", "label": "Downloads", "hint": "Ctrl+J", "kind": "browser_url", "arg": "chrome://downloads"},
+            {"id": "downloads_dir", "icon": "▤", "label": "Open Downloads Folder", "hint": "Files", "kind": "open_downloads_dir", "arg": ""},
+            {"id": "history", "icon": "◷", "label": "History", "hint": "Ctrl+H", "kind": "browser_url", "arg": "chrome://history"},
+            {"id": "bookmarks", "icon": "★", "label": "Bookmarks", "hint": "Ctrl+Shift+O", "kind": "browser_url", "arg": "chrome://bookmarks"},
+            {"id": "extensions", "icon": "❖", "label": "Extensions", "hint": "Add-ons", "kind": "browser_url", "arg": "chrome://extensions"},
+            {"id": "settings", "icon": "⚙", "label": "Settings", "hint": "Preferences", "kind": "browser_url", "arg": "chrome://settings"},
+            {"id": "passwords", "icon": "◆", "label": "Passwords & Autofill", "hint": "Vault", "kind": "browser_url", "arg": "chrome://password-manager/passwords"},
         ],
     ),
     (
@@ -69,7 +72,7 @@ MENU_SECTIONS: List[Tuple[str, List[Dict[str, str]]]] = [
             {"id": "zoom_out", "icon": "−", "label": "Zoom Out", "hint": "Ctrl+-", "kind": "shortcut", "arg": "CTRL, minus"},
             {"id": "zoom_reset", "icon": "○", "label": "Zoom Reset", "hint": "Ctrl+0", "kind": "shortcut", "arg": "CTRL, 0"},
             {"id": "zoom_in", "icon": "+", "label": "Zoom In", "hint": "Ctrl++", "kind": "shortcut", "arg": "CTRL, equal"},
-            {"id": "devtools", "icon": "⌘", "label": "DevTools", "hint": "Ctrl+Shift+I", "kind": "shortcut", "arg": "CTRL SHIFT, I"},
+            {"id": "devtools", "icon": "{}", "label": "DevTools", "hint": "Ctrl+Shift+I", "kind": "shortcut", "arg": "CTRL SHIFT, I"},
             {"id": "copy_url", "icon": "≡", "label": "Copy Page URL", "hint": "Clipboard", "kind": "copy_url", "arg": ""},
         ],
     ),
@@ -354,17 +357,258 @@ def execute_menu_item(item: Dict[str, str], active_win: Optional[Dict[str, Any]]
             _osd("⎘ Copy URL Sent", "Focused address bar & copied")
 
 
-def _run_menu() -> int:
-    if PID_FILE.is_file():
+def _resolve_bm_theme(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve canonical Obsidian DarkGlass palette + tenant accent for the browser menu."""
+    home_dir = home if home is not None else Path.home()
+    acc = "#38BDF8"
+    kicker_brand = "AITHERIUM"
+    bg_deep = "#07080B"
+    bg_surface = "#0C0E13"
+    try:
+        for p in (home_dir / ".aither/workspace.json", home_dir / ".aither/desk-tenant.json"):
+            if p.is_file():
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict):
+                    raw_a = str(d.get("accent") or "").strip()
+                    if raw_a.startswith("#") and len(raw_a) == 7:
+                        acc = raw_a.upper()
+                        b = str(d.get("brand") or d.get("name") or "").strip()
+                        if b:
+                            kicker_brand = b.upper()
+    except Exception:
+        pass
+    try:
+        dg_p = home_dir / ".config/awnix/theme/darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                raw_a = str(dg.get("accent") or "").strip()
+                if raw_a.startswith("#") and len(raw_a) == 7:
+                    acc = raw_a.upper()
+                raw_kb = str(dg.get("kicker_brand") or "").strip()
+                if raw_kb and kicker_brand == "AITHERIUM":
+                    kicker_brand = raw_kb.upper()
+                for k, var in (("bg_deep", "bg_deep"), ("bg_surface", "bg_surface")):
+                    v = str(dg.get(k) or "").strip()
+                    if v.startswith("#") and len(v) == 7:
+                        if var == "bg_deep":
+                            bg_deep = v
+                        else:
+                            bg_surface = v
+    except Exception:
+        pass
+    h = acc.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    dh = bg_deep.lstrip("#")
+    dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+    return {
+        "accent": acc,
+        "r": r,
+        "g": g,
+        "b": b,
+        "kicker_brand": kicker_brand,
+        "bg_deep": bg_deep,
+        "bg_surface": bg_surface,
+        "dr": dr,
+        "dg": dg_c,
+        "db": db,
+    }
+
+
+def _is_reduce_motion_enabled(home: Optional[Path] = None) -> bool:
+    """Return True when reduced motion is enabled via env or ~/.config/awnix/desktop.json."""
+    env_v = str(os.environ.get("AWNIX_REDUCE_MOTION") or "").strip().lower()
+    if env_v in ("1", "true", "yes", "on"):
+        return True
+    if env_v in ("0", "false", "no", "off"):
+        return False
+    home_dir = home if home is not None else Path.home()
+    try:
+        cfg_p = home_dir / ".config/awnix/desktop.json"
+        if cfg_p.is_file():
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(cfg, dict):
+                if cfg.get("reduce_motion") is True or cfg.get("reduced_motion") is True:
+                    return True
+                a11y = cfg.get("accessibility")
+                if isinstance(a11y, dict) and (
+                    a11y.get("reduce_motion") is True or a11y.get("reduced_motion") is True
+                ):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def build_browser_menu_css(
+    bm_th: Optional[Dict[str, Any]] = None,
+    *,
+    reduce_motion: bool = False,
+) -> bytes:
+    """Build canonical Obsidian DarkGlass GTK4 CSS with strict {6,8,12,16,999}px radii."""
+    th = bm_th if bm_th is not None else _resolve_bm_theme()
+    trans_css = (
+        "transition: none;"
+        if reduce_motion
+        else (
+            "transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), "
+            "border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), "
+            "color 140ms cubic-bezier(0.22, 1, 0.36, 1);"
+        )
+    )
+    return f"""
+    window, .background {{ background: transparent; }}
+    .bm-panel {{
+      background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-top: 2px solid {th['accent']};
+      border-radius: 16px;
+      padding: 13px 14px 11px 14px;
+      min-width: 312px;
+      box-shadow: 0 20px 52px rgba(0, 0, 0, 0.80), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      font-family: "Inter", "Noto Sans", sans-serif;
+    }}
+    .bm-kicker {{
+      color: {th['accent']};
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+    }}
+    .bm-title {{
+      color: #F1F5F9;
+      font-family: "Inter", "Noto Sans", sans-serif;
+      font-size: 14px;
+      font-weight: 700;
+    }}
+    .bm-url {{
+      color: #7B8BA1;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+    }}
+    .bm-divider {{
+      min-height: 1px;
+      background-color: rgba(255, 255, 255, 0.08);
+      margin: 4px 0 2px 0;
+    }}
+    button.bm-close {{
+      background-color: rgba(255, 255, 255, 0.04);
+      background-image: none;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 8px;
+      color: #94A3B8;
+      font-size: 15px;
+      min-width: 28px;
+      min-height: 26px;
+      padding: 0 6px;
+      {trans_css}
+    }}
+    button.bm-close:hover {{
+      background-color: rgba(248, 113, 113, 0.16);
+      border-color: rgba(248, 113, 113, 0.55);
+      color: #FCA5A5;
+    }}
+    button.bm-close:focus-visible {{
+      outline: 2px solid {th['accent']};
+      outline-offset: 1px;
+      color: #F1F5F9;
+    }}
+    .bm-sec {{
+      color: #94A3B8;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 1.2px;
+      padding: 6px 4px 2px 4px;
+    }}
+    button.bm-item {{
+      background-color: rgba(12, 14, 19, 0.78);
+      background-image: none;
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 8px;
+      padding: 6px 9px;
+      color: #F1F5F9;
+      font-size: 12px;
+      font-weight: 500;
+      {trans_css}
+    }}
+    button.bm-item:hover {{
+      background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.14);
+      border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.45);
+      color: #FFFFFF;
+    }}
+    button.bm-item:focus-visible {{
+      background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
+      border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.55);
+      outline: 2px solid {th['accent']};
+      outline-offset: 1px;
+      color: #FFFFFF;
+    }}
+    .bm-ico {{
+      color: {th['accent']};
+      font-family: "JetBrains Mono", monospace;
+      font-size: 12px;
+      min-width: 18px;
+    }}
+    .bm-hint {{
+      color: #94A3B8;
+      background-color: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+      padding: 1px 6px;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 10px;
+    }}
+    .bm-footer {{
+      color: #7B8BA1;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 9.5px;
+      padding-top: 4px;
+    }}
+    """.encode("utf-8")
+
+
+def toggle_existing_browser_menu(
+    pid_path: Optional[Path] = None,
+    *,
+    kill_fn: Callable[[int, int], Any] = os.kill,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Close an already-open awnix-browser-menu instance after verifying /proc cmdline."""
+    pfile = pid_path if pid_path is not None else PID_FILE
+    if not pfile.is_file():
+        return False
+    try:
+        old_pid = int(pfile.read_text(encoding="utf-8", errors="ignore").strip())
+    except (OSError, ValueError):
+        pfile.unlink(missing_ok=True)
+        return False
+    if old_pid <= 0 or old_pid == os.getpid():
+        return False
+    if proc_root.is_dir():
+        cmdline_p = proc_root / str(old_pid) / "cmdline"
         try:
-            old_pid = int(PID_FILE.read_text().strip())
-            if old_pid != os.getpid():
-                os.kill(old_pid, 15)
-                PID_FILE.unlink(missing_ok=True)
-                return 0
-        except (ValueError, ProcessLookupError, PermissionError):
-            PID_FILE.unlink(missing_ok=True)
-    PID_FILE.write_text(str(os.getpid()))
+            cmdline = cmdline_p.read_bytes().decode("utf-8", errors="ignore")
+        except OSError:
+            pfile.unlink(missing_ok=True)
+            return False
+        if "awnix-browser-menu" not in cmdline:
+            pfile.unlink(missing_ok=True)
+            return False
+    try:
+        kill_fn(old_pid, int(signal.SIGTERM))
+        pfile.unlink(missing_ok=True)
+        return True
+    except (ProcessLookupError, PermissionError, OSError):
+        pfile.unlink(missing_ok=True)
+        return False
+
+
+def _run_menu() -> int:
+    if toggle_existing_browser_menu():
+        return 0
+    PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
 
     active_win = hypr_json(["activewindow"]) or {}
 
@@ -388,147 +632,9 @@ def _run_menu() -> int:
     except Exception:
         layer_shell = None
 
-    def _resolve_bm_theme() -> Dict[str, Any]:
-        acc = "#38BDF8"
-        kicker_brand = "AITHERIUM"
-        bg_deep = "#07080B"
-        bg_surface = "#0C0E13"
-        try:
-            for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
-                if p.is_file():
-                    d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
-                    if isinstance(d, dict):
-                        raw_a = str(d.get("accent") or "").strip()
-                        if raw_a.startswith("#") and len(raw_a) == 7:
-                            acc = raw_a.upper()
-                            b = str(d.get("brand") or d.get("name") or "").strip()
-                            if b:
-                                kicker_brand = b.upper()
-        except Exception:
-            pass
-        try:
-            dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
-            if dg_p.is_file():
-                dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
-                if isinstance(dg, dict):
-                    raw_a = str(dg.get("accent") or "").strip()
-                    if raw_a.startswith("#") and len(raw_a) == 7:
-                        acc = raw_a.upper()
-                    raw_kb = str(dg.get("kicker_brand") or "").strip()
-                    if raw_kb and kicker_brand == "AITHERIUM":
-                        kicker_brand = raw_kb.upper()
-                    for k, var in (("bg_deep", "bg_deep"), ("bg_surface", "bg_surface")):
-                        v = str(dg.get(k) or "").strip()
-                        if v.startswith("#") and len(v) == 7:
-                            if var == "bg_deep":
-                                bg_deep = v
-                            else:
-                                bg_surface = v
-        except Exception:
-            pass
-        h = acc.lstrip("#")
-        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-        dh = bg_deep.lstrip("#")
-        dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
-        return {
-            "accent": acc, "r": r, "g": g, "b": b,
-            "kicker_brand": kicker_brand, "bg_deep": bg_deep, "bg_surface": bg_surface,
-            "dr": dr, "dg": dg_c, "db": db,
-        }
-
     bm_th = _resolve_bm_theme()
-    CSS = f"""
-    window, .background {{ background: transparent; }}
-    .bm-panel {{
-      background: rgba({bm_th['dr']}, {bm_th['dg']}, {bm_th['db']}, 0.96);
-      border: 1px solid rgba(255, 255, 255, 0.11);
-      border-top: 2px solid {bm_th['accent']};
-      border-radius: 14px;
-      padding: 13px 14px 11px 14px;
-      min-width: 304px;
-      box-shadow: 0 20px 52px rgba(0, 0, 0, 0.80);
-      font-family: "Inter", "Noto Sans", sans-serif;
-    }}
-    .bm-kicker {{
-      color: {bm_th['accent']};
-      font-family: "JetBrains Mono", monospace;
-      font-size: 9.5px;
-      font-weight: 700;
-      letter-spacing: 1.5px;
-    }}
-    .bm-title {{
-      color: #F8FAFC;
-      font-family: "Inter", "Noto Sans", sans-serif;
-      font-size: 14px;
-      font-weight: 700;
-    }}
-    .bm-url {{
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 9.5px;
-    }}
-    .bm-divider {{
-      min-height: 1px;
-      background-color: rgba(255, 255, 255, 0.08);
-      margin: 4px 0 2px 0;
-    }}
-    button.bm-close {{
-      background: rgba(255, 255, 255, 0.04);
-      background-image: none;
-      border: 1px solid rgba(255, 255, 255, 0.11);
-      border-radius: 7px;
-      color: #94A3B8;
-      font-size: 15px;
-      min-width: 26px;
-      min-height: 24px;
-      padding: 0 6px;
-    }}
-    button.bm-close:hover {{
-      background: rgba(248, 113, 113, 0.16);
-      border-color: rgba(248, 113, 113, 0.55);
-      color: #FCA5A5;
-    }}
-    .bm-sec {{
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 9.5px;
-      font-weight: 700;
-      letter-spacing: 1.2px;
-      padding: 6px 4px 2px 4px;
-    }}
-    button.bm-item {{
-      background: rgba(12, 14, 19, 0.72);
-      background-image: none;
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 8px;
-      padding: 6px 9px;
-      color: #E2E8F0;
-      font-size: 12px;
-      font-weight: 500;
-    }}
-    button.bm-item:hover {{
-      background: rgba({bm_th['r']}, {bm_th['g']}, {bm_th['b']}, 0.12);
-      border-color: rgba({bm_th['r']}, {bm_th['g']}, {bm_th['b']}, 0.42);
-      color: #FFFFFF;
-    }}
-    .bm-ico {{
-      color: {bm_th['accent']};
-      font-family: "JetBrains Mono", monospace;
-      font-size: 12px;
-      min-width: 18px;
-    }}
-    .bm-hint {{
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
-    }}
-    .bm-footer {{
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 9.5px;
-      padding-top: 4px;
-    }}
-    """.encode("utf-8")
+    reduce_motion = _is_reduce_motion_enabled()
+    CSS = build_browser_menu_css(bm_th, reduce_motion=reduce_motion)
 
     app = Gtk.Application(
         application_id=f"com.aitherium.awnix.browsermenu.p{os.getpid()}",
@@ -560,7 +666,7 @@ def _run_menu() -> int:
             ):
                 layer_shell.set_anchor(win, edge, True)
         else:
-            win.set_default_size(320, 620)
+            win.set_default_size(324, 640)
 
         backdrop = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
         backdrop.set_hexpand(True)
@@ -589,7 +695,7 @@ def _run_menu() -> int:
         hdr_l.append(k_lbl)
         hdr_l.append(t_lbl)
         if url_preview:
-            u_lbl = Gtk.Label(label=url_preview[:38], xalign=0.0)
+            u_lbl = Gtk.Label(label=url_preview[:40], xalign=0.0)
             u_lbl.add_css_class("bm-url")
             hdr_l.append(u_lbl)
         x_btn = Gtk.Button(label="×")
@@ -605,6 +711,7 @@ def _run_menu() -> int:
         div_top.add_css_class("bm-divider")
         panel.append(div_top)
 
+        menu_buttons: List[Gtk.Button] = []
         for sec_name, items in MENU_SECTIONS:
             sl = Gtk.Label(label=sec_name, xalign=0.0)
             sl.add_css_class("bm-sec")
@@ -630,15 +737,16 @@ def _run_menu() -> int:
 
                 btn.connect("clicked", _on_click)
                 panel.append(btn)
+                menu_buttons.append(btn)
 
         div_bot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
         div_bot.add_css_class("bm-divider")
         panel.append(div_bot)
         ftr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        fl = Gtk.Label(label="Esc Close · Click outside", xalign=0.0)
+        fl = Gtk.Label(label="Esc Close · ↑↓ Navigate", xalign=0.0)
         fl.add_css_class("bm-footer")
         fl.set_hexpand(True)
-        fr = Gtk.Label(label="DARK GLASS", xalign=1.0)
+        fr = Gtk.Label(label="OBSIDIAN", xalign=1.0)
         fr.add_css_class("bm-footer")
         ftr_row.append(fl)
         ftr_row.append(fr)
@@ -657,19 +765,79 @@ def _run_menu() -> int:
             bg_c.connect("pressed", lambda *_: win.close())
             sp.add_controller(bg_c)
 
+        def _focus_step(delta: int) -> bool:
+            if not menu_buttons:
+                return False
+            cur = win.get_focus()
+            try:
+                idx = menu_buttons.index(cur)  # type: ignore[arg-type]
+                nxt = (idx + delta) % len(menu_buttons)
+            except ValueError:
+                nxt = 0 if delta > 0 else len(menu_buttons) - 1
+            menu_buttons[nxt].grab_focus()
+            return True
+
+        def _on_key_pressed(_c: Any, kv: int, _kc: int, _m: Any) -> bool:
+            if kv == Gdk.KEY_Escape:
+                win.close()
+                return True
+            if kv in (Gdk.KEY_Down, Gdk.KEY_Tab):
+                return _focus_step(1)
+            if kv in (Gdk.KEY_Up, Gdk.KEY_ISO_Left_Tab):
+                return _focus_step(-1)
+            if kv == Gdk.KEY_Home and menu_buttons:
+                menu_buttons[0].grab_focus()
+                return True
+            if kv == Gdk.KEY_End and menu_buttons:
+                menu_buttons[-1].grab_focus()
+                return True
+            return False
+
         keys = Gtk.EventControllerKey.new()
-        keys.connect("key-pressed", lambda _c, kv, _kc, _m: (win.close(), True)[1] if kv == Gdk.KEY_Escape else False)
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", _on_key_pressed)
         win.add_controller(keys)
+
+        seen_active = {"v": False}
+        blur_timer = {"id": 0}
+
+        def _on_active_notify(w: Gtk.ApplicationWindow, _pspec: Any) -> None:
+            if w.is_active():
+                seen_active["v"] = True
+                if blur_timer["id"]:
+                    GLib.source_remove(blur_timer["id"])
+                    blur_timer["id"] = 0
+            elif seen_active["v"]:
+                if blur_timer["id"]:
+                    GLib.source_remove(blur_timer["id"])
+
+                def _close_if_inactive() -> bool:
+                    blur_timer["id"] = 0
+                    if not w.is_active():
+                        w.close()
+                    return False
+
+                blur_timer["id"] = GLib.timeout_add(85, _close_if_inactive)
+
+        win.connect("notify::is-active", _on_active_notify)
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, int(sig), lambda: (win.close(), False)[1])
+            except Exception:
+                pass
 
         win.set_child(backdrop)
         win.present()
+        if menu_buttons:
+            menu_buttons[0].grab_focus()
 
     app.connect("activate", _on_activate)
     try:
         app.run([])
     finally:
         try:
-            if PID_FILE.is_file() and PID_FILE.read_text().strip() == str(os.getpid()):
+            if PID_FILE.is_file() and PID_FILE.read_text(encoding="utf-8", errors="ignore").strip() == str(os.getpid()):
                 PID_FILE.unlink(missing_ok=True)
         except OSError:
             pass
@@ -685,6 +853,9 @@ def _self_test() -> int:
     cmd = build_browser_open_cmd("chrome://downloads", has_normal_window=False, browser_bin="chromium-browser")
     assert "--new-window" in cmd and "--app=" not in " ".join(cmd) and "chrome://downloads" in cmd
     assert is_browser_class("chrome-antigravity.google.com__u_1-Default") is True
+    css_norm = build_browser_menu_css(reduce_motion=False)
+    css_red = build_browser_menu_css(reduce_motion=True)
+    assert b":focus-visible" in css_norm and b"transition: none;" in css_red
 
     import gi
 
@@ -693,7 +864,7 @@ def _self_test() -> int:
     from gi.repository import Gtk4LayerShell
 
     assert Gtk4LayerShell is not None
-    print(f"awnix-browser-menu --self-test: PASS ({len(all_ids)} items across {len(MENU_SECTIONS)} sections; CDP/URL + full-window open + Gtk4LayerShell verified)")
+    print(f"awnix-browser-menu --self-test: PASS ({len(all_ids)} items across {len(MENU_SECTIONS)} sections; CDP/URL + full-window open + Obsidian CSS + Gtk4LayerShell verified)")
     return 0
 
 

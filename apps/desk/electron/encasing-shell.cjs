@@ -32,6 +32,7 @@ const shellTelemetry = require("./shell-telemetry.cjs");
 const harnessBridge = require("./harness-bridge.cjs");
 const awCli = require("./aw-cli.cjs");
 const { internalCaOptionsForHost } = require("./internal-ca.cjs");
+const bgHibernation = require("./background-hibernation.cjs");
 
 function spawnDetached(bin, args, opts = {}) {
   if (process.env.AWNIX_HEADLESS_TEST_GUARD === "1") {
@@ -6557,9 +6558,10 @@ function createEncasingShell({
         preload: path.join(__dirname, "encasing-shell-preload.cjs"),
         contextIsolation: true,
         nodeIntegration: false,
-        backgroundThrottling: false,
+        backgroundThrottling: true,
       },
     });
+    bgHibernation.attachWindowHibernation(dictateWin, { allowUnthrottledVisible: true });
     dictateWin.setAlwaysOnTop(true, "screen-saver");
     dictateWin.loadFile(path.join(__dirname, "encasing-shell-dictate.html"), {
       query: { mode: effectiveMode },

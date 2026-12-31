@@ -34,19 +34,58 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 PROTOCOL_VERSION = "2025-06-18"
 USER_AGENT = "awstorage/1.0 awnix-strata-indexer/1.0"
 DEFAULT_REMOTE_GATEWAY = "https://gateway.aitherium.com/mcp"
 DEFAULT_LOCAL_GATEWAY = "http://127.0.0.1:8182/mcp"
 MIN_REAL_VOLUME_BYTES = 256 * 1024 * 1024  # 256 MiB (skip empty card readers / tiny EFI)
+PRUNE_DIR_NAMES: Tuple[str, ...] = (
+    "node_modules",
+    ".git",
+    ".next",
+    ".cache",
+    "target",
+    "__pycache__",
+    ".worktrees",
+    ".venv",
+    "venv",
+    ".cargo",
+    ".rustup",
+    "containers",
+    "flatpak",
+    "pnpm",
+    "dist",
+    "build",
+)
+PRUNE_FILE_EXTS: Tuple[str, ...] = (
+    ".gguf",
+    ".safetensors",
+    ".mp4",
+    ".mkv",
+    ".mov",
+    ".iso",
+    ".img",
+    ".qcow2",
+    ".vhdx",
+    ".tar.zst",
+)
+DEFAULT_FILES_BUDGET_S = 45
+DEFAULT_PUSH_MAX_ROWS = 2000
+DEFAULT_PUSH_MAX_BYTES = 750_000
+DEFAULT_MAX_DB_BYTES = 256 * 1024 * 1024  # 256 MiB local index bloat guard
+CHECKPOINT_MAX_AGE_S = 6 * 3600           # 6h resumable checkpoint TTL
 SKIP_FS_TYPES = frozenset({
     "tmpfs", "devtmpfs", "proc", "sysfs", "cgroup", "cgroup2", "devpts",
     "securityfs", "pstore", "efivarfs", "bpf", "tracefs", "debugfs",
@@ -516,10 +555,269 @@ def _find_awstorage_python() -> Optional[str]:
     return None
 
 
-def _run_awstorage_patched(py: str, argv: List[str]) -> Tuple[int, str, str]:
-    """Run awstorage CLI ensuring User-Agent header and remote-safe chunk limits."""
+def should_prune_path(path_or_name: str) -> bool:
+    """Return True if a path touches heavy build/cache/VCS dirs or giant binary model/video blobs."""
+    raw = str(path_or_name or "").strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    prune_dirs = set(PRUNE_DIR_NAMES)
+    for part in p.parts:
+        if part in prune_dirs:
+            return True
+    low_name = p.name.lower()
+    return any(low_name.endswith(ext) for ext in PRUNE_FILE_EXTS)
+
+
+def checkpoint_path(override: Optional[Path] = None) -> Path:
+    if override is not None:
+        return Path(override)
+    env_p = os.environ.get("AWSTORAGE_CHECKPOINT_FILE", "").strip()
+    if env_p:
+        return Path(env_p)
+    return Path.home() / ".aither" / "state" / "strata-indexer-checkpoint.json"
+
+
+def load_checkpoint(path: Optional[Path] = None) -> Dict[str, Any]:
+    target = checkpoint_path(path)
+    if not target.is_file():
+        return {"schema": 1, "roots": {}}
+    try:
+        doc = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(doc, dict) and isinstance(doc.get("roots"), dict):
+            return doc
+    except (OSError, ValueError):
+        pass
+    return {"schema": 1, "roots": {}}
+
+
+def save_checkpoint(doc: Dict[str, Any], path: Optional[Path] = None) -> None:
+    target = checkpoint_path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def compute_roots_fingerprint(
+    roots: Sequence[str],
+    *,
+    max_entries_per_root: int = 250,
+) -> Dict[str, Dict[str, Any]]:
+    """Compute a fast, bounded top-level mtime fingerprint for each root (<15ms total)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    prune_dirs = set(PRUNE_DIR_NAMES)
+    for root in roots:
+        rp = Path(root)
+        try:
+            st = rp.stat()
+            max_mtime = st.st_mtime_ns
+            count = 0
+            with os.scandir(rp) as it:
+                for entry in it:
+                    name = entry.name
+                    if name in prune_dirs or should_prune_path(name):
+                        continue
+                    count += 1
+                    try:
+                        em = entry.stat(follow_symlinks=False).st_mtime_ns
+                        if em > max_mtime:
+                            max_mtime = em
+                    except OSError:
+                        pass
+                    if count >= max_entries_per_root:
+                        break
+            out[str(rp)] = {
+                "root_mtime_ns": st.st_mtime_ns,
+                "max_child_mtime_ns": max_mtime,
+                "sampled_entries": count,
+            }
+        except OSError:
+            continue
+    return out
+
+
+def roots_needing_sync(
+    roots: Sequence[str],
+    fingerprints: Dict[str, Dict[str, Any]],
+    checkpoint: Dict[str, Any],
+    *,
+    now_ts: Optional[float] = None,
+    max_age_s: float = CHECKPOINT_MAX_AGE_S,
+    force: bool = False,
+) -> List[str]:
+    """Return the subset of roots whose mtime fingerprint changed or checkpoint expired."""
+    if force:
+        return list(roots)
+    now = time.time() if now_ts is None else float(now_ts)
+    cp_roots = checkpoint.get("roots") if isinstance(checkpoint.get("roots"), dict) else {}
+    dirty: List[str] = []
+    for r in roots:
+        prev = cp_roots.get(r)
+        cur_fp = fingerprints.get(r)
+        if not isinstance(prev, dict) or not cur_fp:
+            dirty.append(r)
+            continue
+        pushed_at = float(prev.get("pushed_at") or 0.0)
+        if (now - pushed_at) >= max_age_s:
+            dirty.append(r)
+            continue
+        if prev.get("fingerprint") != cur_fp:
+            dirty.append(r)
+    return dirty
+
+
+def prune_stale_db_roots(
+    files_db: Path,
+    active_roots: Sequence[str],
+    node_id: str,
+    *,
+    max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
+) -> Dict[str, Any]:
+    """Drop stale out-of-scope roots (e.g. legacy full $HOME walks) and reset multi-GB bloated caches."""
+    res: Dict[str, Any] = {
+        "action": "none",
+        "stale_roots": [],
+        "stale_rows": 0,
+        "db_bytes": 0,
+    }
+    if not files_db.is_file():
+        return res
+    try:
+        db_bytes = files_db.stat().st_size
+    except OSError:
+        return res
+    res["db_bytes"] = db_bytes
+
+    norm_active = set()
+    for r in active_roots:
+        try:
+            norm_active.add(str(Path(r).resolve()))
+        except OSError:
+            norm_active.add(str(r))
+        norm_active.add(str(r))
+
+    stale_roots: List[str] = []
+    stale_rows = 0
+    try:
+        conn = sqlite3.connect(str(files_db), timeout=5.0)
+        try:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(roots)").fetchall()}
+            if "root" in cols:
+                if "file_count" in cols and "node_id" in cols:
+                    rows = conn.execute(
+                        "SELECT root, COALESCE(file_count, 0) FROM roots WHERE node_id = ?",
+                        (node_id,),
+                    ).fetchall()
+                elif "file_count" in cols:
+                    rows = conn.execute("SELECT root, COALESCE(file_count, 0) FROM roots").fetchall()
+                else:
+                    rows = [(r[0], 0) for r in conn.execute("SELECT root FROM roots").fetchall()]
+                for r_path, f_cnt in rows:
+                    r_str = str(r_path or "")
+                    if r_str and r_str not in norm_active:
+                        stale_roots.append(r_str)
+                        stale_rows += int(f_cnt or 0)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        if db_bytes > max_db_bytes:
+            stale_roots = ["<corrupt-or-bloated>"]
+
+    res["stale_roots"] = stale_roots
+    res["stale_rows"] = stale_rows
+
+    # Multi-hundred-MB bloated cache DB (e.g. legacy 4.2 GiB full-home walk):
+    # rotating the regenerable local SQLite cache is O(1) vs a 20m VACUUM + 1.9 GiB RAM spike.
+    if db_bytes > max_db_bytes and (stale_rows > 50_000 or stale_roots or db_bytes > max_db_bytes * 2):
+        for suffix in ("", "-wal", "-shm"):
+            cand = Path(str(files_db) + suffix)
+            try:
+                cand.unlink(missing_ok=True)
+            except OSError:
+                pass
+        res["action"] = "reset"
+        return res
+
+    if not stale_roots:
+        return res
+
+    try:
+        conn = sqlite3.connect(str(files_db), timeout=5.0)
+        try:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            for sr in stale_roots:
+                if "roots" in tables:
+                    conn.execute("DELETE FROM roots WHERE root = ?", (sr,))
+                if "file_push_state" in tables:
+                    fp_cols = {row[1] for row in conn.execute("PRAGMA table_info(file_push_state)").fetchall()}
+                    if "root" in fp_cols:
+                        conn.execute("DELETE FROM file_push_state WHERE root = ?", (sr,))
+                for tbl in ("files", "dirs"):
+                    if tbl not in tables:
+                        continue
+                    t_cols = {row[1] for row in conn.execute(f"PRAGMA table_info({tbl})").fetchall()}
+                    if "root" in t_cols:
+                        conn.execute(f"DELETE FROM {tbl} WHERE root = ?", (sr,))
+                    elif "path" in t_cols:
+                        prefix = sr.rstrip("/") + "/"
+                        conn.execute(f"DELETE FROM {tbl} WHERE path = ? OR path LIKE ?", (sr, prefix + "%"))
+            conn.commit()
+            res["action"] = "pruned"
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return res
+
+
+def _run_awstorage_patched(
+    py: str,
+    argv: List[str],
+    *,
+    allowed_roots: Optional[Sequence[str]] = None,
+    max_rows: Optional[int] = None,
+    max_bytes: Optional[int] = None,
+    timeout_s: int = 120,
+) -> Tuple[int, str, str]:
+    """Run awstorage CLI with User-Agent, strict root/ext pruning, bounded batches, and MALLOC_ARENA_MAX=2."""
+    eff_rows = max(250, min(5000, int(max_rows or os.environ.get("AWSTORAGE_PUSH_MAX_ROWS", str(DEFAULT_PUSH_MAX_ROWS)))))
+    eff_bytes = max(100_000, min(1_500_000, int(max_bytes or os.environ.get("AWSTORAGE_PUSH_MAX_BYTES", str(DEFAULT_PUSH_MAX_BYTES)))))
     shim = (
-        "import sys; import awstorage.remote as _r\n"
+        "import os, sys, json; import awstorage.remote as _r\n"
+        "os.environ.setdefault('MALLOC_ARENA_MAX', '2')\n"
+        "_prune_dirs = set(json.loads(os.environ.get('AWSTORAGE_PRUNE_DIRS_JSON', '[]')))\n"
+        "_prune_exts = tuple(json.loads(os.environ.get('AWSTORAGE_PRUNE_EXTS_JSON', '[]')))\n"
+        "_allowed_roots = json.loads(os.environ.get('AWSTORAGE_ALLOWED_ROOTS_JSON', '[]')) or None\n"
+        "_cap_rows = int(os.environ.get('AWSTORAGE_CAP_ROWS', '2000'))\n"
+        "_cap_bytes = int(os.environ.get('AWSTORAGE_CAP_BYTES', '750000'))\n"
+        "try:\n"
+        "    import awstorage.files as _f\n"
+        "    for _attr in ('SKIP_DIRS', '_SKIP_DIRS', 'DEFAULT_EXCLUDES', 'NEVER_DIRS'):\n"
+        "        _val = getattr(_f, _attr, None)\n"
+        "        if isinstance(_val, set):\n"
+        "            _val.update(_prune_dirs)\n"
+        "        elif isinstance(_val, frozenset):\n"
+        "            setattr(_f, _attr, _val | _prune_dirs)\n"
+        "except Exception:\n"
+        "    pass\n"
+        "if _prune_dirs or _prune_exts:\n"
+        "    _orig_scandir = os.scandir\n"
+        "    class _FilteredScandir:\n"
+        "        def __init__(self, it): self._it = it\n"
+        "        def __enter__(self): return self\n"
+        "        def __exit__(self, *a): return self._it.__exit__(*a)\n"
+        "        def __iter__(self): return self\n"
+        "        def __next__(self):\n"
+        "            while True:\n"
+        "                ent = next(self._it)\n"
+        "                nm = ent.name\n"
+        "                if nm in _prune_dirs:\n"
+        "                    continue\n"
+        "                if _prune_exts and nm.lower().endswith(_prune_exts):\n"
+        "                    continue\n"
+        "                return ent\n"
+        "    os.scandir = lambda path='.': _FilteredScandir(_orig_scandir(path))\n"
         "_orig_h = _r.GatewayClient._headers\n"
         "def _h(self, with_session=True):\n"
         "    h = _orig_h(self, with_session=with_session)\n"
@@ -527,19 +825,27 @@ def _run_awstorage_patched(py: str, argv: List[str]) -> Tuple[int, str, str]:
         "    return h\n"
         "_r.GatewayClient._headers = _h\n"
         "_orig_pf = _r.push_files\n"
-        "def _pf(client, db, node_id, *, volumes=None, roots=None, max_bytes=1500000, max_rows=5000):\n"
-        "    if getattr(client, 'base_url', '').startswith('https://'):\n"
-        "        max_bytes = min(max_bytes, 1500000)\n"
-        "        max_rows = min(max_rows, 5000)\n"
-        "    return _orig_pf(client, db, node_id, volumes=volumes, roots=roots, max_bytes=max_bytes, max_rows=max_rows)\n"
+        "def _pf(client, db, node_id, *, volumes=None, roots=None, max_bytes=_cap_bytes, max_rows=_cap_rows):\n"
+        "    eff_roots = roots if roots is not None else _allowed_roots\n"
+        "    return _orig_pf(client, db, node_id, volumes=volumes, roots=eff_roots, max_bytes=min(max_bytes, _cap_bytes), max_rows=min(max_rows, _cap_rows))\n"
         "_r.push_files = _pf\n"
         "from awstorage.cli import main; sys.exit(main(sys.argv[1:]))"
     )
-    proc = subprocess.run(
-        [py, "-c", shim, *argv],
-        capture_output=True, text=True, timeout=600, check=False,
-    )
-    return proc.returncode, proc.stdout, proc.stderr
+    child_env = dict(os.environ)
+    child_env.setdefault("MALLOC_ARENA_MAX", "2")
+    child_env["AWSTORAGE_PRUNE_DIRS_JSON"] = json.dumps(list(PRUNE_DIR_NAMES))
+    child_env["AWSTORAGE_PRUNE_EXTS_JSON"] = json.dumps(list(PRUNE_FILE_EXTS))
+    child_env["AWSTORAGE_ALLOWED_ROOTS_JSON"] = json.dumps(list(allowed_roots or []))
+    child_env["AWSTORAGE_CAP_ROWS"] = str(eff_rows)
+    child_env["AWSTORAGE_CAP_BYTES"] = str(eff_bytes)
+    try:
+        proc = subprocess.run(
+            [py, "-c", shim, *argv],
+            capture_output=True, text=True, timeout=timeout_s, check=False, env=child_env,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        return 124, "", f"awstorage timed out after {timeout_s}s: {exc}"
 
 
 def run_disks(node_id: str, gateway: str, bearer_file: Optional[Path], quiet: bool = False) -> int:
@@ -590,7 +896,14 @@ def run_disks(node_id: str, gateway: str, bearer_file: Optional[Path], quiet: bo
     return 0
 
 
-def run_files(node_id: str, gateway: str, bearer_file: Optional[Path], with_scan: bool = False, quiet: bool = False) -> int:
+def run_files(
+    node_id: str,
+    gateway: str,
+    bearer_file: Optional[Path],
+    with_scan: bool = False,
+    quiet: bool = False,
+    force: bool = False,
+) -> int:
     # Ensure session-bearer is fresh before invoking awstorage CLI.
     try:
         connect_with_best_bearer(gateway, bearer_file)
@@ -612,48 +925,106 @@ def run_files(node_id: str, gateway: str, bearer_file: Optional[Path], with_scan
         return 0
     store_dir = Path.home() / ".aither" / "storage"
     store_dir.mkdir(parents=True, exist_ok=True)
-    files_db = str(store_dir / "files.db")
+    files_db_path = store_dir / "files.db"
+    files_db = str(files_db_path)
     catalog_db = str(store_dir / "catalog.db")
     bf = str(bearer_file or (Path.home() / ".aither" / "session-bearer"))
     hash_mode = os.environ.get("AWSTORAGE_FILES_HASH", "none")
-    budget = os.environ.get("AWSTORAGE_FILES_BUDGET", "180")
+    budget = os.environ.get("AWSTORAGE_FILES_BUDGET", str(DEFAULT_FILES_BUDGET_S))
+    force_eff = force or (os.environ.get("AWSTORAGE_FORCE_SCAN", "").strip() == "1")
 
-    rc, out, err = _run_awstorage_patched(py, [
-        "files", "scan", *roots,
-        "--hash", hash_mode,
-        "--budget", budget,
-        "--node", node_id,
-        "--index", files_db,
-        "--quiet",
-    ])
-    if rc != 0:
-        print(f"[awnix-strata-indexer] files scan failed (rc={rc}): {err.strip()}", file=sys.stderr)
-        return 1
+    # Prune legacy out-of-scope roots (e.g. multi-GB full-$HOME scans) BEFORE scanning/pushing
+    prune_info = prune_stale_db_roots(files_db_path, roots, node_id)
+    if prune_info["action"] != "none" and not quiet:
+        print(
+            f"[awnix-strata-indexer] db_prune={prune_info['action']} "
+            f"stale_roots={len(prune_info['stale_roots'])} stale_rows={prune_info['stale_rows']}",
+            file=sys.stderr,
+        )
+    if prune_info["action"] == "reset":
+        force_eff = True
 
-    rc, out, err = _run_awstorage_patched(py, [
-        "files", "push",
-        "--node", node_id,
-        "--index", files_db,
-        "--gateway", gateway,
-        "--bearer-file", bf,
-    ])
-    if rc != 0:
-        print(f"[awnix-strata-indexer] files push failed (rc={rc}): {err.strip() or out.strip()}", file=sys.stderr)
-        return 1
+    cp = load_checkpoint()
+    fps = compute_roots_fingerprint(roots)
+    dirty_roots = roots_needing_sync(roots, fps, cp, force=force_eff)
+    if not dirty_roots:
+        if not quiet:
+            print(f"[awnix-strata-indexer] checkpoint clean ({len(roots)} roots unchanged); skipping scan/push")
+        return 0
+
+    exclude_flags: List[str] = []
+    for d in PRUNE_DIR_NAMES:
+        exclude_flags.extend(["--exclude", d])
+
+    # Scan & push per-root with bounded batching and resumable checkpoint commits
+    pushed_count = 0
+    for root in dirty_roots:
+        rc, out, err = _run_awstorage_patched(
+            py,
+            [
+                "files", "scan", root,
+                *exclude_flags,
+                "--hash", hash_mode,
+                "--budget", budget,
+                "--node", node_id,
+                "--index", files_db,
+                "--quiet",
+            ],
+            allowed_roots=[root],
+            timeout_s=90,
+        )
+        if rc != 0:
+            print(f"[awnix-strata-indexer] files scan failed for {root} (rc={rc}): {err.strip()}", file=sys.stderr)
+            return 1
+
+        rc, out, err = _run_awstorage_patched(
+            py,
+            [
+                "files", "push",
+                "--node", node_id,
+                "--index", files_db,
+                "--gateway", gateway,
+                "--bearer-file", bf,
+            ],
+            allowed_roots=[root],
+            timeout_s=90,
+        )
+        if rc != 0:
+            print(f"[awnix-strata-indexer] files push failed for {root} (rc={rc}): {err.strip() or out.strip()}", file=sys.stderr)
+            return 1
+        pushed_count += 1
+        cp.setdefault("roots", {})[root] = {
+            "pushed_at": time.time(),
+            "fingerprint": fps.get(root, {}),
+            "node_id": node_id,
+        }
+        cp["updated_at"] = _now_iso()
+        save_checkpoint(cp)
+
     if not quiet:
-        print(f"[awnix-strata-indexer] files pushed node={node_id} roots={len(roots)} {out.strip()}")
+        print(f"[awnix-strata-indexer] files pushed node={node_id} roots={pushed_count}/{len(roots)}")
 
     if with_scan:
-        for r in roots:
-            rc_s, _, err_s = _run_awstorage_patched(py, [
-                "scan", r, "--depth", "2", "--budget", "60",
-                "--node", node_id, "--catalog", catalog_db, "--quiet",
-            ])
+        for r in dirty_roots:
+            rc_s, _, _ = _run_awstorage_patched(
+                py,
+                [
+                    "scan", r, "--depth", "2", "--budget", "30",
+                    "--node", node_id, "--catalog", catalog_db, "--quiet",
+                ],
+                allowed_roots=[r],
+                timeout_s=60,
+            )
             if rc_s == 0:
-                _run_awstorage_patched(py, [
-                    "push", "--catalog", catalog_db, "--node", node_id, "--root", r,
-                    "--gateway", gateway, "--bearer-file", bf,
-                ])
+                _run_awstorage_patched(
+                    py,
+                    [
+                        "push", "--catalog", catalog_db, "--node", node_id, "--root", r,
+                        "--gateway", gateway, "--bearer-file", bf,
+                    ],
+                    allowed_roots=[r],
+                    timeout_s=60,
+                )
     return 0
 
 
@@ -679,6 +1050,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--gateway", default="", help="Override MCP gateway URL")
     ap.add_argument("--bearer-file", default="", help="Override session bearer file path")
     ap.add_argument("--json", action="store_true", help="Print collected host-disks JSON and exit (dry run)")
+    ap.add_argument("--force", action="store_true", help="Ignore mtime checkpoint and force full incremental scan/push")
     ap.add_argument("--quiet", action="store_true", help="Suppress routine stdout")
     ap.add_argument("--self-test", action="store_true", help="Run self-test and exit")
     args = ap.parse_args(argv)
@@ -702,7 +1074,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if rc == 2:
             return 2
     if do_files:
-        rc_f = run_files(node_id, gateway, bf, with_scan=(args.scan or args.all), quiet=args.quiet)
+        rc_f = run_files(
+            node_id,
+            gateway,
+            bf,
+            with_scan=(args.scan or args.all),
+            quiet=args.quiet,
+            force=args.force,
+        )
         if rc_f != 0 and rc == 0:
             rc = rc_f
     return rc

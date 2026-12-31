@@ -95,6 +95,28 @@ const presentState = require("./present-policy.cjs").applyPresentPolicy(app, {
   execFile: require("node:child_process").execFile,
   posture: deskPostureState,
 });
+const bgHibernation = require("./background-hibernation.cjs");
+{
+  const ozone = bgHibernation.resolveLinuxOzonePolicy({
+    platform: process.platform,
+    argv: process.argv,
+    env: process.env,
+    needsClickThrough: true,
+  });
+  for (const [sw, val] of ozone.switches) {
+    if (val === undefined) app.commandLine.appendSwitch(sw);
+    else app.commandLine.appendSwitch(sw, val);
+  }
+  const bgSwitches = bgHibernation.backgroundCommandLineSwitches({
+    startInBackground: process.argv.includes("--background"),
+    argv: process.argv,
+    env: process.env,
+  });
+  for (const [sw, val] of bgSwitches) {
+    if (val === undefined) app.commandLine.appendSwitch(sw);
+    else app.commandLine.appendSwitch(sw, val);
+  }
+}
 if (!deskPostureState.throttle) {
   app.commandLine.appendSwitch("disable-renderer-backgrounding");
   app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
@@ -109,32 +131,41 @@ if (deskPostureState.customer) {
   app.commandLine.appendSwitch("disable-gpu-process-for-dx12-info-collection");
 }
 
-// Main-process event-loop lag, measured not guessed: a 50 ms ticker records how
-// late each tick fires. A block here (sync fs, execFileSync, a big JSON.parse)
-// stalls IPC and frame delivery for every window. Reported on /health as
-// `mainLag` {maxMs, over100, windowS}; the window resets every 10 s.
+// Main-process event-loop lag, measured not guessed: adaptive ticker (250 ms while a
+// window is visible, 2000 ms while hibernated in --background) keeps idle wakeups ~40x
+// lower while still reporting `mainLag` {maxMs, over100, windowS} on /health.
 const mainLag = { maxMs: 0, over100: 0, windowS: 10, worst: [] };
+let mainLagTimer = null;
+let mainLagStopped = false;
 {
-  let expected = Date.now() + 50;
   let windowStart = Date.now();
   let cur = { maxMs: 0, over100: 0 };
-  setInterval(() => {
-    const now = Date.now();
-    const late = now - expected;
-    expected = now + 50;
-    if (late > cur.maxMs) cur.maxMs = late;
-    if (late > 100) {
-      cur.over100 += 1;
-      mainLag.worst.push({ at: new Date(now).toISOString().slice(11, 19), ms: late });
-      if (mainLag.worst.length > 8) mainLag.worst.shift();
-    }
-    if (now - windowStart >= mainLag.windowS * 1000) {
-      mainLag.maxMs = cur.maxMs;
-      mainLag.over100 = cur.over100;
-      cur = { maxMs: 0, over100: 0 };
-      windowStart = now;
-    }
-  }, 50).unref();
+  const scheduleLagTick = () => {
+    if (mainLagStopped) return;
+    const stepMs = bgHibernation.hasVisibleWindow(BrowserWindow) ? 250 : 2000;
+    const expected = Date.now() + stepMs;
+    mainLagTimer = setTimeout(() => {
+      mainLagTimer = null;
+      if (mainLagStopped) return;
+      const now = Date.now();
+      const late = Math.max(0, now - expected);
+      if (late > cur.maxMs) cur.maxMs = late;
+      if (late > 100) {
+        cur.over100 += 1;
+        mainLag.worst.push({ at: new Date(now).toISOString().slice(11, 19), ms: late });
+        if (mainLag.worst.length > 8) mainLag.worst.shift();
+      }
+      if (now - windowStart >= mainLag.windowS * 1000) {
+        mainLag.maxMs = cur.maxMs;
+        mainLag.over100 = cur.over100;
+        cur = { maxMs: 0, over100: 0 };
+        windowStart = now;
+      }
+      scheduleLagTick();
+    }, stepMs);
+    mainLagTimer.unref?.();
+  };
+  scheduleLagTick();
 }
 
 // Kid desk (kid-desk.cjs): a guardian turns it on for a child's PC through MACHINE policy
@@ -832,10 +863,13 @@ let sessionEnding = false;
 app.on("browser-window-created", (_event, win) => {
   win.on("query-session-end", () => { sessionEnding = true; });
   win.on("session-end", () => { sessionEnding = true; });
+  // Enforce true background throttling on every hidden/minimized BrowserWindow so
+  // off-screen renderers never burn CPU or WebGL frames while running in --background.
+  bgHibernation.attachWindowHibernation(win, { allowUnthrottledVisible: false });
   // Global zero-white-box shield: no frameless/transparent overlay window may ever sit on
   // screen as an opaque white Chromium "Aw, Snap!" brick after a renderer crash.
   win.webContents.on("render-process-gone", (_e, details) => {
-    if (isQuitting || !details || details.reason === "clean-exit") return;
+    if (!bgHibernation.shouldRecoverGoneProcess({ isQuitting, details })) return;
     if (win === avatarWindow) return; // avatarWindow runs its own destroy+recreate recovery
     if (win.isDestroyed()) return;
     let url = "";
@@ -862,7 +896,7 @@ app.on("browser-window-created", (_event, win) => {
 });
 
 app.on("child-process-gone", (_event, details) => {
-  if (isQuitting || !details) return;
+  if (!bgHibernation.shouldRecoverGoneProcess({ isQuitting, details })) return;
   console.warn(`[desk] child-process-gone: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
   if (details.type !== "GPU") return;
   const crashAt = Date.now();
@@ -2061,10 +2095,14 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      // Never throttle the overlay's animation loop on the owner's box (see the switches
-      // at the top); a customer desk lets Chromium throttle it while it is hidden.
-      backgroundThrottling: deskPostureState.throttle,
+      // Start throttled while hidden (`show: false`); attachWindowHibernation lifts
+      // throttling when visible if posture allows, and re-enables it immediately on hide.
+      backgroundThrottling: true,
     },
+  });
+
+  bgHibernation.attachWindowHibernation(avatarWindow, {
+    allowUnthrottledVisible: !deskPostureState.throttle,
   });
 
   avatarWindow.setAlwaysOnTop(true, "floating");
@@ -2187,7 +2225,7 @@ function createWindow() {
   avatarWindow.webContents.on("render-process-gone", (_event, details) => {
     debugLog("RENDERER PROCESS GONE", details.reason, details.exitCode);
     if (!avatarWindow || avatarWindow.isDestroyed()) return;
-    if (details.reason === "clean-exit" || isQuitting) {
+    if (!bgHibernation.shouldRecoverGoneProcess({ isQuitting, details })) {
       avatarRendererReady = false;
       try { avatarWindow.hide(); } catch { /* ignore */ }
       return;
@@ -8020,9 +8058,11 @@ setExtraHosts(() => browserWindow.deskHostContents());
 // One thread: whoever moved it (an OS page, the overlay over a web tab, the connect panel's
 // first persisted answer), every desk-hosted OS page follows.
 browserWindow.getDeskThread().onChange((threadId) => pushHostThread(threadId));
-setInterval(() => {
+const deskStateTimer = setInterval(() => {
+  if (isQuitting || !bgHibernation.hasVisibleWindow(BrowserWindow)) return;
   pushDeskState();
 }, 5000);
+deskStateTimer.unref?.();
 // The browser side panel's Agents tab (connect-panel.html): the same session
 // directory, open cards and room feed the desk already holds, and the same answer
 // path as the Inbox. agents-panel.cjs shapes it; awconnect-next renders that shape.
@@ -8325,8 +8365,15 @@ async function ensureAitherBrowserListed() {
 let clusterDaemonRows = [];
 let clusterDaemonAt = 0;
 let clusterSessionsBusy = false;
+let clusterIdleSkip = 0;
 async function refreshClusterSessions() {
-  if (clusterSessionsBusy) return;
+  if (clusterSessionsBusy || isQuitting) return;
+  if (!bgHibernation.hasVisibleWindow(BrowserWindow)) {
+    clusterIdleSkip = (clusterIdleSkip + 1) % 5; // 6s active -> 30s while hibernated
+    if (clusterIdleSkip !== 0) return;
+  } else {
+    clusterIdleSkip = 0;
+  }
   clusterSessionsBusy = true;
   try {
     const checked = sessionContext.liveSessionsChecked();
@@ -10170,14 +10217,65 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // Desk bounds its own weight and never needs Task Manager (resource-watchdog.cjs):
     // reclaim under memory pressure, restart past a hard budget, and a utility process
     // ends a main process that has stopped answering (Garg 2026-10-16).
+    let resourceWatchdogHandle = null;
+    let hangWatchdogHandle = null;
+    let safetyPoll = null;
+    let edgeSyncTimer = null;
+    let clusterSessionsTimer = null;
+    let needsYouTimer = null;
+    let endedSweepTimer = null;
+    let askSweepTimer = null;
+    const stopBackgroundWatchdogs = () => {
+      isQuitting = true;
+      mainLagStopped = true;
+      if (mainLagTimer) { clearTimeout(mainLagTimer); mainLagTimer = null; }
+      if (deskStateTimer) clearInterval(deskStateTimer);
+      if (edgeRevealTimer) { clearInterval(edgeRevealTimer); edgeRevealTimer = null; }
+      if (edgeSyncTimer) { clearInterval(edgeSyncTimer); edgeSyncTimer = null; }
+      if (clusterSessionsTimer) { clearInterval(clusterSessionsTimer); clusterSessionsTimer = null; }
+      if (roomFeedTimer) { clearInterval(roomFeedTimer); roomFeedTimer = null; }
+      if (needsYouTimer) { clearInterval(needsYouTimer); needsYouTimer = null; }
+      if (endedSweepTimer) { clearInterval(endedSweepTimer); endedSweepTimer = null; }
+      if (askSweepTimer) { clearInterval(askSweepTimer); askSweepTimer = null; }
+      if (safetyPoll) { clearInterval(safetyPoll); safetyPoll = null; }
+      if (pcAudioWatch) { clearInterval(pcAudioWatch); pcAudioWatch = null; }
+      try { resourceWatchdogHandle?.stop(); } catch { /* ignore */ }
+      resourceWatchdogHandle = null;
+      try { hangWatchdogHandle?.stop(); } catch { /* ignore */ }
+      hangWatchdogHandle = null;
+      try { avatarDock?.dispose?.(); } catch { /* ignore */ }
+    };
+    const signalShutdownHandle = bgHibernation.installGracefulSignalShutdown({
+      app,
+      onBeforeShutdown: () => stopBackgroundWatchdogs(),
+      log: (line) => console.log(`[desk] ${line}`),
+    });
+    app.once("before-quit", () => {
+      signalShutdownHandle.dispose();
+      stopBackgroundWatchdogs();
+    });
+
+    // Clean up stale app.asar.bak / app.asar.pre-* artifacts in user-writable overlay dirs.
+    if (app.isPackaged && process.resourcesPath) {
+      setTimeout(() => {
+        if (isQuitting) return;
+        const parentDir = path.dirname(path.dirname(process.resourcesPath));
+        bgHibernation.pruneStaleAsarBackups(
+          [process.resourcesPath, path.join(parentDir, "previous", "resources")],
+          { log: (line) => console.log(`[desk] ${line}`) },
+        );
+      }, 10_000).unref?.();
+    }
+
     if (!smokeIsRequested) {
       const { session: electronSession, utilityProcess } = require("electron");
-      require("./resource-watchdog.cjs").startResourceWatchdog({
+      resourceWatchdogHandle = require("./resource-watchdog.cjs").startResourceWatchdog({
         app,
         posture: deskPostureState,
         // Deliberate bulk work (the avatar library seed, in its own utility process) is
         // not a leak: while it runs the guard reclaims but never restarts the desk.
         hold: () => (avatarSeedActive ? "avatar library seed" : false),
+        onBeforeExit: () => stopBackgroundWatchdogs(),
         reclaim: ({ pressure }) => {
           try { browserWindow.discardHiddenTabs({ pressure }); } catch { /* no browser */ }
           // Under pressure every page session gives up its cache, the agent's own too
@@ -10197,7 +10295,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
           try { if (Notification.isSupported()) new Notification({ title: PRODUCT_NAME, body }).show(); } catch { /* no toast */ }
         },
       });
-      require("./resource-watchdog.cjs").startHangWatchdog({ utilityProcess });
+      hangWatchdogHandle = require("./resource-watchdog.cjs").startHangWatchdog({ utilityProcess });
     }
     if (smokeIsRequested) {
       runSmokeTest();
@@ -10210,7 +10308,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // answering closes mature once its last answer is too old.
     rederiveRatingsAtStart();
     refreshSafetyPosture();
-    const safetyPoll = setInterval(refreshSafetyPosture, SAFETY_POLL_MS);
+    safetyPoll = setInterval(refreshSafetyPosture, SAFETY_POLL_MS);
     if (typeof safetyPoll.unref === "function") safetyPoll.unref();
     if (kidDeskMode().enabled) {
       startKidDesk();
@@ -11076,6 +11174,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     orbWindow.onCompanionsChange(() => { if (tray) refreshTrayMenu(); });
     orbWindow.startOrb({
       hideByDefault: app.isPackaged,
+      deferWindow: startInBackground,
       speak: (text, { slotId = null, origin = "desk:spirit", agent = null } = {}) =>
         speakAloud(text, undefined, undefined, slotId || "slot0", origin, agent ? { agent } : null),
       // The cards live in the fairy (owner 2026-11-08, fairy-attention.cjs): it answers
@@ -12307,7 +12406,8 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     else if (deskPostureState.customer && !startInBackground) showDesktopApp();
     else if (overlayMayRaise(overlayPolicy.TRIGGERS.START)) showLivingDesktop();
     syncEdgeReveal();
-    setInterval(syncEdgeReveal, 30_000).unref?.();
+    edgeSyncTimer = setInterval(syncEdgeReveal, 30_000);
+    edgeSyncTimer.unref?.();
     if (process.argv.includes("--desktop")) showDesktopApp();
     if (process.argv.includes("--files")) createFilesWindow();
     // --files is routed here (cold start) AND in second-instance: the Win+E switch may open.
@@ -12346,7 +12446,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // daemon serves a snapshot its background refresher rebuilds every 2 s, so a
     // 15 s poll simply missed most tool calls. One small request per tick; the
     // cluster itself only redraws when its fairies change.
-    const clusterSessionsTimer = setInterval(() => { void refreshClusterSessions(); }, 6_000);
+    clusterSessionsTimer = setInterval(() => { void refreshClusterSessions(); }, 6_000);
     clusterSessionsTimer.unref?.();
     relayFeedTimer.unref?.();
 
@@ -12403,7 +12503,17 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     });
     relayPoller.start();
     void refreshRoomFeed();
-    roomFeedTimer = setInterval(() => void refreshRoomFeed(), 15_000);
+    let roomIdleSkip = 0;
+    roomFeedTimer = setInterval(() => {
+      if (isQuitting) return;
+      if (!bgHibernation.hasVisibleWindow(BrowserWindow)) {
+        roomIdleSkip = (roomIdleSkip + 1) % 4; // 15s active -> 60s while hibernated
+        if (roomIdleSkip !== 0) return;
+      } else {
+        roomIdleSkip = 0;
+      }
+      void refreshRoomFeed();
+    }, 15_000);
     roomFeedTimer.unref?.();
     commandAgent.on("complete", () => void refreshRoomFeed());
 
@@ -12567,7 +12677,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     feedFairyCards();
     // Unanswered needs-you cards are re-spoken hourly (micMuted wins; a snooze
     // drops the card from the list). Also notices snoozes running out.
-    const needsYouTimer = setInterval(() => {
+    needsYouTimer = setInterval(() => {
       sweepEndedSessionCards(openDecisions);
       const before = needsYouLib.needsYouSignature(needsYou);
       needsYou = computeNeedsYou();
@@ -12584,11 +12694,11 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     needsYouTimer.unref?.();
     // The second look of the ended-session sweep: a change event may never come, so the
     // close would wait for the next card. Two and a half minutes clears the two-look rule.
-    const endedSweepTimer = setInterval(() => sweepEndedSessionCards(openDecisions), 150_000);
+    endedSweepTimer = setInterval(() => sweepEndedSessionCards(openDecisions), 150_000);
     endedSweepTimer.unref?.();
     // A question answered in the terminal changes no card file, so no change event
     // comes: look at the open question cards' journals on a short clock.
-    const askSweepTimer = setInterval(() => sweepAnsweredAsks(openDecisions), 30_000);
+    askSweepTimer = setInterval(() => sweepAnsweredAsks(openDecisions), 30_000);
     askSweepTimer.unref?.();
 
     // 🚩 register() RETURNS whether it got the accelerator, and the answer was

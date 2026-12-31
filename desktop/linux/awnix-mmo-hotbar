@@ -48,6 +48,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-mmo-hotbar.pid"
 SOCK_PATH = RT_DIR / "awnix-mmo-hotbar.sock"
@@ -257,7 +259,7 @@ CONTEXT_META: Dict[str, Dict[str, str]] = {
     "code":     {"label": "CODE",     "color": "#10B981", "icon": "\uf121"},
     "terminal": {"label": "TERMINAL", "color": "#38BDF8", "icon": "\uf120"},
     "files":    {"label": "FILES",    "color": "#F59E0B", "icon": "\uf07c"},
-    "media":    {"label": "MEDIA",    "color": "#F472B6", "icon": "\uf008"},
+    "media":    {"label": "MEDIA",    "color": "#FB7185", "icon": "\uf008"},
     "chat":     {"label": "CHAT",     "color": "#A78BFA", "icon": "\uf086"},
     "desktop":  {"label": "DESKTOP",  "color": "#10B981", "icon": "\uf108"},
 }
@@ -359,7 +361,7 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F2",  "id": "fl_copy",     "icon": "\uf0c5", "color": "#38BDF8", "label": "Copy",       "desc": "Copy selected file (Ctrl+C)",                    "cmd": "wtype -M ctrl -k c -m ctrl"},
             {"key": "F3",  "id": "fl_paste",    "icon": "\uf0ea", "color": "#34D399", "label": "Paste",      "desc": "Paste file (Ctrl+V)",                            "cmd": "wtype -M ctrl -k v -m ctrl"},
             {"key": "F4",  "id": "fl_trash",    "icon": "\uf2ed", "color": "#FB7185", "label": "Delete",     "desc": "Move selected item to trash (Delete)",           "cmd": "wtype -k Delete"},
-            {"key": "F5",  "id": "fl_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open Iris local Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F5",  "id": "fl_iris",     "icon": "\uf03e", "color": "#FB7185", "label": "Iris",       "desc": "Open Iris local Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
             {"key": "F6",  "id": "fl_notes",    "icon": "\uf249", "color": "#FACC15", "label": "Notes",      "desc": "Open Quick Notes palette",                       "cmd": "~/.local/bin/awnix-palette --notes"},
             {"key": "F7",  "id": "fl_agent",    "icon": "\uf0e7", "color": "#38BDF8", "label": "Agent Do",   "desc": "Let local agent act on files",                   "cmd": "~/.local/bin/awnix-agent-do"},
             {"key": "F8",  "id": "fl_beads",    "icon": "\uf542", "color": "#10B981", "label": "BeadSpace",  "desc": "Show live BeadSpace desktop canvas",             "cmd": "hyprctl dispatch workspace empty"},
@@ -377,14 +379,14 @@ CONTEXT_DECKS: Dict[str, List[List[Dict[str, str]]]] = {
             {"key": "F6",  "id": "md_mute",     "icon": "\uf6a9", "color": "#FB7185", "label": "Mute",       "desc": "Toggle audio mute",                              "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
             {"key": "F7",  "id": "md_record",   "icon": "\uf03d", "color": "#FB7185", "label": "Record",     "desc": "Toggle screen recording",                        "cmd": "~/.local/bin/awnix-record"},
             {"key": "F8",  "id": "md_snip",     "icon": "\uf0c4", "color": "#F59E0B", "label": "Snip Edit",  "desc": "Capture & annotate region",                      "cmd": "~/.local/bin/awnix-screenshot edit"},
-            {"key": "F9",  "id": "md_iris",     "icon": "\uf03e", "color": "#F472B6", "label": "Iris",       "desc": "Open local Iris Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
+            {"key": "F9",  "id": "md_iris",     "icon": "\uf03e", "color": "#FB7185", "label": "Iris",       "desc": "Open local Iris Media Director",                 "cmd": "~/.local/bin/awnix-media-director"},
             {"key": "F10", "id": "md_full",     "icon": "\uf065", "color": "#38BDF8", "label": "FullScr",    "desc": "Toggle fullscreen playback",                     "cmd": "hyprctl dispatch fullscreen 1"},
         ],
         [
             {"key": "F1",  "id": "md_draw",     "icon": "\uf303", "color": "#FBBF24", "label": "Draw",       "desc": "Open native Kids Draw / Stylus Studio",          "cmd": "~/.local/bin/awnix-kids-draw"},
             {"key": "F2",  "id": "md_micmute",  "icon": "\uf131", "color": "#FB7185", "label": "Mic Mute",   "desc": "Toggle microphone mute",                         "cmd": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle"},
             {"key": "F3",  "id": "md_voice",    "icon": "\uf130", "color": "#10B981", "label": "Voice",      "desc": "Toggle local Aither voice assistant",            "cmd": "~/.local/bin/awnix-voice toggle"},
-            {"key": "F4",  "id": "md_studio",   "icon": "\uf008", "color": "#F472B6", "label": "Studio",     "desc": "Open local Mission Control Studio (:9446)",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
+            {"key": "F4",  "id": "md_studio",   "icon": "\uf008", "color": "#FB7185", "label": "Studio",     "desc": "Open local Mission Control Studio (:9446)",      "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/studio"},
             {"key": "F5",  "id": "md_vision",   "icon": "\uf06e", "color": "#38BDF8", "label": "Vision",     "desc": "Ask local Vision AI about frame",                "cmd": "~/.local/bin/awnix-vision region"},
             {"key": "F6",  "id": "md_strata",   "icon": "\uf07c", "color": "#38BDF8", "label": "Media Dir",  "desc": "Open local AitherStrata Files",                  "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F7",  "id": "md_a2ui",     "icon": "\uf192", "color": "#C084FC", "label": "AI Window",  "desc": "Spawn Dynamic AI Window for storyboard/notes",   "cmd": "~/.local/bin/awnix-a2ui-host prompt"},
@@ -676,7 +678,7 @@ TIER_ADAPTIVE_DECKS: Dict[str, Dict[str, Any]] = {
             {"key": "F3",  "id": "fr_forge",   "icon": "⚒", "color": "#F59E0B", "label": "Forge",     "desc": "Model Forge, MoLoRA cartridges & inference tiers",  "cmd": "~/.local/bin/awnix-model-forge"},
             {"key": "F4",  "id": "fr_mesh",    "icon": "◉", "color": "#10B981", "label": "Mesh Probe","desc": "Probe AitherMesh peer GPUs & latency",              "cmd": "~/.local/bin/awnix-mesh-pill --open"},
             {"key": "F5",  "id": "fr_term",    "icon": "❯", "color": "#38BDF8", "label": "ClusterSh", "desc": "Open AitherShell cluster terminal",                 "cmd": "~/.local/bin/awdesk terminal"},
-            {"key": "F6",  "id": "fr_drive",   "icon": "◎", "color": "#6EA8FE", "label": "awdive",    "desc": "Toggle computer-use agent (:9452)",                 "cmd": "~/.local/bin/awdive toggle"},
+            {"key": "F6",  "id": "fr_drive",   "icon": "◎", "color": "#38BDF8", "label": "awdive",    "desc": "Toggle computer-use agent (:9452)",                 "cmd": "~/.local/bin/awdive toggle"},
             {"key": "F7",  "id": "fr_ctx",     "icon": "◈", "color": "#A78BFA", "label": "Context",   "desc": "Inspect active ContextEnvelope & ledger",           "cmd": "~/.local/bin/awnix-palette --context-ui"},
             {"key": "F8",  "id": "fr_files",   "icon": "📁","color": "#38BDF8", "label": "Strata",    "desc": "Open AitherStrata mesh files",                      "cmd": "~/.local/bin/awnix-strata-files"},
             {"key": "F9",  "id": "fr_agent",   "icon": "⚡","color": "#34D399", "label": "Agent Do",  "desc": "Dispatch cluster-aware task",                       "cmd": "~/.local/bin/awnix-agent-do"},
@@ -1535,7 +1537,7 @@ LEVEL_META: List[Dict[str, str]] = [
     {"id": "7",  "code": "SKL 1/2",    "cat": "SKILLS",  "cat_idx": "3", "page_idx": "0", "page_cnt": "2", "kind": "adaptive_skills", "key": "skills_live", "color": "#C084FC", "css": "lvl-5"},
     {"id": "8",  "code": "SKL 2/2",    "cat": "SKILLS",  "cat_idx": "3", "page_idx": "1", "page_cnt": "2", "kind": "skills_packs",    "key": "skills_pack", "color": "#A78BFA", "css": "lvl-6"},
     {"id": "9",  "code": "6-PILLARS",  "cat": "BRAIN",   "cat_idx": "4", "page_idx": "0", "page_cnt": "1", "kind": "cmd",             "key": "pillars",     "color": "#34D399", "css": "lvl-7"},
-    {"id": "10", "code": "SPIRIT 1/2", "cat": "SPIRITS", "cat_idx": "5", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "spirits",     "color": "#F472B6", "css": "lvl-8"},
+    {"id": "10", "code": "SPIRIT 1/2", "cat": "SPIRITS", "cat_idx": "5", "page_idx": "0", "page_cnt": "2", "kind": "cmd",             "key": "spirits",     "color": "#FB7185", "css": "lvl-8"},
     {"id": "11", "code": "CREW 2/2",   "cat": "SPIRITS", "cat_idx": "5", "page_idx": "1", "page_cnt": "2", "kind": "cmd",             "key": "crew",        "color": "#FB7185", "css": "lvl-9"},
 ]
 DOCK_LAYER_1 = 1
@@ -1652,7 +1654,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F3",  "icon": "\uf544", "color": "#38BDF8", "label": "awsh",     "cmd": "~/.local/bin/awdesk terminal --awsh", "match": "aithershell"},
         {"key": "F4",  "icon": "\uf0ac", "color": "#60A5FA", "label": "Browser",  "cmd": "~/.local/bin/awnix-open-browser --aitherbrowser", "match": ""},
         {"key": "F5",  "icon": "\uf07c", "color": "#38BDF8", "label": "Strata",   "cmd": "~/.local/bin/awnix-strata-files", "match": "strata"},
-        {"key": "F6",  "icon": "\uf008", "color": "#F472B6", "label": "Iris",     "cmd": "~/.local/bin/awnix-iris", "match": "ext_iris"},
+        {"key": "F6",  "icon": "\uf008", "color": "#FB7185", "label": "Iris",     "cmd": "~/.local/bin/awnix-iris", "match": "ext_iris"},
         {"key": "F7",  "icon": "\uf303", "color": "#FBBF24", "label": "Draw",     "cmd": "~/.local/bin/awnix-kids-draw", "match": "awnix-kids-draw"},
         {"key": "F8",  "icon": "\uf0c4", "color": "#F87171", "label": "Snip",     "cmd": "~/.local/bin/awnix-screenshot region", "match": "swappy"},
         {"key": "F9",  "icon": "\uf192", "color": "#C084FC", "label": "Radial",   "cmd": "~/.local/bin/awnix-radial", "match": "awnix-radial"},
@@ -1660,7 +1662,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
     "apps2": [
         {"key": "F1",  "icon": "\uf086", "color": "#38BDF8", "label": "AitherChat", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats", "match": ""},
-        {"key": "F2",  "icon": "\uf03d", "color": "#F472B6", "label": "Eusyra",     "cmd": "~/.local/bin/awnix-eusyra-studio", "match": "ext_eusyra-studio"},
+        {"key": "F2",  "icon": "\uf03d", "color": "#FB7185", "label": "Eusyra",     "cmd": "~/.local/bin/awnix-eusyra-studio", "match": "ext_eusyra-studio"},
         {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "Iris Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'", "match": ""},
         {"key": "F5",  "icon": "\uf57d", "color": "#38BDF8", "label": "openAW",     "cmd": "~/.local/bin/awnix-open-app https://www.openaw.org/", "match": ""},
@@ -1672,7 +1674,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
     "input1": [
         {"key": "F1",  "icon": "\uf130", "color": "#FB7185", "label": "Dictate",  "cmd": "~/.local/bin/awnix-dictate toggle", "match": ""},
-        {"key": "F2",  "icon": "\uf534", "color": "#F472B6", "label": "LoopMic",  "cmd": "~/.local/bin/awnix-dictate continuous", "match": ""},
+        {"key": "F2",  "icon": "\uf534", "color": "#FB7185", "label": "LoopMic",  "cmd": "~/.local/bin/awnix-dictate continuous", "match": ""},
         {"key": "F3",  "icon": "\uf3be", "color": "#38BDF8", "label": "Enter",    "cmd": "~/.local/bin/awnix-touch-keys key Return", "match": ""},
         {"key": "F4",  "icon": "\uf55a", "color": "#FACC15", "label": "Back",     "cmd": "~/.local/bin/awnix-touch-keys key BackSpace", "match": ""},
         {"key": "F5",  "icon": "\uf00d", "color": "#94A3B8", "label": "Esc",      "cmd": "~/.local/bin/awnix-touch-keys key Escape", "match": ""},
@@ -1723,7 +1725,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F2",  "icon": "\uf57d", "color": "#38BDF8", "label": "Atlas",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'", "match": ""},
         {"key": "F3",  "icon": "\uf121", "color": "#F59E0B", "label": "Demiurge",  "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
         {"key": "F4",  "icon": "\uf02d", "color": "#A78BFA", "label": "Lyra",      "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
-        {"key": "F5",  "icon": "\uf53f", "color": "#F472B6", "label": "Iris",      "cmd": "~/.local/bin/awnix-media-director", "match": ""},
+        {"key": "F5",  "icon": "\uf53f", "color": "#FB7185", "label": "Iris",      "cmd": "~/.local/bin/awnix-media-director", "match": ""},
         {"key": "F6",  "icon": "\uf058", "color": "#4ADE80", "label": "Vera",      "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'", "match": ""},
         {"key": "F7",  "icon": "\uf518", "color": "#FB923C", "label": "Saga",      "cmd": "~/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'", "match": ""},
         {"key": "F8",  "icon": "\uf1ea", "color": "#F87171", "label": "Hera",      "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'", "match": ""},
@@ -1825,216 +1827,251 @@ def calibrate_taskbar_bridges(
 
 TASKBAR_BRIDGES: List[Tuple[int, int, str, str, str]] = calibrate_taskbar_bridges(top_bar_h=None, bar_w=BAR_W)
 
-CSS = b"""
-window, .background {
+def _is_reduced_motion(home: Optional[Path] = None) -> bool:
+    """Honor AITHER_REDUCE_MOTION env or desktop.json reduce_motion setting."""
+    env_rm = (os.environ.get("AITHER_REDUCE_MOTION") or os.environ.get("AWNIX_REDUCE_MOTION") or "").strip().lower()
+    if env_rm in ("1", "true", "yes", "on"):
+        return True
+    if env_rm in ("0", "false", "no", "off"):
+        return False
+    h = home or Path.home()
+    try:
+        p = h / ".config" / "awnix" / "desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict) and (d.get("reduce_motion") or d.get("reduced_motion")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def build_hotbar_css(*, reduce_motion: bool = False) -> bytes:
+    """Canonical #23 Obsidian DarkGlass GTK4 CSS (strict {0,6,8,12,16,999}px radii, AA+ ink, focus rings)."""
+    dur = "0ms" if reduce_motion else "140ms"
+    css = f"""
+window, .background {{
     background-color: transparent;
-    color: #F1F5F9;
+    color: #f1f5f9;
     font-family: "Inter", "JetBrains Mono", sans-serif;
-}
-.mmo-frame {
-    background: rgba(10, 12, 17, 0.94);
+}}
+.mmo-frame {{
+    background: rgba(12, 14, 19, 0.94);
     border-top: 1px solid rgba(255, 255, 255, 0.12);
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     border-right: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 10px 10px 0 0;
+    border-radius: 12px 12px 0 0;
     padding: 2px 6px;
-    box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.65);
-}
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 -4px 20px rgba(0, 0, 0, 0.65);
+}}
 .mmo-frame.lvl-1, .mmo-frame.lvl-2, .mmo-frame.lvl-3, .mmo-frame.lvl-4,
 .mmo-frame.lvl-5, .mmo-frame.lvl-6, .mmo-frame.lvl-7, .mmo-frame.lvl-8,
-.mmo-frame.lvl-9, .mmo-frame.lvl-10, .mmo-frame.lvl-11 {
+.mmo-frame.lvl-9, .mmo-frame.lvl-10, .mmo-frame.lvl-11 {{
     border-top-color: rgba(255, 255, 255, 0.14);
-}
+}}
 
-.layer-ctrl {
-    background: rgba(14, 16, 22, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+.layer-ctrl {{
+    background: rgba(9, 11, 16, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 8px;
     padding: 2px 6px;
     margin-right: 6px;
-}
-button.layer-arrow {
+}}
+button.layer-arrow {{
     background: transparent;
     border: none;
+    border-radius: 6px;
     padding: 0 3px;
     min-width: 16px;
     min-height: 18px;
-    color: #94A3B8;
+    color: #94a3b8;
     font-size: 10px;
-}
-button.layer-arrow:hover {
-    color: #FFFFFF;
-}
-.layer-badge {
+    transition: color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.layer-arrow:hover {{
+    color: #f1f5f9;
+}}
+.layer-badge {{
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
     letter-spacing: 0.4px;
-    color: #E2E8F0;
-}
+    color: #f1f5f9;
+}}
 .layer-badge.lvl-2, .layer-badge.lvl-3, .layer-badge.lvl-4, .layer-badge.lvl-5,
 .layer-badge.lvl-6, .layer-badge.lvl-7, .layer-badge.lvl-8, .layer-badge.lvl-9,
-.layer-badge.lvl-10, .layer-badge.lvl-11 { color: #E2E8F0; }
+.layer-badge.lvl-10, .layer-badge.lvl-11 {{ color: #f1f5f9; }}
 
-button.pip-btn {
+button.pip-btn {{
     background: rgba(255, 255, 255, 0.18);
     border: none;
-    border-radius: 99px;
+    border-radius: 999px;
     min-width: 6px;
     min-height: 6px;
     padding: 0;
-    margin: 0 1.5px;
-    transition: all 100ms ease;
-}
-button.pip-btn:hover {
+    margin: 0 2px;
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), min-width {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.pip-btn:hover {{
     background: rgba(255, 255, 255, 0.65);
-}
+}}
 button.pip-btn.active,
 button.pip-btn.active.lvl-2, button.pip-btn.active.lvl-3, button.pip-btn.active.lvl-4,
 button.pip-btn.active.lvl-5, button.pip-btn.active.lvl-6, button.pip-btn.active.lvl-7,
 button.pip-btn.active.lvl-8, button.pip-btn.active.lvl-9, button.pip-btn.active.lvl-10,
-button.pip-btn.active.lvl-11 {
+button.pip-btn.active.lvl-11 {{
     min-width: 14px;
-    background: #E2E8F0;
-}
+    background: #38bdf8;
+}}
 
-button.mmo-slot {
-    background: rgba(15, 17, 24, 0.92);
+button.mmo-slot {{
+    background: rgba(20, 24, 36, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-bottom: 2px solid rgba(255, 255, 255, 0.05);
+    border-bottom: 2px solid rgba(255, 255, 255, 0.06);
     border-radius: 8px;
     padding: 1px 2px;
     min-width: 68px;
     min-height: 42px;
-    color: #E2E8F0;
-    transition: all 100ms ease;
-}
-button.mmo-slot:hover {
-    background: rgba(255, 255, 255, 0.07);
-    border-color: rgba(255, 255, 255, 0.22);
-    color: #FFFFFF;
-}
-button.mmo-slot.running {
+    color: #f1f5f9;
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), border-color {dur} cubic-bezier(0.22, 1, 0.36, 1), color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.mmo-slot:hover {{
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #f1f5f9;
+}}
+button.mmo-slot:focus-visible,
+button.layer-arrow:focus-visible,
+button.pip-btn:focus-visible,
+button.dock-handle:focus-visible,
+button.bridge-btn:focus-visible,
+button.wing-badge-btn:focus-visible,
+button.wing-pick-row:focus-visible {{
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+}}
+button.mmo-slot.running {{
     border-bottom: 2px solid rgba(56, 189, 248, 0.55);
     background: rgba(255, 255, 255, 0.055);
-}
-button.mmo-slot.focused-win {
+}}
+button.mmo-slot.focused-win {{
     border-color: rgba(56, 189, 248, 0.72);
-    border-bottom: 2px solid #38BDF8;
-    background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(10, 18, 28, 0.98) 100%);
-    color: #FFFFFF;
-}
-button.mmo-slot.docked {
-    border-color: rgba(250, 204, 21, 0.62);
-    border-bottom: 2px solid #FACC15;
-    background: linear-gradient(180deg, rgba(44, 36, 15, 0.96) 0%, rgba(20, 16, 9, 0.98) 100%);
-}
-button.mmo-slot.empty-slot {
-    background: rgba(9, 12, 20, 0.55);
-    border-color: rgba(71, 85, 105, 0.25);
-    border-bottom-color: rgba(30, 41, 59, 0.45);
-}
-button.mmo-slot.selected {
+    border-bottom: 2px solid #38bdf8;
+    background: linear-gradient(180deg, rgba(14, 34, 48, 0.96) 0%, rgba(9, 11, 16, 0.98) 100%);
+    color: #f1f5f9;
+}}
+button.mmo-slot.docked {{
+    border-color: rgba(245, 166, 66, 0.62);
+    border-bottom: 2px solid #f5a642;
+    background: linear-gradient(180deg, rgba(44, 34, 15, 0.96) 0%, rgba(12, 14, 19, 0.98) 100%);
+}}
+button.mmo-slot.empty-slot {{
+    background: rgba(7, 8, 11, 0.58);
+    border-color: rgba(255, 255, 255, 0.06);
+    border-bottom-color: rgba(255, 255, 255, 0.06);
+}}
+button.mmo-slot.selected {{
     border: 1px solid rgba(56, 189, 248, 0.72);
     box-shadow: 0 0 6px rgba(56, 189, 248, 0.28);
-}
-button.mmo-slot.flash {
-    background: linear-gradient(180deg, rgba(56, 189, 248, 0.42), rgba(124, 77, 255, 0.34));
-    border-color: #38BDF8;
-    color: #FFFFFF;
-}
-button.mmo-slot.heat-hot {
-    background: rgba(18, 24, 34, 0.96);
+}}
+button.mmo-slot.flash {{
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.36), rgba(56, 189, 248, 0.16));
+    border-color: #38bdf8;
+    color: #f1f5f9;
+}}
+button.mmo-slot.heat-hot {{
+    background: rgba(20, 24, 36, 0.96);
     border: 1px solid rgba(56, 189, 248, 0.72);
-    border-bottom: 2px solid #38BDF8;
-    color: #FFFFFF;
-}
-button.mmo-slot.heat-hot .slot-lbl {
-    color: #FFFFFF;
+    border-bottom: 2px solid #38bdf8;
+    color: #f1f5f9;
+}}
+button.mmo-slot.heat-hot .slot-lbl {{
+    color: #f1f5f9;
     font-weight: 800;
-}
-button.mmo-slot.heat-warm {
+}}
+button.mmo-slot.heat-warm {{
     background: rgba(18, 20, 28, 0.94);
-    border: 1px solid rgba(245, 158, 11, 0.58);
-    border-bottom: 2px solid #F59E0B;
-    color: #F8FAFC;
-}
-button.mmo-slot.heat-warm .slot-lbl {
-    color: #F8FAFC;
+    border: 1px solid rgba(245, 166, 66, 0.58);
+    border-bottom: 2px solid #f5a642;
+    color: #f1f5f9;
+}}
+button.mmo-slot.heat-warm .slot-lbl {{
+    color: #f1f5f9;
     font-weight: 700;
-}
-button.mmo-slot.heat-cold {
-    opacity: 0.65;
-}
-.mmo-frame.edge-top {
-    border-radius: 0 0 10px 10px;
+}}
+button.mmo-slot.heat-cold {{
+    opacity: 0.72;
+}}
+.mmo-frame.edge-top {{
+    border-radius: 0 0 12px 12px;
     border-top: none;
     border-bottom: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 4px 20px rgba(0, 0, 0, 0.65);
-}
-.mmo-frame.edge-left {
-    border-radius: 0 10px 10px 0;
+}}
+.mmo-frame.edge-left {{
+    border-radius: 0 12px 12px 0;
     border-left: none;
     border-right: 1px solid rgba(255, 255, 255, 0.14);
     padding: 6px 4px;
-}
-.mmo-frame.edge-right {
-    border-radius: 10px 0 0 10px;
+}}
+.mmo-frame.edge-right {{
+    border-radius: 12px 0 0 12px;
     border-right: none;
     border-left: 1px solid rgba(255, 255, 255, 0.14);
     padding: 6px 4px;
-}
-button.dock-handle {
-    background: rgba(14, 18, 28, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 7px;
+}}
+button.dock-handle {{
+    background: rgba(12, 14, 19, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     padding: 2px 5px;
     min-width: 34px;
     min-height: 22px;
-    color: #94A3B8;
+    color: #94a3b8;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
     font-weight: 700;
-}
-button.dock-handle:hover {
-    border-color: #38BDF8;
-    color: #38BDF8;
-}
-button.dock-handle.adaptive-on {
+    transition: border-color {dur} cubic-bezier(0.22, 1, 0.36, 1), color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.dock-handle:hover {{
+    border-color: #38bdf8;
+    color: #38bdf8;
+}}
+button.dock-handle.adaptive-on {{
     border-color: rgba(56, 189, 248, 0.42);
-    color: #E2E8F0;
-}
+    color: #f1f5f9;
+}}
 
-.slot-key {
+.slot-key {{
     font-family: "JetBrains Mono", monospace;
     font-size: 8px;
     font-weight: 800;
-    color: #FACC15;
-    background: rgba(6, 8, 14, 0.78);
-    border: 1px solid rgba(250, 204, 21, 0.24);
-    border-radius: 4px;
+    color: #f5a642;
+    background: rgba(7, 8, 11, 0.82);
+    border: 1px solid rgba(245, 166, 66, 0.28);
+    border-radius: 6px;
     padding: 0 3px;
-}
-.slot-ico {
+}}
+.slot-ico {{
     font-family: "Symbols Nerd Font Mono", "Font Awesome 6 Free Solid", "Font Awesome 6 Free", "JetBrains Mono", sans-serif;
     font-size: 14px;
     font-weight: 900;
-    color: #F1F5F9;
+    color: #f1f5f9;
     margin-top: 1px;
     margin-bottom: -1px;
-}
-.slot-lbl {
+}}
+.slot-lbl {{
     font-family: "Inter", sans-serif;
     font-size: 9.5px;
     font-weight: 600;
-    color: #E2E8F0;
-}
-.slot-lbl.muted {
-    color: #475569;
+    color: #f1f5f9;
+}}
+.slot-lbl.muted {{
+    color: #7b8ba1;
     font-weight: 500;
-}
+}}
 
-button.bridge-btn {
+button.bridge-btn {{
     background: transparent;
     border: 1px solid transparent;
     border-bottom: 2px solid transparent;
@@ -2042,58 +2079,65 @@ button.bridge-btn {
     padding: 0;
     min-width: 10px;
     min-height: 44px;
-}
-button.bridge-btn:hover {
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), border-color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.bridge-btn:hover {{
     background-color: rgba(56, 189, 248, 0.14);
     border-bottom: 2px solid rgba(56, 189, 248, 0.78);
-}
-button.bridge-btn:active {
+}}
+button.bridge-btn:active {{
     background-color: rgba(56, 189, 248, 0.28);
-}
-button.wing-badge-btn {
-    background: rgba(15, 23, 42, 0.65);
-    border: 1px solid rgba(148, 163, 184, 0.20);
+}}
+button.wing-badge-btn {{
+    background: rgba(12, 14, 19, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 6px;
     padding: 0 3px;
     min-width: 22px;
     min-height: 36px;
-    color: #94A3B8;
+    color: #94a3b8;
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
     font-weight: 700;
-}
-button.wing-badge-btn:hover {
+    transition: border-color {dur} cubic-bezier(0.22, 1, 0.36, 1), color {dur} cubic-bezier(0.22, 1, 0.36, 1), background-color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.wing-badge-btn:hover {{
     border-color: rgba(56, 189, 248, 0.65);
-    color: #38BDF8;
+    color: #38bdf8;
     background: rgba(56, 189, 248, 0.12);
-}
-button.wing-badge-btn.pinned {
+}}
+button.wing-badge-btn.pinned {{
     border-color: rgba(56, 189, 248, 0.55);
-    color: #38BDF8;
-}
-popover.wing-picker > contents {
-    background-color: #07080B;
+    color: #38bdf8;
+}}
+popover.wing-picker > contents {{
+    background-color: #07080b;
     border: 1px solid rgba(56, 189, 248, 0.42);
-    border-radius: 10px;
+    border-radius: 12px;
     padding: 6px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.82);
-}
-button.wing-pick-row {
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.82);
+}}
+button.wing-pick-row {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 6px;
     padding: 4px 8px;
-    color: #E2E8F0;
+    color: #f1f5f9;
     font-family: "Inter", sans-serif;
     font-size: 11px;
     font-weight: 600;
-}
-button.wing-pick-row:hover {
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), border-color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.wing-pick-row:hover {{
     background: rgba(56, 189, 248, 0.14);
     border-color: rgba(56, 189, 248, 0.55);
-    color: #FFFFFF;
-}
+    color: #f1f5f9;
+}}
 """
+    return css.encode("utf-8")
+
+
+CSS = build_hotbar_css(reduce_motion=False)
 
 
 def _hypr_env() -> Dict[str, str]:
@@ -2114,12 +2158,51 @@ def _hypr_env() -> Dict[str, str]:
 
 
 def _hyprctl(*args: str) -> str:
+    if os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1":
+        return ""
+    if _awnix_wm is not None and len(args) >= 1 and args[-1] == "-j":
+        try:
+            payload = f"j/{' '.join(args[:-1])}"
+            raw = _awnix_wm.hypr_socket(payload, timeout=0.6)
+            if raw is not None:
+                return raw
+        except Exception:
+            pass
     try:
         return subprocess.check_output(
             ["hyprctl", *args], env=_hypr_env(), text=True, stderr=subprocess.DEVNULL, timeout=1.2
         )
     except Exception:
         return ""
+
+
+_HOTBAR_SOCKET2_EVENTS = frozenset({
+    "activewindow",
+    "activewindowv2",
+    "workspace",
+    "workspacev2",
+    "focusedmon",
+    "openwindow",
+    "closewindow",
+    "movewindow",
+    "movewindowv2",
+    "fullscreen",
+    "windowtitle",
+    "windowtitlev2",
+})
+
+
+def _hypr_socket2_path() -> Optional[Path]:
+    if _awnix_wm is None or os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1":
+        return None
+    try:
+        sig = _awnix_wm.hypr_signature()
+        if not sig:
+            return None
+        p = _awnix_wm.runtime_dir() / "hypr" / sig / ".socket2.sock"
+        return p if p.exists() else None
+    except Exception:
+        return None
 
 
 def _osd(title: str, body: str = "") -> None:
@@ -2902,7 +2985,7 @@ def _icon_styled(cls_name: str, title: str) -> Tuple[str, str]:
     if "strata" in c or "thunar" in c or "files" in c:
         return ("\uf07c", "#38BDF8")
     if "mediadirector" in c or "media director" in c or "iris" in c or "eusyra" in c or "artcraft" in c:
-        return ("\uf008", "#F472B6")
+        return ("\uf008", "#FB7185")
     if "command center" in c or "mission" in c or cl == "chrome-127.0.0.1__-default":
         return ("\uf14e", "#38BDF8")
     if "control center" in c:
@@ -3914,11 +3997,11 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             pass
         h_a = live_acc.lstrip("#")
         ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (56, 189, 248)
-        dyn_css = CSS.decode("utf-8")
+        dyn_css = build_hotbar_css(reduce_motion=_is_reduced_motion()).decode("utf-8")
         if live_acc != "#38BDF8":
             dyn_css = dyn_css.replace("#38BDF8", live_acc).replace("#38bdf8", live_acc).replace("rgba(56, 189, 248,", f"rgba({ar}, {ag}, {ab},")
         if live_bg != "#07080B":
-            dyn_css = dyn_css.replace("#07080B", live_bg)
+            dyn_css = dyn_css.replace("#07080B", live_bg).replace("#07080b", live_bg)
         prov = Gtk.CssProvider()
         prov.load_from_data(dyn_css.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
@@ -5527,8 +5610,17 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
         layer_lbl.add_controller(lbl_rclick)
         layer_lbl.set_tooltip_text("Horizontal scroll: switch Category · Click: flip Page · Right-click: exit Activity deck")
 
-        def _refresh_clients() -> bool:
-            state["live_clients"] = _list_hypr_clients()
+        _last_render_sig: List[Any] = [None]
+        _s2_connected: List[bool] = [False]
+        _s2_tick_count: List[int] = [0]
+
+        def _refresh_clients(force_render: bool = False) -> bool:
+            if not force_render and _s2_connected[0]:
+                _s2_tick_count[0] += 1
+                if (_s2_tick_count[0] % 4) != 0:
+                    return True
+            live_list = _list_hypr_clients()
+            state["live_clients"] = live_list
             try:
                 aw_ctx = read_active_window_context()
                 aw = aw_ctx.get("raw") if isinstance(aw_ctx.get("raw"), dict) and aw_ctx.get("source") == "hyprctl" else json.loads(_hyprctl("activewindow", "-j") or "{}")
@@ -5593,18 +5685,71 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             except Exception:
                 pass
             try:
-                all_c = json.loads(_hyprctl("clients", "-j") or "[]")
                 tb_open = any(
                     c.get("class") == TASKBAR_CLASS and str(c.get("title") or "").strip() == "Aither taskbar · open"
-                    for c in all_c
+                    for c in (live_list or [])
                 )
                 if tb_open != state["taskbar_open"]:
                     state["taskbar_open"] = tb_open
                     win.set_visible(not tb_open)
             except Exception:
                 pass
-            _render()
+            cur_sig = (
+                state.get("active_win_addr"),
+                state.get("active_ws_id"),
+                state.get("active_domain"),
+                state.get("taskbar_open"),
+                state.get("level"),
+                len(live_list or ()),
+                tuple(str(c.get("address") or "") for c in (live_list or ())[:16]),
+            )
+            if force_render or cur_sig != _last_render_sig[0]:
+                _last_render_sig[0] = cur_sig
+                _render()
             return True
+
+        def _watch_hypr_socket2() -> None:
+            while True:
+                sock2 = _hypr_socket2_path()
+                if sock2 is None:
+                    _s2_connected[0] = False
+                    time.sleep(5.0)
+                    continue
+                s = None
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.settimeout(30.0)
+                    s.connect(str(sock2))
+                    _s2_connected[0] = True
+                    buf = ""
+                    last_push = 0.0
+                    while True:
+                        try:
+                            chunk = s.recv(4096)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            break
+                        buf += chunk.decode("utf-8", errors="ignore")
+                        if "\n" not in buf:
+                            continue
+                        lines = buf.split("\n")
+                        buf = lines.pop()
+                        if any(ln.split(">>", 1)[0].strip() in _HOTBAR_SOCKET2_EVENTS for ln in lines):
+                            now = time.monotonic()
+                            if (now - last_push) >= 0.08:
+                                last_push = now
+                                GLib.idle_add(lambda: (_refresh_clients(force_render=True), False)[1])
+                except OSError:
+                    pass
+                finally:
+                    _s2_connected[0] = False
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                time.sleep(3.0)
 
         def _apply_input_region() -> bool:
             surf = win.get_surface()
@@ -6109,13 +6254,14 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
                             pass
 
         threading.Thread(target=_ipc_server, daemon=True).start()
+        threading.Thread(target=_watch_hypr_socket2, name="hotbar-hypr-socket2", daemon=True).start()
 
         win.set_child(fixed)
         _apply_dock_edge(state["current_edge"])
-        _refresh_clients()
+        _refresh_clients(force_render=True)
         win.present()
         GLib.timeout_add(120, _apply_input_region)
-        GLib.timeout_add(900, _refresh_clients)
+        GLib.timeout_add(1500, _refresh_clients)
 
     app.connect("activate", _on_activate)
     try:

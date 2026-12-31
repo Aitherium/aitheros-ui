@@ -10,7 +10,7 @@
 //!   `awsh` harness sessions, built-in Desk / OS Tier commands, and typed Alt+Space verbs
 //!   (`go`, `agent`, `chuzz`, `obscura`, `tab`, `search`).
 //! - [`extract_query_param`] — zero-dependency URL query parameter decoder for `/api/search?q=...`.
-//! - [`AITHER_COMMAND_CENTER_HTML`] — frameless Obsidian dark-glass Spotlight/Alfred palette
+//! - [`AITHER_COMMAND_CENTER_HTML`] — frameless Obsidian DarkGlass Command Center palette
 //!   served at `/command-center` with XSS-safe DOM rendering (`createElement` / `textContent`).
 
 use crate::browser_engines::{self, BrowserLibrary};
@@ -1192,7 +1192,7 @@ pub fn search_everything_with_library(
     })
 }
 
-/// Obsidian dark-glass Spotlight / Alfred Command Center HTML served at `/command-center`.
+/// Obsidian DarkGlass Command Center HTML served at `/command-center`.
 ///
 /// Security: never uses `innerHTML` for search results — every row is built with
 /// `document.createElement` and `textContent`.
@@ -1203,11 +1203,25 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Aither Command Center</title>
 <style>
+  :root {
+    --dg-canvas: #07080b;
+    --dg-base: #090b10;
+    --dg-surface: #0c0e13;
+    --dg-elevated: #141824;
+    --dg-ink: #f1f5f9;
+    --dg-dim: #94a3b8;
+    --dg-muted: #7b8ba1;
+    --dg-accent: #38bdf8;
+    --dg-border: rgba(255, 255, 255, 0.09);
+    --dg-border-subtle: rgba(255, 255, 255, 0.06);
+    --dg-specular: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 100%; height: 100%; overflow: hidden; background: rgba(0, 0, 0, 0);
-    font-family: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-    color: #e8edf5; user-select: none; -webkit-font-smoothing: antialiased;
+    font-family: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--dg-ink); user-select: none; -webkit-font-smoothing: antialiased;
   }
   #backdrop {
     position: fixed; inset: 0; display: flex; align-items: flex-start; justify-content: center;
@@ -1222,123 +1236,137 @@ pub const AITHER_COMMAND_CENTER_HTML: &str = r#"<!doctype html>
     background: linear-gradient(180deg, rgba(12, 14, 19, 0.98) 0%, rgba(7, 8, 11, 0.99) 100%);
     border: 1px solid rgba(56, 189, 248, 0.28);
     box-shadow:
-      0 0 0 1px rgba(255, 255, 255, 0.04) inset,
-      0 0 28px rgba(56, 189, 248, 0.12),
-      0 14px 36px rgba(0, 0, 0, 0.72);
+      var(--dg-specular),
+      0 0 28px rgba(56, 189, 248, 0.10),
+      0 16px 38px rgba(0, 0, 0, 0.72);
   }
   .header {
     display: flex; align-items: center; gap: 10px;
     padding: 13px 16px;
-    background: #0c0e13;
-    border-bottom: 1px solid #1c2538;
+    background: var(--dg-surface);
+    border-bottom: 1px solid var(--dg-border);
   }
   .glyph {
-    font-size: 18px; color: #38bdf8; line-height: 1; flex-shrink: 0;
-    text-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+    font-size: 18px; color: var(--dg-accent); line-height: 1; flex-shrink: 0;
+    text-shadow: 0 0 12px rgba(56, 189, 248, 0.48);
   }
   #q {
     flex: 1; min-width: 0; border: 0; outline: 0; background: transparent;
-    color: #f8fafc; font-size: 16px; font-weight: 500; caret-color: #38bdf8;
+    color: var(--dg-ink); font-size: 16px; font-weight: 500; caret-color: var(--dg-accent);
     font-family: inherit;
   }
-  #q::placeholder { color: #64748b; }
+  #q::placeholder { color: var(--dg-muted); }
   #radialBtn {
     flex-shrink: 0; cursor: pointer;
     padding: 5px 11px; border-radius: 999px;
     background: rgba(56, 189, 248, 0.10);
     border: 1px solid rgba(56, 189, 248, 0.45);
-    color: #38bdf8;
+    color: var(--dg-accent);
     font: 700 11.5px/1.2 "JetBrains Mono", Consolas, monospace;
     letter-spacing: 0.04em;
-    transition: background 90ms ease, border-color 90ms ease, transform 90ms ease;
+    box-shadow: var(--dg-specular);
+    transition: background 140ms var(--ease-fluid), border-color 140ms var(--ease-fluid), color 140ms var(--ease-fluid), transform 140ms var(--ease-fluid);
   }
   #radialBtn:hover {
     background: rgba(56, 189, 248, 0.22);
-    border-color: #38bdf8;
+    border-color: var(--dg-accent);
     color: #ffffff;
     transform: translateY(-1px);
+  }
+  #radialBtn:focus-visible, .row:focus-visible {
+    outline: 2px solid var(--dg-accent);
+    outline-offset: 2px;
   }
   .hintbar {
     display: flex; align-items: center; justify-content: space-between; gap: 12px;
     padding: 7px 16px;
-    background: #07080b;
-    border-bottom: 1px solid rgba(28, 37, 56, 0.72);
+    background: var(--dg-canvas);
+    border-bottom: 1px solid var(--dg-border-subtle);
     font: 500 11px/1.3 "JetBrains Mono", Consolas, monospace;
-    color: #7c88a6;
+    color: var(--dg-muted);
   }
-  .hintbar .verbs { color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .hintbar .verbs strong { color: #94a3b8; font-weight: 600; }
+  .hintbar .verbs { color: var(--dg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .hintbar .verbs strong { color: var(--dg-dim); font-weight: 600; }
   #results {
     flex: 1; overflow-y: auto; padding: 8px;
-    background: #07080b;
+    background: var(--dg-canvas);
   }
   #results::-webkit-scrollbar { width: 6px; }
-  #results::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 999px; }
+  #results::-webkit-scrollbar-thumb { background: var(--dg-elevated); border-radius: 999px; }
   .row {
     display: flex; align-items: center; gap: 12px;
-    padding: 10px 12px; border-radius: 10px;
+    padding: 10px 12px; border-radius: 8px;
     border: 1px solid transparent;
     cursor: pointer;
-    transition: background 70ms ease, border-color 70ms ease;
+    transition: background 140ms var(--ease-fluid), border-color 140ms var(--ease-fluid);
   }
   .row + .row { margin-top: 2px; }
   .row:hover {
-    background: rgba(148, 163, 184, 0.07);
+    background: rgba(148, 163, 184, 0.08);
   }
   .row.active {
-    background: rgba(56, 189, 248, 0.11);
+    background: rgba(56, 189, 248, 0.12);
     border-color: rgba(56, 189, 248, 0.42);
-    box-shadow: 0 0 18px rgba(56, 189, 248, 0.08) inset;
+    box-shadow: var(--dg-specular), 0 0 18px rgba(56, 189, 248, 0.08) inset;
   }
   .icon {
     width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0;
     display: grid; place-items: center;
-    background: #0c0e13; border: 1px solid #1c2538;
-    color: #38bdf8; font-size: 14px; font-weight: 700;
+    background: var(--dg-surface); border: 1px solid var(--dg-border);
+    color: var(--dg-accent); font-size: 14px; font-weight: 700;
   }
-  .row.kind-decision .icon { color: #f59e0b; border-color: rgba(245, 158, 11, 0.42); }
-  .row.kind-tab .icon { color: #38bdf8; border-color: rgba(56, 189, 248, 0.36); }
+  .row.kind-decision .icon { color: #f5a642; border-color: rgba(245, 166, 66, 0.42); }
+  .row.kind-tab .icon { color: var(--dg-accent); border-color: rgba(56, 189, 248, 0.36); }
   .row.kind-session .icon { color: #a78bfa; border-color: rgba(167, 139, 250, 0.36); }
   .row.kind-app .icon { color: #34d399; border-color: rgba(52, 211, 153, 0.34); }
   .meta { flex: 1; min-width: 0; }
   .title {
-    font-size: 13.5px; font-weight: 600; color: #f1f5f9;
+    font-size: 13.5px; font-weight: 600; color: var(--dg-ink);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .subtitle {
     margin-top: 2px;
     font: 400 11.5px/1.3 "JetBrains Mono", Consolas, monospace;
-    color: #7c88a6;
+    color: var(--dg-dim);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .badge {
     flex-shrink: 0;
     padding: 3px 8px; border-radius: 999px;
-    background: #0c0e13; border: 1px solid #243047;
-    color: #38bdf8;
+    background: var(--dg-surface); border: 1px solid var(--dg-border);
+    color: var(--dg-accent);
     font: 700 10px/1.2 "JetBrains Mono", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
     letter-spacing: 0.06em; text-transform: uppercase;
   }
-  .row.kind-decision .badge { color: #fbbf24; border-color: rgba(245, 158, 11, 0.50); }
+  .row.kind-decision .badge { color: #f5a642; border-color: rgba(245, 166, 66, 0.50); }
   .row.kind-session .badge { color: #c4b5fd; border-color: rgba(139, 92, 246, 0.50); }
-  .row.kind-app .badge { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); }
+  .row.kind-app .badge { color: #6ee7b7; border-color: rgba(52, 211, 153, 0.45); }
   .empty {
     padding: 28px 16px; text-align: center;
-    color: #64748b; font-size: 13px;
+    color: var(--dg-dim); font-size: 13px;
   }
   .footer {
     display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 8px 16px;
-    background: #0c0e13;
-    border-top: 1px solid #1c2538;
+    background: var(--dg-surface);
+    border-top: 1px solid var(--dg-border);
     font: 500 10.5px/1.2 "JetBrains Mono", Consolas, monospace;
-    color: #64748b;
+    font-variant-numeric: tabular-nums;
+    color: var(--dg-muted);
   }
   .keys { display: flex; gap: 12px; align-items: center; }
   .kbd {
-    padding: 1px 5px; border-radius: 4px;
-    background: #141925; border: 1px solid #26324a; color: #cbd5e1;
+    padding: 1px 6px; border-radius: 6px;
+    background: var(--dg-elevated); border: 1px solid var(--dg-border); color: var(--dg-ink);
   }
+  @media (prefers-reduced-motion: reduce) {
+    #radialBtn, .row { transition: none !important; }
+    #radialBtn:hover { transform: none; }
+  }
+  [data-reduce-motion="true"] #radialBtn,
+  [data-reduce-motion="true"] .row { transition: none !important; }
+  [data-reduce-motion="true"] #radialBtn:hover { transform: none; }
 </style>
 </head>
 <body>
@@ -1916,7 +1944,14 @@ mod tests {
         assert!(html.contains("document.createElement"));
         assert!(html.contains("textContent"));
         assert!(html.contains("#07080b"));
+        assert!(html.contains("#0c0e13"));
         assert!(html.contains("#38bdf8"));
+        assert!(html.contains(":focus-visible"));
+        assert!(html.contains("prefers-reduced-motion: reduce"));
+        assert!(html.contains("data-reduce-motion=\"true\""));
+        assert!(!html.contains("-apple-system"));
+        assert!(!html.contains("#64748b"));
+        assert!(!html.to_ascii_lowercase().contains("aether"));
 
         // Strictly forbid unsafe HTML sinks
         assert!(!html.contains("innerHTML"));

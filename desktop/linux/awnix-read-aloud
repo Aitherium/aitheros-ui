@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import signal
 import subprocess
 import sys
@@ -44,7 +45,9 @@ def _pid_alive(pid_file: Path) -> int:
 
 def _write_state(watch: bool) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_JSON.write_text(json.dumps({"watch": bool(watch), "ts": time.time()}), encoding="utf-8")
+    tmp = STATE_JSON.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"watch": bool(watch), "ts": time.time()}), encoding="utf-8")
+    os.replace(tmp, STATE_JSON)
 
 
 def _get_primary_selection() -> str:
@@ -184,18 +187,37 @@ def cmd_toggle() -> int:
     return 0
 
 
+def compute_watch_sleep_s(*, has_pending: bool, idle_seconds: float) -> float:
+    """Adaptive idle backoff for highlight-to-read watcher (fast settle, low idle forks)."""
+    if has_pending:
+        return 0.35
+    if idle_seconds < 10.0:
+        return 0.75
+    return 1.50
+
+
 def cmd_watch() -> int:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     WATCH_PID.write_text(str(os.getpid()), encoding="utf-8")
     _write_state(True)
+    stop_flag = [False]
+
+    def _on_stop(_sig: int, _frame: object) -> None:
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _on_stop)
+    signal.signal(signal.SIGINT, _on_stop)
+
     last_seen = _get_primary_selection()
+    last_activity = time.monotonic()
     pending = ""
     pending_since = 0.0
     try:
-        while True:
+        while not stop_flag[0]:
             cur = _get_primary_selection()
             now = time.monotonic()
             if cur and cur != last_seen and len(cur) >= 3:
+                last_activity = now
                 if cur != pending:
                     pending = cur
                     pending_since = now
@@ -206,7 +228,7 @@ def cmd_watch() -> int:
                     _speak_async(cur)
             else:
                 pending = ""
-            time.sleep(0.35)
+            time.sleep(compute_watch_sleep_s(has_pending=bool(pending), idle_seconds=now - last_activity))
     finally:
         _write_state(False)
         try:

@@ -908,4 +908,22 @@ mod tests {
         assert_eq!(resolve_companion_visibility("avatar", true, false), (true, false));
         assert_eq!(resolve_companion_visibility("fairy", true, false), (false, true));
     }
+
+    #[test]
+    fn avatar_fairy_source_preserves_aither_spelling_and_no_apple_cliches() {
+        let src = include_str!("ui_avatar_fairy.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!prod.is_empty());
+        assert!(!prod.contains("-apple-system"));
+        assert!(!prod.contains("SF Pro"));
+        // Check user-facing title strings never spell "Aether"
+        for line in prod.lines() {
+            if line.contains("with_title(") || line.contains("\"Aether") {
+                assert!(
+                    !line.contains("\"Aether"),
+                    "forbidden Aether spelling in ui_avatar_fairy.rs: {line}"
+                );
+            }
+        }
+    }
 }

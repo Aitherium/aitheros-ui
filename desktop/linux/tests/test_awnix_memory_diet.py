@@ -74,7 +74,7 @@ def test_stt_serve_lazy_tts_malloc_arena_and_bounded_server():
     assert "def _ensure_tts_voice():" in py_src
     assert "evicted idle fallback PiperVoice" in py_src
     assert "class _BoundedSTTServer(ThreadingHTTPServer):" in py_src
-    assert "_BoundedSTTServer((\"127.0.0.1\", port), Handler, max_workers=4).serve_forever()" in py_src
+    assert "_BoundedSTTServer((\"127.0.0.1\", port), Handler, max_workers=4).serve_forever(poll_interval=1.0)" in py_src
 
 
 def test_desktop_units_and_warm_standby_default_off():

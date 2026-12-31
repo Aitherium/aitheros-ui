@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -34,6 +35,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 try:
     import numpy as np
@@ -152,6 +155,8 @@ _LOCAL_HEALTH_CACHE: Dict[str, Any] = {"ts": 0.0, "has_vision": False, "model": 
 
 def _probe_local_vision_health(timeout: float = 0.6) -> Tuple[bool, str]:
     """Fast cached probe of local 127.0.0.1:10000/health for resident mmproj vision."""
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1":
+        return (False, "")
     now = time.monotonic()
     if (now - float(_LOCAL_HEALTH_CACHE.get("ts") or 0.0)) < 15.0:
         return (bool(_LOCAL_HEALTH_CACHE["has_vision"]), str(_LOCAL_HEALTH_CACHE["model"]))
@@ -170,7 +175,44 @@ def _probe_local_vision_health(timeout: float = 0.6) -> Tuple[bool, str]:
     return (has_vis, model)
 
 
-def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple[str, str]]:
+def _is_isolated_temp_home(home_dir: Path) -> bool:
+    """Return True iff `home_dir` resides under the system temp directory (e.g. pytest `tmp_path`)."""
+    try:
+        resolved = str(home_dir.resolve())
+    except OSError:
+        resolved = os.path.abspath(str(home_dir))
+    for root_raw in (tempfile.gettempdir(), "/tmp"):
+        if not root_raw:
+            continue
+        try:
+            root = str(Path(root_raw).resolve())
+        except OSError:
+            root = os.path.abspath(root_raw)
+        if resolved == root or resolved.startswith(root + os.sep):
+            return True
+    return False
+
+
+def _should_read_host_mesh_files(
+    home: Optional[Path] = None,
+    allow_host_mesh_files: Optional[bool] = None,
+) -> bool:
+    """Avoid leaking ambient host `~/.config/awnix/mesh.env` / `~/.aither/mesh.json` during offline tests."""
+    if home is not None:
+        return True
+    if allow_host_mesh_files is not None:
+        return bool(allow_host_mesh_files)
+    if os.environ.get("AITHER_TEST_OFFLINE") == "1" or "PYTEST_CURRENT_TEST" in os.environ:
+        return _is_isolated_temp_home(Path.home())
+    return True
+
+
+def resolve_vision_endpoints(
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    allow_host_mesh_files: Optional[bool] = None,
+) -> List[Tuple[str, str]]:
     """Return ordered list of (chat_completions_url, model_id) candidates — LOCAL :10000 FIRST."""
     out: List[Tuple[str, str]] = []
     seen: set[str] = set()
@@ -188,7 +230,7 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
     if env_url:
         _add(env_url, env_model or "aitherzeal-35b-5070")
 
-    c = cfg or load_vision_config()
+    c = cfg if cfg is not None else load_vision_config()
     if c.get("endpoint"):
         _add(str(c["endpoint"]), str(c.get("model") or env_model or "aitherzeal-35b-5070"))
 
@@ -212,29 +254,39 @@ def resolve_vision_endpoints(cfg: Optional[Dict[str, Any]] = None) -> List[Tuple
         if raw_fb.strip():
             _add(raw_fb.strip(), env_model or "aitherzeal-35b")
 
-    mesh_cfg = Path.home() / ".aither" / "mesh.json"
-    if mesh_cfg.is_file():
-        try:
-            doc = json.loads(mesh_cfg.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(doc, dict):
-                for raw_ep in doc.get("vision_endpoints") or []:
-                    if isinstance(raw_ep, str) and raw_ep.strip():
-                        _add(raw_ep.strip(), env_model or "aitherzeal-35b")
-                for peer in doc.get("peers") or []:
-                    if isinstance(peer, dict) and str(peer.get("role") or "").lower() == "vision" and peer.get("url"):
-                        _add(str(peer["url"]), str(peer.get("model") or env_model or "aitherzeal-35b"))
-        except Exception:
-            pass
+    target_home = Path(home) if home is not None else Path.home()
+    read_mesh_files = _should_read_host_mesh_files(home=home, allow_host_mesh_files=allow_host_mesh_files)
+
+    if read_mesh_files:
+        mesh_cfg = target_home / ".aither" / "mesh.json"
+        if mesh_cfg.is_file():
+            try:
+                doc = json.loads(mesh_cfg.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(doc, dict):
+                    for raw_ep in doc.get("vision_endpoints") or []:
+                        if isinstance(raw_ep, str) and raw_ep.strip():
+                            _add(raw_ep.strip(), env_model or "aitherzeal-35b")
+                    for peer in doc.get("peers") or []:
+                        if isinstance(peer, dict) and str(peer.get("role") or "").lower() == "vision" and peer.get("url"):
+                            _add(str(peer["url"]), str(peer.get("model") or env_model or "aitherzeal-35b"))
+            except Exception:
+                pass
+
     spark_host = ""
     gpu_host = ""
-    try:
-        from awnix_mesh_config import load_mesh_config
-        mc = load_mesh_config()
-        spark_host = str(mc.get("spark_host") or "").strip()
-        gpu_host = str(mc.get("gpu_host") or "").strip()
-    except Exception:
+    if read_mesh_files:
+        try:
+            from awnix_mesh_config import load_mesh_config
+            mc = load_mesh_config(home=target_home)
+            spark_host = str(mc.get("spark_host") or "").strip()
+            gpu_host = str(mc.get("gpu_host") or "").strip()
+        except Exception:
+            spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+            gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+    else:
         spark_host = os.environ.get("AWNIX_SPARK_HOST", "").strip()
         gpu_host = os.environ.get("AWNIX_5090_HOST", "").strip()
+
     if spark_host:
         _add(f"http://{spark_host}:8124/v1/chat/completions", "aitherzeal-35b-dgx")
     if gpu_host:

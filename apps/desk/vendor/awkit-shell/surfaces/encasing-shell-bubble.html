@@ -527,7 +527,7 @@
     const text = String(p.text || p.summary || p.title || "").trim();
     if (!text) return;
     engaged = true; cancelHide();
-    subEl.textContent = "🔊 narrating via Chatterbox…";
+    subEl.textContent = "narrating via Chatterbox...";
     api.run?.("voice.speak", {
       text,
       voice: p.voice || "chatterbox:aither",
@@ -1088,6 +1088,19 @@
   if (typeof window.addEventListener === "function") window.addEventListener("focus", () => {
     void hydrateFromInbox();
   });
+  try {
+    const voiceEs = new EventSource("http://127.0.0.1:47931/events");
+    voiceEs.addEventListener("voice", (ev) => {
+      try {
+        const d = JSON.parse(ev.data || "{}");
+        if (d.speaking === true && d.text) {
+          subEl.textContent = "speaking via Chatterbox...";
+        } else if (d.speaking === false) {
+          subEl.textContent = pinned ? "waiting on you · pinned" : "live";
+        }
+      } catch { /* ignore */ }
+    });
+  } catch { /* ignore */ }
 })();
 </script>
 </body>

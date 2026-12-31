@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import re
 import shutil
 import signal
@@ -1516,10 +1517,10 @@ def load_hud_theme(
                     theme["kicker_glyph"] = "✿"
                     if theme["accent"].lower() in ("#38bdf8", "#10b981"):
                         theme["accent"] = "#f4a261"
-                        theme["accent_alt"] = "#e07a5f"
-                        theme["bg_deep"] = "#050404"
-                        theme["bg_surface"] = "#100c0a"
-                        theme["border"] = "#2a1f1a"
+                        theme["accent_alt"] = "#f5a642"
+                        theme["bg_deep"] = "#07080b"
+                        theme["bg_surface"] = "#0c0e13"
+                        theme["border"] = "#1e2532"
                 elif shell == "uprizeos":
                     theme["ui_shell"] = "uprizeos"
                     theme["kicker_brand"] = "UPRIZEOS"
@@ -1539,16 +1540,29 @@ def load_hud_theme(
     return theme
 
 
-def build_hud_css(theme: Dict[str, str]) -> str:
+def _is_reduced_motion(home: Optional[Path] = None) -> bool:
+    try:
+        dc = (home or Path.home()) / ".config" / "awnix" / "desktop.json"
+        if dc.is_file():
+            data = json.loads(dc.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                return bool(data.get("reduce_motion", False))
+    except Exception:
+        pass
+    return False
+
+
+def build_hud_css(theme: Dict[str, str], *, reduce_motion: bool = False) -> str:
     br, bg, bb = _hex_to_rgb(theme.get("bg_deep", "#07080b"), (7, 8, 11))
-    sr, sg, sb = _hex_to_rgb(theme.get("bg_surface", "#0d1016"), (13, 16, 22))
+    sr, sg, sb = _hex_to_rgb(theme.get("bg_surface", "#0c0e13"), (12, 14, 19))
     ar, ag, ab = _hex_to_rgb(theme.get("accent", "#38bdf8"), (56, 189, 248))
     accent = theme.get("accent", "#38bdf8")
     accent_alt = theme.get("accent_alt", "#38bdf8")
-    fg = theme.get("fg", "#f3f6f9")
+    fg = theme.get("fg", "#f1f5f9")
     fg_dim = theme.get("fg_dim", "#94a3b8")
     border = theme.get("border", "#1e2532")
-    urgent = theme.get("urgent", "#fb7185")
+    urgent = theme.get("urgent", "#f87171")
+    tr = "" if reduce_motion else "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;"
 
     return f"""
 window.awnix-rec-hud, window.awnix-rec-hud .background {{
@@ -1560,7 +1574,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     background-image: none;
     border: 1px solid rgba({ar}, {ag}, {ab}, 0.34);
     border-top: 2px solid {accent};
-    border-radius: 18px;
+    border-radius: 16px;
     padding: 18px 20px;
     min-width: 560px;
     box-shadow: 0 26px 68px rgba(0, 0, 0, 0.84);
@@ -1602,15 +1616,15 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     color: {accent};
 }}
 .rec-badge-warn {{
-    background-color: rgba(251, 113, 133, 0.14);
-    border: 1px solid rgba(251, 113, 133, 0.42);
+    background-color: rgba(248, 113, 113, 0.14);
+    border: 1px solid rgba(248, 113, 113, 0.42);
     color: {urgent};
 }}
 .rec-seg-btn {{
     background-color: rgba({sr}, {sg}, {sb}, 0.94);
     background-image: none;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 10px;
+    border-radius: 8px;
     color: {fg_dim};
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 12px;
@@ -1618,6 +1632,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     padding: 7px 12px;
     min-height: 32px;
     box-shadow: none;
+    {tr}
 }}
 .rec-seg-btn:hover {{
     background-color: rgba(255, 255, 255, 0.07);
@@ -1629,14 +1644,14 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     border-color: {accent};
     color: #FFFFFF;
 }}
-.rec-seg-btn:focus, .rec-go-btn:focus, .rec-util-btn:focus, .rec-dir-btn:focus {{
-    outline: none;
-    box-shadow: none;
+.rec-seg-btn:focus-visible, .rec-go-btn:focus-visible, .rec-util-btn:focus-visible, .rec-dir-btn:focus-visible, .rec-close-btn:focus-visible {{
+    outline: 2px solid {accent};
+    outline-offset: 2px;
 }}
 .rec-dir-bar {{
     background-color: rgba({sr}, {sg}, {sb}, 0.85);
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 10px;
+    border-radius: 8px;
     padding: 5px 8px 5px 12px;
 }}
 .rec-dir-path {{
@@ -1655,6 +1670,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     font-weight: 700;
     padding: 4px 11px;
     min-height: 26px;
+    {tr}
 }}
 .rec-dir-btn:hover {{
     background-color: rgba({ar}, {ag}, {ab}, 0.24);
@@ -1673,6 +1689,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     min-height: 42px;
     letter-spacing: 0.2px;
     box-shadow: none;
+    {tr}
 }}
 .rec-go-btn:hover {{
     background-color: #F43F5E;
@@ -1686,7 +1703,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     background-color: rgba({sr}, {sg}, {sb}, 0.94);
     background-image: none;
     border: 1px solid {border};
-    border-radius: 10px;
+    border-radius: 8px;
     color: {fg_dim};
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11.5px;
@@ -1694,6 +1711,7 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     padding: 7px 11px;
     min-height: 32px;
     box-shadow: none;
+    {tr}
 }}
 .rec-util-btn:hover {{
     background-color: rgba(255, 255, 255, 0.07);
@@ -1715,10 +1733,11 @@ window.awnix-rec-hud, window.awnix-rec-hud .background {{
     min-width: 30px;
     min-height: 30px;
     padding: 0 8px;
+    {tr}
 }}
 .rec-close-btn:hover {{
-    background-color: rgba(251, 113, 133, 0.16);
-    border-color: rgba(251, 113, 133, 0.55);
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.55);
     color: #FCA5A5;
 }}
 """
@@ -1780,7 +1799,7 @@ def _launch_hud() -> int:
 
     def on_activate(a: Gtk.Application) -> None:
         prov = Gtk.CssProvider()
-        prov.load_from_data(build_hud_css(theme).encode("utf-8"))
+        prov.load_from_data(build_hud_css(theme, reduce_motion=_is_reduced_motion()).encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )

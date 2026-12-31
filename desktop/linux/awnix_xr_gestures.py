@@ -33,6 +33,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 _wm_self_dir = str(Path(__file__).resolve().parent)
 if _wm_self_dir in sys.path:
     sys.path.remove(_wm_self_dir)
@@ -108,7 +110,7 @@ DEFAULT_XR_CONFIG: Dict[str, Any] = {
     "macros": {
         "glasses-focus-code": {
             "label": "Focus Coding Space",
-            "icon": "⌘",
+            "icon": "◧",
             "desc": "Snap active window left, open terminal, and arm Whisper dictation",
             "steps": [
                 {"action": "window.snap_left"},
@@ -144,7 +146,7 @@ DEFAULT_XR_CONFIG: Dict[str, Any] = {
         },
         "glasses-voice-dictate": {
             "label": "Hands-Free Dictate",
-            "icon": "🎙",
+            "icon": "◉",
             "desc": "Toggle local Whisper voice-to-cursor dictation",
             "steps": [
                 {"action": "voice.dictate"},
@@ -742,13 +744,17 @@ class SpatialWindowSession:
         sz = aw.get("size") or [0, 0]
         if int(sz[0]) < 80 or int(sz[1]) < 60:
             return {"ok": False, "error": "active window too small"}
+        try:
+            wa = self.hypr.work_area(client=aw)
+        except TypeError:
+            wa = self.hypr.work_area()
         with self._lock:
             self.mode = mode
             self.addr = addr
             self.orig_x, self.orig_y = int(at[0]), int(at[1])
             self.orig_w, self.orig_h = int(sz[0]), int(sz[1])
             self.was_floating = bool(aw.get("floating"))
-            self.work = self.hypr.work_area()
+            self.work = wa
             self.last_apply = 0.0
         if not self.was_floating:
             self.hypr.batch([

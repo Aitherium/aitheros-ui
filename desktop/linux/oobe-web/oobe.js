@@ -83,10 +83,14 @@
   const OOBE_TOKEN = tokenMeta ? String(tokenMeta.getAttribute("content") || "") : "";
   const INITIAL_STEP = clampStep(Number(startStepMeta ? startStepMeta.getAttribute("content") : 0));
 
+  const STAGE_IDS = ["welcome", "os_tier", "account", "cloud", "ai_voice", "tour", "launch"];
+
   const state = {
     step: INITIAL_STEP,
     navDir: "forward",
     visited: new Set([INITIAL_STEP]),
+    completedSteps: new Set(),
+    onboardingState: null,
     lastFocusedBeforeModal: null,
     brand: {
       brand: "AitherOS",
@@ -395,9 +399,31 @@
     }
   }
 
+  function syncOnboardingProgress(extra = {}) {
+    try {
+      void api("/api/onboarding-state", {
+        method: "POST",
+        body: {
+          completed_steps: Array.from(state.completedSteps),
+          preferred_tier: state.startingMode || "hearth",
+          server_configured: Boolean(state.orgEnrollment && state.orgEnrollment.enrolled),
+          source: "awnix-oobe",
+          ...extra,
+        },
+      });
+    } catch (_e) {
+      // non-blocking best-effort sync
+    }
+  }
+
   function goToStep(nextIdx) {
     const target = clampStep(nextIdx);
-    state.navDir = target < state.step ? "backward" : "forward";
+    const prev = state.step;
+    if (target > prev && STAGE_IDS[prev]) {
+      state.completedSteps.add(STAGE_IDS[prev]);
+      syncOnboardingProgress();
+    }
+    state.navDir = target < prev ? "backward" : "forward";
     state.step = target;
     state.visited.add(target);
     applyThemeFromTier(state.startingMode);
@@ -2290,6 +2316,10 @@
           layout_mode: state.layoutMode,
           mode_touched: state.modeTouched,
           layout_touched: state.layoutTouched,
+          completed_steps: skipped
+            ? Array.from(state.completedSteps)
+            : Array.from(new Set([...Array.from(state.completedSteps), ...STAGE_IDS])),
+          server_configured: Boolean(state.orgEnrollment && state.orgEnrollment.enrolled),
         },
       });
       if (!res.ok) {
@@ -2624,8 +2654,29 @@
         if (data.org_enrollment && data.org_enrollment.enrolled) {
           state.orgEnrollment = data.org_enrollment;
         }
+        const ob = data.onboarding_state;
+        if (ob && typeof ob === "object") {
+          state.onboardingState = ob;
+          if (Array.isArray(ob.completed_steps)) {
+            ob.completed_steps.forEach((sid) => {
+              const clean = String(sid || "").trim();
+              if (!clean) return;
+              state.completedSteps.add(clean);
+              const idx = STAGE_IDS.indexOf(clean);
+              if (idx >= 0) state.visited.add(idx);
+            });
+          }
+          if (!prof.starting_mode && !data.current_starting_mode && ob.preferred_tier) {
+            state.startingMode = ob.preferred_tier;
+          }
+        }
         if (typeof data.start_step === "number") {
-          state.step = clampStep(data.start_step);
+          let resolvedStep = clampStep(data.start_step);
+          if (resolvedStep === 0 && ob && !ob.completed_at && Array.isArray(ob.completed_steps) && ob.completed_steps.length > 0) {
+            const firstUnanswered = STAGE_IDS.findIndex((sid) => !state.completedSteps.has(sid));
+            if (firstUnanswered > 0) resolvedStep = clampStep(firstUnanswered);
+          }
+          state.step = resolvedStep;
           state.visited.add(state.step);
         }
       }

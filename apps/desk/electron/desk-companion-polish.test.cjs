@@ -102,3 +102,27 @@ test("encasing-shell.cjs and aither-beadspace.html contain zero hardcoded owner 
     }
   }
 });
+
+test("Electron Desk enforces background hibernation, graceful signal shutdown, Ozone policy, and ASAR hygiene", () => {
+  const mainSrc = read(path.join(DESK, "electron", "main.cjs"));
+  const orbSrc = read(path.join(DESK, "electron", "orb-window.cjs"));
+  const shellSrc = read(path.join(DESK, "electron", "encasing-shell.cjs"));
+  const sceneSrc = read(path.join(DESK, "src", "components", "Scene.tsx"));
+
+  assert.match(mainSrc, /require\("\.\/background-hibernation\.cjs"\)/);
+  assert.match(mainSrc, /resolveLinuxOzonePolicy\(/);
+  assert.match(mainSrc, /backgroundCommandLineSwitches\(/);
+  assert.match(mainSrc, /installGracefulSignalShutdown\(/);
+  assert.match(mainSrc, /shouldRecoverGoneProcess\(/);
+  assert.match(mainSrc, /pruneStaleAsarBackups\(/);
+  assert.match(mainSrc, /attachWindowHibernation\(avatarWindow/);
+  assert.match(mainSrc, /deferWindow:\s*startInBackground/);
+  assert.match(orbSrc, /attachWindowHibernation\(orbWindow/);
+  assert.match(orbSrc, /attachWindowHibernation\(swarmWindow/);
+  assert.match(orbSrc, /attachWindowHibernation\(nudgeWindow/);
+  assert.match(orbSrc, /ensureOrb\(\)[\s\S]{0,1200}backgroundThrottling:\s*true/);
+  assert.match(orbSrc, /ensureSwarm\(\)[\s\S]{0,1200}backgroundThrottling:\s*true/);
+  assert.match(shellSrc, /attachWindowHibernation\(dictateWin/);
+  assert.doesNotMatch(shellSrc, /backgroundThrottling:\s*false/);
+  assert.match(sceneSrc, /ev\.type === 'hibernation'/);
+});

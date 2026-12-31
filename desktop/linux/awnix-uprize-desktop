@@ -1720,6 +1720,8 @@ PLATFORM_API_PREFIXES = (
     "/api/skydive/",
     "/api/proton/",
     "/api/backends",
+    "/api/onboarding-state",
+    "/api/onboarding/state",
 )
 ZEROAUTHY_CALLBACK_PATH = "/api/enterprise/zeroauthy/callback"
 EXTENSION_KINDS = frozenset({"all", "packs", "skills", "agents", "shop"})
@@ -3301,6 +3303,148 @@ def _uprize_apps_catalog(
     }
 
 
+_ONBOARDING_STAGE_IDS: Tuple[str, ...] = (
+    "welcome",
+    "os_tier",
+    "account",
+    "cloud",
+    "ai_voice",
+    "tour",
+    "launch",
+)
+
+
+def _normalize_onboarding_tier(raw: Optional[str]) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ("hearth", "homeos", "home", "family", "seed"):
+        return "hearth"
+    if s in ("aitheros", "aither", "pro", "developer", "dev"):
+        return "aitheros"
+    if s in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster"):
+        return "fairies"
+    if s in ("uprizeos", "upriseos", "uprize", "business", "enterprise", "server"):
+        return "uprizeos"
+    return "hearth"
+
+
+def _dedupe_onboarding_steps(raw: Any) -> List[str]:
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    seen: set[str] = set()
+    out: List[str] = []
+    for item in raw:
+        sid = str(item or "").strip()
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        out.append(sid)
+    return out
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    try:
+        if path.is_file():
+            doc = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict):
+                return doc
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _read_onboarding_state(cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Read unified cross-tier ~/.config/awnix/onboarding-state.json (schema v1), migrating legacy oobe-state.json."""
+    root = cfg_dir or (Path.home() / ".config" / "awnix")
+    raw = _read_json_dict(root / "onboarding-state.json")
+    legacy = _read_json_dict(root / "oobe-state.json")
+
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    steps = _dedupe_onboarding_steps(raw.get("completed_steps"))
+    if legacy.get("completed") and not steps:
+        steps = list(_ONBOARDING_STAGE_IDS)
+
+    pref_raw = raw.get("preferred_tier") or legacy.get("starting_mode") or legacy.get("os_tier")
+    preferred_tier = _normalize_onboarding_tier(pref_raw)
+
+    completed_at = raw.get("completed_at")
+    if not completed_at and legacy.get("completed"):
+        completed_at = legacy.get("completed_at") or now_iso
+    completed_at_str = str(completed_at).strip() if isinstance(completed_at, str) and completed_at.strip() else None
+
+    skipped = bool(raw.get("skipped", False))
+    server_configured = bool(raw.get("server_configured", False))
+    if not server_configured and str(legacy.get("account_mode") or "").lower() == "organization":
+        server_configured = True
+    server_domain = str(raw.get("server_domain") or "").strip()
+    updated_at = str(raw.get("updated_at") or completed_at_str or now_iso)
+    source = str(raw.get("source") or ("awnix-oobe-legacy" if legacy.get("completed") and not raw else "awnix-uprize-desktop"))
+
+    out: Dict[str, Any] = {
+        "schema": 1,
+        "completed_steps": steps,
+        "preferred_tier": preferred_tier,
+        "completed_at": completed_at_str,
+        "skipped": skipped,
+        "server_configured": server_configured,
+        "updated_at": updated_at,
+        "source": source,
+    }
+    if server_domain:
+        out["server_domain"] = server_domain
+    return out
+
+
+def _write_onboarding_state(patch: Dict[str, Any], cfg_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Atomically union-merge & persist unified cross-tier ~/.config/awnix/onboarding-state.json (schema v1, 0o600)."""
+    root = cfg_dir or (Path.home() / ".config" / "awnix")
+    cur = _read_onboarding_state(root)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    steps = _dedupe_onboarding_steps([*(cur.get("completed_steps") or []), *_dedupe_onboarding_steps(patch.get("completed_steps"))])
+    preferred_tier = (
+        _normalize_onboarding_tier(patch.get("preferred_tier"))
+        if patch.get("preferred_tier") is not None
+        else cur["preferred_tier"]
+    )
+    completed_at = cur.get("completed_at")
+    if isinstance(patch.get("completed_at"), str) and str(patch.get("completed_at")).strip():
+        completed_at = str(patch.get("completed_at")).strip()
+
+    if patch.get("completed_at") and patch.get("skipped") is not True:
+        skipped = False
+    elif "skipped" in patch:
+        skipped = bool(patch.get("skipped"))
+    else:
+        skipped = bool(cur.get("skipped", False))
+
+    server_configured = bool(cur.get("server_configured") or patch.get("server_configured"))
+    server_domain = str(patch.get("server_domain") or cur.get("server_domain") or "").strip()
+    source = str(patch.get("source") or cur.get("source") or "awnix-uprize-desktop").strip()
+
+    merged: Dict[str, Any] = {
+        "schema": 1,
+        "completed_steps": steps,
+        "preferred_tier": preferred_tier,
+        "completed_at": completed_at,
+        "skipped": skipped,
+        "server_configured": server_configured,
+        "updated_at": str(patch.get("updated_at") or now_iso),
+        "source": source,
+    }
+    if server_domain:
+        merged["server_domain"] = server_domain
+
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / "onboarding-state.json"
+    tmp = root / f".onboarding-state.json.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(merged, indent=2) + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, target)
+    return merged
+
+
 def platform_route(
     method: str,
     path: str,
@@ -3316,6 +3460,11 @@ def platform_route(
     def q1(key: str, default: str = "") -> str:
         vals = query.get(key) or []
         return str(vals[0]) if vals else default
+
+    if path in ("/api/onboarding-state", "/api/onboarding/state") and m in ("GET", "POST"):
+        if m == "GET":
+            return 200, {"ok": True, "state": _read_onboarding_state()}
+        return 200, {"ok": True, "state": _write_onboarding_state(body if isinstance(body, dict) else {})}
 
     # ── M1: Extensions / AitherShop / Hardware posture ──
     if path == "/api/uprize/telemetry" and m == "GET":
@@ -3624,7 +3773,191 @@ def platform_route(
         hy_res = _platform_route_hydra(m, path, query, body)
         if hy_res is not None:
             return hy_res
+
+    # ── OpenAW / OccupySaaS Project & Workspace Parity (/api/projects*, /api/workspaces*) ──
+    if (
+        path == "/api/projects"
+        or path.startswith("/api/projects/")
+        or path == "/api/workspaces"
+        or path.startswith("/api/workspaces/")
+    ):
+        pw_res = _platform_route_projects_and_workspaces(m, path, query, body)
+        if pw_res is not None:
+            return pw_res
     return 404, {"ok": False, "error": "not_found", "path": path, "method": m}
+
+
+def _platform_route_projects_and_workspaces(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Route /api/projects/* and /api/workspaces/* to local Hydra Ops, OccupySaaS, and A2A bridges."""
+    def q1(name: str, default: str = "") -> str:
+        vals = query.get(name) or []
+        return str(vals[0] if vals else default)
+
+    if path == "/api/workspaces" and m == "GET":
+        lim, err_lim = _safe_int_param(q1("limit"), 12, min_val=1, max_val=100, field="limit")
+        if err_lim is not None:
+            return err_lim
+        snap = collect_os_snapshot()
+        hypr_ws = snap.get("workspaces") if isinstance(snap.get("workspaces"), list) else []
+        tier = _read_active_os_tier()
+        items = [
+            {"slug": "acme", "name": "Acme Sovereign Workspace", "tier": tier, "active": True, "local": True},
+            {"slug": "default", "name": "Local AitherOS Workspace", "tier": tier, "active": False, "local": True},
+        ][:lim]
+        return 200, {
+            "ok": True,
+            "workspaces": items,
+            "hypr_workspaces": hypr_ws[:lim],
+            "active_workspace": "acme",
+            "source": "local-uprize-bridge",
+        }
+
+    if path.startswith("/api/workspaces/"):
+        rel = path[len("/api/workspaces/"):].strip("/")
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            return 400, {"ok": False, "error": "invalid_workspace"}
+        slug = urllib.parse.unquote(parts[0]).strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(slug):
+            return 400, {"ok": False, "error": "invalid_workspace"}
+        sub = "/".join(parts[1:])
+        if not sub and m == "GET":
+            return 200, {"ok": True, "workspace": {"slug": slug, "name": slug, "local": True}, "source": "local-uprize-bridge"}
+        if sub == "swarms/overview" and m == "GET":
+            snap = collect_os_snapshot()
+            svcs = snap.get("services") if isinstance(snap.get("services"), dict) else {}
+            inv = platform_invoke(HYDRA_A2A_MODULE, ("list_a2a_tasks",), named={"org": slug, "limit": 25})
+            tasks = []
+            if inv.get("ok") and isinstance(inv.get("result"), dict):
+                raw_t = inv["result"].get("tasks") or inv["result"].get("items") or []
+                if isinstance(raw_t, list):
+                    tasks = raw_t
+            return 200, {
+                "ok": True,
+                "workspace": slug,
+                "swarms": [],
+                "agents": [],
+                "tasks": tasks,
+                "active_count": len(tasks),
+                "services": svcs,
+                "source": "local-uprize-bridge",
+            }
+        if sub == "a2a/tasks" and m in ("GET", "POST"):
+            q_ws = dict(query)
+            q_ws["org"] = [slug]
+            b_ws = dict(body)
+            b_ws.setdefault("org", slug)
+            res_a2a = _platform_route_a2a(m, "/api/a2a/tasks", q_ws, b_ws)
+            if res_a2a is not None:
+                return res_a2a
+            return 200, {"ok": True, "workspace": slug, "tasks": [], "source": "local-uprize-bridge"}
+        return 404, {"ok": False, "error": "workspace_route_not_found", "workspace": slug, "subpath": sub}
+
+    if path == "/api/projects" and m == "GET":
+        tier = _read_active_os_tier()
+        return 200, {
+            "ok": True,
+            "projects": [
+                {"slug": "acme", "name": "Acme Enterprise", "tier": tier, "local": True},
+                {"slug": "default", "name": "Default Sovereign Project", "tier": tier, "local": True},
+            ],
+            "source": "local-uprize-bridge",
+        }
+
+    if path.startswith("/api/projects/"):
+        rel = path[len("/api/projects/"):].strip("/")
+        parts = [p for p in rel.split("/") if p]
+        if not parts:
+            return 400, {"ok": False, "error": "invalid_project"}
+        slug = urllib.parse.unquote(parts[0]).strip().lower()
+        if not _SAFE_ORG_RE.fullmatch(slug):
+            return 400, {"ok": False, "error": "invalid_project"}
+        sub = "/".join(parts[1:])
+        q_org = dict(query)
+        q_org["org"] = [slug]
+        b_org = dict(body)
+        b_org["org"] = slug
+
+        if not sub and m == "GET":
+            return 200, {"ok": True, "project": {"slug": slug, "name": slug, "local": True}, "source": "local-uprize-bridge"}
+        if sub == "hydra-ops/brief" and m == "GET":
+            res = _platform_route_hydra("GET", "/api/hydra/ops/brief", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "brief": {}})
+        if sub == "hydra-ops/brief/approve-batch" and m == "POST":
+            res = _platform_route_hydra("POST", "/api/hydra/ops/approve-t1", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "approved": []})
+        if sub == "hydra-ops/seed-demo" and m == "POST":
+            res = _platform_route_hydra("POST", "/api/hydra/ops/seed-demo", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "seeded": False})
+        if len(parts) == 5 and parts[1] == "hydra-ops" and parts[2] == "decisions" and parts[4] == "resolve" and m == "POST":
+            cid = urllib.parse.unquote(parts[3]).strip()
+            if not _SAFE_ID_RE.fullmatch(cid):
+                return 400, {"ok": False, "error": "invalid_card_id"}
+            res = _platform_route_hydra("POST", "/api/hydra/ops/decide-t2", q_org, {**b_org, "card_id": cid})
+            return res if res is not None else (200, {"ok": True, "org": slug, "card_id": cid})
+        if len(parts) == 5 and parts[1] == "hydra-ops" and parts[2] == "receipts" and parts[4] == "rollback" and m == "POST":
+            rid = urllib.parse.unquote(parts[3]).strip()
+            if not _SAFE_ID_RE.fullmatch(rid):
+                return 400, {"ok": False, "error": "invalid_receipt_id"}
+            res = _platform_route_hydra("POST", "/api/hydra/ops/rollback", q_org, {**b_org, "receipt_id": rid})
+            return res if res is not None else (200, {"ok": True, "org": slug, "receipt_id": rid})
+        if sub == "uprize-roles" and m in ("GET", "POST"):
+            active_role = str(body.get("role") or q1("role") or "owner").strip().lower()[:32] or "owner"
+            return 200, {
+                "ok": True,
+                "org": slug,
+                "active_role": active_role,
+                "roles": [
+                    {"id": "owner", "label": "Sovereign Owner"},
+                    {"id": "operator", "label": "Autonomous Operator"},
+                    {"id": "builder", "label": "System Builder"},
+                    {"id": "viewer", "label": "Read-Only Auditor"},
+                ],
+                "source": "local-uprize-bridge",
+            }
+        if sub == "wfp/apps" and m in ("GET", "POST"):
+            return _uprize_deployed_apps(m, b_org)
+        if sub == "gidora/issues" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/gidora/issues", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "issues": []})
+        if sub == "signx/envelopes" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/signxline/envelopes", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "envelopes": []})
+        if sub == "sophidora/articles" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/sophidora/pages", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "articles": []})
+        if sub == "servidora/incidents" and m in ("GET", "POST"):
+            if m == "GET":
+                inv = platform_invoke(OCCUPYSAAS_MODULE, ("servidora_list_incidents",), named={"org": slug})
+                return _platform_payload(inv, "incidents")
+            inv = platform_invoke(OCCUPYSAAS_MODULE, ("servidora_create_incident",), named={"org": slug, "body": b_org})
+            return _platform_payload(inv, "incident")
+        if sub == "serenehr/employees" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/serenehr/employees", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "employees": []})
+        if sub == "serenehr/time-off/requests" and m in ("GET", "POST", "PATCH"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/serenehr/pto", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "requests": []})
+        if sub == "whisperwell/api/v1/streams" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/whisperwell/streams", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "streams": []})
+        if sub == "whisperwell/api/v1/messages" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/whisperwell/messages", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "messages": []})
+        if sub == "greetwell/conversations" and m in ("GET", "POST"):
+            res = _platform_route_occupysaas(m, "/api/occupysaas/greetwell/conversations", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug, "conversations": []})
+        if sub == "greetwell/reply" and m == "POST":
+            res = _platform_route_occupysaas("POST", "/api/occupysaas/greetwell/conversations/reply", q_org, b_org)
+            return res if res is not None else (200, {"ok": True, "org": slug})
+        return 404, {"ok": False, "error": "project_route_not_found", "project": slug, "subpath": sub}
+
+    return None
 
 
 def _platform_route_a2a(
