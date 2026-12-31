@@ -211,6 +211,47 @@ function AvatarSceneApp() {
     };
   }, []);
 
+  // Pressing Escape smoothly dismisses active speech bubbles without interrupting
+  // pointer pass-through on the caption itself.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      setBubbles((current) => {
+        const keys = Object.keys(current);
+        if (keys.length === 0) return current;
+        const reduced =
+          document.documentElement.dataset.reduceMotion === 'true'
+          || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+        for (const k of keys) {
+          const prev = bubbleTimers.current.get(k);
+          if (prev !== undefined) window.clearTimeout(prev);
+          bubbleTimers.current.delete(k);
+        }
+        if (reduced) return {};
+        const fading: Record<string, SpeechBubble> = {};
+        for (const k of keys) {
+          fading[k] = { ...current[k], dismissing: true };
+          const seq = current[k].seq;
+          bubbleTimers.current.set(
+            k,
+            window.setTimeout(() => {
+              bubbleTimers.current.delete(k);
+              setBubbles((latest) => {
+                if (latest[k]?.seq !== seq) return latest;
+                const next = { ...latest };
+                delete next[k];
+                return next;
+              });
+            }, 170),
+          );
+        }
+        return fading;
+      });
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   // Push-to-talk, driven by main (tray item, palette, global hotkey). Built once
   // and kept in a ref: a recorder rebuilt on every render would lose the stream
   // it is holding.
@@ -589,24 +630,10 @@ function AvatarSceneApp() {
       {drawerDropHint ? (
         <div
           data-testid="drawer-drop-hint"
-          style={{
-            position: 'fixed',
-            top: 10,
-            left: '50%',
-            transform: 'translateX(-50%)',
-            zIndex: 40,
-            pointerEvents: 'none',
-            padding: '6px 12px',
-            borderRadius: 999,
-            background: 'rgba(22, 24, 28, 0.94)',
-            border: '1px solid rgba(110, 168, 254, 0.45)',
-            color: '#e6e8ec',
-            fontSize: 11,
-            fontWeight: 700,
-            letterSpacing: '0.02em',
-            whiteSpace: 'nowrap',
-            boxShadow: '0 6px 20px rgba(110, 168, 254, 0.16)',
-          }}
+          data-click-through="true"
+          className="drawer-drop-hint"
+          role="status"
+          aria-live="polite"
         >
           ↙ Release to attach to Left Drawer
         </div>

@@ -707,11 +707,11 @@ export default function SpaceView() {
     }
   };
 
-  const shell = { position: 'fixed' as const, inset: 0, background: '#07101c', overflow: 'hidden' };
+  const shell = { position: 'fixed' as const, inset: 0, background: '#07080b', overflow: 'hidden' };
 
   if (!data || !state || !level) {
     return (
-      <div style={{ ...shell, color: '#8a8fa3', display: 'grid', placeItems: 'center', fontSize: 14 }} data-space="loading">
+      <div style={{ ...shell, color: '#94a3b8', display: 'grid', placeItems: 'center', fontSize: 14, fontFamily: FONTS.name }} data-space="loading">
         {model.error ? `Space is not available: ${model.error}` : 'Opening space…'}
       </div>
     );
@@ -719,9 +719,10 @@ export default function SpaceView() {
 
   const selected = state.selectedId ? indexUniverse(data).byId.get(state.selectedId) ?? null : null;
   const chip = {
-    fontFamily: FONTS.name, fontSize: 14, letterSpacing: 0.2, color: PALETTE.ink,
-    border: '1px solid #2B3D50', borderRadius: 999, padding: '6px 14px',
-    background: `${PALETTE.surface}E6`, cursor: 'pointer',
+    fontFamily: FONTS.name, fontSize: 13.5, letterSpacing: 0.15, color: '#f1f5f9',
+    border: '1px solid rgba(255, 255, 255, 0.09)', borderRadius: 999, padding: '6px 14px',
+    background: 'rgba(12, 14, 19, 0.9)', boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.08)',
+    backdropFilter: 'blur(12px)', cursor: 'pointer',
   };
   const up = level.path.length > 1 ? level.path[level.path.length - 2] : null;
   return (
@@ -736,7 +737,7 @@ export default function SpaceView() {
       <nav aria-label="Where you are" data-space-path
         style={{ position: 'absolute', top: 16, left: 16, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
         {up ? (
-          <button type="button" data-space-back aria-label={`Back to ${up.title}`} title={`Back to ${up.title} (Esc)`}
+          <button type="button" className="space-chip" data-space-back aria-label={`Back to ${up.title}`} title={`Back to ${up.title} (Esc)`}
             style={{ ...chip, padding: '6px 12px' }} onClick={() => dispatch({ type: 'ascend' })}>
             ←
           </button>
@@ -745,9 +746,9 @@ export default function SpaceView() {
           const here = i === level.path.length - 1;
           return (
             <span key={p.id} style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              {i > 0 ? <span aria-hidden style={{ color: PALETTE.quiet, fontSize: 14 }}>›</span> : null}
-              <button type="button"
-                style={{ ...chip, color: here ? '#FFFFFF' : '#AEB9C4', fontWeight: here ? 500 : 300 }}
+              {i > 0 ? <span aria-hidden style={{ color: '#7b8ba1', fontSize: 14 }}>›</span> : null}
+              <button type="button" className="space-chip"
+                style={{ ...chip, color: here ? '#f1f5f9' : '#94a3b8', fontWeight: here ? 600 : 400 }}
                 onClick={() => (here ? dispatch({ type: 'select', id: p.id }) : dispatch({ type: 'descend', id: p.id }))}>
                 {p.title}
               </button>
@@ -755,7 +756,7 @@ export default function SpaceView() {
           );
         })}
         {level.hidden > 0 ? (
-          <span style={{ ...chip, cursor: 'default', color: PALETTE.quiet }}>
+          <span style={{ ...chip, cursor: 'default', color: '#94a3b8' }}>
             {level.hidden} more not drawn
           </span>
         ) : null}
@@ -765,7 +766,7 @@ export default function SpaceView() {
             title={model.badge === 'local view' ? `The platform universe is not reachable${model.error ? `: ${model.error}` : ''}; this is what the desk sees by itself.`
               : model.badge === 'direct' ? `Live, read straight from Genesis on the fleet${model.error ? ` (api.aitherium.com: ${model.error})` : ''}`
                 : `Last good copy${model.error ? ` -- live read failed: ${model.error}` : ''}`}
-            style={{ ...chip, cursor: 'default', color: PALETTE.quiet }}
+            style={{ ...chip, cursor: 'default', color: '#94a3b8' }}
           >
             {model.badge}
           </span>
@@ -776,9 +777,9 @@ export default function SpaceView() {
         <div data-space-lens={lens} style={{ position: 'absolute', left: 16, top: 64, pointerEvents: 'auto' }}>
           <div role="group" aria-label="Profile lens" style={{ display: 'inline-flex', gap: 4 }}>
             {[...LENS_TIERS, 'audit' as const, 'none' as const].map((t) => (
-              <button key={t} type="button" aria-pressed={lens === t} onClick={() => setLens(t)}
-                style={{ ...chip, padding: '4px 10px', fontSize: 11, color: lens === t ? '#FFFFFF' : PALETTE.quiet,
-                  borderColor: lens === t ? PALETTE.aitherium : undefined }}>
+              <button key={t} type="button" className="space-chip" aria-pressed={lens === t} onClick={() => setLens(t)}
+                style={{ ...chip, padding: '4px 10px', fontSize: 11.5, color: lens === t ? '#f1f5f9' : '#94a3b8',
+                  borderColor: lens === t ? '#38bdf8' : 'rgba(255, 255, 255, 0.09)' }}>
                 {t}
               </button>
             ))}

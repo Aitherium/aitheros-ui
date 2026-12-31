@@ -73,6 +73,12 @@ export function isBackdrop(el: Element | null): boolean {
   if (!el) return true;
   const tag = el.tagName;
   if (tag === 'HTML' || tag === 'BODY' || tag === 'CANVAS' || tag === 'MAIN') return true;
+  if (el.getAttribute?.('data-click-through') === 'true') return true;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    try {
+      if (window.getComputedStyle(el).pointerEvents === 'none') return true;
+    } catch { /* detached/non-DOM mock */ }
+  }
   // R3F wraps the canvas in two plain divs; they are as empty as the canvas.
   return !!el.querySelector?.(':scope > canvas') || !!el.querySelector?.(':scope > div > canvas');
 }
@@ -196,10 +202,23 @@ export function createClickThroughController(deps: ClickThroughDeps) {
       held = buttons !== 0;
       decide();
     },
-    /** A button went down / every button came up. */
+    /** A button went down / every button came up. Releasing immediately re-decides so
+     *  ending a drag over empty transparent pixels never strands the window interactive. */
     press(down: boolean) {
       held = down;
-      if (down) deps.report(true);
+      if (down) {
+        deps.report(true);
+      } else {
+        decide();
+      }
+    },
+    /** Window lost focus (Alt+Tab or click on another app): drop any held state and hover,
+     *  then re-decide so an interrupted drag never locks click-through off. */
+    blur() {
+      held = false;
+      deps.hover?.(null);
+      if (last) decide();
+      else deps.report(false);
     },
     /** The clock: the body may have moved under a cursor that did not. Only re-decide when
      *  the cursor is near a body's projected box, or a body moved; never over empty pixels. */
@@ -273,6 +292,7 @@ export function installClickThrough(): () => void {
   };
   const onDown = () => control.press(true);
   const onUp = (e: MouseEvent) => { if (e.buttons === 0) control.press(false); };
+  const onBlur = () => { overAvatar = 0; control.blur(); };
   const onLeave = () => { overAvatar = 0; control.leave(); };
   const clock = window.setInterval(() => {
     if (!document.hidden && !pending) control.tick();
@@ -280,6 +300,7 @@ export function installClickThrough(): () => void {
   window.addEventListener('mousemove', onMove, true);
   window.addEventListener('mousedown', onDown, true);
   window.addEventListener('mouseup', onUp, true);
+  window.addEventListener('blur', onBlur);
   document.documentElement.addEventListener('mouseleave', onLeave);
   return () => {
     window.clearInterval(clock);
@@ -288,6 +309,7 @@ export function installClickThrough(): () => void {
     window.removeEventListener('mousemove', onMove, true);
     window.removeEventListener('mousedown', onDown, true);
     window.removeEventListener('mouseup', onUp, true);
+    window.removeEventListener('blur', onBlur);
     document.documentElement.removeEventListener('mouseleave', onLeave);
     lastSent = null;
     try { bridge()?.setInteractive?.(true); } catch { /* closing */ }

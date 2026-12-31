@@ -2040,13 +2040,18 @@ def build_addreserved_cmd(zen: bool, monitor_name: str = "eDP-1") -> List[str]:
     return ["hyprctl", "keyword", "monitor", val]
 
 
+_LAST_MONITOR_RESERVED_STATE: Tuple[str, str, float] = ("", "", 0.0)
+
+
 def apply_monitor_reserved(
     zen: bool,
     monitor_name: Optional[str] = None,
     *,
     hotbar_reserves_native: bool = True,
     bottom_dock_active: bool = False,
+    force: bool = True,
 ) -> None:
+    global _LAST_MONITOR_RESERVED_STATE
     if not shutil.which("hyprctl"):
         return
     env = _hypr_env()
@@ -2056,13 +2061,21 @@ def apply_monitor_reserved(
     # Only reserve 56px when bottom_dock is explicitly active; when optional taskbar/hotbar
     # are off (default), reclaim 100% of the monitor height.
     reserve_bottom = (not hotbar_reserves_native) and bool(bottom_dock_active)
+    cmd = build_addreserved_cmd(not reserve_bottom, mon)
+    desired_val = cmd[-1]
+    now = time.monotonic()
+    if not force:
+        last_mon, last_val, last_ts = _LAST_MONITOR_RESERVED_STATE
+        if last_mon == mon and last_val == desired_val and (now - last_ts) < 60.0:
+            return
     subprocess.run(
-        build_addreserved_cmd(not reserve_bottom, mon),
+        cmd,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
     )
+    _LAST_MONITOR_RESERVED_STATE = (mon, desired_val, now)
 
 
 def _is_hotbar_wanted(cfg: Dict[str, Any], *, has_hotbar_bin: bool = True) -> bool:
@@ -2112,7 +2125,12 @@ def build_monitor_reserved_keyword(cfg: Dict[str, Any], monitor_name: Optional[s
     return f"keyword monitor {val}"
 
 
-def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[str] = None) -> None:
+def apply_monitor_reserved_for_cfg(
+    cfg: Dict[str, Any],
+    monitor_name: Optional[str] = None,
+    *,
+    force: bool = True,
+) -> None:
     """Apply monitor bottom reserve matching active bottom bar (hotbar native vs bottom_dock taskbar)."""
     zen = is_zen_mode(cfg)
     sh = str(cfg.get("ui_shell") or "").strip().lower()
@@ -2126,6 +2144,7 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
             monitor_name=monitor_name,
             hotbar_reserves_native=False,
             bottom_dock_active=False,
+            force=force,
         )
         return
     mods = cfg.get("modules") or {}
@@ -2141,6 +2160,7 @@ def apply_monitor_reserved_for_cfg(cfg: Dict[str, Any], monitor_name: Optional[s
         monitor_name=monitor_name,
         hotbar_reserves_native=hotbar_on,
         bottom_dock_active=dock_on,
+        force=force,
     )
 
 
@@ -3397,13 +3417,13 @@ def _invalidate_proc_snapshot() -> None:
 
 
 def _read_proc_snapshot(root: Path) -> List[Tuple[int, List[str]]]:
-    """Single-pass os.scandir('/proc') snapshot cached 350ms (cuts 12x reconcile scans from ~888ms to ~8ms)."""
+    """Single-pass os.scandir('/proc') snapshot cached 1.0s (invalidated immediately on spawn/kill)."""
     global _PROC_SNAPSHOT_TS, _PROC_SNAPSHOT_ROWS
     is_default = str(root) == "/proc"
     now = time.monotonic()
     if is_default:
         with _PROC_SNAPSHOT_LOCK:
-            if _PROC_SNAPSHOT_ROWS and (now - _PROC_SNAPSHOT_TS) < 0.35:
+            if _PROC_SNAPSHOT_ROWS and (now - _PROC_SNAPSHOT_TS) < 1.0:
                 return _PROC_SNAPSHOT_ROWS
     rows: List[Tuple[int, List[str]]] = []
     root_s = str(root)
@@ -3582,12 +3602,19 @@ def _unit_active(unit: str) -> bool:
 _DEFAULT_UNIT_ACTIVE = _unit_active
 
 
-def _system_unit_active(unit: str) -> bool:
-    """Query whether a system systemd unit (e.g. aitherd-agent.service) is active."""
+_SYSTEM_UNIT_ACTIVE_CACHE: Dict[str, Tuple[bool, float]] = {}
+
+
+def _system_unit_active(unit: str, *, ttl_s: float = 60.0) -> bool:
+    """Query whether a system systemd unit (e.g. aitherd-agent.service) is active (60s TTL cache)."""
     if _unit_active is not _DEFAULT_UNIT_ACTIVE:
         return False
     if not shutil.which("systemctl"):
         return False
+    now = time.monotonic()
+    cached = _SYSTEM_UNIT_ACTIVE_CACHE.get(unit)
+    if cached is not None and (now - cached[1]) < ttl_s:
+        return cached[0]
     try:
         r = subprocess.run(
             ["systemctl", "is-active", unit],
@@ -3596,7 +3623,9 @@ def _system_unit_active(unit: str) -> bool:
             check=False,
             timeout=5,
         )
-        return r.returncode == 0 and (r.stdout or "").strip() == "active"
+        active = r.returncode == 0 and (r.stdout or "").strip() == "active"
+        _SYSTEM_UNIT_ACTIVE_CACHE[unit] = (active, now)
+        return active
     except Exception:
         return False
 
@@ -3708,6 +3737,18 @@ def _ensure_spawn(cmd: List[str], log_path: str) -> None:
 
 
 _LAST_AWDESK_CONVERGED_PID: Optional[int] = None
+_LAST_AWDESK_HEALTHY_CHECK: Tuple[int, float, Tuple[float, ...]] = (0, 0.0, ())
+_FAIRY_FLAGS_CACHE: Dict[str, Tuple[Tuple[float, ...], Tuple[bool, bool, bool, bool]]] = {}
+
+
+def _stat_mtime_tuple(paths: Sequence[Path]) -> Tuple[float, ...]:
+    out: List[float] = []
+    for p in paths:
+        try:
+            out.append(p.stat().st_mtime)
+        except OSError:
+            out.append(-1.0)
+    return tuple(out)
 
 
 def _desk_display_mode_flags(home: Optional[Path] = None) -> tuple[bool, bool, bool]:
@@ -3913,23 +3954,15 @@ def _is_awdesk_main_exe(exe: str, home: Optional[Path] = None) -> bool:
 
 
 def _find_awdesk_main_pid() -> Optional[int]:
-    """Return the PID of the main Electron awdesk process, if running."""
+    """Return the PID of the main Electron awdesk process using cached /proc snapshot."""
     try:
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
+        for pid, argv in _read_proc_snapshot(Path("/proc")):
+            if not argv or not argv[0]:
                 continue
-            try:
-                cmd = (entry / "cmdline").read_bytes().split(b"\x00")
-            except OSError:
+            if any(a.startswith("--type=") for a in argv[1:]):
                 continue
-            if not cmd or not cmd[0]:
-                continue
-            exe = cmd[0].decode("utf-8", "ignore")
-            args = [a.decode("utf-8", "ignore") for a in cmd[1:] if a]
-            if any(a.startswith("--type=") for a in args):
-                continue
-            if _is_awdesk_main_exe(exe):
-                return int(entry.name)
+            if _is_awdesk_main_exe(argv[0]):
+                return pid
     except Exception:
         return None
     return None
@@ -3956,7 +3989,24 @@ def _ensure_headless_awdesk_bridge() -> bool:
     `cast.json` (`overlay.doNotDisturb=true`), and `browser-layout.json`
     (`taskbar=false`), and cleanly reaps child zygotes on restart.
     """
-    global _LAST_AWDESK_CONVERGED_PID
+    global _LAST_AWDESK_CONVERGED_PID, _LAST_AWDESK_HEALTHY_CHECK
+    watch_files = (
+        HOME / ".aither" / "desk-companion.json",
+        HOME / ".config" / "Desk" / "orb.json",
+        HOME / ".config" / "Desk" / "cast.json",
+        HOME / ".config" / "Desk" / "browser-layout.json",
+    )
+    now_m = time.monotonic()
+    cur_mtimes = _stat_mtime_tuple(watch_files)
+    cached_pid, cached_ts, cached_mtimes = _LAST_AWDESK_HEALTHY_CHECK
+    if (
+        cached_pid > 1
+        and (now_m - cached_ts) < 30.0
+        and cur_mtimes == cached_mtimes
+        and Path(f"/proc/{cached_pid}").exists()
+    ):
+        return False
+
     changed = converge_desk_headless_config()
     desk_bin = _resolve_awdesk_bin()
     if desk_bin is None:
@@ -3994,30 +4044,22 @@ def _ensure_headless_awdesk_bridge() -> bool:
         or changed.get("companion_json")
     )
     if desk_pid is not None and not need_restart:
+        _LAST_AWDESK_HEALTHY_CHECK = (desk_pid, now_m, _stat_mtime_tuple(watch_files))
         return False
     if desk_pid is not None and not stale_exe and not env_orb_mismatch and desk_pid == _LAST_AWDESK_CONVERGED_PID:
+        _LAST_AWDESK_HEALTHY_CHECK = (desk_pid, now_m, _stat_mtime_tuple(watch_files))
         return False
 
     if desk_pid is not None:
         _LAST_AWDESK_CONVERGED_PID = desk_pid
-        # Collect ALL main awdesk PIDs so a slow-exiting Electron never leaks as a duplicate orphan.
+        _LAST_AWDESK_HEALTHY_CHECK = (0, 0.0, ())
+        # Collect ALL main awdesk PIDs via cached /proc snapshot so a slow-exiting Electron never leaks.
         victim_pids: List[int] = [desk_pid]
         try:
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
+            for p_int, argv_p in _read_proc_snapshot(Path("/proc")):
+                if p_int in victim_pids or not argv_p or not argv_p[0]:
                     continue
-                p_int = int(entry.name)
-                if p_int in victim_pids:
-                    continue
-                try:
-                    raw_cmd = (entry / "cmdline").read_bytes().split(b"\x00")
-                except OSError:
-                    continue
-                if not raw_cmd or not raw_cmd[0]:
-                    continue
-                exe_p = raw_cmd[0].decode("utf-8", "ignore")
-                args_p = [a.decode("utf-8", "ignore") for a in raw_cmd[1:] if a]
-                if not any(a.startswith("--type=") for a in args_p) and _is_awdesk_main_exe(exe_p):
+                if not any(a.startswith("--type=") for a in argv_p[1:]) and _is_awdesk_main_exe(argv_p[0]):
                     victim_pids.append(p_int)
         except Exception:
             pass
@@ -4298,10 +4340,25 @@ def _clamp_overlay_to_monitor(
 
 
 def _enforce_fairy_pins(home: Optional[Path] = None) -> int:
-    _env = _hypr_env()
+    if _awnix_wm is None:
+        return 0
     pinned = 0
-    want_avatar, want_fairy, want_swarm = _desk_display_mode_flags(home)
-    if _hypr_mutes_desk_avatar(home):
+    h = home or HOME
+    cache_key = str(h)
+    flag_paths = (
+        h / ".config" / "Desk" / "avatar-dock.json",
+        h / ".config" / "awnix" / "desktop.json",
+        h / ".config" / "hypr" / "conf.d" / "72-desk-avatar-clickthrough.conf",
+    )
+    mtimes = _stat_mtime_tuple(flag_paths)
+    cached_flags = _FAIRY_FLAGS_CACHE.get(cache_key)
+    if cached_flags is not None and cached_flags[0] == mtimes:
+        want_avatar, want_fairy, want_swarm, hypr_muted = cached_flags[1]
+    else:
+        want_avatar, want_fairy, want_swarm = _desk_display_mode_flags(home)
+        hypr_muted = _hypr_mutes_desk_avatar(home)
+        _FAIRY_FLAGS_CACHE[cache_key] = (mtimes, (want_avatar, want_fairy, want_swarm, hypr_muted))
+    if hypr_muted:
         want_avatar = False
     muted_titles = {"Aither nudge", "Needs you"}
     visible_desk_titles = set()
@@ -4317,13 +4374,19 @@ def _enforce_fairy_pins(home: Optional[Path] = None) -> int:
         visible_desk_titles.add("Aither swarm")
     elif not is_unified_shell_enabled():
         muted_titles.add("Aither swarm")
-    if _awnix_wm is None:
-        return 0
     try:
+        clients = _awnix_wm.list_clients() or []
+        # Fast-path exit when no Desk/fairy overlay windows exist at all.
+        if not any(
+            (str(c.get("class") or "").lower() in ("desk", "aitheros"))
+            or (str(c.get("title") or "") == "Aither pinned fairy")
+            for c in clients
+        ):
+            return 0
         batch_cmds: List[str] = []
         aw_ws: Optional[str] = None
         monitors: Optional[List[Dict[str, Any]]] = None
-        for c in (_awnix_wm.list_clients() or []):
+        for c in clients:
             title = str(c.get("title") or "")
             cls = str(c.get("class") or "").lower()
             addr = c.get("address")
@@ -5159,6 +5222,7 @@ def reconcile_modules(
     skip_monitor_reserved: bool = False,
     unit_states: Optional[Dict[str, bool]] = None,
     keep_warm_standby: bool = False,
+    periodic: bool = False,
 ) -> Dict[str, Any]:
     mods = cfg["modules"]
     st: Dict[str, Any] = {}
@@ -5201,6 +5265,7 @@ def reconcile_modules(
         "awnix-right-handle.service",
         "awnix-stage.service",
         "awnix-shell-ui.service",
+        "awdive.service",
         *installed_home,
         *installed_spatial,
     ]
@@ -5238,7 +5303,10 @@ def reconcile_modules(
             elif not active_map.get("awnix-taskbar-top.service"):
                 units_to_start.append("awnix-taskbar-top.service")
         if not skip_monitor_reserved:
-            apply_monitor_reserved_for_cfg(cfg)
+            if periodic:
+                apply_monitor_reserved_for_cfg(cfg, force=False)
+            else:
+                apply_monitor_reserved_for_cfg(cfg)
 
     # 1. Desktop background surface (systemd user unit) — Unified 4-OS progression:
     #   - Stage 1 (HomeOS / Hearth): Personal & Family Seed -> awnix-hearth-desktop.service (warm Hearth flame, no particles, no Earth)
@@ -5488,10 +5556,16 @@ def reconcile_modules(
     # 6. Keep Desk fairies pinned on top + enforce headless awdesk bridge & wedged awdive self-heal on native awnix
     if not unified and cfg_dir is None:
         _ensure_headless_awdesk_bridge()
-        awdive_hlth = _check_and_heal_awdive()
+        awdive_unit_fn = (
+            (lambda u: bool(active_map.get(u, False)))
+            if "awdive.service" in active_map
+            else None
+        )
+        awdive_hlth = _check_and_heal_awdive(unit_active_fn=awdive_unit_fn)
         st["awdive"] = bool(awdive_hlth.get("healthy"))
     if mods.get("fairy_pin", True):
-        _enforce_fairy_pins()
+        if not periodic:
+            _enforce_fairy_pins()
         st["fairy_pin"] = True
     else:
         st["fairy_pin"] = False
@@ -5670,6 +5744,7 @@ def create_daemon_server(
         "apply_topbar": False,
         "apply_reserved": False,
         "reconcile": False,
+        "periodic_reconcile": False,
         "sync_awdive": False,
         "close_web_overlay": False,
         "zen_web_overlay": False,
@@ -5785,12 +5860,14 @@ def create_daemon_server(
 
         new_mods: Optional[Dict[str, Any]] = None
         if want_reconcile:
+            is_periodic_only = bool(flags.get("periodic_reconcile")) and not (want_theme or want_topbar or want_reserved)
             new_mods = reconcile_modules(
                 job_cfg,
                 skip_waybar_sync=(waybar_synced or (not want_topbar and not want_theme)),
                 skip_monitor_reserved=reserved_applied,
                 unit_states=unit_states,
                 keep_warm_standby=(bool(job_cfg.get("keep_warm_standby", False)) and (not is_zen)),
+                periodic=is_periodic_only,
             )
 
         if _is_stale():
@@ -5829,6 +5906,7 @@ def create_daemon_server(
         apply_topbar: bool = False,
         apply_reserved: bool = False,
         reconcile: bool = False,
+        periodic_reconcile: bool = False,
         sync_awdive: bool = False,
         close_web_overlay: Optional[bool] = None,
         zen_web_overlay: Optional[bool] = None,
@@ -5855,6 +5933,12 @@ def create_daemon_server(
             pending_job["apply_reserved"] = True
         if reconcile:
             pending_job["reconcile"] = True
+        if periodic_reconcile:
+            if not pending_job["reconcile"]:
+                pending_job["periodic_reconcile"] = True
+            pending_job["reconcile"] = True
+        elif reconcile or apply_theme_flag or apply_topbar or apply_reserved:
+            pending_job["periodic_reconcile"] = False
         if sync_awdive:
             pending_job["sync_awdive"] = True
         if close_web_overlay is not None:
@@ -5879,7 +5963,7 @@ def create_daemon_server(
         while not stop_evt.is_set():
             with apply_cond:
                 while not stop_evt.is_set() and pending_job["gen"] <= state["applied_gen"]:
-                    apply_cond.wait(timeout=0.5)
+                    apply_cond.wait(timeout=2.0)
                 if stop_evt.is_set():
                     break
                 if coalesce_s > 0:
@@ -5900,7 +5984,7 @@ def create_daemon_server(
                 job_flags = {k: v for k, v in pending_job.items() if k not in ("gen", "cfg")}
                 for bk in (
                     "apply_theme", "sync_live_file", "force_theme_reload",
-                    "apply_topbar", "apply_reserved", "reconcile",
+                    "apply_topbar", "apply_reserved", "reconcile", "periodic_reconcile",
                     "sync_awdive", "close_web_overlay", "zen_web_overlay",
                     "poke_hearth", "poke_uprize", "poke_appearance", "surface_transition",
                     "restart_theme_surfaces",
@@ -6637,9 +6721,13 @@ def create_daemon_server(
             self._send(resp_code, resp_body)
 
     def _watcher_loop() -> None:
+        # Lean 1.0s event-wait tick (2x fewer idle wakes vs 0.5s sleep, instant shutdown on stop_evt):
+        # - Config/theme mtime stat watch: every 1s (3 cheap stat() calls, zero disk reads when idle)
+        # - Fairy-pin enforcement: every 6s (3x less Hyprland IPC; skips if no Desk overlay clients)
+        # - Memory pressure relief: adaptive 15s normal / 5s under soft/hard pressure
+        # - Periodic background reconcile: every 30s (3x fewer systemd/proc checks; instant on file/API change)
         tick = 0
-        while not stop_evt.is_set():
-            time.sleep(0.5)
+        while not stop_evt.wait(1.0):
             tick += 1
             try:
                 do_fairy = False
@@ -6676,16 +6764,17 @@ def create_daemon_server(
                                 apply_reserved=True,
                                 reconcile=True,
                             )
-                    if tick % 4 == 0 and not is_unified_shell_enabled():
+                    if tick % 6 == 0 and not is_unified_shell_enabled():
                         do_fairy = True
-                    if tick % 20 == 0 and pending_job["gen"] <= state["applied_gen"]:
+                    if tick % 30 == 0 and pending_job["gen"] <= state["applied_gen"]:
                         do_reconcile = True
                 if do_fairy:
                     _enforce_fairy_pins()
                 if do_reconcile:
                     with lock:
-                        _schedule_apply_locked(reconcile=True)
-                if tick % 10 == 0:
+                        _schedule_apply_locked(reconcile=True, periodic_reconcile=True)
+                mem_cadence = 5 if str(_MEM_GUARD_STATE.get("last_level") or "normal") in ("soft", "hard") else 15
+                if tick % mem_cadence == 0:
                     _maybe_proactive_memory_relief()
             except Exception:
                 pass
@@ -6760,7 +6849,7 @@ def run_daemon() -> int:
     signal.signal(signal.SIGINT, _sig)
 
     print(f"aither-desktop supervisor + DarkGlass IPC listening on http://{bind_host}:{IPC_PORT}", flush=True)
-    srv.serve_forever()
+    srv.serve_forever(poll_interval=1.0)
     return 0
 
 

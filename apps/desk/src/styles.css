@@ -121,22 +121,29 @@ body {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  max-width: 250px;
+  max-width: 256px;
   flex: 0 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--deck-edge);
-  background: var(--bead-bg);
+  padding: 10px 12px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  background: color-mix(in srgb, var(--dg-surface, var(--bead-bg)) 92%, transparent);
   color: var(--bead-fg);
+  font-family: var(--font-sans);
   font-size: 12px;
-  line-height: 1.35;
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  line-height: 1.45;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)), 0 10px 28px rgba(0, 0, 0, 0.48);
+  animation: bead-hint-in var(--dur-pop, 180ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@keyframes bead-hint-in {
+  from { opacity: 0; transform: translateX(6px) scale(0.97); }
+  to { opacity: 1; transform: translateX(0) scale(1); }
 }
 
 .bead-hint-x {
@@ -144,19 +151,21 @@ body {
   /* Stays reachable while the help scrolls. */
   position: sticky;
   top: 0;
-  width: 20px;
-  height: 20px;
-  border: none;
-  border-radius: 50%;
+  width: 22px;
+  height: 22px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--bead-fg);
   font-size: 14px;
   line-height: 1;
   cursor: pointer;
+  transition: background var(--dur-fast, 140ms) var(--ease-fluid, ease), border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 
 .bead-hint-x:hover {
   background: var(--bead-hover);
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
 }
 
 /* The drag-mode bead's lettered label (ROT / MOVE) — a visible state
@@ -173,28 +182,38 @@ body {
   position: relative;
   width: 42px;
   height: 42px;
-  border-radius: 50%;
-  border: 1px solid var(--deck-edge);
-  background: var(--bead-bg);
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  background: color-mix(in srgb, var(--dg-surface, var(--bead-bg)) 90%, transparent);
   color: var(--bead-fg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.12s ease;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+  transition:
+    transform var(--dur-fast, 140ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)),
+    background var(--dur-fast, 140ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)),
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)),
+    box-shadow var(--dur-fast, 140ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1));
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)), 0 4px 14px rgba(0, 0, 0, 0.34);
 }
 
 .bead:hover {
   background: var(--bead-hover);
-  transform: scale(1.08);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
+  transform: translateY(-1px) scale(1.06);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.1)), 0 8px 20px rgba(0, 0, 0, 0.42);
 }
 
 .bead:active {
-  transform: scale(0.96);
+  transform: scale(0.95);
+}
+
+.bead:focus-visible {
+  outline: 2px solid var(--ring, var(--dg-accent-aither));
+  outline-offset: 2px;
 }
 
 .bead-badge {
@@ -203,16 +222,17 @@ body {
   right: -4px;
   min-width: 18px;
   height: 18px;
-  padding: 0 4px;
-  border-radius: 9px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill, 999px);
   background: var(--bead-badge);
   color: #fff;
   font-size: 11px;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   line-height: 18px;
   text-align: center;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
-  animation: bead-pulse 2.4s ease-in-out infinite;
+  box-shadow: 0 0 0 1.5px var(--dg-canvas, #07080b), 0 2px 6px rgba(0, 0, 0, 0.45);
+  animation: bead-pulse 2.6s ease-in-out infinite;
 }
 
 @keyframes bead-pulse {
@@ -229,7 +249,9 @@ body {
   flex-direction: column;
   background: var(--deck-bg);
   color: var(--deck-text);
-  border-radius: 14px;
+  border-radius: var(--radius-lg, 16px);
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08));
   overflow: hidden;
   font-family: var(--font-sans);
   user-select: none;
@@ -240,7 +262,7 @@ body {
   align-items: center;
   gap: 10px;
   padding: 12px 14px 10px 16px;
-  border-bottom: 1px solid var(--deck-edge);
+  border-bottom: 1px solid var(--dg-border, var(--deck-edge));
   -webkit-app-region: drag; /* the panel moves by its header */
 }
 
@@ -253,17 +275,18 @@ body {
   font-size: 15px;
   font-weight: 650;
   margin: 0;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.015em;
 }
 
 .deck-count {
   margin-left: auto;
   font-size: 11px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   padding: 3px 10px;
-  border-radius: 10px;
+  border-radius: var(--radius-pill, 999px);
   background: var(--deck-panel);
-  border: 1px solid var(--deck-edge);
+  border: 1px solid var(--dg-border, var(--deck-edge));
   color: var(--deck-soft);
 }
 
@@ -275,21 +298,30 @@ body {
 
 .deck-close {
   -webkit-app-region: no-drag;
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid transparent;
   background: transparent;
   color: var(--deck-soft);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 
 .deck-close:hover {
-  background: var(--deck-edge);
+  background: var(--dg-elevated, var(--deck-edge));
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
   color: var(--deck-text);
+}
+
+.deck-close:active {
+  transform: scale(0.94);
 }
 
 .deck-body {
@@ -310,11 +342,12 @@ body {
   margin-left: auto;
   min-width: 20px;
   padding: 1px 7px;
-  border-radius: 999px;
-  background: #e5484d;
-  color: #fff;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--dg-danger, #f87171);
+  color: #07080b;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
   text-align: center;
 }
 
@@ -345,10 +378,16 @@ body {
 
 .deck-card {
   background: var(--deck-panel);
-  border: 1px solid var(--deck-edge);
-  border-radius: 12px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-md, 12px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.06));
   padding: 10px 12px;
   margin-bottom: 8px;
+  transition: border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
+}
+
+.deck-card:hover {
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.16));
 }
 
 .deck-card-head {
@@ -516,20 +555,29 @@ body {
 }
 
 .deck-btn {
-  border: 1px solid var(--deck-edge);
-  background: transparent;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  background: rgba(255, 255, 255, 0.025);
   color: var(--deck-soft);
   font-size: 12px;
   font-weight: 600;
   padding: 6px 12px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm, 8px);
   cursor: pointer;
-  transition: background 0.1s ease, color 0.1s ease;
+  transition:
+    background var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    transform var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 
-.deck-btn:hover {
-  background: var(--deck-edge);
+.deck-btn:hover:not(:disabled) {
+  background: var(--dg-elevated, var(--deck-edge));
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
   color: var(--deck-text);
+}
+
+.deck-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .deck-btn-primary {
@@ -538,9 +586,10 @@ body {
   color: var(--deck-accent-fg);
 }
 
-.deck-btn-primary:hover {
-  filter: brightness(1.1);
+.deck-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.08);
   background: var(--deck-accent);
+  border-color: transparent;
   color: var(--deck-accent-fg);
 }
 
@@ -550,19 +599,22 @@ body {
   gap: 10px;
   width: 100%;
   background: var(--deck-panel);
-  border: 1px solid var(--deck-edge);
-  border-radius: 10px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-md, 12px);
   color: var(--deck-text);
   font-size: 12.5px;
   padding: 9px 12px;
   margin-bottom: 6px;
   cursor: pointer;
   text-align: left;
-  transition: background 0.1s ease;
+  transition:
+    background var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 
 .deck-row:hover {
-  background: var(--deck-edge);
+  background: var(--dg-elevated, var(--deck-edge));
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
 }
 
 .deck-row-static {
@@ -618,17 +670,26 @@ body {
   gap: 6px;
   padding: 10px 6px 8px;
   background: var(--deck-panel);
-  border: 1px solid var(--deck-edge);
-  border-radius: 12px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-md, 12px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.06));
   color: var(--deck-text);
   cursor: pointer;
   text-align: center;
-  transition: border-color 0.1s ease, transform 0.1s ease;
+  transition:
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    transform var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    background var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 
 .deck-avatar-card:hover {
   border-color: var(--deck-accent);
+  background: var(--dg-elevated, var(--deck-panel));
   transform: translateY(-1px);
+}
+
+.deck-avatar-card:active {
+  transform: translateY(0) scale(0.98);
 }
 
 .deck-avatar-card.is-active {
@@ -871,11 +932,12 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
-  background: var(--deck-bg, rgba(15, 18, 28, 0.97));
-  color: var(--deck-text);
+  background: var(--dg-canvas, var(--deck-bg));
+  color: var(--dg-ink, var(--deck-text));
   font-family: var(--font-sans);
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.10));
-  border-radius: 12px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08));
   overflow: hidden;
 }
 .chat-head {
@@ -883,7 +945,8 @@ body {
   align-items: center;
   gap: 8px;
   padding: 12px 14px;
-  border-bottom: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  background: var(--dg-base, var(--deck-panel));
+  border-bottom: 1px solid var(--dg-border, var(--deck-edge));
 }
 .chat-head-title {
   flex: 1;
@@ -895,12 +958,13 @@ body {
 }
 .chat-back {
   background: transparent;
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
-  color: var(--deck-soft, #aab3c9);
-  border-radius: 6px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  color: var(--dg-dim, var(--deck-soft));
+  border-radius: var(--radius-xs, 6px);
   padding: 3px 10px;
   cursor: pointer;
   font-size: 12px;
+  transition: background var(--dur-fast, 140ms) var(--ease-fluid, ease), border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 .chat-list {
   flex: 1;
@@ -910,12 +974,12 @@ body {
   gap: 6px;
   padding: 10px 12px;
   scrollbar-width: thin;
-  scrollbar-color: rgba(122, 162, 255, 0.35) transparent;
+  scrollbar-color: color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 32%, transparent) transparent;
 }
 .chat-list::-webkit-scrollbar { width: 6px; }
 .chat-list::-webkit-scrollbar-thumb {
-  background: rgba(122, 162, 255, 0.35);
-  border-radius: 3px;
+  background: color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 32%, transparent);
+  border-radius: var(--radius-pill, 999px);
 }
 .chat-list::-webkit-scrollbar-track { background: transparent; }
 .chat-row {
@@ -943,72 +1007,101 @@ body {
 .chat-author {
   font-size: 12px;
   font-weight: 600;
-  color: var(--deck-accent, #7aa2ff);
+  color: var(--dg-accent-aither, var(--deck-accent));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 160px;
 }
-.chat-age { font-size: 10px; color: var(--deck-muted, #6b7690); }
+.chat-age { font-size: 10.5px; color: var(--dg-muted, var(--deck-muted)); font-variant-numeric: tabular-nums; }
 .chat-bubble {
-  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
-  border-radius: 4px 12px 12px 12px;
-  padding: 7px 11px;
+  background: var(--dg-surface, var(--deck-panel));
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.06));
+  border-radius: 6px 12px 12px 12px;
+  padding: 8px 12px;
   max-width: 88%;
   font-size: 13px;
-  line-height: 1.45;
-  color: var(--deck-text, #e8ecf6);
+  line-height: 1.48;
+  color: var(--dg-ink, var(--deck-text));
   white-space: pre-wrap;
   word-break: break-word;
+  transition: border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 .chat-own .chat-bubble {
-  background: rgba(122, 162, 255, 0.16);
-  border-color: rgba(122, 162, 255, 0.35);
-  border-radius: 12px 4px 12px 12px;
+  background: color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 14%, var(--dg-surface, #0c0e13));
+  border-color: color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 34%, transparent);
+  border-radius: 12px 6px 12px 12px;
 }
-.chat-own .chat-author { color: #9db8ff; }
-.chat-row:hover .chat-bubble { border-color: rgba(122, 162, 255, 0.45); }
+.chat-own .chat-author { color: var(--brand-sky, #b0daff); }
+.chat-row:hover .chat-bubble { border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.2)); }
 .chat-empty {
-  color: var(--deck-muted, #6b7690);
+  color: var(--dg-dim, var(--deck-muted));
   font-size: 13px;
+  line-height: 1.5;
   text-align: center;
   margin-top: 40px;
+  padding: 0 16px;
 }
 .chat-compose {
   display: flex;
   gap: 8px;
   padding: 12px;
-  border-top: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
+  background: var(--dg-base, var(--deck-bg));
+  border-top: 1px solid var(--dg-border, var(--deck-edge));
   align-items: center;
   flex-wrap: wrap;
 }
 .chat-input {
   flex: 1;
-  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.10));
-  border-radius: 18px;
-  color: var(--deck-text, #e8ecf6);
-  padding: 9px 14px;
+  background: var(--dg-surface, var(--deck-panel));
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-sm, 8px);
+  color: var(--dg-ink, var(--deck-text));
+  padding: 9px 12px;
   font: inherit;
   font-size: 13px;
   outline: none;
+  transition: border-color var(--dur-fast, 140ms) var(--ease-fluid, ease), box-shadow var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
-.chat-input:focus { border-color: rgba(122, 162, 255, 0.55); }
+.chat-input::placeholder { color: var(--dg-muted, var(--deck-muted)); }
+.chat-input:focus {
+  border-color: var(--dg-accent-aither, var(--deck-accent));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 22%, transparent);
+}
 .chat-send {
-  background: var(--deck-accent, #7aa2ff);
-  color: var(--deck-accent-fg, #0d1120);
+  background: var(--dg-accent-aither, var(--deck-accent));
+  color: var(--dg-canvas, var(--deck-accent-fg));
   border: none;
-  border-radius: 18px;
+  border-radius: var(--radius-sm, 8px);
   padding: 9px 16px;
-  font-weight: 600;
+  font-weight: 650;
   font-size: 13px;
   cursor: pointer;
+  transition: filter var(--dur-fast, 140ms) var(--ease-fluid, ease), transform var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
-.chat-send:hover { filter: brightness(1.1); }
+.chat-send:hover { filter: brightness(1.08); }
+.chat-send:active { transform: scale(0.97); }
+.chat-notice {
+  flex-basis: 100%;
+  color: var(--dg-accent-aither, #38bdf8);
+  font-size: 11.5px;
+  margin: 0 0 2px;
+  padding: 0 2px;
+}
+.chat-receipt {
+  font-size: 11px;
+  color: var(--dg-dim, #94a3b8);
+}
+.chat-receipt-refused {
+  color: var(--dg-danger, #f87171);
+}
 .chat-send-error {
   flex-basis: 100%;
   padding: 0 4px;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--dg-danger, #f87171);
 }
 
 /* chat window: the header IS the drag region; the controls opt out so they
@@ -1021,28 +1114,42 @@ body {
   -webkit-app-region: no-drag;
 }
 .chat-target {
-  background: var(--deck-panel, rgba(30, 36, 54, 0.92));
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
-  border-radius: 6px;
-  color: var(--deck-text, #e8ecf6);
+  background: var(--dg-surface, var(--deck-panel));
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-xs, 6px);
+  color: var(--dg-ink, var(--deck-text));
   font: inherit;
   font-size: 12px;
-  padding: 3px 6px;
-  max-width: 190px;
+  padding: 4px 8px;
+  max-width: 196px;
+  transition: border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
+.chat-target:hover { border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18)); }
 .chat-ctl {
   background: transparent;
-  border: 1px solid var(--deck-edge, rgba(255, 255, 255, 0.08));
-  border-radius: 6px;
-  color: var(--deck-soft, #aab3c9);
-  width: 26px;
-  height: 24px;
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  border-radius: var(--radius-xs, 6px);
+  color: var(--dg-dim, var(--deck-soft));
+  width: 28px;
+  height: 26px;
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
+  transition:
+    background var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
-.chat-ctl:hover { background: var(--bead-hover, rgba(52, 60, 88, 0.85)); }
-.chat-ctl-close:hover { background: #b33636; color: #fff; }
+.chat-ctl:hover {
+  background: var(--dg-elevated, var(--bead-hover));
+  border-color: var(--dg-border-hover, rgba(255, 255, 255, 0.18));
+  color: var(--dg-ink, var(--deck-text));
+}
+.chat-ctl-close:hover {
+  background: color-mix(in srgb, var(--dg-danger, #f87171) 24%, var(--dg-surface, #0c0e13));
+  border-color: color-mix(in srgb, var(--dg-danger, #f87171) 60%, transparent);
+  color: var(--dg-danger, #f87171);
+}
 
 /* Drop-to-avatar (2026-08-29): the full-window overlay while dragging +
    the verdict rows in the deck's Drops section. */
@@ -1221,9 +1328,9 @@ body {
 }
 
 /* ── speech bubbles: what each avatar is saying, over its head ──────────────
-   Reuses the bead palette so a caption reads as part of the same overlay, not
-   a second UI. pointer-events stay off (see Scene.tsx): the bubble sits exactly
-   where an avatar is grabbed. */
+   Reuses the Obsidian DarkGlass palette so a caption reads as part of the same
+   companion shell, not a second UI. pointer-events stay off (see Scene.tsx):
+   the bubble sits exactly where an avatar is grabbed. */
 .speech-bubble {
   position: relative;
   width: max-content;
@@ -1233,34 +1340,54 @@ body {
   /* 1 = keep clear of the body: only the lines that fit above the head, the rest
      ellipsized (SpeechBubbleView). The docked rail sets it (avatar-dock.cjs DOCKED_CSS). */
   --bubble-keep-clear: 0;
-  padding: 7px 11px;
-  border-radius: 12px;
-  background: var(--bead-bg);
-  color: var(--bead-fg);
-  border: 1px solid var(--deck-edge);
-  backdrop-filter: blur(10px);
-  font: 500 12.5px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif;
+  padding: 8px 12px;
+  border-radius: var(--radius-md, 12px);
+  background: color-mix(in srgb, var(--dg-surface, #0c0e13) 92%, transparent);
+  color: var(--dg-ink, var(--bead-fg));
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  font-family: var(--font-sans);
+  font-weight: 500;
+  font-size: 12.5px;
+  line-height: 1.42;
+  letter-spacing: 0.005em;
   text-align: left;
+  text-wrap: pretty;
   overflow-wrap: anywhere;
   pointer-events: none;
   user-select: none;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  box-shadow:
+    var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)),
+    0 10px 28px rgba(0, 0, 0, 0.5),
+    0 0 18px -6px color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 22%, transparent);
   /* Anchored by its BOTTOM edge, so a longer caption grows upward, away from
      the face, instead of down over it. */
   transform: translateY(-50%);
-  animation: speech-bubble-in 160ms ease-out, speech-bubble-out 450ms ease-in var(--bubble-life, 60s) forwards;
+  animation:
+    speech-bubble-in var(--dur-pop, 180ms) var(--ease-spring, cubic-bezier(0.2, 0.92, 0.28, 1.04)),
+    speech-bubble-out 450ms var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)) var(--bubble-life, 60s) forwards;
+}
+
+.speech-bubble--compact {
+  padding: 6px 12px;
+  text-align: center;
+}
+
+.speech-bubble--dismissing {
+  animation: speech-bubble-out 160ms var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
 }
 
 .speech-bubble::after {
   content: "";
   position: absolute;
   left: 50%;
-  bottom: -6px;
-  width: 10px;
-  height: 10px;
-  background: inherit;
-  border-right: 1px solid var(--deck-edge);
-  border-bottom: 1px solid var(--deck-edge);
+  bottom: -5px;
+  width: 9px;
+  height: 9px;
+  background: color-mix(in srgb, var(--dg-surface, #0c0e13) 94%, transparent);
+  border-right: 1px solid var(--dg-border, var(--deck-edge));
+  border-bottom: 1px solid var(--dg-border, var(--deck-edge));
   transform: translateX(-50%) rotate(45deg);
 }
 
@@ -1284,29 +1411,33 @@ body {
    speaker-off mark, so a silent room never looks like a broken voice service. */
 .speech-bubble--muted {
   border-style: dashed;
-  color: var(--deck-soft);
+  border-color: var(--dg-border-hover, var(--deck-edge));
+  color: var(--dg-dim, var(--deck-soft));
 }
 
 .speech-bubble__mute {
   display: inline-block;
   margin-right: 5px;
   vertical-align: -2px;
-  color: var(--deck-muted);
+  color: var(--dg-muted, var(--deck-muted));
 }
 
 @keyframes speech-bubble-in {
-  from { opacity: 0; transform: translateY(-42%) scale(0.96); }
+  from { opacity: 0; transform: translateY(-40%) scale(0.94); }
   to { opacity: 1; transform: translateY(-50%) scale(1); }
 }
 
 @keyframes speech-bubble-out {
-  from { opacity: 1; }
-  to { opacity: 0; }
+  from { opacity: 1; transform: translateY(-50%) scale(1); }
+  to { opacity: 0; transform: translateY(-56%) scale(0.97); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .speech-bubble { animation: none; }
+  .speech-bubble,
+  .speech-bubble--dismissing { animation: none; }
 }
+[data-reduce-motion="true"] .speech-bubble,
+[data-reduce-motion="true"] .speech-bubble--dismissing { animation: none; }
 
 /* ── relay rows: kind chip, addressee, click-to-read (2026-09-20) ─────────────── */
 .deck-relay-row { cursor: pointer; }
@@ -1734,12 +1865,13 @@ body {
 /* ── the agent fairy mark (FairyMark.tsx; palette electron/agent-fairies.json) ──
    The same fairy as the desk orb and the Discord avatars: a white-hot core in
    the agent's bloom, two small wings in its colour. Swept = Hera's wings, ring =
-   a ring-shaped glow. */
+   a ring-shaped glow. State rings distinguish waiting / speaking / working / idle. */
 .fairy-mark {
   position: relative; display: inline-block; flex: none; vertical-align: middle;
-  width: var(--fm-size, 14px); height: var(--fm-size, 14px); margin: 0 4px; border-radius: 50%;
+  width: var(--fm-size, 14px); height: var(--fm-size, 14px); margin: 0 5px; border-radius: 50%;
   background: radial-gradient(circle, #fff 0%, var(--fm-core, #fff) 26%, var(--fm-color) 58%, rgba(255, 255, 255, 0) 100%);
   box-shadow: 0 0 6px 1px var(--fm-glow);
+  transition: transform var(--dur-fast, 140ms) var(--ease-fluid, ease), box-shadow var(--dur-fast, 140ms) var(--ease-fluid, ease);
 }
 .fairy-mark::before,
 .fairy-mark::after {
@@ -1751,6 +1883,97 @@ body {
 .fairy-mark-swept::before,
 .fairy-mark-swept::after { height: 26%; border-radius: 0 80% 20% 80%; }
 .fairy-mark-ring { outline: 1px solid var(--fm-glow); outline-offset: 1px; }
+.fairy-mark-waiting {
+  box-shadow: 0 0 0 1.5px var(--dg-warn, #f5a642), 0 0 9px 2px color-mix(in srgb, var(--dg-warn, #f5a642) 55%, transparent);
+  animation: fairy-ring-pulse 2s ease-in-out infinite;
+}
+.fairy-mark-speaking {
+  box-shadow: 0 0 0 1.5px var(--dg-ink, #f1f5f9), 0 0 10px 3px var(--fm-glow);
+  animation: fairy-ring-pulse 0.85s ease-in-out infinite;
+}
+.fairy-mark-working {
+  box-shadow: 0 0 0 1.5px var(--dg-accent-aither, #38bdf8), 0 0 8px 1.5px color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 45%, transparent);
+  animation: fairy-ring-pulse 1.8s ease-in-out infinite;
+}
+.fairy-mark-idle {
+  opacity: 0.68;
+  box-shadow: 0 0 0 1px var(--dg-border-hover, rgba(255, 255, 255, 0.18)), 0 0 4px var(--fm-glow);
+}
+@keyframes fairy-ring-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.1); }
+}
+
+/* Hover/selection companion name pill (AvatarOutline.tsx): Obsidian DarkGlass pill
+   with agent dot and guaranteed WCAG AA+ text contrast regardless of crew hue. */
+.avatar-tag {
+  position: absolute;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill, 999px);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--dg-ink, #f1f5f9);
+  background: color-mix(in srgb, var(--dg-surface, #0c0e13) 92%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tag-accent, #38bdf8) 55%, var(--dg-border, rgba(255, 255, 255, 0.12)));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)), 0 6px 18px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity var(--dur-fast, 140ms) var(--ease-fluid, ease), transform var(--dur-fast, 140ms) var(--ease-fluid, ease);
+}
+.avatar-tag-selected {
+  border-color: var(--tag-accent, var(--dg-accent-aither, #38bdf8));
+  box-shadow:
+    var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.1)),
+    0 0 0 1px color-mix(in srgb, var(--tag-accent, #38bdf8) 38%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.55);
+}
+.avatar-tag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--tag-accent, var(--dg-accent-aither, #38bdf8));
+  box-shadow: 0 0 8px var(--tag-accent, var(--dg-accent-aither, #38bdf8));
+}
+
+/* Left-drawer attach drop hint (App.tsx) */
+.drawer-drop-hint {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40;
+  pointer-events: none;
+  padding: 6px 14px;
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--dg-surface, #0c0e13) 94%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 52%, transparent);
+  color: var(--dg-ink, #f1f5f9);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: 0.015em;
+  white-space: nowrap;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)),
+    0 8px 24px rgba(0, 0, 0, 0.5),
+    0 0 18px -4px color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 35%, transparent);
+  animation: drawer-hint-in var(--dur-pop, 180ms) var(--ease-fluid, cubic-bezier(0.22, 1, 0.36, 1));
+}
+@keyframes drawer-hint-in {
+  from { opacity: 0; transform: translate(-50%, -6px) scale(0.96); }
+  to { opacity: 1; transform: translate(-50%, 0) scale(1); }
+}
 
 /* A stage's handle (src/stage/StageHandles.tsx): a small chip over a group of bodies; drag it to
    move the whole stage. It is drawn DOM, so the window takes the pointer there. */
@@ -1758,23 +1981,74 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px 4px 6px;
-  border-radius: 999px;
-  border: 1px solid var(--deck-edge, rgba(214, 236, 255, 0.35));
-  background: var(--bead-bg, rgba(10, 14, 24, 0.9));
-  color: var(--bead-fg, #eef6ff);
-  font: 600 11px/1.2 system-ui, sans-serif;
+  padding: 5px 12px 5px 8px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--dg-border, var(--deck-edge));
+  background: color-mix(in srgb, var(--dg-surface, #0c0e13) 92%, transparent);
+  color: var(--dg-ink, var(--bead-fg));
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 11px;
+  line-height: 1.2;
   white-space: nowrap;
   cursor: grab;
   user-select: none;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.08)), 0 6px 18px rgba(0, 0, 0, 0.44);
+  transition:
+    border-color var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    transform var(--dur-fast, 140ms) var(--ease-fluid, ease),
+    box-shadow var(--dur-fast, 140ms) var(--ease-fluid, ease);
+}
+
+.stage-handle:hover {
+  border-color: color-mix(in srgb, var(--dg-accent-aither, #38bdf8) 55%, transparent);
+  transform: translateY(-1px);
+  box-shadow: var(--dg-specular, inset 0 1px 0 rgba(255, 255, 255, 0.1)), 0 8px 22px rgba(0, 0, 0, 0.5);
 }
 
 .stage-handle:active {
   cursor: grabbing;
+  transform: scale(0.97);
+}
+
+.stage-handle:focus-visible {
+  outline: 2px solid var(--ring, var(--dg-accent-aither, #38bdf8));
+  outline-offset: 2px;
 }
 
 .stage-handle-grip {
   font-size: 14px;
   opacity: 0.75;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bead-badge,
+  .bead-hint,
+  .fairy-mark-waiting,
+  .fairy-mark-speaking,
+  .fairy-mark-working,
+  .drawer-drop-hint {
+    animation: none;
+  }
+  .bead,
+  .deck-btn,
+  .deck-chip,
+  .deck-row,
+  .deck-avatar-card,
+  .stage-handle {
+    transition: none;
+  }
+}
+
+[data-reduce-motion="true"] .bead-badge,
+[data-reduce-motion="true"] .bead-hint,
+[data-reduce-motion="true"] .fairy-mark-waiting,
+[data-reduce-motion="true"] .fairy-mark-speaking,
+[data-reduce-motion="true"] .fairy-mark-working,
+[data-reduce-motion="true"] .drawer-drop-hint,
+[data-reduce-motion="true"] .deck-fairy-text,
+[data-reduce-motion="true"] .deck-now-card {
+  animation: none;
 }

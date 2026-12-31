@@ -25,6 +25,7 @@ import ctypes
 import json
 import math
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -60,13 +61,25 @@ _PLATFORM_TENANTS = frozenset({"", "platform", "aither", "aitheros", "aitherium"
 _PLATFORM_BRANDS = frozenset({"", "aither", "aitheros", "aitherium"})
 
 
+_THEME_BRAND_CACHE: Dict[str, Any] = {"mtime": -1.0, "brand": "AITHER", "rgb": (0.22, 0.74, 0.97)}
+
+
 def _load_live_theme_brand(home: Optional[Path] = None) -> Tuple[str, Tuple[float, float, float]]:
-    """Read live OS accent RGB + brand label from darkglass-live.json (UprizeOS/Custom Tenant/Aither)."""
+    """Read live OS accent RGB + brand label from darkglass-live.json (cached by mtime for zero per-frame disk I/O)."""
     h = home or Path.home()
-    brand = "AITHER"
-    rgb = (0.0, 0.90, 1.0)
+    p = h / ".config/awnix/theme/darkglass-live.json"
+    use_cache = home is None
+    mtime = -1.0
     try:
-        p = h / ".config/awnix/theme/darkglass-live.json"
+        mtime = p.stat().st_mtime if p.is_file() else 0.0
+    except OSError:
+        mtime = 0.0
+    if use_cache and _THEME_BRAND_CACHE["mtime"] == mtime:
+        return str(_THEME_BRAND_CACHE["brand"]), tuple(_THEME_BRAND_CACHE["rgb"])  # type: ignore[return-value]
+
+    brand = "AITHER"
+    rgb: Tuple[float, float, float] = (0.22, 0.74, 0.97)  # Obsidian #38BDF8
+    try:
         if p.is_file():
             d = json.loads(p.read_text(encoding="utf-8", errors="replace"))
             if isinstance(d, dict):
@@ -78,7 +91,176 @@ def _load_live_theme_brand(home: Optional[Path] = None) -> Tuple[str, Tuple[floa
                     rgb = (int(hx[0:2], 16) / 255.0, int(hx[2:4], 16) / 255.0, int(hx[4:6], 16) / 255.0)
     except Exception:
         pass
+    if use_cache:
+        _THEME_BRAND_CACHE["mtime"] = mtime
+        _THEME_BRAND_CACHE["brand"] = brand
+        _THEME_BRAND_CACHE["rgb"] = rgb
     return brand, rgb
+
+
+def _is_reduce_motion_enabled(home: Optional[Path] = None) -> bool:
+    h = home or Path.home()
+    for rel in (".config/awnix/desktop.json", ".config/aither/desktop.json"):
+        p = h / rel
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict) and (d.get("reduce_motion") or d.get("reduced_motion")):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+# Canonical radial geometry & forgiving hit-detection constants
+R_CENTER_DEADZONE = 62.0
+R_FAIRY_ORBIT_DEFAULT = 92.0
+R_T1_IN_DEFAULT = 114.0
+R_T1_OUT_DEFAULT = 192.0
+R_T2_IN_DEFAULT = 204.0
+R_T2_OUT_DEFAULT = 286.0
+WEDGE_HYSTERESIS_RAD = math.radians(2.8)
+OUTER_FORGIVENESS_PX = 16.0
+
+
+def ease_out_cubic(t: float) -> float:
+    x = max(0.0, min(1.0, float(t)))
+    inv = 1.0 - x
+    return 1.0 - inv * inv * inv
+
+
+def resolve_sector_index(
+    angle: float,
+    count: int,
+    *,
+    prev_index: int = -1,
+    hysteresis_rad: float = WEDGE_HYSTERESIS_RAD,
+) -> int:
+    """Resolve clockwise sector index (0 at top -pi/2) with sticky boundary hysteresis."""
+    n = max(1, int(count))
+    step = math.tau / n
+    if 0 <= prev_index < n and hysteresis_rad > 0.0:
+        prev_mid = -math.pi / 2.0 + prev_index * step
+        if abs(_angle_diff(angle, prev_mid)) <= (step / 2.0) + hysteresis_rad:
+            return prev_index
+    rel = _angle_norm(angle + math.pi / 2.0 + step / 2.0)
+    return int(rel // step) % n
+
+
+def resolve_arc_hit(
+    angle: float,
+    dist: float,
+    arcs: List[Tuple[Any, ...]],
+    *,
+    prev_index: int = -1,
+    inner_pad: float = 8.0,
+    outer_pad: float = OUTER_FORGIVENESS_PX,
+    seam_grace_rad: float = 0.035,
+    hysteresis_rad: float = WEDGE_HYSTERESIS_RAD,
+) -> int:
+    """Forgiving polar arc hit-test that bridges visual gaps between petals and prevents seam flicker."""
+    if not arcs:
+        return -1
+    # Check sticky previous petal first if pointer is still inside radial band + angular hysteresis
+    if prev_index >= 0:
+        for arc in arcs:
+            idx, a0, a1, r_in, r_out = int(arc[0]), float(arc[1]), float(arc[2]), float(arc[3]), float(arc[4])
+            if idx == prev_index and (r_in - inner_pad) <= dist <= (r_out + outer_pad):
+                mid = (a0 + a1) / 2.0
+                half = abs(a1 - a0) / 2.0
+                if abs(_angle_diff(angle, mid)) <= half + seam_grace_rad + hysteresis_rad:
+                    return idx
+    best_idx = -1
+    best_err = 999.0
+    for arc in arcs:
+        idx, a0, a1, r_in, r_out = int(arc[0]), float(arc[1]), float(arc[2]), float(arc[3]), float(arc[4])
+        if not ((r_in - inner_pad) <= dist <= (r_out + outer_pad)):
+            continue
+        mid = (a0 + a1) / 2.0
+        half = abs(a1 - a0) / 2.0
+        err = abs(_angle_diff(angle, mid))
+        if err <= half + seam_grace_rad and err < best_err:
+            best_err = err
+            best_idx = idx
+    return best_idx
+
+
+def hit_test_power_radial(
+    dx: float,
+    dy: float,
+    *,
+    active_tier: int = -1,
+    prev_hover_tier: int = -1,
+    prev_hover_child: int = -1,
+    fairy_positions: Optional[List[Tuple[int, float, float, float]]] = None,
+    child_arcs: Optional[List[Tuple[Any, ...]]] = None,
+    cx: float = 0.0,
+    cy: float = 0.0,
+    tier_count: int = 6,
+    r_center: float = R_CENTER_DEADZONE,
+    r_t1_in: float = R_T1_IN_DEFAULT,
+    r_t1_out: float = R_T1_OUT_DEFAULT,
+    r_t2_in: float = R_T2_IN_DEFAULT,
+    r_t2_out: float = R_T2_OUT_DEFAULT,
+) -> Dict[str, Any]:
+    """Pure polar hit-test for the 6-wedge Power radial with forgiving deadzone & seamless band handoff."""
+    dist = math.hypot(dx, dy)
+    ang = math.atan2(dy, dx)
+    res: Dict[str, Any] = {
+        "zone": "outside",
+        "hover_center": False,
+        "hover_fairy": -1,
+        "hover_tier": -1,
+        "hover_child": -1,
+    }
+    # 1. Generous center orb deadzone
+    if dist <= r_center:
+        res["zone"] = "center"
+        res["hover_center"] = True
+        return res
+
+    # 2. Inner orbital halo: fairies (or forgiving safety collar around center deadzone)
+    if dist < r_t1_in - 4.0:
+        px, py = cx + dx, cy + dy
+        best_fi = -1
+        best_d = 9999.0
+        for fi, fx, fy, fr in (fairy_positions or ()):
+            d = math.hypot(px - fx, py - fy)
+            if d <= (fr + 4.0) and d < best_d:
+                best_d = d
+                best_fi = fi
+        if best_fi >= 0:
+            res["zone"] = "fairy"
+            res["hover_fairy"] = best_fi
+        else:
+            res["zone"] = "deadzone"
+        return res
+
+    # 3. Seamless boundary between Tier-1 and Tier-2 (zero dead moat!)
+    has_bloom = active_tier >= 0 and bool(child_arcs)
+    seam_r = (r_t1_out + r_t2_in) * 0.5 if has_bloom else (r_t1_out + OUTER_FORGIVENESS_PX)
+    if (r_t1_in - 4.0) <= dist <= seam_r:
+        idx = resolve_sector_index(ang, tier_count, prev_index=prev_hover_tier)
+        res["zone"] = "tier1"
+        res["hover_tier"] = idx
+        return res
+
+    # 4. Bloomed Tier-2 outer petals with seam grace & outer forgiveness
+    if has_bloom and seam_r < dist <= (r_t2_out + OUTER_FORGIVENESS_PX):
+        ci = resolve_arc_hit(
+            ang,
+            dist,
+            list(child_arcs or ()),
+            prev_index=prev_hover_child,
+            inner_pad=max(6.0, r_t2_in - seam_r + 2.0),
+            outer_pad=OUTER_FORGIVENESS_PX,
+        )
+        if ci >= 0:
+            res["zone"] = "tier2"
+            res["hover_child"] = ci
+            return res
+
+    return res
 
 
 def is_customer_tenant(home: Optional[Path] = None) -> bool:
@@ -159,7 +341,7 @@ RADIAL_TIERS: List[Dict[str, Any]] = [
         "color": (0.22, 0.74, 0.97),
         "default_cmd": "awnix-mission-control",
         "children": [
-            {"id": "ask-room", "label": "Voice Room", "hint": "Command :9446", "icon": "◉", "cmd": "awnix-mission-control"},
+            {"id": "ask-room", "label": "Voice Room", "hint": "Command Hub", "icon": "◉", "cmd": "awnix-mission-control"},
             {"id": "ask-agent-do", "label": "Agent Do", "hint": "Act on App", "icon": "⚡", "cmd": "~/.local/bin/awnix-agent-do"},
             {"id": "ask-chat", "label": "AitherChat", "hint": "Direct DMs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/chat"},
             {"id": "ask-talk", "label": "Talk Now", "hint": "Alt+V", "icon": "♪", "cmd": "awnix-voice toggle"},
@@ -208,13 +390,13 @@ RADIAL_TIERS: List[Dict[str, Any]] = [
         "color": (0.93, 0.29, 0.60),
         "default_cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'",
         "children": [
-            {"id": "media-iris", "label": "Iris Studio", "hint": "Media :8786", "icon": "◆", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
+            {"id": "media-iris", "label": "Iris Studio", "hint": "Media Studio", "icon": "◆", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'"},
             {"id": "media-artcraft", "label": "ArtCraft", "hint": "Local AI Studio", "icon": "✦", "cmd": "~/.local/bin/awnix-artcraft"},
             {"id": "media-draw", "label": "Bring to Life", "hint": "Kids Draw", "icon": "✦", "cmd": "~/.local/bin/awnix-kids-draw"},
             {"id": "media-record", "label": "Record Screen", "hint": "Super+Shift+R", "icon": "●", "cmd": "awnix-record"},
             {"id": "media-snip", "label": "Annotate Snip", "hint": "Super+Alt+S", "icon": "✎", "cmd": "awnix-screenshot edit"},
             {"id": "media-voice", "label": "Voice Studio", "hint": "Chatterbox", "icon": "♪", "cmd": "awnix-palette --voice"},
-            {"id": "media-mute", "label": "Mute Audio", "hint": "Toggle Sink", "icon": "⊘", "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
+            {"id": "media-mute", "label": "Mute Audio", "hint": "Mute Sound", "icon": "⊘", "cmd": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"},
         ],
     },
     {
@@ -229,7 +411,7 @@ RADIAL_TIERS: List[Dict[str, Any]] = [
             {"id": "dec-aeon", "label": "Aeon Ops", "hint": "Sessions & Wakes", "icon": "⌘", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/aeon"},
             {"id": "dec-exp", "label": "Expeditions", "hint": "Mission Runs", "icon": "✦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/expeditions"},
             {"id": "dec-cal", "label": "Calendar", "hint": "Schedule", "icon": "▦", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/calendar"},
-            {"id": "dec-pulse", "label": "Fleet Pulse", "hint": "pulse.aitherium", "icon": "♥", "cmd": "~/.local/bin/awnix-open-app https://pulse.aitherium.com/"},
+            {"id": "dec-pulse", "label": "Fleet Pulse", "hint": "Mesh Health", "icon": "♥", "cmd": "~/.local/bin/awnix-open-app https://pulse.aitherium.com/"},
             {"id": "dec-tasks", "label": "Processes", "hint": "Live Tasks", "icon": "⚙", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/tasks"},
         ],
     },
@@ -241,13 +423,13 @@ RADIAL_TIERS: List[Dict[str, Any]] = [
         "color": (0.96, 0.62, 0.04),
         "default_cmd": "awnix-settings",
         "children": [
-            {"id": "set-main", "label": "Aither Settings", "hint": ":9443", "icon": "⚙", "cmd": "awnix-settings"},
+            {"id": "set-main", "label": "Aither Settings", "hint": "Super+,", "icon": "⚙", "cmd": "awnix-settings"},
             {"id": "set-magnify", "label": "Magnify", "hint": "Super+=", "icon": "⊕", "cmd": "~/.local/bin/awnix-magnify toggle"},
             {"id": "set-display", "label": "Display", "hint": "Scale / Hz", "icon": "▣", "cmd": "awnix-display"},
             {"id": "set-posture", "label": "GPU Posture", "hint": "Switch Model", "icon": "⚡", "cmd": "awnix-posture pick"},
             {"id": "set-shell", "label": "Shell ⇄ Desk", "hint": "Super+Shift+A", "icon": "◫", "cmd": "awnix-shell-mode toggle"},
             {"id": "set-power", "label": "Power & WoL", "hint": "Super+Alt+P", "icon": "⏻", "cmd": "~/.local/bin/awnix-power settings"},
-            {"id": "set-hud", "label": "System HUD", "hint": "Linux + GPU", "icon": "▦", "cmd": "awnix-shell-mode system"},
+            {"id": "set-hud", "label": "System HUD", "hint": "System Stats", "icon": "▦", "cmd": "awnix-shell-mode system"},
             {"id": "set-lock", "label": "Lock Screen", "hint": "Super+L", "icon": "⚿", "cmd": "~/.local/bin/awnix-power lock"},
         ],
     },
@@ -359,20 +541,36 @@ class ConcentricRingController:
         return items[self.active_item % len(items)]
 
     def hit_test(self, dx: float, dy: float) -> Optional[Tuple[int, int, Dict[str, Any]]]:
-        """Polar hit-test relative to center (0, 0). Returns (ring_idx, item_idx, item) or None."""
+        """Polar hit-test relative to center (0, 0) with seamless ring seams & angular hysteresis."""
         dist = math.hypot(dx, dy)
         ang = math.atan2(dy, dx)
-        for r_idx, ring in enumerate(self.visible_rings()):
+        vis = self.visible_rings()
+        if not vis:
+            self.hover_ring = -1
+            self.hover_item = -1
+            return None
+        first_r_in = float(vis[0]["r_in"])
+        # Generous center deadzone
+        if dist < first_r_in - 6.0:
+            self.hover_ring = -1
+            self.hover_item = -1
+            return None
+        for r_idx, ring in enumerate(vis):
             r_in = float(ring["r_in"])
             r_out = float(ring["r_out"])
-            if r_in <= dist <= r_out + 6.0:
+            lo = (r_in - 6.0) if r_idx == 0 else ((float(vis[r_idx - 1]["r_out"]) + r_in) * 0.5)
+            hi = (
+                (r_out + OUTER_FORGIVENESS_PX)
+                if r_idx == len(vis) - 1
+                else ((r_out + float(vis[r_idx + 1]["r_in"])) * 0.5)
+            )
+            if lo <= dist <= hi:
                 items = ring["items"]
                 n = len(items)
                 if n <= 0:
                     return None
-                step = math.tau / n
-                rel = _angle_norm(ang + math.pi / 2.0 + step / 2.0)
-                i_idx = int(rel // step) % n
+                prev_i = self.hover_item if self.hover_ring == r_idx else -1
+                i_idx = resolve_sector_index(ang, n, prev_index=prev_i)
                 self.hover_ring = r_idx
                 self.hover_item = i_idx
                 self.active_ring = r_idx
@@ -846,17 +1044,20 @@ def _run_radial(
         norm_mode = "power"
 
     rings_ctrl = ConcentricRingController(initial_expanded=3)
+    reduce_motion = _is_reduce_motion_enabled()
     state: Dict[str, Any] = {
         "t0": time.monotonic(),
         "mode": norm_mode,  # "power" | "activity" | "rings" (3-ring expanding UprizeOS menu)
         "rings_ctrl": rings_ctrl,
+        "reduce_motion": reduce_motion,
         "active_tier": init_idx,  # -1 = none expanded, 0..5 = bloomed Tier-2
         "hover_tier": -1,
         "hover_child": -1,
         "hover_fairy": -1,
         "hover_center": False,
         "bloom": 1.0 if (init_idx >= 0 or norm_mode == "activity") else 0.0,
-        "open_anim": 1.0,
+        "open_anim": 1.0 if reduce_motion else 0.18,
+        "wedge_lift": [0.0] * len(RADIAL_TIERS),
         "mx": -1.0,
         "my": -1.0,
         "cursor_origin": cursor_origin,
@@ -868,6 +1069,8 @@ def _run_radial(
         "act_hover_r1": -1,
         "act_hover_r2": -1,
         "tick_id": 0,
+        "was_active": False,
+        "blur_timer_id": 0,
     }
 
     def _sync_activity_hotbar(active: bool) -> None:
@@ -933,6 +1136,45 @@ def _run_radial(
         cr.arc_negative(cx, cy, r_in, a1, a0)
         cr.close_path()
 
+    def _draw_rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
+        rr = min(r, w / 2.0, h / 2.0)
+        cr.new_sub_path()
+        cr.arc(x + w - rr, y + rr, rr, -math.pi / 2.0, 0.0)
+        cr.arc(x + w - rr, y + h - rr, rr, 0.0, math.pi / 2.0)
+        cr.arc(x + rr, y + h - rr, rr, math.pi / 2.0, math.pi)
+        cr.arc(x + rr, y + rr, rr, math.pi, 1.5 * math.pi)
+        cr.close_path()
+
+    def _draw_hint_pill(
+        cr: cairo.Context,
+        text: str,
+        hx: float,
+        hy: float,
+        max_w: int,
+        oa: float,
+    ) -> None:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription.from_string("JetBrains Mono, Monospace 8.2"))
+        layout.set_alignment(Pango.Alignment.CENTER)
+        inner_max = max(60, max_w - 28)
+        layout.set_width(int(inner_max * Pango.SCALE))
+        layout.set_ellipsize(Pango.EllipsizeMode.END)
+        layout.set_text(text, -1)
+        tw, th = layout.get_pixel_size()
+        pill_w = min(float(max_w), float(tw) + 28.0)
+        pill_h = float(th) + 12.0
+        px = hx - pill_w / 2.0
+        py = hy - pill_h / 2.0
+        _draw_rounded_rect(cr, px, py, pill_w, pill_h, 8.0)
+        cr.set_source_rgba(0.027, 0.031, 0.043, 0.90 * oa)
+        cr.fill_preserve()
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.11 * oa)
+        cr.set_line_width(1.0)
+        cr.stroke()
+        cr.set_source_rgba(0.80, 0.85, 0.92, 0.94 * oa)
+        cr.move_to(hx - inner_max / 2.0, hy - th / 2.0)
+        PangoCairo.show_layout(cr, layout)
+
     sock_server_ref: List[Optional[RadialSocketServer]] = [None]
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -983,8 +1225,8 @@ def _run_radial(
 
             cx, cy = _get_center(float(width), float(height))
             now = time.monotonic() - state["t0"]
-            oa = state["open_anim"]
-            s_open = 0.86 + 0.14 * oa
+            oa = ease_out_cubic(state["open_anim"])
+            s_open = 0.88 + 0.12 * oa
 
             cr.save()
             cr.translate(cx, cy)
@@ -1080,8 +1322,8 @@ def _run_radial(
                 h_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), 296.0)
                 if h_layout is not None:
                     hx, hy, hmax_w = h_layout
-                    hint_txt = f"Ring {active_r['ring']} · {active_r['label']} → {cur_it['label']} ({cur_it['hint']})  |  1-3: Ring · ←→: Rotate · ⇅: Step · Enter: Launch · M: Mode"
-                    _draw_text_centered(cr, hint_txt, hx, hy, "JetBrains Mono 9", (0.82, 0.90, 0.96, 0.88 * oa), max_w=hmax_w)
+                    hint_txt = f"Ring {active_r['ring']} · {active_r['label']} → {cur_it['label']} ({cur_it['hint']})  |  1-3 Ring · ←→ Rotate · ↑↓ Step · Enter Launch · M Mode · Esc Close"
+                    _draw_hint_pill(cr, hint_txt, hx, hy, hmax_w, oa)
                 cr.restore()
                 return
 
@@ -1276,30 +1518,31 @@ def _run_radial(
                 hint_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), R_T2_OUT)
                 if hint_layout is not None:
                     hint_x, hint_y, hint_max_w = hint_layout
-                    _draw_text_centered(
+                    _draw_hint_pill(
                         cr,
-                        "1–0/- Select  ·  ←→ Rotate  ·  Enter Dive/Run  ·  ⌫ Back Ring  ·  F1–F10 Deck  ·  PgUp/Dn Flip  ·  V Voice  ·  M Power  ·  Esc Close",
+                        "1–0/- Select · ←→ Rotate · Enter Dive/Run · ⌫ Back · F1–F10 Deck · V Voice · M Mode · Esc Close",
                         hint_x,
                         hint_y,
-                        "JetBrains Mono, Monospace 8",
-                        (0.68, 0.75, 0.86, 0.88 * oa),
-                        max_w=hint_max_w,
+                        hint_max_w,
+                        oa,
                     )
                 cr.restore()
                 return
 
             # Hairline orbital guide rings
-            for rr, alpha in ((R_FAIRY_ORBIT, 0.18), (R_T1_IN - 4, 0.14), (R_T1_OUT + 4, 0.12)):
+            for rr, alpha in ((R_FAIRY_ORBIT, 0.16), (R_T1_IN - 4, 0.13), (R_T1_OUT + 4, 0.11)):
                 cr.arc(cx, cy, rr, 0, math.tau)
-                cr.set_source_rgba(0.0, 0.90, 1.0, alpha * oa)
+                cr.set_source_rgba(0.22, 0.74, 0.97, alpha * oa)
                 cr.set_line_width(1.0)
                 cr.stroke()
 
             n_tiers = len(RADIAL_TIERS)
             step = math.tau / n_tiers
-            gap = 0.045
+            gap = 0.042
+            has_any_focus = state["active_tier"] >= 0 or state["hover_tier"] >= 0
 
-            # 1. Draw Tier-1 Ring (6 sculpted Obsidian arc wedges)
+            # 1. Draw Tier-1 Ring (6 sculpted Obsidian DarkGlass arc wedges)
+            lifts = state["wedge_lift"]
             for idx, tier in enumerate(RADIAL_TIERS):
                 mid = -math.pi / 2.0 + idx * step
                 a0 = mid - step / 2.0 + gap / 2.0
@@ -1307,31 +1550,50 @@ def _run_radial(
                 r_col = tier["color"]
                 is_active = state["active_tier"] == idx
                 is_hover = state["hover_tier"] == idx
+                is_focus = is_hover or is_active
+                lift = lifts[idx] if idx < len(lifts) else (1.0 if is_focus else 0.0)
+                dim_factor = 1.0 if (is_focus or not has_any_focus) else 0.76
 
-                r_in = R_T1_IN
-                r_out = R_T1_OUT + (7.0 if (is_hover or is_active) else 0.0)
+                r_in = R_T1_IN - 1.5 * lift
+                r_out = R_T1_OUT + 8.5 * lift
+
+                # Soft bioluminescent outer halo bloom behind active/hovered wedge
+                if lift > 0.05:
+                    cr.new_sub_path()
+                    cr.arc(cx, cy, r_out + 2.0, a0 + 0.015, a1 - 0.015)
+                    cr.set_source_rgba(r_col[0], r_col[1], r_col[2], 0.24 * lift * oa)
+                    cr.set_line_width(9.0 * lift)
+                    cr.stroke()
 
                 _arc_wedge_path(cr, cx, cy, r_in, r_out, a0, a1)
-                if is_hover or is_active:
+                if is_focus:
                     grad = cairo.RadialGradient(cx, cy, r_in, cx, cy, r_out)
-                    grad.add_color_stop_rgba(0.0, r_col[0] * 0.28 + 0.06, r_col[1] * 0.28 + 0.07, r_col[2] * 0.28 + 0.10, 0.95)
-                    grad.add_color_stop_rgba(1.0, r_col[0] * 0.14 + 0.05, r_col[1] * 0.14 + 0.06, r_col[2] * 0.14 + 0.09, 0.92)
+                    grad.add_color_stop_rgba(0.0, r_col[0] * 0.34 + 0.05, r_col[1] * 0.34 + 0.06, r_col[2] * 0.34 + 0.09, 0.97 * oa)
+                    grad.add_color_stop_rgba(1.0, r_col[0] * 0.16 + 0.04, r_col[1] * 0.16 + 0.05, r_col[2] * 0.16 + 0.08, 0.94 * oa)
                     cr.set_source(grad)
                 else:
-                    cr.set_source_rgba(0.047, 0.055, 0.078, 0.90)
+                    cr.set_source_rgba(0.047, 0.055, 0.075, (0.91 if not has_any_focus else 0.80) * oa)
                 cr.fill_preserve()
 
                 cr.set_source_rgba(
-                    r_col[0], r_col[1], r_col[2], 0.92 if (is_hover or is_active) else 0.24
+                    r_col[0], r_col[1], r_col[2], (0.96 if is_focus else (0.24 * dim_factor)) * oa
                 )
-                cr.set_line_width(2.0 if (is_hover or is_active) else 1.0)
+                cr.set_line_width(2.2 if is_focus else 1.0)
                 cr.stroke()
+
+                # Specular top-edge DarkGlass sheen on active/hovered wedge
+                if is_focus:
+                    cr.new_sub_path()
+                    cr.arc(cx, cy, r_in + 1.5, a0 + 0.03, a1 - 0.03)
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.22 * oa)
+                    cr.set_line_width(1.0)
+                    cr.stroke()
 
                 # Outer colored rim accent bar
                 cr.new_sub_path()
-                cr.arc(cx, cy, r_out - 2.0, a0 + 0.04, a1 - 0.04)
-                cr.set_source_rgba(r_col[0], r_col[1], r_col[2], 0.95 if (is_hover or is_active) else 0.45)
-                cr.set_line_width(2.6)
+                cr.arc(cx, cy, r_out - 2.2, a0 + 0.035, a1 - 0.035)
+                cr.set_source_rgba(r_col[0], r_col[1], r_col[2], (1.0 if is_focus else (0.44 * dim_factor)) * oa)
+                cr.set_line_width(3.2 if is_focus else 2.2)
                 cr.stroke()
 
                 # Icon + Label + Number hint inside wedge
@@ -1343,24 +1605,24 @@ def _run_radial(
                     tier["icon"],
                     lx,
                     ly - 13.0,
-                    "Symbols Nerd Font Mono, Sans 14",
-                    (r_col[0], r_col[1], r_col[2], 1.0) if (is_hover or is_active) else (0.88, 0.93, 0.98, 0.92),
+                    "Symbols Nerd Font Mono, Sans 14.5",
+                    (r_col[0], r_col[1], r_col[2], 1.0 * oa) if is_focus else (0.86, 0.91, 0.97, 0.88 * dim_factor * oa),
                 )
                 _draw_text_centered(
                     cr,
                     tier["label"],
                     lx,
                     ly + 7.0,
-                    "Inter, Sans Bold 9",
-                    (0.95, 0.97, 1.0, 1.0),
+                    "Inter, Sans Bold 9.2",
+                    (0.97, 0.98, 1.0, (1.0 if is_focus else 0.88 * dim_factor) * oa),
                 )
                 _draw_text_centered(
                     cr,
                     f"{idx + 1} · {tier['sub']}",
                     lx,
-                    ly + 20.0,
-                    "JetBrains Mono, Monospace 7",
-                    (0.58, 0.64, 0.76, 0.92),
+                    ly + 20.5,
+                    "JetBrains Mono, Monospace 7.2",
+                    (0.68, 0.75, 0.86, (0.95 if is_focus else 0.78 * dim_factor) * oa),
                 )
 
             # 2. Draw Tier-2 Outer Concentric Sub-Ring (bloomed around active Tier-1 sector!)
@@ -1371,13 +1633,20 @@ def _run_radial(
                 children = tier["children"]
                 nc = len(children)
                 t_mid = -math.pi / 2.0 + at * step
-                # Span nicely around the parent sector (~125-175 deg depending on item count)
-                span = min(math.radians(178.0), max(math.radians(110.0), nc * math.radians(28.0)))
+                # Span nicely around the parent sector (~125-178 deg depending on item count)
+                span = min(math.radians(178.0), max(math.radians(112.0), nc * math.radians(28.0)))
                 c_step = span / max(1, nc)
-                c_gap = 0.028
-                b = state["bloom"]
+                c_gap = 0.024
+                b = ease_out_cubic(state["bloom"])
                 r_in = R_T2_IN
                 r_out = R_T2_IN + (R_T2_OUT - R_T2_IN) * b
+
+                # Connecting glowing bridge arc linking active Tier-1 wedge to bloomed Tier-2 arc
+                cr.new_sub_path()
+                cr.arc(cx, cy, (R_T1_OUT + R_T2_IN) * 0.5 + 2.0, t_mid - span * 0.36, t_mid + span * 0.36)
+                cr.set_source_rgba(tier["color"][0], tier["color"][1], tier["color"][2], 0.34 * b * oa)
+                cr.set_line_width(1.6)
+                cr.stroke()
 
                 for ci, ch in enumerate(children):
                     cmid = t_mid - span / 2.0 + (ci + 0.5) * c_step
@@ -1386,22 +1655,34 @@ def _run_radial(
                     ccol = ch.get("color") or tier["color"]
                     ch_hover = state["hover_child"] == ci
 
-                    r_out_eff = r_out + (6.0 if ch_hover else 0.0)
+                    r_out_eff = r_out + (7.5 if ch_hover else 0.0)
+                    if ch_hover:
+                        cr.new_sub_path()
+                        cr.arc(cx, cy, r_out_eff + 2.0, ca0 + 0.012, ca1 - 0.012)
+                        cr.set_source_rgba(ccol[0], ccol[1], ccol[2], 0.28 * b * oa)
+                        cr.set_line_width(8.0)
+                        cr.stroke()
+
                     _arc_wedge_path(cr, cx, cy, r_in, r_out_eff, ca0, ca1)
                     if ch_hover:
-                        cr.set_source_rgba(
-                            ccol[0] * 0.30 + 0.07,
-                            ccol[1] * 0.30 + 0.08,
-                            ccol[2] * 0.30 + 0.12,
-                            0.96 * b,
-                        )
+                        grad2 = cairo.RadialGradient(cx, cy, r_in, cx, cy, r_out_eff)
+                        grad2.add_color_stop_rgba(0.0, ccol[0] * 0.36 + 0.06, ccol[1] * 0.36 + 0.07, ccol[2] * 0.36 + 0.11, 0.98 * b * oa)
+                        grad2.add_color_stop_rgba(1.0, ccol[0] * 0.18 + 0.05, ccol[1] * 0.18 + 0.06, ccol[2] * 0.18 + 0.09, 0.95 * b * oa)
+                        cr.set_source(grad2)
                     else:
-                        cr.set_source_rgba(0.055, 0.065, 0.095, 0.93 * b)
+                        cr.set_source_rgba(0.047, 0.055, 0.078, 0.93 * b * oa)
                     cr.fill_preserve()
 
-                    cr.set_source_rgba(ccol[0], ccol[1], ccol[2], (0.98 if ch_hover else 0.58) * b)
-                    cr.set_line_width(1.8 if ch_hover else 1.0)
+                    cr.set_source_rgba(ccol[0], ccol[1], ccol[2], (1.0 if ch_hover else 0.56) * b * oa)
+                    cr.set_line_width(2.2 if ch_hover else 1.0)
                     cr.stroke()
+
+                    if ch_hover:
+                        cr.new_sub_path()
+                        cr.arc(cx, cy, r_in + 1.5, ca0 + 0.02, ca1 - 0.02)
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24 * b * oa)
+                        cr.set_line_width(1.0)
+                        cr.stroke()
 
                     if b > 0.25:
                         rm = (r_in + r_out_eff) / 2.0
@@ -1412,26 +1693,26 @@ def _run_radial(
                             ch["icon"],
                             tx,
                             ty - 12.0,
-                            "Symbols Nerd Font Mono, Sans 11",
-                            (ccol[0], ccol[1], ccol[2], b),
+                            "Symbols Nerd Font Mono, Sans 11.5",
+                            (1.0, 1.0, 1.0, b * oa) if ch_hover else (ccol[0], ccol[1], ccol[2], b * oa),
                         )
                         _draw_text_centered(
                             cr,
                             ch["label"],
                             tx,
                             ty + 4.0,
-                            "Inter, Sans Bold 8",
-                            (0.94, 0.97, 1.0, b),
-                            max_w=88,
+                            "Inter, Sans Bold 8.2",
+                            (0.96, 0.98, 1.0, b * oa),
+                            max_w=90,
                         )
                         _draw_text_centered(
                             cr,
                             ch["hint"],
                             tx,
-                            ty + 16.0,
-                            "JetBrains Mono, Monospace 6.5",
-                            (0.58, 0.65, 0.78, 0.88 * b),
-                            max_w=86,
+                            ty + 16.5,
+                            "JetBrains Mono, Monospace 6.8",
+                            (0.70, 0.77, 0.88, 0.92 * b * oa),
+                            max_w=88,
                         )
 
                     state["child_arcs"].append((ci, ca0, ca1, r_in, r_out_eff, ch["cmd"], ch["label"], ch["hint"]))
@@ -1439,10 +1720,10 @@ def _run_radial(
             # 3. Draw Orbiting Spirit Fairies (Inner Living Halo!)
             state["fairy_pos"] = []
             n_f = len(SPIRIT_FAIRIES)
-            orbit_speed = 0.24  # gentle fluid drift
+            orbit_speed = 0.0 if state["reduce_motion"] else 0.24
             for fi, sp in enumerate(SPIRIT_FAIRIES):
                 ang = now * orbit_speed + fi * (math.tau / n_f) - math.pi / 2.0
-                wobble = math.sin(now * 2.1 + fi * 1.3) * 3.2
+                wobble = 0.0 if state["reduce_motion"] else math.sin(now * 2.1 + fi * 1.3) * 3.0
                 rr = R_FAIRY_ORBIT + wobble
                 fx = cx + rr * math.cos(ang)
                 fy = cy + rr * math.sin(ang)
@@ -1469,7 +1750,7 @@ def _run_radial(
                 cr.fill()
 
                 # Delicate translucent wings (fluttering gently)
-                flap = math.sin(now * 7.0 + fi * 2.0) * 0.28
+                flap = 0.0 if state["reduce_motion"] else math.sin(now * 7.0 + fi * 2.0) * 0.28
                 for side in (-1.0, 1.0):
                     cr.save()
                     cr.translate(fx, fy)
@@ -1491,32 +1772,38 @@ def _run_radial(
                         sp["name"],
                         fx,
                         fy - fr - 11.0,
-                        "Inter, Sans Bold 8",
+                        "Inter, Sans Bold 8.2",
                         (1.0, 1.0, 1.0, 1.0),
                     )
 
-                state["fairy_pos"].append((fi, fx, fy, fr + 6.0))
+                state["fairy_pos"].append((fi, fx, fy, fr + 8.0))
 
-            # 4. Draw Center Prime Orb (dynamically themed from darkglass-live.json)
+            # 4. Draw Center Prime Orb (dynamically themed, mtime-cached)
             orb_brand, (orb_r, orb_g, orb_b) = _load_live_theme_brand()
-            pulse = 0.5 + 0.5 * math.sin(now * 2.8)
+            pulse = 0.5 if state["reduce_motion"] else (0.5 + 0.5 * math.sin(now * 2.8))
             cg = cairo.RadialGradient(cx, cy, 4.0, cx, cy, R_CENTER + 14.0)
-            cg.add_color_stop_rgba(0.0, 0.04 + orb_r * 0.10, 0.05 + orb_g * 0.10, 0.07 + orb_b * 0.14, 0.98)
-            cg.add_color_stop_rgba(0.72, 0.035, 0.045, 0.075, 0.97)
-            cg.add_color_stop_rgba(1.0, orb_r, orb_g, orb_b, (0.22 + 0.16 * pulse) if state["hover_center"] else 0.08)
+            cg.add_color_stop_rgba(0.0, 0.04 + orb_r * 0.12, 0.05 + orb_g * 0.12, 0.07 + orb_b * 0.16, 0.98 * oa)
+            cg.add_color_stop_rgba(0.72, 0.035, 0.045, 0.072, 0.97 * oa)
+            cg.add_color_stop_rgba(1.0, orb_r, orb_g, orb_b, ((0.28 + 0.16 * pulse) if state["hover_center"] else 0.10) * oa)
             cr.set_source(cg)
-            cr.arc(cx, cy, R_CENTER + (4.0 if state["hover_center"] else 0.0), 0, math.tau)
+            cr.arc(cx, cy, R_CENTER + (4.5 if state["hover_center"] else 0.0), 0, math.tau)
             cr.fill()
 
             cr.arc(cx, cy, R_CENTER, 0, math.tau)
-            cr.set_source_rgba(orb_r, orb_g, orb_b, 0.92 if state["hover_center"] else (0.50 + 0.25 * pulse))
-            cr.set_line_width(2.2 if state["hover_center"] else 1.5)
+            cr.set_source_rgba(orb_r, orb_g, orb_b, (0.96 if state["hover_center"] else (0.55 + 0.22 * pulse)) * oa)
+            cr.set_line_width(2.4 if state["hover_center"] else 1.5)
+            cr.stroke()
+
+            # Subtle inner specular ring on center orb
+            cr.arc(cx, cy, R_CENTER - 3.0, 0, math.tau)
+            cr.set_source_rgba(1.0, 1.0, 1.0, (0.14 if state["hover_center"] else 0.07) * oa)
+            cr.set_line_width(1.0)
             cr.stroke()
 
             # Dynamic Center Readout (shows whatever fairy / tier / child you're hovering!)
             telemetry = telemetry_cache.get()
             title = orb_brand
-            sub = f"Shell: {telemetry['shell']}"
+            sub = f"Mode: {telemetry['shell']}"
             sub2 = telemetry["gpu"] or "Type to search"
             accent = (orb_r, orb_g, orb_b, 1.0)
 
@@ -1530,37 +1817,42 @@ def _run_radial(
                 ch = RADIAL_TIERS[state["active_tier"]]["children"][state["hover_child"]]
                 title = ch["label"]
                 sub = ch["hint"]
-                sub2 = "Click to launch"
+                sub2 = "Click / Enter"
                 col = ch.get("color") or RADIAL_TIERS[state["active_tier"]]["color"]
                 accent = (*col, 1.0)
             elif state["hover_tier"] >= 0:
                 t = RADIAL_TIERS[state["hover_tier"]]
                 title = t["label"]
                 sub = t["sub"]
-                sub2 = "Click or pick outer"
+                sub2 = "Click or ↓ petals"
+                accent = (*t["color"], 1.0)
+            elif state["active_tier"] >= 0:
+                t = RADIAL_TIERS[state["active_tier"]]
+                title = t["label"]
+                sub = t["sub"]
+                sub2 = "Enter · ↓ petals"
                 accent = (*t["color"], 1.0)
             elif state["hover_center"]:
                 title = "Shell ⇄ Desk"
                 sub = f"Now: {telemetry['shell']}"
                 sub2 = "Click to switch"
-                accent = (0.29, 0.87, 0.50, 1.0)
+                accent = (0.20, 0.83, 0.60, 1.0)
 
-            _draw_text_centered(cr, title, cx, cy - 15.0, "Inter, Sans Bold 10", accent, max_w=108)
-            _draw_text_centered(cr, sub, cx, cy + 4.0, "Inter, Sans 8", (0.90, 0.94, 0.98, 0.95), max_w=108)
-            _draw_text_centered(cr, sub2, cx, cy + 19.0, "JetBrains Mono, Monospace 6.5", (0.56, 0.63, 0.76, 0.90), max_w=108)
+            _draw_text_centered(cr, title, cx, cy - 15.0, "Inter, Sans Bold 10", accent, max_w=110)
+            _draw_text_centered(cr, sub, cx, cy + 4.0, "Inter, Sans 8", (0.92, 0.96, 1.0, 0.96 * oa), max_w=110)
+            _draw_text_centered(cr, sub2, cx, cy + 19.5, "JetBrains Mono, Monospace 6.8", (0.66, 0.74, 0.86, 0.94 * oa), max_w=110)
 
-            # Bottom compact hint strip (clamped cleanly inside monitor width)
+            # Bottom compact frosted DarkGlass hint pill (clamped cleanly inside monitor width)
             hint_layout = _compute_hint_strip_layout(cx, cy, float(width), float(height), R_T2_OUT)
             if hint_layout is not None:
                 hint_x, hint_y, hint_max_w = hint_layout
-                _draw_text_centered(
+                _draw_hint_pill(
                     cr,
-                    "1–6 Rings  ·  Scroll Rotate  ·  Click Fairy Summon  ·  Type to Search  ·  Esc Close",
+                    "1–6 Rings · ←→/Scroll Rotate · ↑↓ Petals · Type to Search · Esc Close",
                     hint_x,
                     hint_y,
-                    "JetBrains Mono, Monospace 8",
-                    (0.68, 0.75, 0.86, 0.85 * oa),
-                    max_w=hint_max_w,
+                    hint_max_w,
+                    oa,
                 )
 
             cr.restore()
@@ -1575,76 +1867,76 @@ def _run_radial(
             dist = math.hypot(dx, dy)
             ang = math.atan2(dy, dx)
 
-            state["hover_center"] = dist <= (74.0 if state["mode"] == "activity" else R_CENTER)
-            state["hover_fairy"] = -1
-            state["hover_tier"] = -1
-            state["hover_child"] = -1
-            state["act_hover_r1"] = -1
-            state["act_hover_r2"] = -1
-
-            if state["hover_center"]:
-                return
-
             if state["mode"] == "rings":
-                state["rings_ctrl"].hit_test(dx, dy)
+                state["hover_center"] = dist <= R_CENTER
+                state["hover_fairy"] = -1
+                state["hover_tier"] = -1
+                state["hover_child"] = -1
+                if not state["hover_center"]:
+                    state["rings_ctrl"].hit_test(dx, dy)
+                else:
+                    state["rings_ctrl"].hover_ring = -1
+                    state["rings_ctrl"].hover_item = -1
                 return
 
             if state["mode"] == "activity" and state["act_nav"] is not None:
                 nav = state["act_nav"]
-                for idx, a0, a1, r_in, r_out, _node in state["act_r1_arcs"]:
-                    if r_in <= dist <= r_out + 8.0:
-                        mid = (a0 + a1) / 2.0
-                        half = (a1 - a0) / 2.0
-                        if abs(_angle_diff(ang, mid)) <= half:
-                            state["act_hover_r1"] = idx
-                            if nav.focused_index != idx:
-                                nav.select_index(idx)
-                                state["bloom"] = 0.52
-                                _sync_activity_hotbar(True)
-                            return
-                for ci, a0, a1, r_in, r_out, _node in state["act_r2_arcs"]:
-                    if r_in <= dist <= r_out + 10.0:
-                        mid = (a0 + a1) / 2.0
-                        half = (a1 - a0) / 2.0
-                        if abs(_angle_diff(ang, mid)) <= half:
-                            state["act_hover_r2"] = ci
-                            return
-                return
-
-            # Check fairies first (within orbital band)
-            if R_CENTER < dist < R_T1_IN:
-                best_fi = -1
-                best_d = 9999.0
-                for fi, fx, fy, fr in state["fairy_pos"]:
-                    d = math.hypot(x - fx, y - fy)
-                    if d <= fr and d < best_d:
-                        best_d = d
-                        best_fi = fi
-                if best_fi >= 0:
-                    state["hover_fairy"] = best_fi
+                state["hover_center"] = dist <= 74.0
+                state["act_hover_r1"] = -1
+                state["act_hover_r2"] = -1
+                if state["hover_center"]:
                     return
-
-            # Check Tier-1 ring
-            if R_T1_IN <= dist <= R_T1_OUT + 8.0:
-                n = len(RADIAL_TIERS)
-                step = math.tau / n
-                rel = _angle_norm(ang + math.pi / 2.0 + step / 2.0)
-                idx = int(rel // step) % n
-                state["hover_tier"] = idx
-                if state["active_tier"] != idx:
-                    state["active_tier"] = idx
-                    state["bloom"] = 0.45
+                r1_hit = resolve_arc_hit(
+                    ang,
+                    dist,
+                    state["act_r1_arcs"],
+                    prev_index=nav.focused_index,
+                    inner_pad=6.0,
+                    outer_pad=6.0,
+                )
+                if r1_hit >= 0:
+                    state["act_hover_r1"] = r1_hit
+                    if nav.focused_index != r1_hit:
+                        nav.select_index(r1_hit)
+                        state["bloom"] = 1.0 if state["reduce_motion"] else 0.45
+                        _sync_activity_hotbar(True)
+                    return
+                r2_hit = resolve_arc_hit(
+                    ang,
+                    dist,
+                    state["act_r2_arcs"],
+                    prev_index=state["act_hover_r2"],
+                    inner_pad=8.0,
+                    outer_pad=OUTER_FORGIVENESS_PX,
+                )
+                if r2_hit >= 0:
+                    state["act_hover_r2"] = r2_hit
                 return
 
-            # Check Tier-2 bloomed ring
-            if state["active_tier"] >= 0 and R_T2_IN <= dist <= R_T2_OUT + 12.0:
-                for ci, a0, a1, r_in, r_out, _cmd, _lbl, _hint in state["child_arcs"]:
-                    if r_in <= dist <= r_out + 8.0:
-                        mid = (a0 + a1) / 2.0
-                        half = (a1 - a0) / 2.0
-                        if abs(_angle_diff(ang, mid)) <= half:
-                            state["hover_child"] = ci
-                            return
+            hit = hit_test_power_radial(
+                dx,
+                dy,
+                active_tier=state["active_tier"],
+                prev_hover_tier=state["hover_tier"],
+                prev_hover_child=state["hover_child"],
+                fairy_positions=state["fairy_pos"],
+                child_arcs=state["child_arcs"],
+                cx=cx,
+                cy=cy,
+                tier_count=len(RADIAL_TIERS),
+                r_center=R_CENTER,
+                r_t1_in=R_T1_IN,
+                r_t1_out=R_T1_OUT,
+                r_t2_in=R_T2_IN,
+                r_t2_out=R_T2_OUT,
+            )
+            state["hover_center"] = bool(hit["hover_center"])
+            state["hover_fairy"] = int(hit["hover_fairy"])
+            state["hover_tier"] = int(hit["hover_tier"])
+            state["hover_child"] = int(hit["hover_child"])
+            if state["hover_tier"] >= 0 and state["active_tier"] != state["hover_tier"]:
+                state["active_tier"] = state["hover_tier"]
+                state["bloom"] = 1.0 if state["reduce_motion"] else 0.35
 
         motion = Gtk.EventControllerMotion.new()
 
@@ -1654,7 +1946,17 @@ def _run_radial(
             _hit_test(x, y)
             area.queue_draw()
 
+        def _on_leave(_ctrl: Gtk.EventControllerMotion) -> None:
+            state["hover_center"] = False
+            state["hover_fairy"] = -1
+            state["hover_tier"] = -1
+            state["hover_child"] = -1
+            state["act_hover_r1"] = -1
+            state["act_hover_r2"] = -1
+            area.queue_draw()
+
         motion.connect("motion", _on_motion)
+        motion.connect("leave", _on_leave)
         area.add_controller(motion)
 
         scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.VERTICAL)
@@ -1680,6 +1982,15 @@ def _run_radial(
         scroll.connect("scroll", _on_scroll)
         area.add_controller(scroll)
 
+        def _cancel_blur_timer() -> None:
+            btid = state.get("blur_timer_id", 0)
+            if btid:
+                try:
+                    GLib.source_remove(btid)
+                except Exception:
+                    pass
+                state["blur_timer_id"] = 0
+
         def _stop_tick() -> None:
             tid = state.get("tick_id", 0)
             if tid:
@@ -1689,19 +2000,29 @@ def _run_radial(
                     pass
                 state["tick_id"] = 0
 
-        # Smooth 60 FPS animation tick (orbiting fairies + Tier-2 bloom spring)
+        # Smooth 60 FPS animation tick (orbiting fairies + Tier-2 bloom & wedge hover lift)
         def _tick() -> bool:
             if not win.get_visible():
                 state["tick_id"] = 0
                 return False
+            rm = bool(state.get("reduce_motion"))
             if state["open_anim"] < 1.0:
-                state["open_anim"] = min(1.0, state["open_anim"] + 0.28)
+                state["open_anim"] = 1.0 if rm else min(1.0, state["open_anim"] + 0.16)
             if state["mode"] == "activity" and state["bloom"] < 1.0:
-                state["bloom"] = min(1.0, state["bloom"] + 0.28)
+                state["bloom"] = 1.0 if rm else min(1.0, state["bloom"] + 0.22)
             elif state["active_tier"] >= 0 and state["bloom"] < 1.0:
-                state["bloom"] = min(1.0, state["bloom"] + 0.28)
+                state["bloom"] = 1.0 if rm else min(1.0, state["bloom"] + 0.22)
             elif state["active_tier"] < 0 and state["bloom"] > 0.0:
-                state["bloom"] = max(0.0, state["bloom"] - 0.24)
+                state["bloom"] = 0.0 if rm else max(0.0, state["bloom"] - 0.24)
+            lifts = state["wedge_lift"]
+            for i in range(len(lifts)):
+                target = 1.0 if (state["active_tier"] == i or state["hover_tier"] == i) else 0.0
+                if rm:
+                    lifts[i] = target
+                else:
+                    lifts[i] += (target - lifts[i]) * 0.34
+                    if abs(target - lifts[i]) < 0.01:
+                        lifts[i] = target
             area.queue_draw()
             return True
 
@@ -1710,12 +2031,17 @@ def _run_radial(
                 state["tick_id"] = GLib.timeout_add(16, _tick)
 
         def _hide_window() -> None:
+            _cancel_blur_timer()
             _stop_tick()
+            state["was_active"] = False
             if layer_shell is not None and layer_shell.is_supported():
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             win.set_visible(False)
 
         def _show_window(tier_arg: Optional[str] = None, mode_override: Optional[str] = None) -> None:
+            _cancel_blur_timer()
+            state["was_active"] = False
+            state["reduce_motion"] = _is_reduce_motion_enabled()
             state["cursor_origin"] = _read_cursor_local_pos()
             if mode_override == "rings":
                 state["mode"] = "rings"
@@ -1740,8 +2066,9 @@ def _run_radial(
             state["hover_child"] = -1
             state["hover_fairy"] = -1
             state["hover_center"] = False
+            state["wedge_lift"] = [1.0 if i == idx else 0.0 for i in range(len(RADIAL_TIERS))]
             state["bloom"] = 1.0 if (idx >= 0 or state["mode"] == "activity") else 0.0
-            state["open_anim"] = 1.0
+            state["open_anim"] = 1.0 if state["reduce_motion"] else 0.18
             if layer_shell is not None and layer_shell.is_supported():
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
                 win.set_visible(True)
@@ -1752,10 +2079,30 @@ def _run_radial(
             _ensure_tick()
 
         def _dismiss() -> None:
+            _cancel_blur_timer()
             if daemon:
                 _hide_window()
             else:
                 win.close()
+
+        def _on_active_changed(_w: Gtk.Window, _pspec: Any) -> None:
+            if win.is_active():
+                state["was_active"] = True
+                _cancel_blur_timer()
+                return
+            if not state["was_active"] or not win.get_visible():
+                return
+            _cancel_blur_timer()
+
+            def _confirm_blur() -> bool:
+                state["blur_timer_id"] = 0
+                if win.get_visible() and not win.is_active():
+                    _dismiss()
+                return False
+
+            state["blur_timer_id"] = GLib.timeout_add(80, _confirm_blur)
+
+        win.connect("notify::is-active", _on_active_changed)
 
         click = Gtk.GestureClick.new()
         click.set_button(0)
@@ -1891,6 +2238,11 @@ def _run_radial(
         area.add_controller(click)
 
         keys = Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def _launch_palette_with_char(ch: str) -> None:
+            _launch(f"awnix-palette --query {shlex.quote(ch)}")
+            _dismiss()
 
         def _on_key(_ctrl: Gtk.EventControllerKey, keyval: int, _kc: int, _mod: Gdk.ModifierType) -> bool:
             if keyval == Gdk.KEY_Escape:
@@ -1953,9 +2305,8 @@ def _run_radial(
                 uni = Gdk.keyval_to_unicode(keyval)
                 if uni and 33 <= uni <= 126:
                     ch = chr(uni)
-                    if ch.isalpha() or ch in (">", "?", "@"):
-                        _launch("awnix-palette")
-                        _dismiss()
+                    if ch.isalpha() or ch in (">", "?", "@", "=", "/", ":"):
+                        _launch_palette_with_char(ch)
                         return True
                 return False
 
@@ -2048,9 +2399,8 @@ def _run_radial(
                 uni = Gdk.keyval_to_unicode(keyval)
                 if uni and 33 <= uni <= 126:
                     ch = chr(uni)
-                    if ch.isalpha() or ch in (">", "?", "@"):
-                        _launch("awnix-palette")
-                        _dismiss()
+                    if ch.isalpha() or ch in (">", "?", "@", "=", "/", ":"):
+                        _launch_palette_with_char(ch)
                         return True
                 return False
 
@@ -2058,17 +2408,46 @@ def _run_radial(
                 n = len(RADIAL_TIERS)
                 cur = state["active_tier"] if state["active_tier"] >= 0 else -1
                 state["active_tier"] = (cur + 1) % n
-                state["bloom"] = 0.45
+                state["hover_child"] = -1
+                state["bloom"] = 1.0 if state["reduce_motion"] else 0.40
+                area.queue_draw()
                 return True
             if keyval in (Gdk.KEY_ISO_Left_Tab, Gdk.KEY_Left):
                 n = len(RADIAL_TIERS)
                 cur = state["active_tier"] if state["active_tier"] >= 0 else 0
                 state["active_tier"] = (cur - 1) % n
-                state["bloom"] = 0.45
+                state["hover_child"] = -1
+                state["bloom"] = 1.0 if state["reduce_motion"] else 0.40
+                area.queue_draw()
+                return True
+            if keyval in (Gdk.KEY_Down, Gdk.KEY_Up):
+                if state["active_tier"] < 0:
+                    state["active_tier"] = 0
+                    state["bloom"] = 1.0 if state["reduce_motion"] else 0.45
+                    state["hover_child"] = 0
+                else:
+                    children = RADIAL_TIERS[state["active_tier"]]["children"]
+                    if children:
+                        step_d = 1 if keyval == Gdk.KEY_Down else -1
+                        cur_c = state["hover_child"]
+                        state["hover_child"] = (
+                            (0 if step_d > 0 else len(children) - 1)
+                            if cur_c < 0
+                            else (cur_c + step_d) % len(children)
+                        )
+                area.queue_draw()
                 return True
             if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
                 if state["active_tier"] >= 0:
-                    _launch(RADIAL_TIERS[state["active_tier"]]["default_cmd"])
+                    tier = RADIAL_TIERS[state["active_tier"]]
+                    hc = state["hover_child"]
+                    if 0 <= hc < len(tier["children"]):
+                        ch_item = tier["children"][hc]
+                        _record_radial_habit(ch_item["id"], ch_item["label"])
+                        _launch(ch_item["cmd"])
+                    else:
+                        _record_radial_habit(tier["id"], tier["label"])
+                        _launch(tier["default_cmd"])
                 else:
                     _launch("awnix-shell-mode toggle")
                 _dismiss()
@@ -2077,15 +2456,16 @@ def _run_radial(
                 idx = keyval - Gdk.KEY_1
                 if idx < len(RADIAL_TIERS):
                     state["active_tier"] = idx
-                    state["bloom"] = 0.45
+                    state["hover_child"] = -1
+                    state["bloom"] = 1.0 if state["reduce_motion"] else 0.40
+                    area.queue_draw()
                 return True
-            # Any printable letter jumps straight into unified palette search!
+            # Any printable letter or prefix jumps straight into unified palette search without losing the keystroke!
             uni = Gdk.keyval_to_unicode(keyval)
             if uni and 33 <= uni <= 126:
                 ch = chr(uni)
-                if ch.isalpha() or ch in (">", "?", "@"):
-                    _launch("awnix-palette")
-                    _dismiss()
+                if ch.isalpha() or ch in (">", "?", "@", "=", "/", ":"):
+                    _launch_palette_with_char(ch)
                     return True
             return False
 

@@ -374,6 +374,67 @@ function speakingMs(text) {
   return Math.max(3000, Math.min(20000, n * 65));
 }
 
+/**
+ * Canonical Obsidian DarkGlass status rings for fairy presence states:
+ * waiting (needs owner) > speaking > working > idle.
+ * Shared with src/deck/agent-fairy.ts so dock, orb, and panels agree.
+ */
+const STATUS_RINGS = Object.freeze({
+  waiting: Object.freeze({ state: "waiting", label: "Needs you", color: "#f5a642", pulse: "beacon", priority: 0 }),
+  speaking: Object.freeze({ state: "speaking", label: "Speaking", color: "#f1f5f9", pulse: "speaking", priority: 1 }),
+  working: Object.freeze({ state: "working", label: "Working", color: "#38bdf8", pulse: "active", priority: 2 }),
+  idle: Object.freeze({ state: "idle", label: "Idle", color: "#7b8ba1", pulse: "none", priority: 3 }),
+});
+
+function statusRingFor(state) {
+  const key = String(state == null ? "" : state).trim().toLowerCase();
+  return STATUS_RINGS[key] || STATUS_RINGS.idle;
+}
+
+/**
+ * 1-click companion quick actions: summon, focus, mute/unmute, dismiss.
+ * Pure descriptor list with accessible labels and keyboard shortcuts.
+ */
+function fairyQuickActions(companion, { muted = false, summoned = false, canSummon = true, canDismiss = true } = {}) {
+  const who = String((companion && (companion.label || companion.agent)) || "Companion").trim();
+  const isMuted = Boolean(muted);
+  const isSummoned = Boolean(summoned);
+  return [
+    {
+      id: "summon",
+      label: isSummoned ? "On stage" : "Summon",
+      shortcut: "S",
+      active: isSummoned,
+      disabled: canSummon === false,
+      ariaLabel: isSummoned ? `${who} is on stage` : `Summon ${who} to stage`,
+    },
+    {
+      id: "focus",
+      label: "Focus",
+      shortcut: "F",
+      active: false,
+      disabled: false,
+      ariaLabel: `Focus ${who}`,
+    },
+    {
+      id: "mute",
+      label: isMuted ? "Unmute" : "Mute",
+      shortcut: "M",
+      active: isMuted,
+      disabled: false,
+      ariaLabel: isMuted ? `Unmute ${who}` : `Mute ${who}`,
+    },
+    {
+      id: "dismiss",
+      label: "Dismiss",
+      shortcut: "D",
+      active: false,
+      disabled: canDismiss === false,
+      ariaLabel: `Dismiss ${who}`,
+    },
+  ];
+}
+
 module.exports = {
   PALETTE,
   normalizeAgent,
@@ -390,6 +451,9 @@ module.exports = {
   newPosters,
   latestAt,
   STATES,
+  STATUS_RINGS,
+  statusRingFor,
+  fairyQuickActions,
   DISC_RADIUS,
   companionSize,
   swarmLayout,

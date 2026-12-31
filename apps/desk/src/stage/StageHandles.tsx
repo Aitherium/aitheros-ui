@@ -53,19 +53,30 @@ export function StageHandles({ groups, positionOf, setPosition, onMoved }: Props
       const wpp = worldPerPixel(depth, fov, Math.max(1, rect.height));
       let last: Record<string, [number, number, number]> = start;
       let frame = 0;
+      let timer = 0;
       let pendingDx = 0;
       let lastApply = 0;
       const apply = () => {
         frame = 0;
+        timer = 0;
         lastApply = performance.now();
         last = shiftGroup(start, pendingDx);
         for (const [slot, p] of Object.entries(last)) setPosition(slot, p);
       };
-      // Every setPosition re-renders and persists the layout: at most ~20 a second while the handle is
-      // dragged (the body drag commits once; review of #105), and the last position always lands on release.
+      // Every setPosition re-renders and persists the layout: coalesce to ~20 Hz while dragging,
+      // with a trailing timer so the final move never sits stale inside a throttle window.
       const move = (e: PointerEvent) => {
         pendingDx = (e.clientX - startX) * wpp;
-        if (!frame && performance.now() - lastApply >= 50) frame = window.requestAnimationFrame(apply);
+        const elapsed = performance.now() - lastApply;
+        if (elapsed >= 50) {
+          if (timer) { window.clearTimeout(timer); timer = 0; }
+          if (!frame) frame = window.requestAnimationFrame(apply);
+        } else if (!frame && !timer) {
+          timer = window.setTimeout(() => {
+            timer = 0;
+            if (!ended && !frame) frame = window.requestAnimationFrame(apply);
+          }, Math.max(8, 50 - elapsed));
+        }
       };
       let disarm = () => {};
       let ended = false;
@@ -76,6 +87,7 @@ export function StageHandles({ groups, positionOf, setPosition, onMoved }: Props
         window.removeEventListener('pointermove', move);
         window.removeEventListener('pointerup', end);
         disarm();
+        if (timer) window.clearTimeout(timer);
         if (frame) window.cancelAnimationFrame(frame);
         apply(); // the position the pointer ended on, whatever the throttle skipped
         dragging.current = null;
@@ -101,13 +113,32 @@ export function StageHandles({ groups, positionOf, setPosition, onMoved }: Props
             <div
               className="stage-handle"
               role="button"
-              aria-label={`${handleLabel(group)}: drag to move the stage`}
-              title="Drag to move the whole stage"
+              tabIndex={0}
+              aria-roledescription="draggable stage handle"
+              aria-label={`${handleLabel(group)}: drag or use Left/Right arrows to move the stage`}
+              title="Drag or use Left/Right arrows to move the whole stage"
               onPointerDown={(e) => {
                 if (e.button !== 0) return;
                 e.preventDefault();
                 e.stopPropagation();
                 begin(group, e.clientX, e.clientY);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  endNow.current?.();
+                  return;
+                }
+                if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+                e.preventDefault();
+                const step = (e.shiftKey ? 0.25 : 0.1) * (e.key === 'ArrowRight' ? 1 : -1);
+                const start: Record<string, [number, number, number]> = {};
+                for (const s of group.slots) {
+                  const p = positionOf(s);
+                  if (p) start[s] = [p[0], p[1], p[2]];
+                }
+                const shifted = shiftGroup(start, step);
+                for (const [slot, p] of Object.entries(shifted)) setPosition(slot, p);
+                onMoved?.(Object.fromEntries(Object.entries(shifted).map(([slot, p]) => [slot, p[0]])));
               }}
             >
               <span className="stage-handle-grip" aria-hidden="true">{'⠓'}</span>

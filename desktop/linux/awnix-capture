@@ -213,6 +213,29 @@ def _build_notify_saved_cmd(pic_path: Path, title: str = "Screenshot Saved & Cop
     ]
 
 
+def _format_capture_meta(pic_path: Path) -> str:
+    """Format crisp dimensions · size · ~/folder metadata for capture toast subtitle."""
+    parts: List[str] = []
+    try:
+        if pic_path.is_file():
+            with pic_path.open("rb") as fh:
+                head = fh.read(24)
+            if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n":
+                w, h = struct.unpack(">II", head[16:24])
+                if w > 0 and h > 0:
+                    parts.append(f"{w}×{h}")
+            sz = pic_path.stat().st_size
+            if sz >= 1024 * 1024:
+                parts.append(f"{sz / (1024 * 1024):.1f} MB")
+            elif sz > 0:
+                parts.append(f"{max(1, sz // 1024)} KB")
+    except OSError:
+        pass
+    parent_str = str(pic_path.parent).replace(str(Path.home()), "~")
+    parts.append(parent_str)
+    return " · ".join(parts)
+
+
 def _build_capture_toast_css(th: Dict[str, Any]) -> bytes:
     return f"""
 window.awnix-capture-toast {{
@@ -222,8 +245,8 @@ window.awnix-capture-toast {{
     background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-top: 2px solid {th['accent']};
-    border-radius: 14px;
-    padding: 11px 12px;
+    border-radius: 16px;
+    padding: 12px 13px;
     color: {th['fg']};
     box-shadow: 0 20px 48px rgba(0, 0, 0, 0.78);
     font-family: "Inter", "Noto Sans", sans-serif;
@@ -231,7 +254,7 @@ window.awnix-capture-toast {{
 .cap-toast-thumb {{
     background-color: {th['bg_surface']};
     border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.35);
-    border-radius: 9px;
+    border-radius: 8px;
 }}
 .cap-toast-kicker {{
     font-family: "JetBrains Mono", monospace;
@@ -251,6 +274,9 @@ window.awnix-capture-toast {{
     font-size: 10.5px;
     color: #94A3B8;
 }}
+.cap-toast-sub-ok {{
+    color: #34D399;
+}}
 button.cap-toast-primary {{
     background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.18);
     background-image: none;
@@ -260,6 +286,7 @@ button.cap-toast-primary {{
     padding: 4px 10px;
     font-size: 11.5px;
     font-weight: 700;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.cap-toast-primary:hover {{
     background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.30);
@@ -275,21 +302,29 @@ button.cap-toast-btn {{
     padding: 4px 9px;
     font-size: 11.5px;
     font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.cap-toast-btn:hover {{
     border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.48);
     color: #FFFFFF;
+}}
+button.cap-toast-primary:focus-visible,
+button.cap-toast-btn:focus-visible,
+button.cap-toast-close:focus-visible {{
+    outline: 2px solid {th['accent']};
+    outline-offset: 2px;
 }}
 button.cap-toast-close {{
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
     color: #94A3B8;
     border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 7px;
+    border-radius: 6px;
     font-size: 13px;
     min-width: 24px;
     min-height: 22px;
     padding: 0 5px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.cap-toast-close:hover {{
     background-color: rgba(248, 113, 113, 0.16);
@@ -462,11 +497,11 @@ def show_capture_saved_toast(
         if ellip_end is not None:
             t_lbl.set_ellipsize(ellip_end)
         t_lbl.set_max_width_chars(30)
-        sub_lbl = Gtk.Label(label=f"{pic_path.name} · Click to open", xalign=0.0)
+        sub_lbl = Gtk.Label(label=_format_capture_meta(pic_path), xalign=0.0)
         sub_lbl.add_css_class("cap-toast-sub")
         if ellip_end is not None:
             sub_lbl.set_ellipsize(ellip_end)
-        sub_lbl.set_max_width_chars(34)
+        sub_lbl.set_max_width_chars(38)
         text_box.append(t_lbl)
         text_box.append(sub_lbl)
         body_click = Gtk.GestureClick()
@@ -487,6 +522,18 @@ def show_capture_saved_toast(
         markup_btn.set_tooltip_text("Open in Capture Studio Markup Canvas")
         markup_btn.connect("clicked", lambda _b: _close("annotate"))
 
+        copy_btn = Gtk.Button(label="Copy")
+        copy_btn.add_css_class("cap-toast-btn")
+        copy_btn.set_tooltip_text("Copy screenshot image to clipboard")
+
+        def _recopy(_b: Any) -> None:
+            if _wl_copy_png(pic_path):
+                sub_lbl.set_label("✓ Copied image to clipboard")
+                sub_lbl.add_css_class("cap-toast-sub-ok")
+                _arm_timer(2600)
+
+        copy_btn.connect("clicked", _recopy)
+
         folder_btn = Gtk.Button(label="Folder")
         folder_btn.add_css_class("cap-toast-btn")
         folder_btn.set_tooltip_text("Reveal screenshot folder")
@@ -494,6 +541,7 @@ def show_capture_saved_toast(
 
         acts.append(open_btn)
         acts.append(markup_btn)
+        acts.append(copy_btn)
         acts.append(folder_btn)
         col.append(acts)
 
@@ -986,7 +1034,7 @@ def save_and_register_capture(
         if Path(cb_bin).is_file():
             try:
                 res = subprocess.run(
-                    [cb_bin, "store-image", str(pic_path)],
+                    [cb_bin, "store-image", "--file", str(pic_path)],
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1441,7 +1489,7 @@ window.awnix-vision-pop {{
     background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.11);
     border-top: 2px solid {th['accent']};
-    border-radius: 14px;
+    border-radius: 16px;
     padding: 15px 16px;
     color: #F1F5F9;
     box-shadow: 0 22px 56px rgba(0, 0, 0, 0.80);
@@ -1511,11 +1559,12 @@ button.vp-close {{
     background-image: none;
     color: #94A3B8;
     border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 7px;
+    border-radius: 6px;
     font-size: 15px;
     min-width: 28px;
     min-height: 26px;
     padding: 0 6px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.vp-close:hover {{
     background-color: rgba(248, 113, 113, 0.16);
@@ -1531,11 +1580,18 @@ button.vp-primary {{
     padding: 6px 12px;
     font-size: 12px;
     font-weight: 700;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.vp-primary:hover {{
     background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.25);
     border-color: {th['accent']};
     color: #FFFFFF;
+}}
+button.vp-btn:focus-visible,
+button.vp-primary:focus-visible,
+button.vp-close:focus-visible {{
+    outline: 2px solid {th['accent']};
+    outline-offset: 2px;
 }}
 """.encode("utf-8")
 
@@ -1549,7 +1605,7 @@ window.awnix-capture-hud {{
     background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
     border: 1px solid rgba(255, 255, 255, 0.11);
     border-top: 2px solid {th['accent']};
-    border-radius: 13px;
+    border-radius: 12px;
     padding: 7px 10px;
     box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78);
 }}
@@ -1561,6 +1617,12 @@ window.awnix-capture-hud {{
     letter-spacing: 1.3px;
     padding: 0 6px 0 4px;
 }}
+.cap-sep {{
+    min-width: 1px;
+    min-height: 18px;
+    margin: 2px 3px;
+    background-color: rgba(255, 255, 255, 0.12);
+}}
 button.cap-pill {{
     background-color: {th['bg_surface']};
     background-image: none;
@@ -1571,10 +1633,16 @@ button.cap-pill {{
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 12px;
     font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.cap-pill:hover {{
     color: #F8FAFC;
     border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.50);
+}}
+button.cap-pill:focus-visible,
+button.cap-cancel:focus-visible {{
+    outline: 2px solid {th['accent']};
+    outline-offset: 2px;
 }}
 button.cap-pill-active {{
     background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
@@ -1591,10 +1659,21 @@ button.cap-cancel {{
     font-family: "JetBrains Mono", monospace;
     font-size: 11px;
     font-weight: 700;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
 }}
 button.cap-cancel:hover {{
     background-color: rgba(248, 113, 113, 0.22);
     border-color: rgba(248, 113, 113, 0.72);
+}}
+.cap-hintbar {{
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 999px;
+    padding: 5px 14px;
+    color: #CBD5E1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
 }}
 """.encode("utf-8")
 
@@ -1881,6 +1960,22 @@ def _run_bar_overlay() -> int:
             win.close()
             a.quit()
 
+        _TOOL_HINTS: Dict[str, str] = {
+            "region": "Drag to capture region · Enter for full screen · 1-3 targets · Esc cancel",
+            "window": "Click any highlighted window to capture · 1 Region · 3 Screen · Esc cancel",
+            "annotate": "Drag a region to open Capture Studio Markup · Esc cancel",
+            "ocr": "Drag a region to copy recognized text via OCR · Esc cancel",
+            "vision": "Drag a region to ask Aither Vision · Esc cancel",
+            "color": "Click any pixel to copy its #RRGGBB hex color · Esc cancel",
+            "canvas": "Drag a region to pin directly onto Desktop Canvas · Esc cancel",
+        }
+        hint_lbl = Gtk.Label(label=_TOOL_HINTS["region"])
+        hint_lbl.add_css_class("cap-hintbar")
+        hint_lbl.set_halign(Gtk.Align.CENTER)
+        hint_lbl.set_valign(Gtk.Align.END)
+        hint_lbl.set_margin_bottom(22)
+        overlay.add_overlay(hint_lbl)
+
         def _set_tool(t: str) -> None:
             state["tool"] = t
             for k, b in state["buttons"].items():
@@ -1888,6 +1983,7 @@ def _run_bar_overlay() -> int:
                     b.add_css_class("cap-pill-active")
                 else:
                     b.remove_css_class("cap-pill-active")
+            hint_lbl.set_label(_TOOL_HINTS.get(t, _TOOL_HINTS["region"]))
             canvas.queue_draw()
 
         def _execute_action(action: str, rect_l: Optional[Tuple[int, int, int, int]]) -> None:
@@ -1940,24 +2036,41 @@ def _run_bar_overlay() -> int:
                 return
             _set_tool(action)
 
-        for key, label in (
-            ("region", "Region"),
-            ("window", "Window"),
-            ("screen", "Screen"),
-            ("delay3", "⏱ 3s"),
-            ("annotate", "✎ Markup"),
-            ("canvas", "📌 Canvas"),
-            ("record", "⏺ Record"),
-            ("ocr", "OCR"),
-            ("vision", "Ask Aither"),
-            ("color", "Color"),
-            ("gallery", "Gallery"),
-        ):
-            btn = Gtk.Button(label=label)
-            btn.add_css_class("cap-pill")
-            btn.connect("clicked", lambda _b, k=key: _on_pill_click(k))
-            state["buttons"][key] = btn
-            pill_bar.append(btn)
+        _PILL_GROUPS: Tuple[Tuple[Tuple[str, str, str], ...], ...] = (
+            (
+                ("region", "Region", "Drag to capture a region (1)"),
+                ("window", "Window", "Click any window to capture (2)"),
+                ("screen", "Screen", "Capture entire focused monitor immediately (3 / Enter)"),
+            ),
+            (
+                ("annotate", "✎ Markup", "Capture region into Markup Canvas (M)"),
+                ("ocr", "OCR", "Capture region and copy text via OCR (O)"),
+                ("vision", "Ask Aither", "Capture region and analyze with Aither Vision (V)"),
+                ("color", "Color", "Sample any pixel #RRGGBB color to clipboard (C)"),
+            ),
+            (
+                ("delay3", "⏱ 3s", "3-second delayed full-screen capture (D)"),
+                ("canvas", "📌 Canvas", "Capture region and pin live to Desktop Canvas (P)"),
+                ("record", "⏺ Record", "Launch screen recorder HUD or region recording (R)"),
+                ("gallery", "Gallery", "Open Capture Studio screenshot gallery (G)"),
+            ),
+        )
+        for g_idx, group in enumerate(_PILL_GROUPS):
+            if g_idx > 0:
+                sep = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                sep.add_css_class("cap-sep")
+                pill_bar.append(sep)
+            for key, label, tip in group:
+                btn = Gtk.Button(label=label)
+                btn.add_css_class("cap-pill")
+                btn.set_tooltip_text(tip)
+                btn.connect("clicked", lambda _b, k=key: _on_pill_click(k))
+                state["buttons"][key] = btn
+                pill_bar.append(btn)
+
+        sep_end = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sep_end.add_css_class("cap-sep")
+        pill_bar.append(sep_end)
 
         # Save-mode quick toggle right on the capture bar (Auto-Save Toast | Review Studio | Prompt Save)
         cur_sm = str(_load_capture_prefs().get("save_mode") or "auto")
@@ -2009,11 +2122,13 @@ def _run_bar_overlay() -> int:
 
             # Determine active preview rect (dragged rect or hovered window rect)
             preview_rect = state["rect"]
+            hover_title = ""
             if preview_rect is None and state["tool"] == "window":
                 hx, hy = state["hover"]
                 for wn in wins:
                     if wn["x"] <= hx <= wn["x"] + wn["w"] and wn["y"] <= hy <= wn["y"] + wn["h"]:
                         preview_rect = (wn["x"], wn["y"], wn["w"], wn["h"])
+                        hover_title = str(wn.get("title") or wn.get("class") or "").strip()
                         break
 
             if preview_rect is not None:
@@ -2026,23 +2141,43 @@ def _run_bar_overlay() -> int:
                 ctx.paint()
                 ctx.restore()
 
-                ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
-                ctx.set_line_width(1.75)
+                ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.92)
+                ctx.set_line_width(1.5)
                 ctx.rectangle(rx + 0.5, ry + 0.5, max(1, rw - 1), max(1, rh - 1))
                 ctx.stroke()
 
-                # Compact W × H dimensions tag
-                dim_txt = f"{int(rw)} × {int(rh)}"
-                tag_w = max(62, len(dim_txt) * 7 + 14)
+                # Crisp corner L-brackets for precision alignment
+                arm = min(14, max(6, min(rw, rh) // 4))
+                ctx.set_line_width(2.6)
+                ctx.set_source_rgba(1.0, 1.0, 1.0, 0.92)
+                for cx, cy, dx, dy in (
+                    (rx, ry, arm, arm),
+                    (rx + rw, ry, -arm, arm),
+                    (rx, ry + rh, arm, -arm),
+                    (rx + rw, ry + rh, -arm, -arm),
+                ):
+                    ctx.move_to(cx + dx, cy)
+                    ctx.line_to(cx, cy)
+                    ctx.line_to(cx, cy + dy)
+                ctx.stroke()
+
+                # Compact W × H (and window title when in Window mode) tag
+                dim_core = f"{int(rw)} × {int(rh)}"
+                dim_txt = f"{hover_title[:28]} · {dim_core}" if hover_title else dim_core
+                tag_w = max(66, len(dim_txt) * 7 + 16)
                 tag_x = min(w - tag_w - 6, max(6, rx))
-                tag_y = ry - 24 if ry >= 28 else ry + 6
-                ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.92)
-                ctx.rectangle(tag_x, tag_y, tag_w, 20)
+                tag_y = ry - 26 if ry >= 30 else ry + 8
+                ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
+                ctx.rectangle(tag_x, tag_y, tag_w, 21)
                 ctx.fill()
-                ctx.set_source_rgba(acc_r, acc_g, acc_b, 1.0)
+                ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.65)
+                ctx.set_line_width(1.0)
+                ctx.rectangle(tag_x + 0.5, tag_y + 0.5, tag_w - 1, 20)
+                ctx.stroke()
+                ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
                 ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
                 ctx.set_font_size(11)
-                ctx.move_to(tag_x + 7, tag_y + 14)
+                ctx.move_to(tag_x + 8, tag_y + 14.5)
                 ctx.show_text(dim_txt)
 
             # 4x Zoom Loupe near cursor
@@ -2075,14 +2210,27 @@ def _run_bar_overlay() -> int:
             ctx.move_to(lx, ly - 8)
             ctx.line_to(lx, ly + 8)
             ctx.stroke()
-            # Hex tag under loupe
-            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.92)
-            ctx.rectangle(lx - 34, ly + loupe_r + 6, 68, 20)
+            # Hex tag with live color swatch under loupe
+            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
+            ctx.rectangle(lx - 42, ly + loupe_r + 6, 84, 21)
             ctx.fill()
-            ctx.set_source_rgba(acc_r, acc_g, acc_b, 1.0)
+            try:
+                sr = int(hex_col[1:3], 16) / 255.0
+                sg = int(hex_col[3:5], 16) / 255.0
+                sb = int(hex_col[5:7], 16) / 255.0
+            except Exception:
+                sr, sg, sb = acc_r, acc_g, acc_b
+            ctx.set_source_rgba(sr, sg, sb, 1.0)
+            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
+            ctx.fill()
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.5)
+            ctx.set_line_width(0.8)
+            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
+            ctx.stroke()
+            ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
             ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
             ctx.set_font_size(11)
-            ctx.move_to(lx - 27, ly + loupe_r + 20)
+            ctx.move_to(lx - 20, ly + loupe_r + 20.5)
             ctx.show_text(hex_col)
 
         canvas.set_draw_func(on_draw)
@@ -2143,8 +2291,48 @@ def _run_bar_overlay() -> int:
         drag.connect("drag-end", on_drag_end)
         canvas.add_controller(drag)
 
+        _KEY_ACTION_MAP: Dict[int, str] = {
+            Gdk.KEY_1: "region",
+            Gdk.KEY_2: "window",
+            Gdk.KEY_3: "screen",
+            Gdk.KEY_m: "annotate",
+            Gdk.KEY_M: "annotate",
+            Gdk.KEY_o: "ocr",
+            Gdk.KEY_O: "ocr",
+            Gdk.KEY_v: "vision",
+            Gdk.KEY_V: "vision",
+            Gdk.KEY_c: "color",
+            Gdk.KEY_C: "color",
+            Gdk.KEY_d: "delay3",
+            Gdk.KEY_D: "delay3",
+            Gdk.KEY_p: "canvas",
+            Gdk.KEY_P: "canvas",
+            Gdk.KEY_r: "record",
+            Gdk.KEY_R: "record",
+            Gdk.KEY_g: "gallery",
+            Gdk.KEY_G: "gallery",
+        }
+
+        def _on_bar_key(_c: Any, kv: int, _kc: int, _m: Any) -> bool:
+            if kv == Gdk.KEY_Escape:
+                _dismiss_overlay()
+                return True
+            if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                rect_l = state["rect"]
+                if rect_l and rect_l[2] >= 6 and rect_l[3] >= 6:
+                    act = state["tool"] if state["tool"] in ("region", "annotate", "canvas", "ocr", "vision") else "region"
+                    _execute_action(act, rect_l)
+                else:
+                    _execute_action("screen", None)
+                return True
+            mapped = _KEY_ACTION_MAP.get(kv)
+            if mapped:
+                _on_pill_click(mapped)
+                return True
+            return False
+
         kc = Gtk.EventControllerKey()
-        kc.connect("key-pressed", lambda _c, kv, _kc, _m: (_dismiss_overlay(), True)[1] if kv == Gdk.KEY_Escape else False)
+        kc.connect("key-pressed", _on_bar_key)
         win.add_controller(kc)
 
         win.present()

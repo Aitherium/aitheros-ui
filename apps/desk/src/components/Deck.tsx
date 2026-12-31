@@ -1382,7 +1382,7 @@ export function NeedsYouSection({
           }}
         >
           <span className="deck-urgency-dot" style={{ background: urgencyTone(card.urgency) }} />
-          <FairyMark agent={card.agent} />
+          <FairyMark agent={card.agent} state="waiting" />
           <span className="deck-ny-title">{title}</span>
           {pill ? (
             <span

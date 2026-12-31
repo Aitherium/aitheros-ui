@@ -125,3 +125,79 @@ export function crewFairy(name: string | null | undefined): AgentFairy & { crew:
     wings: 'petal', ring: false, sparkles: false, known: false, crew: true,
   };
 }
+
+export type FairyState = 'waiting' | 'speaking' | 'working' | 'idle';
+
+export interface FairyStatusRing {
+  state: FairyState;
+  label: string;
+  color: string;
+  pulse: 'beacon' | 'speaking' | 'active' | 'none';
+  priority: number;
+}
+
+/** Canonical Obsidian DarkGlass status rings for fairy presence states (mirrors electron/agent-fairy.cjs). */
+export const STATUS_RINGS: Record<FairyState, FairyStatusRing> = {
+  waiting: { state: 'waiting', label: 'Needs you', color: '#f5a642', pulse: 'beacon', priority: 0 },
+  speaking: { state: 'speaking', label: 'Speaking', color: '#f1f5f9', pulse: 'speaking', priority: 1 },
+  working: { state: 'working', label: 'Working', color: '#38bdf8', pulse: 'active', priority: 2 },
+  idle: { state: 'idle', label: 'Idle', color: '#7b8ba1', pulse: 'none', priority: 3 },
+};
+
+export function statusRingFor(state: string | null | undefined): FairyStatusRing {
+  const key = String(state ?? '').trim().toLowerCase() as FairyState;
+  return STATUS_RINGS[key] ?? STATUS_RINGS.idle;
+}
+
+export interface FairyQuickAction {
+  id: 'summon' | 'focus' | 'mute' | 'dismiss';
+  label: string;
+  shortcut: string;
+  active: boolean;
+  disabled: boolean;
+  ariaLabel: string;
+}
+
+/** 1-click companion quick actions: summon, focus, mute/unmute, dismiss (mirrors electron/agent-fairy.cjs). */
+export function fairyQuickActions(
+  companion: { agent?: string; label?: string; state?: string } | null | undefined,
+  opts: { muted?: boolean; summoned?: boolean; canSummon?: boolean; canDismiss?: boolean } = {},
+): FairyQuickAction[] {
+  const who = String(companion?.label || companion?.agent || 'Companion').trim();
+  const muted = Boolean(opts.muted);
+  const summoned = Boolean(opts.summoned);
+  return [
+    {
+      id: 'summon',
+      label: summoned ? 'On stage' : 'Summon',
+      shortcut: 'S',
+      active: summoned,
+      disabled: opts.canSummon === false,
+      ariaLabel: summoned ? `${who} is on stage` : `Summon ${who} to stage`,
+    },
+    {
+      id: 'focus',
+      label: 'Focus',
+      shortcut: 'F',
+      active: false,
+      disabled: false,
+      ariaLabel: `Focus ${who}`,
+    },
+    {
+      id: 'mute',
+      label: muted ? 'Unmute' : 'Mute',
+      shortcut: 'M',
+      active: muted,
+      disabled: false,
+      ariaLabel: muted ? `Unmute ${who}` : `Mute ${who}`,
+    },
+    {
+      id: 'dismiss',
+      label: 'Dismiss',
+      shortcut: 'D',
+      active: false,
+      disabled: opts.canDismiss === false,
+      ariaLabel: `Dismiss ${who}`,
+    },
+  ];
+}

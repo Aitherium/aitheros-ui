@@ -149,4 +149,24 @@ describe('the re-pick gate', () => {
     control.tick();
     expect(bodyAtCalls.length).toBe(1);
   });
+
+  it('releasing a press or losing window focus restores click-through immediately over empty pixels', async () => {
+    const { createClickThroughController } = await import('./clickThrough');
+    const sent: boolean[] = [];
+    const control = createClickThroughController({
+      bodyAt: () => null,
+      backdropAt: () => true,
+      report: (v) => sent.push(v),
+    });
+    control.move(300, 300, 0);
+    expect(sent.at(-1)).toBe(false);
+    control.press(true);
+    expect(sent.at(-1)).toBe(true);
+    control.press(false);
+    expect(sent.at(-1)).toBe(false);
+    control.press(true);
+    expect(sent.at(-1)).toBe(true);
+    control.blur();
+    expect(sent.at(-1)).toBe(false);
+  });
 });

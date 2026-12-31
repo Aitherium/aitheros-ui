@@ -25,6 +25,8 @@ export interface SpeechBubble {
   seq: number;
   /** How long it stays, so the fade-out can be timed to the end of its life. */
   lifeMs?: number;
+  /** True during an explicit owner dismissal (e.g. Esc) so it fades out cleanly. */
+  dismissing?: boolean;
 }
 
 /** Collapse whitespace and cut at a word boundary. A caption is one glance, not
@@ -112,3 +114,26 @@ export function captionLines(anchorBottom: number, lineHeight: number, chrome = 
 
 /** The fade-out starts this long before the bubble is removed (see styles.css .speech-bubble). */
 export const BUBBLE_FADE_MS = 450;
+
+/** Short quips (<= 34 chars) look balanced with tighter centered pill padding. */
+export function isCompactBubble(text: string): boolean {
+  const s = String(text || '').trim();
+  return s.length > 0 && s.length <= 34 && !s.includes('\n');
+}
+
+/** Round a viewport nudge to integer CSS pixels to prevent subpixel text blur on sway. */
+export function roundNudge(nudge: { dx: number; dy: number }): { dx: number; dy: number } {
+  return {
+    dx: Number.isFinite(nudge.dx) ? Math.round(nudge.dx) : 0,
+    dy: Number.isFinite(nudge.dy) ? Math.round(nudge.dy) : 0,
+  };
+}
+
+/** Deadband check so sub-half-pixel bounding-rect jitter never mutates the DOM transform. */
+export function shouldUpdateNudge(
+  prev: { dx: number; dy: number },
+  next: { dx: number; dy: number },
+  epsilon = 0.5,
+): boolean {
+  return Math.abs(next.dx - prev.dx) >= epsilon || Math.abs(next.dy - prev.dy) >= epsilon;
+}

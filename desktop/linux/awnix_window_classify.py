@@ -33,6 +33,10 @@ DESK_CHROME_TITLES = frozenset({
     "aitheros fairy",
     "aitheros toast",
     "aitheros osd",
+    "aitheros window fx",
+    "aitheros stratagem caller",
+    "aither radial constellation",
+    "aither launcher",
     "aither desk",
     "aither spirit",
     "aither spirit trail",
@@ -51,7 +55,11 @@ DESK_CHROME_TITLES = frozenset({
 DESK_USER_APP_MARKERS = (
     "aithershell",
     "terminal",
+    "aitherbrowser",
+    "aither browser",
+    "aitherdesk",
     "settings",
+    "explore",
     "decisions",
     "inbox",
     "stage &",
@@ -68,7 +76,24 @@ DESK_USER_APP_MARKERS = (
     "hearth",
     "canvas",
     "browser",
+    "business",
+    "studio",
+    "capture",
+    "mail",
+    "calendar",
+    "chat",
+    "voice",
+    "search",
+    "aithernet",
+    "eusyra",
+    "iris",
+    "saga",
+    "vera",
+    "demi",
+    "hera",
+    "atlas",
     "popped out",
+    "assistant panel",
 )
 
 
@@ -195,3 +220,26 @@ def load_extension_roles(home: Optional[Path | str] = None) -> dict[str, dict[st
     if _awnix_wm is not None:
         return _awnix_wm.load_extension_roles(home=home)
     return {}
+
+
+def infer_surface_kind(client_or_kind: Any, *, home: Optional[Path | str] = None) -> str:
+    """Delegate semantic surface sizing profile inference to `awnix_wm.infer_surface_kind`."""
+    if _awnix_wm is not None and hasattr(_awnix_wm, "infer_surface_kind"):
+        return str(_awnix_wm.infer_surface_kind(client_or_kind, home=home))
+    if isinstance(client_or_kind, str):
+        return client_or_kind.strip().lower() or "app"
+    return "app"
+
+
+def compute_default_geometry(
+    kind_or_client: Any = "app",
+    work_rect: Optional[tuple[int, int, int, int]] = None,
+    **kwargs: Any,
+) -> tuple[int, int, int, int]:
+    """Delegate smart default sizing & centering to `awnix_wm.compute_default_geometry`."""
+    if _awnix_wm is not None and hasattr(_awnix_wm, "compute_default_geometry"):
+        return _awnix_wm.compute_default_geometry(kind_or_client, work_rect=work_rect, **kwargs)
+    wx, wy, ww, wh = work_rect if work_rect is not None else (8, 40, 1904, 1092)
+    tw = min(1280, max(640, int(ww * 0.78)))
+    th = min(840, max(420, int(wh * 0.82)))
+    return (wx + max(0, (ww - tw) // 2), wy + max(0, (wh - th) // 2), tw, th)

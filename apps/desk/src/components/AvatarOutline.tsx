@@ -171,22 +171,17 @@ export function AvatarOutline() {
       {tags.map((t) => (
         <div
           key={t.key}
+          className={`avatar-tag${t.selected ? ' avatar-tag-selected' : ''}`}
+          data-click-through="true"
           style={{
-            position: 'absolute',
             left: t.left,
             top: t.top,
-            transform: 'translateX(-50%)',
-            padding: '2px 9px',
-            borderRadius: 999,
-            font: '600 12px/1.4 system-ui, sans-serif',
-            color: '#0b0f14',
-            background: t.color,
-            boxShadow: t.selected ? '0 0 0 2px rgba(0,0,0,.45), 0 2px 10px rgba(0,0,0,.5)' : '0 1px 6px rgba(0,0,0,.5)',
-            opacity: t.selected ? 1 : 0.85,
-            whiteSpace: 'nowrap',
+            opacity: t.selected ? 1 : 0.9,
+            ['--tag-accent' as string]: t.color,
           }}
         >
-          {t.selected ? '● ' : ''}{t.label}
+          <span className="avatar-tag-dot" aria-hidden="true" />
+          <span>{t.label}</span>
         </div>
       ))}
     </div>

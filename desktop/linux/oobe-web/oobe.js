@@ -13,12 +13,12 @@
   ];
 
   const AVATAR_SWATCHES = [
-    { id: "amber", label: "Hearth Amber", bg: "linear-gradient(135deg, #f4a261, #ffcf5c)" },
-    { id: "blue", label: "Obsidian Blue", bg: "linear-gradient(135deg, #6ea8fe, #9cc2fe)" },
+    { id: "amber", label: "Hearth Amber", bg: "linear-gradient(135deg, #f5a642, #ffcf5c)" },
+    { id: "blue", label: "Obsidian Blue", bg: "linear-gradient(135deg, #38bdf8, #60a5fa)" },
     { id: "emerald", label: "Sovereign Emerald", bg: "linear-gradient(135deg, #34d399, #38bdf8)" },
     { id: "gold", label: "Cluster Gold", bg: "linear-gradient(135deg, #e8b04a, #ffd479)" },
-    { id: "coral", label: "Warm Coral", bg: "linear-gradient(135deg, #fb7185, #f4a261)" },
-    { id: "violet", label: "Soft Indigo", bg: "linear-gradient(135deg, #a78bfa, #6ea8fe)" },
+    { id: "coral", label: "Warm Coral", bg: "linear-gradient(135deg, #fb7185, #f5a642)" },
+    { id: "violet", label: "Soft Indigo", bg: "linear-gradient(135deg, #a78bfa, #38bdf8)" },
   ];
 
   const ROLE_CARDS = [
@@ -85,7 +85,9 @@
 
   const state = {
     step: INITIAL_STEP,
+    navDir: "forward",
     visited: new Set([INITIAL_STEP]),
+    lastFocusedBeforeModal: null,
     brand: {
       brand: "AitherOS",
       agent_name: "Aither",
@@ -271,8 +273,8 @@
         name: "HomeOS",
         badge: "Tier 1 · Default",
         glyph: "✿",
-        accent: "#f4a261",
-        accent_rgb: "244, 162, 97",
+        accent: "#f5a642",
+        accent_rgb: "245, 166, 66",
         cta: "Enter HomeOS →",
         tagline: "Calm, warm, zero-jargon family & personal desktop",
         highlights: [],
@@ -315,13 +317,20 @@
     return { score: 4, label: "Great" };
   }
 
-  function formatHardwareBadge() {
+  function formatHardwareBadge(compact = false) {
     const hw = (state.stack.inference && state.stack.inference.hardware) || {};
     const ram = Number(hw.ram_gb || 0);
-    const gpuName = String(hw.gpu_name || "CPU Only");
+    let gpuName = String(hw.gpu_name || "CPU Only");
     const vramMb = Number(hw.vram_mb || 0);
     const ramStr = ram > 0 ? `${Math.round(ram)} GB RAM` : "";
     if (hw.gpu_vendor && hw.gpu_vendor !== "none") {
+      if (compact) {
+        gpuName = gpuName
+          .replace(/^NVIDIA\s+GeForce\s+/i, "")
+          .replace(/^AMD\s+Radeon\s+/i, "Radeon ")
+          .replace(/\s+Laptop\s+GPU$/i, "")
+          .trim();
+      }
       const vramStr = vramMb >= 1024 ? ` · ${(vramMb / 1024).toFixed(0)} GB VRAM` : "";
       return [gpuName + vramStr, ramStr].filter(Boolean).join(" · ");
     }
@@ -341,24 +350,30 @@
 
   function renderStepper() {
     const nav = document.getElementById("oobe-stepper");
-    if (!nav) return;
-    clearNode(nav);
-    for (const st of STAGES) {
-      const isActive = st.id === state.step;
-      const isDone = st.id < state.step;
-      const btn = el(
-        "button",
-        {
-          type: "button",
-          className: `step-item${isActive ? " is-active" : ""}${isDone ? " is-done" : ""}`,
-          title: `${st.id + 1}. ${st.title}`,
-          "aria-current": isActive ? "step" : null,
-          onClick: () => goToStep(st.id),
-        },
-        el("span", { className: "step-dot", text: isDone ? "✓" : String(st.id + 1) }),
-        el("span", { className: "step-label", text: st.short })
-      );
-      nav.appendChild(btn);
+    if (nav) {
+      clearNode(nav);
+      for (const st of STAGES) {
+        const isActive = st.id === state.step;
+        const isDone = st.id < state.step;
+        const btn = el(
+          "button",
+          {
+            type: "button",
+            className: `step-item${isActive ? " is-active" : ""}${isDone ? " is-done" : ""}`,
+            title: `${st.id + 1}. ${st.title}`,
+            "aria-current": isActive ? "step" : null,
+            onClick: () => goToStep(st.id),
+          },
+          el("span", { className: "step-dot", text: isDone ? "✓" : String(st.id + 1) }),
+          el("span", { className: "step-label", text: st.short })
+        );
+        nav.appendChild(btn);
+      }
+    }
+    const progFill = document.getElementById("oobe-progress-fill");
+    if (progFill) {
+      const pct = Math.round(((state.step + 1) / STAGES.length) * 100);
+      progFill.style.width = `${pct}%`;
     }
   }
 
@@ -382,6 +397,7 @@
 
   function goToStep(nextIdx) {
     const target = clampStep(nextIdx);
+    state.navDir = target < state.step ? "backward" : "forward";
     state.step = target;
     state.visited.add(target);
     applyThemeFromTier(state.startingMode);
@@ -505,7 +521,11 @@
       el(
         "div",
         { className: "essentials-pills" },
-        el("span", { className: "essential-chip", text: `⚙ ${formatHardwareBadge()}` }),
+        el("span", {
+          className: "essential-chip",
+          title: formatHardwareBadge(false),
+          text: `⚙ ${formatHardwareBadge(true)}`,
+        }),
         el(
           "button",
           {
@@ -998,10 +1018,48 @@
       );
     }
 
-    const pathStack = el("div", { className: "path-stack" });
+    const pathStack = el("div", { className: "path-stack", role: "radiogroup", "aria-label": "Account setup options" });
+    const isOffline = !state.stack.net_connected;
+
+    function buildOfflineHint() {
+      return el(
+        "div",
+        { className: "offline-banner", style: { marginLeft: "26px", width: "auto" } },
+        el("span", { text: "You're currently offline — connect Wi-Fi to continue online, or stay 100% Local anytime." }),
+        el(
+          "div",
+          { className: "btn-row" },
+          el("button", { type: "button", className: "btn btn-secondary btn-sm", text: "Connect Wi-Fi…", onClick: openWifiModal }),
+          el("button", {
+            type: "button",
+            className: "btn btn-ghost btn-sm",
+            text: "Stay 100% Local",
+            onClick: () => {
+              cancelDeviceFlow(false);
+              state.accountPath = "local";
+              render();
+            },
+          })
+        )
+      );
+    }
+
+    function pathHeadKeyHandler(action) {
+      return (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          action();
+        }
+      };
+    }
 
     // Path 1: 100% Local Default
     const p1Sel = state.accountPath === "local" && !state.stack.signed_in;
+    const selectLocalPath = () => {
+      cancelDeviceFlow(false);
+      state.accountPath = "local";
+      render();
+    };
     pathStack.appendChild(
       el(
         "div",
@@ -1010,11 +1068,11 @@
           "div",
           {
             className: "path-head",
-            onClick: () => {
-              cancelDeviceFlow(false);
-              state.accountPath = "local";
-              render();
-            },
+            role: "radio",
+            tabindex: "0",
+            "aria-checked": String(p1Sel),
+            onClick: selectLocalPath,
+            onKeydown: pathHeadKeyHandler(selectLocalPath),
           },
           el(
             "div",
@@ -1037,6 +1095,10 @@
 
     // Path 2: Create a Free Aitherium Account
     const p2Sel = state.accountPath === "create";
+    const selectCreatePath = () => {
+      state.accountPath = "create";
+      render();
+    };
     const p2Card = el(
       "div",
       { className: `path-card${p2Sel ? " is-selected" : ""}` },
@@ -1044,10 +1106,11 @@
         "div",
         {
           className: "path-head",
-          onClick: () => {
-            state.accountPath = "create";
-            render();
-          },
+          role: "radio",
+          tabindex: "0",
+          "aria-checked": String(p2Sel),
+          onClick: selectCreatePath,
+          onKeydown: pathHeadKeyHandler(selectCreatePath),
         },
         el(
           "div",
@@ -1068,6 +1131,7 @@
     );
 
     if (p2Sel) {
+      if (isOffline) p2Card.appendChild(buildOfflineHint());
       p2Card.appendChild(
         el(
           "div",
@@ -1084,7 +1148,7 @@
           { className: "btn-row", style: { marginLeft: "26px" } },
           el("button", {
             type: "button",
-            className: "btn btn-primary btn-sm",
+            className: "btn btn-accent-soft btn-sm",
             text: "Create Free Account in Browser →",
             onClick: async () => {
               const res = await api("/api/auth/open-register", { method: "POST", body: {} });
@@ -1114,6 +1178,10 @@
 
     // Path 3: Sign In & Link This Computer (Native RFC 8628 Device Flow)
     const p3Sel = state.accountPath === "link" || state.stack.signed_in;
+    const selectLinkPath = () => {
+      state.accountPath = "link";
+      render();
+    };
     const p3Card = el(
       "div",
       { className: `path-card${p3Sel ? " is-selected" : ""}` },
@@ -1121,10 +1189,11 @@
         "div",
         {
           className: "path-head",
-          onClick: () => {
-            state.accountPath = "link";
-            render();
-          },
+          role: "radio",
+          tabindex: "0",
+          "aria-checked": String(p3Sel),
+          onClick: selectLinkPath,
+          onKeydown: pathHeadKeyHandler(selectLinkPath),
         },
         el(
           "div",
@@ -1142,12 +1211,13 @@
         ),
         el("span", {
           className: `status-pill ${state.stack.signed_in ? "ok" : "accent"}`,
-          text: state.stack.signed_in ? "Linked ✓" : "RFC 8628 Pairing",
+          text: state.stack.signed_in ? "Linked ✓" : "One-Time Pairing",
         })
       )
     );
 
     if (p3Sel && !state.stack.signed_in) {
+      if (isOffline) p3Card.appendChild(buildOfflineHint());
       const df = state.deviceFlow;
       if (!df) {
         p3Card.appendChild(
@@ -1156,7 +1226,7 @@
             { className: "btn-row", style: { marginLeft: "26px" } },
             el("button", {
               type: "button",
-              className: "btn btn-primary btn-sm",
+              className: "btn btn-accent-soft btn-sm",
               disabled: state.deviceBusy,
               text: state.deviceBusy ? "Requesting pairing code…" : "Link This Computer",
               onClick: startDeviceFlow,
@@ -1172,7 +1242,7 @@
             el(
               "div",
               { className: "btn-row" },
-              el("button", { type: "button", className: "btn btn-primary btn-sm", text: "Try Again", onClick: startDeviceFlow }),
+              el("button", { type: "button", className: "btn btn-accent-soft btn-sm", text: "Try Again", onClick: startDeviceFlow }),
               el("button", {
                 type: "button",
                 className: "btn btn-secondary btn-sm",
@@ -1233,7 +1303,7 @@
                 { className: "pairing-actions" },
                 el("button", {
                   type: "button",
-                  className: "btn btn-primary btn-sm",
+                  className: "btn btn-accent-soft btn-sm",
                   text: "Open Approval Page →",
                   onClick: async () => {
                     const res = await api("/api/auth/open-verify", {
@@ -1267,6 +1337,10 @@
     // Path 4: Join an Organization (UprizeOS Server 1-Code Domain Join)
     const orgJoined = Boolean(state.orgEnrollment && state.orgEnrollment.enrolled);
     const p4Sel = state.accountPath === "join-org" || orgJoined;
+    const selectOrgPath = () => {
+      state.accountPath = "join-org";
+      render();
+    };
     const p4Card = el(
       "div",
       { className: `path-card${p4Sel ? " is-selected" : ""}`, id: "card-join-org" },
@@ -1274,10 +1348,11 @@
         "div",
         {
           className: "path-head",
-          onClick: () => {
-            state.accountPath = "join-org";
-            render();
-          },
+          role: "radio",
+          tabindex: "0",
+          "aria-checked": String(p4Sel),
+          onClick: selectOrgPath,
+          onKeydown: pathHeadKeyHandler(selectOrgPath),
         },
         el(
           "div",
@@ -1367,7 +1442,7 @@
         });
         const joinBtn = el("button", {
           type: "button",
-          className: "btn btn-primary btn-sm",
+          className: "btn btn-accent-soft btn-sm",
           id: "btn-join-org",
           disabled: state.orgBusy,
           text: state.orgBusy ? "Verifying Join Code…" : "Join Organization →",
@@ -1564,7 +1639,7 @@
     if (!state.stack.model_up) {
       const wakeBtn = el("button", {
         type: "button",
-        className: "btn btn-primary btn-sm",
+        className: "btn btn-accent-soft btn-sm",
         text: "Wake Local AI",
         onClick: async () => {
           wakeBtn.disabled = true;
@@ -1648,7 +1723,7 @@
       });
       const saveKeyBtn = el("button", {
         type: "button",
-        className: "btn btn-primary btn-sm",
+        className: "btn btn-accent-soft btn-sm",
         text: "Save Key",
         onClick: async () => {
           const k = keyInput.value.trim();
@@ -1707,7 +1782,7 @@
     });
     const askBtn = el("button", {
       type: "button",
-      className: "btn btn-primary btn-sm",
+      className: "btn btn-accent-soft btn-sm",
       disabled: state.aiBusy,
       text: state.aiBusy ? "Thinking…" : `Say Hello to ${agent}`,
       onClick: handleAskLive,
@@ -1739,7 +1814,7 @@
       micControls.appendChild(
         el("button", {
           type: "button",
-          className: "btn btn-primary btn-sm",
+          className: "btn btn-accent-soft btn-sm",
           text: "Unmute Mic",
           onClick: async () => {
             const res = await api("/api/voice/unmute", { method: "POST", body: {} });
@@ -1797,7 +1872,7 @@
         { className: "btn-row" },
         el("button", {
           type: "button",
-          className: "btn btn-primary btn-sm",
+          className: "btn btn-accent-soft btn-sm",
           disabled: state.voiceBusy,
           text: state.stack.voice_enrolled ? "Add Voice Sample (6s)" : "Record Voice (6s)",
           onClick: () => runVoiceOp("enroll", 6),
@@ -1832,10 +1907,10 @@
       voiceCard.appendChild(el("div", { className: `inline-feedback ${state.voiceFeedback.kind}`, text: state.voiceFeedback.text }));
     }
 
-    // Voice Assistance Style & Vision Privacy
-    const styleGrid = el("div", { className: "grid-3" });
+    // Voice Assistance Style & Vision Privacy (side-by-side glass cards for zero 1280x800 clipping)
+    const styleList = el("div", { className: "prefs-stack" });
     for (const vs of VOICE_STYLES) {
-      styleGrid.appendChild(
+      styleList.appendChild(
         el(
           "button",
           {
@@ -1852,7 +1927,7 @@
       );
     }
 
-    const visGrid = el("div", { className: "grid-4" });
+    const visGrid = el("div", { className: "grid-2" });
     for (const vl of VISION_LEVELS) {
       visGrid.appendChild(
         el(
@@ -1871,9 +1946,16 @@
       );
     }
 
+    const prefsSplit = el(
+      "div",
+      { className: "prefs-split" },
+      el("div", { className: "glass-card" }, el("div", { className: "card-kicker", text: "VOICE ASSISTANCE STYLE" }), styleList),
+      el("div", { className: "glass-card" }, el("div", { className: "card-kicker", text: "VISION PRIVACY (TOP BAR ANYTIME)" }), visGrid)
+    );
+
     return el(
       "section",
-      { className: "stage-panel" },
+      { className: "stage-panel stage-compact" },
       el(
         "div",
         { className: "stage-header" },
@@ -1881,15 +1963,12 @@
         el("h1", { className: "stage-title", text: "On-Device AI Brain, Voice & Privacy" }),
         el("p", {
           className: "stage-subtitle",
-          text: "Choose how your AI runs, optionally train your voice profile, and decide exactly when voice or vision can activate.",
+          text: "Choose how your AI runs, optionally train your voice profile, and decide when voice or vision can activate.",
         })
       ),
       aiCard,
       voiceCard,
-      el("div", { className: "card-kicker", text: "VOICE ASSISTANCE STYLE" }),
-      styleGrid,
-      el("div", { className: "card-kicker", text: "VISION PRIVACY (CHANGE ANYTIME FROM THE TOP BAR)" }),
-      visGrid
+      prefsSplit
     );
   }
 
@@ -2009,7 +2088,7 @@
             { className: "tour-foot" },
             el("button", {
               type: "button",
-              className: `btn ${tried ? "btn-secondary" : "btn-primary"} btn-sm`,
+              className: `btn ${tried ? "btn-secondary" : "btn-accent-soft"} btn-sm`,
               text: tried ? "Try Again" : item.cta,
               onClick: async () => {
                 const res = await api("/api/tour/launch", { method: "POST", body: { id: item.id } });
@@ -2227,21 +2306,48 @@
     }
   }
 
-  // ===== INLINE WI-FI MODAL =====
+  // ===== INLINE WI-FI & SKIP MODALS =====
   let selectedWifiSsid = "";
+  function restoreFocusAfterModal() {
+    const prev = state.lastFocusedBeforeModal;
+    state.lastFocusedBeforeModal = null;
+    if (prev && typeof prev.focus === "function" && document.contains(prev)) {
+      prev.focus();
+    }
+  }
+
+  function openSkipModal() {
+    const modal = document.getElementById("skip-modal");
+    if (!modal || !modal.classList.contains("hidden")) return;
+    state.lastFocusedBeforeModal = document.activeElement;
+    modal.classList.remove("hidden");
+    const cancelBtn = document.getElementById("btn-skip-cancel");
+    if (cancelBtn) cancelBtn.focus();
+  }
+
+  function closeSkipModal() {
+    const modal = document.getElementById("skip-modal");
+    if (modal) modal.classList.add("hidden");
+    restoreFocusAfterModal();
+  }
+
   async function openWifiModal() {
     const modal = document.getElementById("wifi-modal");
     if (!modal) return;
+    state.lastFocusedBeforeModal = document.activeElement;
     modal.classList.remove("hidden");
     selectedWifiSsid = "";
     const cbox = document.getElementById("wifi-connect-box");
     if (cbox) cbox.classList.add("hidden");
+    const closeBtn = document.getElementById("btn-wifi-close");
+    if (closeBtn) closeBtn.focus();
     await scanWifiNetworks();
   }
 
   function closeWifiModal() {
     const modal = document.getElementById("wifi-modal");
     if (modal) modal.classList.add("hidden");
+    restoreFocusAfterModal();
   }
 
   async function scanWifiNetworks() {
@@ -2328,6 +2434,9 @@
         node = renderStage6();
         break;
     }
+    if (state.navDir === "backward") {
+      node.classList.add("enter-backward");
+    }
     viewport.appendChild(node);
     viewport.scrollTop = 0;
     renderStepper();
@@ -2341,6 +2450,8 @@
     const skipModal = document.getElementById("skip-modal");
     const skipCancel = document.getElementById("btn-skip-cancel");
     const skipConfirm = document.getElementById("btn-skip-confirm");
+    const wifiModalEl = document.getElementById("wifi-modal");
+    const wifiPwInput = document.getElementById("wifi-pw-input");
 
     if (backBtn) backBtn.addEventListener("click", () => goToStep(state.step - 1));
     if (nextBtn) {
@@ -2352,16 +2463,35 @@
         }
       });
     }
-    if (skipTop && skipModal) {
-      skipTop.addEventListener("click", () => skipModal.classList.remove("hidden"));
+    if (skipTop) {
+      skipTop.addEventListener("click", openSkipModal);
     }
-    if (skipCancel && skipModal) {
-      skipCancel.addEventListener("click", () => skipModal.classList.add("hidden"));
+    if (skipCancel) {
+      skipCancel.addEventListener("click", closeSkipModal);
     }
-    if (skipConfirm && skipModal) {
+    if (skipConfirm) {
       skipConfirm.addEventListener("click", () => {
-        skipModal.classList.add("hidden");
+        closeSkipModal();
         finishSetup(true);
+      });
+    }
+    if (skipModal) {
+      skipModal.addEventListener("click", (e) => {
+        if (e.target === skipModal) closeSkipModal();
+      });
+    }
+    if (wifiModalEl) {
+      wifiModalEl.addEventListener("click", (e) => {
+        if (e.target === wifiModalEl) closeWifiModal();
+      });
+    }
+    if (wifiPwInput) {
+      wifiPwInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          const goBtn = document.getElementById("btn-wifi-connect-go");
+          if (goBtn && !goBtn.disabled) goBtn.click();
+        }
       });
     }
 
@@ -2416,28 +2546,47 @@
       });
     }
 
-    // Keyboard navigation: Alt+Right, Alt+Left, Esc
+    // Instant keyboard navigation: ArrowRight/ArrowLeft (or Alt+Arrows), Enter, Esc
     window.addEventListener("keydown", (e) => {
       const wifiModal = document.getElementById("wifi-modal");
       const sModal = document.getElementById("skip-modal");
+      const wifiOpen = Boolean(wifiModal && !wifiModal.classList.contains("hidden"));
+      const skipOpen = Boolean(sModal && !sModal.classList.contains("hidden"));
+
       if (e.key === "Escape") {
-        if (wifiModal && !wifiModal.classList.contains("hidden")) {
+        e.preventDefault();
+        if (wifiOpen) {
           closeWifiModal();
           return;
         }
-        if (sModal && !sModal.classList.contains("hidden")) {
-          sModal.classList.add("hidden");
+        if (skipOpen) {
+          closeSkipModal();
           return;
         }
-        if (sModal) sModal.classList.remove("hidden");
+        openSkipModal();
         return;
       }
-      if (e.altKey && e.key === "ArrowRight") {
+
+      if (wifiOpen || skipOpen) return;
+
+      const active = document.activeElement;
+      const tag = active ? String(active.tagName || "").toUpperCase() : "";
+      const isEditing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(active && active.isContentEditable);
+      const isInteractive = isEditing || tag === "BUTTON" || tag === "A" || Boolean(active && active.getAttribute("role") === "radio");
+
+      if ((e.key === "ArrowRight" && !isEditing && !e.ctrlKey && !e.metaKey) || (e.altKey && e.key === "ArrowRight")) {
         e.preventDefault();
         if (state.step < STAGES.length - 1) goToStep(state.step + 1);
-      } else if (e.altKey && e.key === "ArrowLeft") {
+      } else if ((e.key === "ArrowLeft" && !isEditing && !e.ctrlKey && !e.metaKey) || (e.altKey && e.key === "ArrowLeft")) {
         e.preventDefault();
         if (state.step > 0) goToStep(state.step - 1);
+      } else if (e.key === "Enter" && !isInteractive && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        if (state.step >= STAGES.length - 1) {
+          finishSetup(false);
+        } else {
+          goToStep(state.step + 1);
+        }
       }
     });
   }

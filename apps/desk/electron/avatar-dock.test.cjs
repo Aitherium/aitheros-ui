@@ -163,3 +163,54 @@ test("the gestures help fits its window or scrolls, and the beads keep their edg
   assert.match(rule(".bead-hint"), /overflow-y: auto/);
   assert.match(rule(".bead-hint"), /min-height: 0/);
 });
+
+test("validSlotRect rounds fractional DPI coordinates and floats collapsed sub-40px slots", () => {
+  const { validSlotRect } = require("./avatar-dock.cjs");
+  assert.deepEqual(validSlotRect({ x: 10.4, y: 60.6, width: 248.2, height: 359.8 }), { x: 10, y: 61, width: 248, height: 360 });
+  assert.equal(validSlotRect({ x: 0, y: 0, width: 0, height: 360 }), null);
+  assert.equal(validSlotRect({ x: 0, y: 0, width: 24, height: 24 }), null);
+  assert.equal(validSlotRect({ x: Number.NaN, y: 0, width: 200, height: 300 }), null);
+});
+
+test("springEase, interpolateBounds, planDockTransition, and animated dock expand/collapse", () => {
+  const { springEase, interpolateBounds, planDockTransition } = require("./avatar-dock.cjs");
+  assert.equal(springEase(0), 0);
+  assert.equal(springEase(1), 1);
+  assert.ok(springEase(0.5) > 0.75 && springEase(0.5) < 1, "fast fluid deceleration curve");
+
+  const from = { x: 1500, y: 300, width: 430, height: 680 };
+  const to = { x: 10, y: 60, width: 248, height: 360 };
+  const mid = interpolateBounds(from, to, 0.5);
+  assert.ok(mid.x < from.x && mid.x > to.x);
+  assert.equal(Number.isInteger(mid.x) && Number.isInteger(mid.width), true);
+
+  const frames = planDockTransition(from, to, { durationMs: 160, stepMs: 16 });
+  assert.ok(frames.length >= 4);
+  assert.deepEqual(frames.at(-1), to);
+  assert.deepEqual(planDockTransition(from, to, { durationMs: 160, reducedMotion: true }), [to]);
+  assert.deepEqual(planDockTransition(to, to, { durationMs: 160 }), []);
+
+  // Animated createAvatarDock settles cleanly via injected frame scheduler & respects dispose()
+  const avatar = fakeWindow(from);
+  const browser = fakeWindow({ x: 0, y: 0, width: 1320, height: 880 });
+  const queue = [];
+  let cancelled = 0;
+  const dock = createAvatarDock({
+    avatar: () => avatar,
+    browser: () => browser,
+    slotRect: () => to,
+    animateMs: 120,
+    scheduleFrame: (cb) => { queue.push(cb); return queue.length; },
+    cancelFrame: () => { cancelled += 1; },
+  });
+  dock.sync();
+  assert.ok(queue.length > 0, "docking schedules smooth spring-eased frames");
+  while (queue.length > 0) queue.shift()();
+  assert.deepEqual(avatar.bounds, to);
+
+  // Undocking animates back, and dispose() cancels in-flight frames cleanly
+  dock.undock();
+  assert.ok(queue.length > 0);
+  dock.dispose();
+  assert.ok(cancelled >= 1);
+});

@@ -32,12 +32,12 @@
     },
     "custom/files": {
         "format": "󰉋 files",
-        "tooltip-format": "Files (AitherStrata — Super+E)",
+        "tooltip-format": "Files (AitherStrata · Super+E)",
         "on-click": "$HOME/.local/bin/awnix-strata-files"
     },
     "custom/terminal": {
         "format": "󰆍 term",
-        "tooltip-format": "AitherShell — Left: Terminal | Middle: awsh | Right: New Tab",
+        "tooltip-format": "AitherShell · Left: Terminal · Middle: Aither Shell · Right: New Tab",
         "on-click": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal",
         "on-click-right": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal --new-tab",
         "on-click-middle": "hyprctl dispatch exec -- $HOME/.local/bin/awdesk terminal --awsh"
@@ -61,6 +61,8 @@
             "class<chrome-.*zeroauthy.*>": " ◆",
             "class<chrome-.*eusyra.*|chrome-.*comfy.*>": " 󰕧",
             "class<chrome-.*uprize.*>": " ◆",
+            "class<chrome-.*(hearth|homeos).*>": " ⌂",
+            "class<chrome-.*fairies.*>": " ✦",
             "class<chrome-.*(gargtracker|certtracker).*>": " 󰄬",
             "class<chrome-.*gobbo.*>": " 󰖟",
             "class<chrome-.*capture-studio.*>": " 󰄀",
@@ -99,7 +101,7 @@
         "exec": "$HOME/.local/bin/awnix-shell-mode workspace-pill",
         "return-type": "json",
         "tooltip": false,
-        "interval": 5,
+        "interval": 30,
         "signal": 11,
         "on-click": "$HOME/.local/bin/awnix-shell-mode workspace-menu",
         "on-click-right": "$HOME/.local/bin/awnix-control-center",
@@ -114,7 +116,7 @@
     "custom/awdive": {
         "exec": "$HOME/.local/bin/awnix-shell-mode awdive-pill",
         "return-type": "json",
-        "interval": 2,
+        "interval": 15,
         "signal": 12,
         "on-click": "$HOME/.local/bin/awnix-shell-mode awdive-toggle",
         "on-click-right": "$HOME/.local/bin/awnix-shell-mode awdive-guide",
@@ -123,14 +125,14 @@
     "custom/layout": {
         "exec": "python3 -c \"import json,os; p=os.path.expanduser('~/.config/awnix/desktop.json'); d=json.load(open(p)) if os.path.isfile(p) else {}; m=d.get('modules',{}); lm=str(d.get('layout_mode') or '').lower(); is_zen=(lm in ('minimal','zen')) or (d.get('layout_mode') is None and not m.get('left_rail',True) and not m.get('mmo_hotbar',True)); print(json.dumps({'text':'✦ Zen','class':'zen','tooltip':'Zen Mode active — Click to return to Command Cockpit (Super+Shift+A)'} if is_zen else {'text':'◫','class':'command','tooltip':'Command Cockpit — Click to enter Zen Mode (Super+Shift+A)'}))\" 2>/dev/null || echo '{\"text\":\"◫\",\"class\":\"command\",\"tooltip\":\"Toggle Zen / Command\"}'",
         "return-type": "json",
-        "interval": 3,
+        "interval": 30,
         "signal": 11,
         "on-click": "$HOME/.local/bin/aither-desktop toggle-layout"
     },
     "custom/widgets": {
         "exec": "$HOME/.local/bin/awnix-widget-rail waybar",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "signal": 12,
         "on-click": "$HOME/.local/bin/awnix-widget-rail waybar >/dev/null && pkill -RTMIN+12 waybar",
         "on-click-right": "$HOME/.local/bin/awnix-widget-rail undo"
@@ -138,7 +140,7 @@
     "custom/recording": {
         "exec": "$HOME/.local/bin/awnix-record status --waybar",
         "return-type": "json",
-        "interval": 2,
+        "interval": 15,
         "signal": 12,
         "on-click": "$HOME/.local/bin/awnix-record stop",
         "on-click-right": "$HOME/.local/bin/awnix-record replay-save"
@@ -146,7 +148,7 @@
     "custom/mesh-pill": {
         "exec": "$HOME/.local/bin/awnix-mesh-pill",
         "return-type": "json",
-        "interval": 3,
+        "interval": 15,
         "signal": 9,
         "on-click": "$HOME/.local/bin/awnix-mesh-pill --open",
         "on-click-right": "$HOME/.local/bin/awnix-mission-control"
@@ -154,7 +156,7 @@
     "custom/trio": {
         "exec": "$HOME/.local/bin/awnix-shell-mode trio-pill",
         "return-type": "json",
-        "interval": 2,
+        "interval": 15,
         "signal": 10,
         "on-click": "$HOME/.local/bin/awnix-shell-mode trio",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar",
@@ -165,7 +167,7 @@
     "custom/sysops": {
         "exec": "$HOME/.local/bin/awnix-shell-mode sysops-pill",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "signal": 9,
         "on-click": "$HOME/.local/bin/awnix-shell-mode sysops-toggle",
         "on-click-middle": "$HOME/.local/bin/awnix-calm toggle && pkill -RTMIN+9 waybar",
@@ -174,7 +176,7 @@
     "custom/device": {
         "exec": "$HOME/.local/bin/awnix-shell-mode device-pill",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "signal": 14,
         "on-click": "$HOME/.local/bin/awnix-shell-mode device",
         "on-click-right": "$HOME/.local/bin/awnix-control-center",
@@ -182,26 +184,26 @@
     },
     "custom/theme": {
         "format": "",
-        "tooltip-format": "Theme Studio — Left: Open Studio | Right: Next theme",
+        "tooltip-format": "Theme Studio · Left: Open Studio · Right: Next Theme",
         "on-click": "$HOME/.local/bin/awnix-theme-studio",
         "on-click-right": "$HOME/.local/bin/awnix-theme next"
     },
     "custom/hw": {
         "exec": "python3 -c \"import json,glob,os; mem={}; [mem.__setitem__(l.split(':')[0], int(l.split()[1])) for l in open('/proc/meminfo') if ':' in l]; used=(mem.get('MemTotal',0)-mem.get('MemAvailable',0))/1048576.0; tot=max(1.0, mem.get('MemTotal',1)/1048576.0); pct=int(round(used/tot*100)); ts=[int(open(p).read().strip())//1000 for p in glob.glob('/sys/class/thermal/thermal_zone*/temp') if open(p).read().strip().isdigit()]; t=max(ts) if ts else 0; txt=f'✦ {used:.1f}G {t}° · {pct}%' if t else f'✦ {used:.1f}G · {pct}%'; cls='crit' if pct>=90 or t>=88 else ('warn' if pct>=75 or t>=75 else 'ok'); print(json.dumps({'text':txt,'class':cls,'tooltip':f'RAM {used:.1f}/{tot:.1f} GiB ({pct}%) · Thermal {t}°C — Click: Mission Control'}))\" 2>/dev/null || echo '{\"text\":\"✦ HW\",\"class\":\"ok\"}'",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "on-click": "$HOME/.local/bin/awnix-mission-control"
     },
     "custom/pulse": {
         "exec": "python3 -c \"import json,urllib.request; r=json.loads(urllib.request.urlopen('http://127.0.0.1:9446/api/health',timeout=1.5).read()); ok=bool(r.get('ok',True)); print(json.dumps({'text':'♡ Live' if ok else '♡ Warn','class':'ok' if ok else 'warn','tooltip':'Mission Control &amp; Fleet Pulse — Click to open'}))\" 2>/dev/null || echo '{\"text\":\"♡ Pulse\",\"class\":\"ok\",\"tooltip\":\"Mission Control &amp; Fleet Pulse\"}'",
         "return-type": "json",
-        "interval": 12,
+        "interval": 30,
         "on-click": "$HOME/.local/bin/awnix-mission-control"
     },
     "pulseaudio": {
         "format": " {volume}%",
         "format-muted": "",
-        "tooltip-format": "Audio & Per-App Mixer — Left: Control Center | Right: Mute",
+        "tooltip-format": "Audio &amp; Per-App Mixer · Left: Control Center · Right: Mute",
         "on-click": "$HOME/.local/bin/awnix-control-center --tab audio",
         "on-click-right": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"
     },
@@ -209,7 +211,7 @@
         "format": "",
         "format-disabled": "",
         "format-connected": " {num_connections}",
-        "tooltip-format": "Bluetooth Devices — Left: Control Center",
+        "tooltip-format": "Bluetooth Devices · Click: Control Center",
         "on-click": "$HOME/.local/bin/awnix-control-center --tab bluetooth"
     },
     "network": {
@@ -233,27 +235,27 @@
             "",
             ""
         ],
-        "tooltip-format": "{capacity}% · {timeTo} — Left: Display & Power | Right: Power Menu",
+        "tooltip-format": "{capacity}% · {timeTo} · Left: Display &amp; Power · Right: Power Menu",
         "on-click": "$HOME/.local/bin/awnix-control-center --tab display",
         "on-click-right": "\"$HOME/.local/bin/awnix-power\" menu"
     },
     "custom/inbox": {
-        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-inbox 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox — Left: Inbox | Right: Mute Aither Alerts (Super+Shift+D)\"}'",
+        "exec": "$HOME/.local/bin/awnix-fairy-voice --waybar-inbox 2>/dev/null || echo '{\"text\":\"\",\"class\":\"clear\",\"tooltip\":\"Decision Inbox · Left: Open Inbox · Right: Mute Aither Alerts (Super+Shift+D)\"}'",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "signal": 12,
         "on-click": "$HOME/.local/bin/awnix-shell-mode decisions",
         "on-click-right": "$HOME/.local/bin/awnix-fairy-voice --toggle-mute"
     },
     "custom/user": {
         "format": "⚙",
-        "tooltip-format": "Settings & User Hub — Left: Control Center | Right: User Hub",
+        "tooltip-format": "Settings &amp; User Hub · Left: Control Center · Right: User Hub",
         "on-click": "$HOME/.local/bin/awnix-control-center",
         "on-click-right": "$HOME/.local/bin/awnix-shell-mode user-hub"
     },
     "custom/mode": {
         "format": "TP",
-        "tooltip-format": "Touchpad Gestures Active (3F: Workspaces/Dock · 4F: Mission Control/Layout) — Click: Gesture Settings",
+        "tooltip-format": "Touchpad Gestures · 3-Finger: Workspaces &amp; Dock · 4-Finger: Overview &amp; Layout · Click: Display Settings",
         "on-click": "$HOME/.local/bin/awnix-control-center --tab display"
     },
     "tray": {
@@ -262,7 +264,7 @@
     "custom/calm": {
         "exec": "$HOME/.local/bin/awnix-calm status --waybar",
         "return-type": "json",
-        "interval": 5,
+        "interval": 15,
         "signal": 13,
         "on-click": "$HOME/.local/bin/awnix-settings --tab care",
         "on-click-right": "$HOME/.local/bin/awnix-calm toggle && pkill -RTMIN+13 waybar"

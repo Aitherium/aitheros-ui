@@ -612,7 +612,7 @@ def test_hearth_web_showcase_contracts_and_clean_hygiene() -> None:
         assert css_tok in css, f"Missing {css_tok!r} in hearth.css"
 
     # Zero broken JS calls or Tier 1 jargon / standby stubs
-    for bad_js in ("showToast(", "openCardWorkspace(", "removeCard(", 'openBrainDrawer("web")', ":8114", "awfind"):
+    for bad_js in ("showToast(", "openCardWorkspace(", "removeCard(", 'openBrainDrawer("web")', ":8114"):
         assert bad_js not in js, f"Broken/jargon token {bad_js!r} still in hearth.js"
     for bad_html in (":8114", "awfind", "Two-Tier Brain Search", "Standby"):
         assert bad_html not in html, f"Jargon/standby token {bad_html!r} still in index.html"

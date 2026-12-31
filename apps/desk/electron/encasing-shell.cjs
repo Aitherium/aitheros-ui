@@ -34,6 +34,9 @@ const awCli = require("./aw-cli.cjs");
 const { internalCaOptionsForHost } = require("./internal-ca.cjs");
 
 function spawnDetached(bin, args, opts = {}) {
+  if (process.env.AWNIX_HEADLESS_TEST_GUARD === "1") {
+    return { pid: 0, unref() {}, on() {}, kill() {} };
+  }
   try {
     const child = spawn(bin, args, { detached: true, stdio: "ignore", ...opts });
     if (child && typeof child.on === "function") child.on("error", () => {});
@@ -5115,10 +5118,58 @@ function createEncasingShell({
         { url: "http://127.0.0.1:8150/v1/chat/completions", model: "aitherzeal-35b" },
         { url: "http://127.0.0.1:8098/v1/chat/completions", model: "bonsai2.5-27b-5090" },
         { url: "http://127.0.0.1:10000/v1/chat/completions", model: "default" },
-        { url: "http://100.64.0.2:8126/v1/chat/completions", model: "aitherzeal-35b" },
-        { url: "http://100.64.0.1:8124/v1/chat/completions", model: "aitherzeal-35b-engineer-mixed" },
-        { url: "http://127.0.0.1:8000/v1/chat/completions", model: "aither-orchestrator" },
       ];
+      // Append configured mesh peer inference lanes from env / ~/.config/awnix/mesh.env / ~/.aither/mesh.json
+      // (zero hardcoded private tailnet IPs — works standalone and on any AitherMesh fleet).
+      const meshEnv = { ...process.env };
+      try {
+        const envPath = path.join(os.homedir(), ".config", "awnix", "mesh.env");
+        if (fs.existsSync(envPath)) {
+          for (const rawLine of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line || line.startsWith("#")) continue;
+            const eq = line.indexOf("=");
+            if (eq > 0) {
+              const k = line.slice(0, eq).trim();
+              const v = line.slice(eq + 1).trim().replace(/^["']|["']$/g, "");
+              if (k && v && !meshEnv[k]) meshEnv[k] = v;
+            }
+          }
+        }
+      } catch { /* non-fatal */ }
+      const pushEndpoint = (rawUrl, model) => {
+        const u = String(rawUrl || "").trim();
+        if (!u) return;
+        const normalized = /\/v1\/chat\/completions\/?$/i.test(u)
+          ? u
+          : `${u.replace(/\/+$/, "")}/v1/chat/completions`;
+        if (!endpoints.some((e) => e.url === normalized)) {
+          endpoints.push({ url: normalized, model: model || "default" });
+        }
+      };
+      if (meshEnv.AWNIX_5090_LLM_URL) pushEndpoint(meshEnv.AWNIX_5090_LLM_URL, "aitherzeal-35b");
+      else if (meshEnv.AWNIX_5090_HOST) pushEndpoint(`http://${meshEnv.AWNIX_5090_HOST}:8126`, "aitherzeal-35b");
+      if (meshEnv.AWNIX_SPARK_LLM_URL) pushEndpoint(meshEnv.AWNIX_SPARK_LLM_URL, "aitherzeal-35b-engineer-mixed");
+      else if (meshEnv.AWNIX_SPARK_HOST) pushEndpoint(`http://${meshEnv.AWNIX_SPARK_HOST}:8124`, "aitherzeal-35b-engineer-mixed");
+      try {
+        const meshJsonPath = path.join(os.homedir(), ".aither", "mesh.json");
+        if (fs.existsSync(meshJsonPath)) {
+          const meshCfg = JSON.parse(fs.readFileSync(meshJsonPath, "utf8"));
+          if (meshCfg && typeof meshCfg === "object") {
+            const epMap = meshCfg.endpoints && typeof meshCfg.endpoints === "object" ? meshCfg.endpoints : {};
+            if (epMap.llm) pushEndpoint(epMap.llm, "default");
+            if (epMap.inference) pushEndpoint(epMap.inference, "default");
+            for (const peer of Array.isArray(meshCfg.peers) ? meshCfg.peers : []) {
+              if (!peer || typeof peer !== "object") continue;
+              const role = String(peer.role || "").toLowerCase();
+              if (peer.url && (!role || /llm|inference|chat|compute|zeal/.test(role))) {
+                pushEndpoint(peer.url, peer.model || "default");
+              }
+            }
+          }
+        }
+      } catch { /* non-fatal */ }
+      endpoints.push({ url: "http://127.0.0.1:8000/v1/chat/completions", model: "aither-orchestrator" });
       for (const ep of endpoints) {
         if (reply) break;
         try {

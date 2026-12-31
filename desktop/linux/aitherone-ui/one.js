@@ -8,6 +8,11 @@
 
   const STATE = {
     project: initialProject,
+    activeTab: "notebooks",
+    focusMode: false,
+    docDirty: false,
+    sheetDirty: false,
+    deckDirty: false,
     docs: [],
     activeDocId: null,
     activeDocData: null,
@@ -58,13 +63,45 @@
       .replace(/"/g, "&quot;");
   }
 
-  function showToast(msg) {
+  function showToast(msg, tone = "info") {
     const el = $("one-toast");
     if (!el) return;
     el.textContent = msg;
+    el.className = "one-toast" + (tone && tone !== "info" ? ` tone-${tone}` : "");
     el.hidden = false;
     clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => { el.hidden = true; }, 4500);
+    showToast._t = setTimeout(() => { el.hidden = true; }, 4200);
+  }
+
+  function setSaveState(kind, status) {
+    const map = { doc: "doc-save-state", sheet: "sheet-save-state", deck: "deck-save-state" };
+    const el = $(map[kind]);
+    if (kind === "doc") STATE.docDirty = status === "dirty";
+    if (kind === "sheet") STATE.sheetDirty = status === "dirty";
+    if (kind === "deck") STATE.deckDirty = status === "dirty";
+    if (!el) return;
+    if (!status || status === "hidden") {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    el.className = "one-save-state" + (status === "dirty" ? " is-dirty" : status === "saving" ? " is-saving" : "");
+    el.textContent = status === "dirty" ? "● Unsaved" : status === "saving" ? "Saving…" : "✓ Saved";
+  }
+
+  function setFocusMode(on) {
+    STATE.focusMode = Boolean(on);
+    document.querySelectorAll(".one-grid-docs, .one-grid-sheets, .one-grid-slides").forEach((g) => {
+      g.classList.toggle("one-focus-mode", STATE.focusMode);
+    });
+    for (const id of ["btn-doc-focus", "btn-sheet-focus", "btn-slide-focus"]) {
+      const b = $(id);
+      if (b) {
+        b.setAttribute("aria-pressed", STATE.focusMode ? "true" : "false");
+        b.textContent = STATE.focusMode ? "Exit Focus" : "Focus";
+        b.classList.toggle("active", STATE.focusMode);
+      }
+    }
   }
 
   function askInputModal(opts = {}) {
@@ -79,17 +116,17 @@
       backdrop.className = "awnix-modal-backdrop open";
       backdrop.setAttribute("role", "dialog");
       backdrop.setAttribute("aria-modal", "true");
-      backdrop.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,0.62);z-index:450;padding:16px;";
+      backdrop.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:var(--overlay-bg,rgba(7,8,11,0.72));z-index:450;padding:16px;";
 
       const card = document.createElement("div");
-      card.style.cssText = "width:min(440px,94vw);background:#16181c;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:10px;padding:16px;box-shadow:0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:10px;";
+      card.style.cssText = "width:min(440px,94vw);background:var(--surface,#0c0e13);color:var(--text,#f1f5f9);border:1px solid var(--border-strong,rgba(255,255,255,0.18));border-radius:var(--r-md,12px);padding:16px;box-shadow:var(--specular,inset 0 1px 0 rgba(255,255,255,0.08)),0 18px 48px rgba(0,0,0,0.55);display:flex;flex-direction:column;gap:10px;";
 
       const titleEl = document.createElement("div");
-      titleEl.style.cssText = "font-size:14px;font-weight:600;color:#e6e8ec;";
+      titleEl.style.cssText = "font-size:14px;font-weight:600;color:var(--text,#f1f5f9);";
       titleEl.textContent = String(opts.title || "Input");
 
       const msgEl = document.createElement("div");
-      msgEl.style.cssText = "font-size:12.5px;color:#9096a2;";
+      msgEl.style.cssText = "font-size:12.5px;color:var(--muted,#94a3b8);";
       msgEl.textContent = String(opts.message || "");
       if (!opts.message) msgEl.style.display = "none";
 
@@ -98,7 +135,7 @@
       else inp.rows = 6;
       inp.value = opts.defaultValue != null ? String(opts.defaultValue) : "";
       inp.placeholder = String(opts.placeholder || "");
-      inp.style.cssText = "width:100%;box-sizing:border-box;background:#111214;color:#e6e8ec;border:1px solid rgba(255,255,255,0.16);border-radius:6px;padding:8px 10px;font:inherit;font-size:12.5px;resize:vertical;";
+      inp.style.cssText = "width:100%;box-sizing:border-box;background:var(--bg,#07080b);color:var(--text,#f1f5f9);border:1px solid var(--border-strong,rgba(255,255,255,0.18));border-radius:var(--r-sm,8px);padding:8px 10px;font:inherit;font-size:12.5px;resize:vertical;";
 
       const actions = document.createElement("div");
       actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:4px;";
@@ -139,10 +176,14 @@
   }
 
   async function apiJson(url, opts = {}) {
-    const res = await fetch(url, opts);
-    const ct = (res.headers.get("content-type") || "").toLowerCase();
-    const data = ct.includes("application/json") ? await res.json() : await res.text();
-    return { ok: res.ok, status: res.status, data };
+    try {
+      const res = await fetch(url, opts);
+      const ct = (res.headers.get("content-type") || "").toLowerCase();
+      const data = ct.includes("application/json") ? await res.json() : await res.text();
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return { ok: false, status: 0, data: { error: { message: String(err || "Network offline") } } };
+    }
   }
 
   // ── Client-side deterministic 30-function formula engine (ZERO eval) ────────
@@ -869,6 +910,7 @@
   // ── Tabs & Navigation ───────────────────────────────────────────────────────
   function activateTab(target, updateHash = true) {
     const tab = VALID_TABS.has(target) ? target : "notebooks";
+    STATE.activeTab = tab;
     document.querySelectorAll(".one-nav .one-tab").forEach((b) => {
       const on = b.dataset.tab === tab;
       b.classList.toggle("active", on);
@@ -946,6 +988,11 @@
       if (c.blogs && $("blog-suite-pill")) {
         $("blog-suite-pill").textContent = `${c.blogs.engineering} Eng · ${c.blogs.journal} Journal`;
       }
+    } else if ($("st-counts")) {
+      const dN = ((docs.ok && docs.data && docs.data.docs) || []).length;
+      const sN = ((sheets.ok && sheets.data && sheets.data.sheets) || []).length;
+      const kN = ((slides.ok && slides.data && slides.data.decks) || []).length;
+      $("st-counts").textContent = `${dN} docs · ${sN} sheets · ${kN} decks · Local Ready`;
     }
 
     renderNotebooks((nbs.ok && nbs.data && nbs.data.notebooks) || []);
@@ -1109,12 +1156,25 @@
     btn.addEventListener("click", () => applyDocFormat(btn.dataset.fmt));
   });
 
-  $("inp-edit-md").addEventListener("input", updateDocWordStats);
+  $("inp-edit-md").addEventListener("input", () => {
+    updateDocWordStats();
+    if (STATE.activeDocId) setSaveState("doc", "dirty");
+  });
+  $("inp-edit-title").addEventListener("input", () => {
+    if (STATE.activeDocId) setSaveState("doc", "dirty");
+  });
   $("inp-edit-md").addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === "b") { e.preventDefault(); applyDocFormat("bold"); }
       else if (k === "i") { e.preventDefault(); applyDocFormat("italic"); }
+      else if (k === "e") { e.preventDefault(); applyDocFormat("code"); }
+      else if (k === "k") { e.preventDefault(); applyDocFormat("link"); }
+      else if (k === "p" && e.shiftKey) {
+        e.preventDefault();
+        const order = ["edit", "split", "preview"];
+        setDocMode(order[(order.indexOf(STATE.docMode) + 1) % order.length]);
+      }
       else if (k === "s") { e.preventDefault(); $("form-doc-save").requestSubmit(); }
     }
   });
@@ -1221,6 +1281,7 @@
 
     setDocMode(STATE.docMode);
     updateDocWordStats();
+    setSaveState("doc", "saved");
 
     const cmts = res.data.comments || [];
     const revs = res.data.revisions || [];
@@ -1426,6 +1487,7 @@
     STATE.rangeEnd = "A1";
     STATE.undoStack = [];
     STATE.redoStack = [];
+    setSaveState("sheet", "saved");
     renderSheetsList();
     renderSheetGrid();
     updateUndoButtons();
@@ -1492,13 +1554,21 @@
     const yFor = (v) => padT + plotH - ((v - minV) / span) * plotH;
     const zeroY = yFor(0);
 
+    const cs = getComputedStyle(document.documentElement);
+    const cBg = (cs.getPropertyValue("--bg") || "#07080b").trim() || "#07080b";
+    const cGrid = (cs.getPropertyValue("--border") || "rgba(255,255,255,0.12)").trim() || "#202532";
+    const cMuted = (cs.getPropertyValue("--muted") || "#94a3b8").trim() || "#94a3b8";
+    const cAccent = (cs.getPropertyValue("--accent") || "#38bdf8").trim() || "#38bdf8";
+    const cOk = (cs.getPropertyValue("--ok") || "#34d399").trim() || "#34d399";
+    const cBad = (cs.getPropertyValue("--bad") || "#f87171").trim() || "#f87171";
+
     let gridSvg = "";
     for (let t = 0; t <= 4; t++) {
       const v = minV + (span * t) / 4;
       const y = yFor(v).toFixed(1);
       const lbl = Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : String(Math.round(v * 10) / 10);
-      gridSvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#202532" stroke-width="1"/>`;
-      gridSvg += `<text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="#939DB3" font-size="10" font-family="JetBrains Mono, monospace">${esc(lbl)}</text>`;
+      gridSvg += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="${esc(cGrid)}" stroke-width="1"/>`;
+      gridSvg += `<text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" fill="${esc(cMuted)}" font-size="10" font-family="JetBrains Mono, monospace">${esc(lbl)}</text>`;
     }
 
     let bodySvg = "";
@@ -1510,9 +1580,9 @@
         return { x, y, p };
       });
       const poly = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
-      bodySvg += `<polyline fill="none" stroke="#5FA8FF" stroke-width="2.2" points="${poly}"/>`;
+      bodySvg += `<polyline fill="none" stroke="${esc(cAccent)}" stroke-width="2.2" points="${poly}"/>`;
       for (const c of coords) {
-        bodySvg += `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="#38D39F" stroke="#07080B" stroke-width="1.5"><title>${esc(c.p.label)}: ${esc(c.p.value)}</title></circle>`;
+        bodySvg += `<circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="4" fill="${esc(cOk)}" stroke="${esc(cBg)}" stroke-width="1.5"><title>${esc(c.p.label)}: ${esc(c.p.value)}</title></circle>`;
       }
     } else {
       const barW = Math.max(8, Math.min(48, step * 0.62));
@@ -1520,8 +1590,8 @@
         const x = padL + step * i + (step - barW) / 2;
         const y = yFor(Math.max(0, p.value));
         const h = Math.max(2, Math.abs(yFor(p.value) - zeroY));
-        const fill = p.value >= 0 ? "#5FA8FF" : "#F26D6D";
-        bodySvg += `<rect x="${x.toFixed(1)}" y="${(p.value >= 0 ? y : zeroY).toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${fill}" fill-opacity="0.88"><title>${esc(p.label)}: ${esc(p.value)}</title></rect>`;
+        const fill = p.value >= 0 ? cAccent : cBad;
+        bodySvg += `<rect x="${x.toFixed(1)}" y="${(p.value >= 0 ? y : zeroY).toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${esc(fill)}" fill-opacity="0.88"><title>${esc(p.label)}: ${esc(p.value)}</title></rect>`;
       });
     }
 
@@ -1529,10 +1599,10 @@
     points.forEach((p, i) => {
       const x = padL + step * i + step / 2;
       const shortLbl = p.label.length > 10 ? p.label.slice(0, 9) + "…" : p.label;
-      xLabels += `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#939DB3" font-size="10" font-family="JetBrains Mono, monospace">${esc(shortLbl)}</text>`;
+      xLabels += `<text x="${x.toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="${esc(cMuted)}" font-size="10" font-family="JetBrains Mono, monospace">${esc(shortLbl)}</text>`;
     });
 
-    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Spreadsheet data chart"><rect width="${W}" height="${H}" fill="#07080B"/>${gridSvg}${bodySvg}${xLabels}</svg>`;
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Spreadsheet data chart"><rect width="${W}" height="${H}" fill="${esc(cBg)}"/>${gridSvg}${bodySvg}${xLabels}</svg>`;
   }
 
   function renderSheetTabsBar() {
@@ -1687,6 +1757,7 @@
     if (val === "") delete tab.cells[ref];
     else tab.cells[ref] = val;
     mirrorPrimaryTab();
+    setSaveState("sheet", "dirty");
     renderSheetGrid();
   }
 
@@ -1702,6 +1773,7 @@
       else delete tab.styles[ref];
     }
     mirrorPrimaryTab();
+    setSaveState("sheet", "dirty");
     renderSheetGrid();
   }
 
@@ -1986,28 +2058,39 @@
   $("btn-sheet-save").addEventListener("click", async () => {
     if (!STATE.activeSheet) return;
     const sh = STATE.activeSheet;
-    const tabs = ensureSheetTabs(sh).map(({ id, name, rows, cols, cells, styles }) => ({ id, name, rows, cols, cells, styles }));
-    const res = await apiJson(`/api/one/sheets/${encodeURIComponent(sh.id)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        title: sh.title,
-        description: sh.description,
-        rows: tabs[0].rows,
-        cols: tabs[0].cols,
-        cells: tabs[0].cells,
-        styles: tabs[0].styles,
-        tabs
-      })
-    });
-    if (!res.ok) {
-      showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save spreadsheets.");
-      return;
+    const btn = $("btn-sheet-save");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    setSaveState("sheet", "saving");
+    try {
+      const tabs = ensureSheetTabs(sh).map(({ id, name, rows, cols, cells, styles }) => ({ id, name, rows, cols, cells, styles }));
+      const res = await apiJson(`/api/one/sheets/${encodeURIComponent(sh.id)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: sh.title,
+          description: sh.description,
+          rows: tabs[0].rows,
+          cols: tabs[0].cols,
+          cells: tabs[0].cells,
+          styles: tabs[0].styles,
+          tabs
+        })
+      });
+      if (!res.ok) {
+        setSaveState("sheet", "dirty");
+        showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save spreadsheets.", "warn");
+        return;
+      }
+      STATE.activeSheet = res.data.sheet;
+      setSaveState("sheet", "saved");
+      renderSheetsList();
+      renderSheetGrid();
+      showToast(`Saved workbook "${sh.title}" (${tabs.length} tab${tabs.length === 1 ? "" : "s"}).`, "ok");
+    } finally {
+      btn.disabled = !STATE.activeSheet;
+      btn.textContent = "Save Sheet";
     }
-    STATE.activeSheet = res.data.sheet;
-    renderSheetsList();
-    renderSheetGrid();
-    showToast(`Saved workbook "${sh.title}" (${tabs.length} tab${tabs.length === 1 ? "" : "s"}).`);
   });
 
   // ── Slides (PowerPoint Parity: 6 Layouts, Media, Reorder, Presenter Timer, .pptx) ──
@@ -2047,6 +2130,7 @@
     }
     STATE.activeDeck = res.data.deck;
     STATE.activeSlideIdx = 0;
+    setSaveState("deck", "saved");
     renderDecksList();
     renderSlideEditor();
   }
@@ -2169,6 +2253,7 @@
     $("inp-slide-code").hidden = s.layout !== "code";
     $("inp-slide-bullets").hidden = s.layout === "code";
     $("slide-stage").innerHTML = renderSlideMarkup(STATE.activeDeck, s, STATE.activeSlideIdx);
+    setSaveState("deck", "dirty");
   }
   for (const id of ["inp-slide-title", "sel-slide-layout", "inp-slide-sub", "inp-slide-bullets", "inp-slide-code", "inp-slide-img", "inp-slide-notes"]) {
     $(id).addEventListener("input", syncActiveSlideInputs);
@@ -2244,19 +2329,30 @@
     if (!STATE.activeDeck) return;
     syncActiveSlideInputs();
     const d = STATE.activeDeck;
-    const res = await apiJson(`/api/one/slides/${encodeURIComponent(d.id)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ title: d.title, description: d.description, theme: d.theme, slides: d.slides })
-    });
-    if (!res.ok) {
-      showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save decks.");
-      return;
+    const btn = $("btn-deck-save");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    setSaveState("deck", "saving");
+    try {
+      const res = await apiJson(`/api/one/slides/${encodeURIComponent(d.id)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ title: d.title, description: d.description, theme: d.theme, slides: d.slides })
+      });
+      if (!res.ok) {
+        setSaveState("deck", "dirty");
+        showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save decks.", "warn");
+        return;
+      }
+      STATE.activeDeck = res.data.deck;
+      setSaveState("deck", "saved");
+      renderDecksList();
+      renderSlideEditor();
+      showToast(`Saved presentation "${d.title}".`, "ok");
+    } finally {
+      btn.disabled = !STATE.activeDeck;
+      btn.textContent = "Save Deck";
     }
-    STATE.activeDeck = res.data.deck;
-    renderDecksList();
-    renderSlideEditor();
-    showToast(`Saved presentation "${d.title}".`);
   });
 
   // Presenter Mode (Elapsed Timer + Next-Slide Preview + Notes Pane)
@@ -2502,22 +2598,36 @@
   $("form-doc-save").addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!STATE.activeDocId) return;
-    const res = await apiJson(`/api/one/docs/${encodeURIComponent(STATE.activeDocId)}`, {
-      method: "PUT",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        title: $("inp-edit-title").value.trim(),
-        content_md: $("inp-edit-md").value,
-        summary: $("inp-edit-summary").value.trim() || "Edited in AitherOne"
-      })
-    });
-    if (!res.ok) { showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save revisions."); return; }
-    $("inp-edit-summary").value = "";
-    const diskNote = res.data && res.data.disk_saved && res.data.doc && res.data.doc.source_path
-      ? ` · synced to ${res.data.doc.source_path}`
-      : "";
-    showToast(`Saved revision v${res.data.doc.version}${diskNote}.`);
-    await loadWorkspace();
+    const btn = $("btn-doc-save");
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    setSaveState("doc", "saving");
+    try {
+      const res = await apiJson(`/api/one/docs/${encodeURIComponent(STATE.activeDocId)}`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: $("inp-edit-title").value.trim(),
+          content_md: $("inp-edit-md").value,
+          summary: $("inp-edit-summary").value.trim() || "Edited in AitherOne"
+        })
+      });
+      if (!res.ok) {
+        setSaveState("doc", "dirty");
+        showToast((res.data && res.data.error && res.data.error.message) || "Sign in on openAW to save revisions.", "warn");
+        return;
+      }
+      $("inp-edit-summary").value = "";
+      setSaveState("doc", "saved");
+      const diskNote = res.data && res.data.disk_saved && res.data.doc && res.data.doc.source_path
+        ? ` · synced to ${res.data.doc.source_path}`
+        : "";
+      showToast(`Saved revision v${res.data.doc.version}${diskNote}.`, "ok");
+      await loadWorkspace();
+    } finally {
+      btn.disabled = !STATE.activeDocId;
+      btn.textContent = "Save Revision (Ctrl+S)";
+    }
   });
 
   $("form-comment").addEventListener("submit", async (e) => {
@@ -3755,10 +3865,10 @@
       showToast((res.data && res.data.error && res.data.error.message) || `Could not open ${clean}`);
       return;
     }
-    setActiveTab("notebooks");
+    activateTab("notebooks", true);
     await loadWorkspace();
     await openDoc(res.data.doc.id);
-    showToast(`Opened ${res.data.doc.title}`);
+    showToast(`Opened ${res.data.doc.title}`, "ok");
   }
 
   async function pollPendingLocalOpen() {
@@ -3768,13 +3878,70 @@
     if (ev.seq && ev.seq > VIM.lastOpenSeq) {
       VIM.lastOpenSeq = ev.seq;
       if (ev.doc_id) {
-        setActiveTab("notebooks");
+        activateTab("notebooks", true);
         await loadWorkspace();
         await openDoc(ev.doc_id);
-        showToast(`Opened ${ev.title || ev.path}`);
+        showToast(`Opened ${ev.title || ev.path}`, "ok");
       }
     }
   }
+
+  // Focus Mode buttons, instant Export feedback, global shortcuts & theme-aware chart refresh
+  for (const id of ["btn-doc-focus", "btn-sheet-focus", "btn-slide-focus"]) {
+    const b = $(id);
+    if (b) b.addEventListener("click", () => setFocusMode(!STATE.focusMode));
+  }
+  const exportLabels = {
+    "btn-export-docx": "Exporting Word (.docx)…",
+    "btn-export-doc": "Exporting legacy Word (.doc)…",
+    "btn-export-md": "Exporting Markdown (.md)…",
+    "btn-sheet-xlsx": "Exporting Excel (.xlsx)…",
+    "btn-sheet-csv": "Exporting CSV (.csv)…",
+    "btn-sheet-xls": "Exporting legacy Excel (.xls)…",
+    "btn-deck-pptx": "Exporting PowerPoint (.pptx)…",
+    "btn-deck-export": "Exporting HTML/PDF deck…",
+    "btn-db-csv": "Exporting table (.csv)…",
+  };
+  for (const [id, msg] of Object.entries(exportLabels)) {
+    const link = $(id);
+    if (link) link.addEventListener("click", () => showToast(msg, "ok"));
+  }
+  window.addEventListener("openaw:themechange", () => {
+    if (STATE.activeSheet && STATE.chartOpen) renderSheetGrid();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if ($("keep-edit-overlay") && !$("keep-edit-overlay").hidden) {
+        $("keep-edit-overlay").hidden = true;
+        STATE.keepEditingId = null;
+        return;
+      }
+      if ($("doc-diff-panel") && !$("doc-diff-panel").hidden) {
+        $("doc-diff-panel").hidden = true;
+        return;
+      }
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key || "").toLowerCase() === "f") {
+      if (["notebooks", "sheets", "slides"].includes(STATE.activeTab)) {
+        e.preventDefault();
+        setFocusMode(!STATE.focusMode);
+        showToast(STATE.focusMode ? "Focus Mode enabled (Alt+F to exit)" : "Focus Mode off");
+      }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key || "").toLowerCase() === "s") {
+      if (STATE.activeTab === "slides" && STATE.activeDeck) {
+        e.preventDefault();
+        $("btn-deck-save").click();
+      } else if (STATE.activeTab === "sheets" && STATE.activeSheet) {
+        e.preventDefault();
+        $("btn-sheet-save").click();
+      } else if (STATE.activeTab === "notebooks" && STATE.activeDocId) {
+        e.preventDefault();
+        $("form-doc-save").requestSubmit();
+      }
+    }
+  });
 
   try {
     if (localStorage.getItem(VIM_STORAGE_KEY) === "1") setVimEnabled(true);

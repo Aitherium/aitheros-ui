@@ -2,7 +2,7 @@
 """awnix-stage — Aitherium Engineering Dark Glass Stage Manager Daemon & CLI for Hyprland.
 
 Replaces shrinking real Electron/Chromium windows into clipped boxes with a true
-per-workspace macOS-grade Stage Manager built natively on Hyprland 0.45+ IPC:
+per-workspace fluid flagship Stage Manager built natively on Hyprland 0.45+ IPC:
 
   - Per-workspace staging (`special:stage-<ws>`): unfocused windows stay at full crisp
     native resolution and never leak across desktops.
@@ -268,6 +268,8 @@ def _hypr_signature() -> str:
         sock = RUNTIME_DIR / "hypr" / sig / ".socket.sock"
         if sock.exists():
             return sig
+    if os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1":
+        return ""
     hd = RUNTIME_DIR / "hypr"
     if hd.is_dir():
         cands = sorted(hd.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -370,11 +372,115 @@ def _touch_self() -> None:
 
 
 _LAST_WAYBAR_NOTIFY_TS: float = 0.0
+_JSON_MTIME_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+_MONITOR_CACHE: Dict[str, Any] = {"ts": 0.0, "mons": [], "fn": None}
+MONITOR_CACHE_TTL_S = 12.0
+
+
+def _read_json_mtime_cached(path: Path) -> Dict[str, Any]:
+    """Read a JSON dict with `(mtime_ns, size)` caching to eliminate repeated disk opens/parses."""
+    key = str(path)
+    try:
+        st = path.stat()
+    except OSError:
+        _JSON_MTIME_CACHE.pop(key, None)
+        return {}
+    sig = (int(st.st_mtime_ns), int(st.st_size))
+    cached = _JSON_MTIME_CACHE.get(key)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        return dict(cached[2])
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        parsed = dict(raw) if isinstance(raw, dict) else {}
+    except Exception:
+        parsed = {}
+    if len(_JSON_MTIME_CACHE) > 24:
+        _JSON_MTIME_CACHE.clear()
+    _JSON_MTIME_CACHE[key] = (sig[0], sig[1], parsed)
+    return dict(parsed)
+
+
+def _invalidate_json_cache(path: Optional[Path] = None) -> None:
+    if path is None:
+        _JSON_MTIME_CACHE.clear()
+    else:
+        _JSON_MTIME_CACHE.pop(str(path), None)
+
+
+def invalidate_monitor_cache() -> None:
+    """Drop cached monitor geometry (invoked on Hyprland socket2 monitor/config events)."""
+    _MONITOR_CACHE["ts"] = 0.0
+    _MONITOR_CACHE["mons"] = []
+
+
+def _get_cached_monitors(*, ttl_s: float = MONITOR_CACHE_TTL_S, force: bool = False) -> List[Dict[str, Any]]:
+    """Return Hyprland monitor list with >=10s TTL caching & socket2 invalidation (zero 6.25Hz IPC spam)."""
+    now = time.monotonic()
+    if (
+        not force
+        and _MONITOR_CACHE.get("fn") is hypr_json
+        and _MONITOR_CACHE.get("mons")
+        and (now - float(_MONITOR_CACHE.get("ts") or 0.0)) < ttl_s
+    ):
+        return list(_MONITOR_CACHE["mons"])
+    mons = hypr_json(["monitors"]) or []
+    if isinstance(mons, list):
+        _MONITOR_CACHE["ts"] = now
+        _MONITOR_CACHE["mons"] = list(mons)
+        _MONITOR_CACHE["fn"] = hypr_json
+        return list(mons)
+    return []
+
+
+def needs_peek_polling(
+    *,
+    mode: str,
+    autohide: bool,
+    staged_count: int,
+    minimized_count: int,
+    strip_visible: bool,
+    peek_until: float,
+    now: float,
+) -> bool:
+    """True only when left-edge cursor peek polling is actually needed (0 wakeups/s otherwise)."""
+    if mode != "cascade":
+        return False
+    strip_items = int(staged_count) + int(minimized_count)
+    hidden_with_staged = (not autohide) and (strip_items > 0) and (
+        not strip_visible or float(now) < float(peek_until)
+    )
+    peek_pending = float(peek_until) > 0.0
+    return bool(autohide or hidden_with_staged or peek_pending)
+
+
+def should_run_periodic_thumb_capture(
+    *,
+    mode: str,
+    capture_enabled: bool,
+    strip_visible: bool,
+    staged_count: int,
+    minimized_count: int,
+    last_activity_ts: float,
+    now: float,
+    idle_cutoff_s: float = 30.0,
+) -> bool:
+    """Skip periodic `grim` captures when Stage Manager is inactive, hidden with empty strip, or desktop is idle."""
+    if mode != "cascade" or not capture_enabled:
+        return False
+    if not strip_visible and (int(staged_count) + int(minimized_count)) <= 0:
+        return False
+    if (float(now) - float(last_activity_ts)) > float(idle_cutoff_s):
+        return False
+    return True
 
 
 def _notify_waybar_strip(*, min_interval_s: float = 0.04) -> None:
-    """Trigger immediate (<20ms) Waybar top-bar window-strip refresh via RTMIN+15."""
+    """Invalidate Waybar window-strip runtime snapshot and trigger immediate (<20ms) refresh via RTMIN+15."""
     global _LAST_WAYBAR_NOTIFY_TS
+    try:
+        (RUNTIME_DIR / "awnix-window-strip-snapshot.json").unlink(missing_ok=True)
+    except OSError:
+        pass
     now = time.monotonic()
     if (now - _LAST_WAYBAR_NOTIFY_TS) < min_interval_s:
         return
@@ -416,14 +522,7 @@ def _osd(title: str, body: str = "") -> None:
 
 
 def _read_layout_state_raw() -> Dict[str, Any]:
-    try:
-        if STATE_FILE.is_file():
-            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
-    return {}
+    return _read_json_mtime_cached(STATE_FILE)
 
 
 def load_layout_mode() -> str:
@@ -466,16 +565,15 @@ def save_layout_mode(
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+    _invalidate_json_cache(STATE_FILE)
+
+
+def _read_desktop_json_cached(desktop_cfg: Optional[Path] = None) -> Dict[str, Any]:
+    return _read_json_mtime_cached(desktop_cfg or (Path.home() / ".config/awnix/desktop.json"))
 
 
 def _active_ui_shell() -> str:
-    cfg_p = Path.home() / ".config/awnix/desktop.json"
-    try:
-        if cfg_p.is_file():
-            return str(json.loads(cfg_p.read_text(encoding="utf-8")).get("ui_shell") or "").strip().lower()
-    except Exception:
-        pass
-    return ""
+    return str(_read_desktop_json_cached().get("ui_shell") or "").strip().lower()
 
 
 def _is_hearth_ui_shell() -> bool:
@@ -483,14 +581,8 @@ def _is_hearth_ui_shell() -> bool:
 
 
 def _is_zen_desktop() -> bool:
-    cfg_p = Path.home() / ".config/awnix/desktop.json"
-    try:
-        if cfg_p.is_file():
-            lm = str(json.loads(cfg_p.read_text(encoding="utf-8")).get("layout_mode") or "").strip().lower()
-            return lm in ("zen", "minimal")
-    except Exception:
-        pass
-    return False
+    lm = str(_read_desktop_json_cached().get("layout_mode") or "").strip().lower()
+    return lm in ("zen", "minimal")
 
 
 def load_stage_config() -> Dict[str, Any]:
@@ -502,13 +594,9 @@ def load_stage_config() -> Dict[str, Any]:
         "auto_park_on_open": True,
         "auto_activate": True,
     }
-    try:
-        if STAGE_CFG_FILE.is_file():
-            data = json.loads(STAGE_CFG_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                defaults.update(data)
-    except Exception:
-        pass
+    data = _read_json_mtime_cached(STAGE_CFG_FILE)
+    if data:
+        defaults.update(data)
     return defaults
 
 
@@ -517,6 +605,7 @@ def save_stage_config(cfg: Dict[str, Any]) -> None:
     tmp = STAGE_CFG_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, STAGE_CFG_FILE)
+    _invalidate_json_cache(STAGE_CFG_FILE)
 
 
 def _snap_scale(scale: float) -> float:
@@ -550,7 +639,7 @@ def monitor_logical_rect(mon: Optional[Dict[str, Any]]) -> Tuple[str, int, int, 
 def work_area(mons: Optional[List[Dict[str, Any]]] = None, *, include_strip: bool = False) -> Tuple[int, int, int, int]:
     """Compute exact logical work area on the focused monitor, honoring Waybar + MMO Hotbar + optional Stage Strip."""
     if mons is None:
-        mons = hypr_json(["monitors"]) or []
+        mons = _get_cached_monitors()
     mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
     if not mon:
         wx, wy, ww, wh = (8, 40, 1904, 1092)
@@ -2586,14 +2675,15 @@ def _ensure_daemon_running() -> bool:
 DARK_GLASS_STAGE_CSS = b"""
 window, .background {
     background-color: transparent;
-    color: #E2E8F0;
+    color: #F1F5F9;
     font-family: "Inter", "JetBrains Mono", sans-serif;
 }
 .stage-strip {
-    background-color: rgba(7, 8, 11, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(7, 8, 11, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 12px;
-    padding: 8px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    padding: 9px;
 }
 .stage-hdr-title {
     font-family: "JetBrains Mono", monospace;
@@ -2607,34 +2697,43 @@ window, .background {
     font-size: 9.5px;
     font-weight: 700;
     color: #38BDF8;
-    background-color: rgba(56, 189, 248, 0.08);
-    border: 1px solid rgba(56, 189, 248, 0.28);
+    background-color: rgba(56, 189, 248, 0.10);
+    border: 1px solid rgba(56, 189, 248, 0.30);
     border-radius: 999px;
-    padding: 1px 6px;
+    padding: 1px 7px;
 }
 .stage-toolbar-btn {
     background-color: #0C0E13;
     background-image: none;
-    box-shadow: none;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 6px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     color: #CBD5E1;
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     font-weight: 600;
     padding: 3px 6px;
-    min-height: 22px;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-toolbar-btn:hover {
-    background-color: #141923;
+    background-color: #141824;
     background-image: none;
-    border-color: rgba(255, 255, 255, 0.26);
-    color: #FFFFFF;
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #F1F5F9;
+}
+.stage-toolbar-btn:active {
+    background-color: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.55);
+}
+.stage-toolbar-btn:focus-visible {
+    outline: 2px solid rgba(56, 189, 248, 0.85);
+    outline-offset: 1px;
 }
 .stage-toolbar-btn.active {
-    background-color: rgba(56, 189, 248, 0.08);
+    background-color: rgba(56, 189, 248, 0.10);
     background-image: none;
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: rgba(56, 189, 248, 0.48);
     color: #38BDF8;
 }
 .stage-sec-lbl {
@@ -2642,14 +2741,25 @@ window, .background {
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.12em;
-    color: #64748B;
+    color: #7B8BA1;
     margin-top: 2px;
 }
 .stage-active-chip {
-    background-color: #0C0E13;
+    background-color: rgba(56, 189, 248, 0.08);
     border: 1px solid rgba(56, 189, 248, 0.34);
     border-radius: 8px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 3px 0 0 rgba(56, 189, 248, 0.65);
     padding: 5px 7px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.stage-active-chip:hover {
+    background-color: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.55);
+}
+.stage-active-chip.is-focused {
+    background-color: rgba(56, 189, 248, 0.13);
+    border-color: rgba(56, 189, 248, 0.52);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 3px 0 0 #38BDF8;
 }
 .stage-active-title {
     font-size: 11px;
@@ -2658,44 +2768,51 @@ window, .background {
 }
 .stage-card {
     background-color: #0C0E13;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 9px;
-    padding: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 6px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-card:hover {
-    background-color: #121722;
-    border-color: rgba(56, 189, 248, 0.48);
+    background-color: #141824;
+    border-color: rgba(56, 189, 248, 0.45);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+.stage-card:focus-visible {
+    outline: 2px solid rgba(56, 189, 248, 0.85);
+    outline-offset: 1px;
 }
 .stage-card.minimized {
-    background-color: rgba(245, 158, 11, 0.08);
-    border: 1px dashed rgba(245, 158, 11, 0.46);
+    background-color: rgba(245, 166, 66, 0.08);
+    border: 1px solid rgba(245, 166, 66, 0.36);
 }
 .stage-card.minimized:hover {
-    background-color: rgba(245, 158, 11, 0.16);
-    border-color: rgba(245, 158, 11, 0.85);
+    background-color: rgba(245, 166, 66, 0.15);
+    border-color: rgba(245, 166, 66, 0.65);
 }
 .stage-sec-lbl.minimized {
-    color: #F59E0B;
+    color: #F5A642;
 }
 .stage-min-badge {
     font-family: "JetBrains Mono", monospace;
     font-size: 8.5px;
     font-weight: 700;
-    color: #F59E0B;
-    background-color: rgba(245, 158, 11, 0.14);
-    border: 1px solid rgba(245, 158, 11, 0.36);
-    border-radius: 4px;
-    padding: 1px 4px;
+    color: #F5A642;
+    background-color: rgba(245, 166, 66, 0.14);
+    border: 1px solid rgba(245, 166, 66, 0.36);
+    border-radius: 6px;
+    padding: 1px 5px;
 }
 .stage-thumb-frame {
     background-color: #07080B;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 8px;
     min-height: 88px;
 }
 .stage-thumb-glyph {
     font-size: 22px;
-    color: #475569;
+    color: #7B8BA1;
 }
 .stage-card-app {
     font-family: "JetBrains Mono", monospace;
@@ -2706,56 +2823,65 @@ window, .background {
 .stage-card-title {
     font-size: 11px;
     font-weight: 500;
-    color: #E2E8F0;
+    color: #F1F5F9;
 }
 .stage-mini-btn {
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
     box-shadow: none;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 5px;
+    border-radius: 6px;
     color: #94A3B8;
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
     padding: 1px 5px;
-    min-width: 20px;
-    min-height: 20px;
+    min-width: 22px;
+    min-height: 22px;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-mini-btn:hover {
     background-color: rgba(56, 189, 248, 0.14);
     border-color: rgba(56, 189, 248, 0.45);
-    color: #FFFFFF;
+    color: #F1F5F9;
+}
+.stage-mini-btn:active {
+    background-color: rgba(56, 189, 248, 0.24);
+}
+.stage-mini-btn:focus-visible {
+    outline: 2px solid rgba(56, 189, 248, 0.85);
+    outline-offset: 1px;
 }
 .stage-mini-btn.danger:hover {
-    background-color: rgba(244, 114, 182, 0.18);
-    border-color: rgba(244, 114, 182, 0.55);
-    color: #F472B6;
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.50);
+    color: #F87171;
 }
 .stage-empty-hint {
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
-    color: #64748B;
+    color: #7B8BA1;
     padding: 8px 4px;
 }
 .stage-other-chip {
-    background-color: rgba(14, 18, 26, 0.85);
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 7px;
+    background-color: rgba(12, 14, 19, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     padding: 4px 6px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-other-chip:hover {
-    background-color: rgba(16, 185, 129, 0.14);
-    border-color: rgba(16, 185, 129, 0.48);
+    background-color: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.45);
 }
 .stage-other-ws {
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
     font-weight: 700;
-    color: #10B981;
-    background-color: rgba(16, 185, 129, 0.12);
-    border: 1px solid rgba(16, 185, 129, 0.32);
-    border-radius: 4px;
-    padding: 1px 4px;
+    color: #34D399;
+    background-color: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.32);
+    border-radius: 6px;
+    padding: 1px 5px;
 }
 .stage-other-title {
     font-size: 10.5px;
@@ -2763,14 +2889,17 @@ window, .background {
     color: #CBD5E1;
 }
 .stage-desk-card {
-    background-color: rgba(12, 15, 22, 0.92);
-    border: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 9px;
-    padding: 5px;
+    background-color: rgba(12, 14, 19, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 6px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-desk-card:hover {
-    background-color: rgba(16, 22, 32, 0.96);
-    border-color: rgba(16, 185, 129, 0.48);
+    background-color: #141824;
+    border-color: rgba(52, 211, 153, 0.45);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }
 .stage-desk-hdr {
     padding: 1px 2px 3px 2px;
@@ -2779,7 +2908,7 @@ window, .background {
     font-family: "JetBrains Mono", monospace;
     font-size: 9.5px;
     font-weight: 700;
-    color: #E2E8F0;
+    color: #F1F5F9;
 }
 .stage-desk-count {
     font-family: "JetBrains Mono", monospace;
@@ -2789,32 +2918,32 @@ window, .background {
     background-color: rgba(255, 255, 255, 0.05);
     border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 999px;
-    padding: 0px 5px;
+    padding: 0px 6px;
 }
 .stage-stack-peek-2 {
     margin-left: 14px;
     margin-right: 14px;
     min-height: 4px;
     background-color: rgba(148, 163, 184, 0.09);
-    border-top: 1px solid rgba(148, 163, 184, 0.22);
-    border-left: 1px solid rgba(148, 163, 184, 0.16);
-    border-right: 1px solid rgba(148, 163, 184, 0.16);
-    border-radius: 4px 4px 0 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    border-left: 1px solid rgba(255, 255, 255, 0.10);
+    border-right: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px 6px 0 0;
 }
 .stage-stack-peek-1 {
     margin-left: 7px;
     margin-right: 7px;
     min-height: 4px;
     background-color: rgba(148, 163, 184, 0.14);
-    border-top: 1px solid rgba(148, 163, 184, 0.28);
-    border-left: 1px solid rgba(148, 163, 184, 0.20);
-    border-right: 1px solid rgba(148, 163, 184, 0.20);
-    border-radius: 5px 5px 0 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.18);
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    border-right: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px 6px 0 0;
 }
 .stage-desk-thumb {
     background-color: #07080B;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     min-height: 54px;
 }
 .stage-divider {
@@ -2827,16 +2956,16 @@ window, .background {
     font-family: "JetBrains Mono", monospace;
     font-size: 8.5px;
     font-weight: 700;
-    color: #E2E8F0;
-    background-color: rgba(7, 8, 11, 0.86);
+    color: #F1F5F9;
+    background-color: rgba(7, 8, 11, 0.88);
     border: 1px solid rgba(56, 189, 248, 0.36);
-    border-radius: 4px;
-    padding: 1px 4px;
+    border-radius: 6px;
+    padding: 1px 5px;
 }
 .stage-desk-glyphbar {
     background-color: #07080B;
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 4px 6px;
     min-height: 26px;
 }
@@ -2845,7 +2974,7 @@ window, .background {
     color: #94A3B8;
     background-color: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 4px;
+    border-radius: 6px;
     padding: 1px 6px;
 }
 .stage-desk-apps {
@@ -2853,9 +2982,10 @@ window, .background {
 }
 .stage-desk-app-row {
     background-color: rgba(255, 255, 255, 0.025);
-    border: 1px solid rgba(255, 255, 255, 0.05);
-    border-radius: 5px;
-    padding: 2px 5px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    padding: 3px 6px;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 .stage-desk-app-row:hover {
     background-color: rgba(56, 189, 248, 0.12);
@@ -2877,21 +3007,58 @@ window, .background {
     color: #38BDF8;
     background-color: rgba(56, 189, 248, 0.10);
     border: 1px solid rgba(56, 189, 248, 0.28);
-    border-radius: 4px;
-    padding: 0px 3px;
+    border-radius: 6px;
+    padding: 0px 4px;
 }
 .stage-desk-tag {
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
-    color: #64748B;
+    color: #7B8BA1;
 }
 .stage-desk-more {
     font-family: "JetBrains Mono", monospace;
     font-size: 9px;
-    color: #64748B;
+    color: #7B8BA1;
     padding: 1px 4px;
 }
 """
+
+
+def is_reduced_motion_enabled(desktop_cfg: Optional[Path] = None) -> bool:
+    """Honor `reduce_motion` / `reduced_motion` in desktop.json or `AWNIX_REDUCE_MOTION=1`."""
+    if os.environ.get("AWNIX_REDUCE_MOTION", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    raw = _read_desktop_json_cached(desktop_cfg)
+    if raw:
+        if raw.get("reduce_motion") or raw.get("reduced_motion"):
+            return True
+        a11y = raw.get("accessibility")
+        if isinstance(a11y, dict) and (a11y.get("reduce_motion") or a11y.get("reduced_motion")):
+            return True
+    return False
+
+
+def build_stage_css(*, accent: str = "#38BDF8", reduced_motion: bool = False) -> bytes:
+    """Render Stage Strip GTK4 CSS with live Obsidian accent & optional reduced-motion override."""
+    live_acc = str(accent or "#38BDF8").strip().upper()
+    if not (live_acc.startswith("#") and len(live_acc) == 7):
+        live_acc = "#38BDF8"
+    h_a = live_acc.lstrip("#")
+    try:
+        ar, ag, ab = int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)
+    except ValueError:
+        live_acc = "#38BDF8"
+        ar, ag, ab = 56, 189, 248
+    css_txt = DARK_GLASS_STAGE_CSS.decode("utf-8")
+    if live_acc != "#38BDF8":
+        css_txt = (
+            css_txt.replace("#38BDF8", live_acc)
+            .replace("#38bdf8", live_acc)
+            .replace("rgba(56, 189, 248,", f"rgba({ar}, {ag}, {ab},")
+        )
+    if reduced_motion:
+        css_txt = re.sub(r"transition:[^;]+;", "transition: none;", css_txt)
+    return css_txt.encode("utf-8")
 
 
 def _run_daemon() -> int:
@@ -2990,18 +3157,15 @@ def _run_daemon() -> int:
             if dg_p.is_file():
                 dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(dg, dict):
-                    raw_a = str(dg.get("accent") or "").strip()
+                    raw_a = str(dg.get("accent") or dg.get("accent_primary") or "").strip()
                     if raw_a.startswith("#") and len(raw_a) == 7:
                         live_acc = raw_a.upper()
         except Exception:
             pass
         h_a = live_acc.lstrip("#")
         ar, ag, ab = (int(h_a[0:2], 16), int(h_a[2:4], 16), int(h_a[4:6], 16)) if len(h_a) == 6 else (56, 189, 248)
-        stage_css = DARK_GLASS_STAGE_CSS.decode("utf-8")
-        if live_acc != "#38BDF8":
-            stage_css = stage_css.replace("#38BDF8", live_acc).replace("#38bdf8", live_acc).replace("rgba(56, 189, 248,", f"rgba({ar}, {ag}, {ab},")
         css = Gtk.CssProvider()
-        css.load_from_data(stage_css.encode("utf-8"))
+        css.load_from_data(build_stage_css(accent=live_acc, reduced_motion=is_reduced_motion_enabled()))
         disp = Gdk.Display.get_default()
         if disp is None:
             print("[awnix-stage] Gdk.Display.get_default() is None — exiting for systemd retry", flush=True)
@@ -3114,10 +3278,37 @@ def _run_daemon() -> int:
             "minimized_count": 0,
             "active_addrs": [],
             "peek_until": 0.0,
+            "pointer_inside": False,
             "refresh_pending": False,
+            "refresh_source_id": 0,
+            "peek_source_id": 0,
+            "last_activity_ts": time.monotonic(),
             "last_render_key": "",
             "expanded_desks": set(),
         }
+
+        motion_ctrl = Gtk.EventControllerMotion.new()
+
+        def _on_strip_enter(_ctrl: Any, _x: float, _y: float) -> None:
+            state["pointer_inside"] = True
+            if state["peek_until"] > 0.0:
+                state["peek_until"] = time.monotonic() + 2.5
+
+        def _call_sync_peek_timer() -> None:
+            _spt = state.get("sync_peek_timer")
+            if callable(_spt):
+                _spt()
+
+        def _on_strip_leave(_ctrl: Any) -> None:
+            state["pointer_inside"] = False
+            if state["peek_until"] > 0.0:
+                # Crisp 450ms post-leave grace so autohide/peek strips never linger as ghost overlays
+                state["peek_until"] = min(state["peek_until"], time.monotonic() + 0.45)
+                _call_sync_peek_timer()
+
+        motion_ctrl.connect("enter", _on_strip_enter)
+        motion_ctrl.connect("leave", _on_strip_leave)
+        shell.add_controller(motion_ctrl)
 
         _cairo_mod: Any = None
         try:
@@ -3188,21 +3379,43 @@ def _run_daemon() -> int:
                 cr.paint_with_alpha(alpha)
                 cr.restore()
             else:
-                # Sleek dark-glass window silhouette when thumbnail isn't cached yet
-                cr.set_source_rgba(0.09, 0.11, 0.15, alpha * 0.92)
-                cr.rectangle(x, y, w, 14)
+                # Original Aitherium Obsidian DarkGlass window silhouette (zero traffic-light clichés)
+                cr.set_source_rgba(0.047, 0.055, 0.075, alpha * 0.96)
+                cr.rectangle(x, y, w, 15.0)
                 cr.fill()
-                for di, dc in enumerate(((0.95, 0.42, 0.42), (0.96, 0.72, 0.28), (0.20, 0.83, 0.60))):
-                    cr.set_source_rgba(dc[0], dc[1], dc[2], alpha * 0.65)
-                    cr.arc(x + 9 + di * 8, y + 7, 2.1, 0.0, 6.2831853)
-                    cr.fill()
-                # Crisp Cairo vector emblem (never falls back to toy-font tofu rectangles)
+                # Subtle top specular glint & 1px header divider hairline
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha * 0.08)
+                cr.rectangle(x, y, w, 1.0)
+                cr.fill()
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha * 0.07)
+                cr.rectangle(x, y + 14.5, w, 1.0)
+                cr.fill()
+                # Left Aitherium diamond status pip + minimal titlebar bar stub
+                pip_x = x + 9.0
+                pip_y = y + 7.5
+                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.80)
+                cr.move_to(pip_x, pip_y - 2.6)
+                cr.line_to(pip_x + 2.6, pip_y)
+                cr.line_to(pip_x, pip_y + 2.6)
+                cr.line_to(pip_x - 2.6, pip_y)
+                cr.close_path()
+                cr.fill()
+                cr.set_source_rgba(0.95, 0.96, 0.98, alpha * 0.16)
+                _rounded_rect_path(cr, x + 16.0, y + 5.5, min(52.0, max(20.0, w * 0.30)), 4.0, 2.0)
+                cr.fill()
+                # Right-aligned monochrome geometric window bars (no red/amber/green dots)
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha * 0.18)
+                _rounded_rect_path(cr, x + w - 24.0, y + 6.5, 6.0, 2.0, 1.0)
+                cr.fill()
+                _rounded_rect_path(cr, x + w - 14.0, y + 5.5, 6.0, 4.0, 1.5)
+                cr.fill()
+                # Crisp Cairo vector Aitherium diamond emblem (zero toy-font tofu rectangles)
                 cx = x + w * 0.5
-                cy = y + 14.0 + (h - 14.0) * 0.5
-                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.22)
-                cr.arc(cx, cy, 13.0, 0.0, 6.2831853)
+                cy = y + 15.0 + (h - 15.0) * 0.5
+                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.16)
+                cr.arc(cx, cy, 13.5, 0.0, 6.2831853)
                 cr.fill()
-                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.72)
+                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.78)
                 cr.move_to(cx, cy - 7.0)
                 cr.line_to(cx + 7.0, cy)
                 cr.line_to(cx, cy + 7.0)
@@ -3250,7 +3463,7 @@ def _run_daemon() -> int:
             total_apps: int,
             fallback_glyphs: List[str],
         ) -> Gtk.Widget:
-            """Render a true macOS Stage Manager fanned multi-window visual stack in exact fixed dimensions."""
+            """Render an Aitherium Stage Manager fanned multi-window visual stack in exact fixed dimensions."""
             surfs = [_load_cairo_png(p) for p in (thumb_paths or [])[:3]]
             if _cairo_mod is not None:
                 da = Gtk.DrawingArea()
@@ -3354,7 +3567,7 @@ def _run_daemon() -> int:
         def _update_top_margin(*, has_staged: bool = True, has_desks: bool = False) -> None:
             if layer_shell is None or not layer_shell.is_supported():
                 return
-            mons = hypr_json(["monitors"]) or []
+            mons = _get_cached_monitors()
             mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
             if not mon:
                 return
@@ -3379,6 +3592,7 @@ def _run_daemon() -> int:
 
         def _render_strip(*, force: bool = False) -> bool:
             state["refresh_pending"] = False
+            state["refresh_source_id"] = 0
             mode = load_layout_mode()
             cfg = load_stage_config()
             autohide = bool(cfg.get("autohide", False))
@@ -3391,12 +3605,16 @@ def _run_daemon() -> int:
             if mode != "cascade":
                 if state["visible"]:
                     state["visible"] = False
+                    state["pointer_inside"] = False
                     win.set_visible(False)
                 state["last_render_key"] = ""
+                _call_sync_peek_timer()
                 return False
 
             aw_ws = hypr_json(["activeworkspace"]) or {}
             ws_id = int(aw_ws.get("id") or 1)
+            aw_win = hypr_json(["activewindow"]) or {}
+            focused_addr = str(aw_win.get("address") or "") if isinstance(aw_win, dict) else ""
             clients = hypr_json(["clients"]) or []
             active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
             minimized_wins = collect_workspace_minimized_state(ws_id, clients)
@@ -3406,7 +3624,7 @@ def _run_daemon() -> int:
             # Hide completely when any active window is fullscreen/maximized (fullscreen 1/2 or fullscreenClient)
             # OR overlaps the left Stage Strip zone (unless actively edge-peeking).
             now = time.monotonic()
-            peek_active = now < state["peek_until"]
+            peek_active = (now < state["peek_until"]) or bool(state["pointer_inside"])
             strip_right = STRIP_MARGIN_L + int(cfg.get("strip_width") or STRIP_W)
             hide_for_window = should_hide_stage_strip(
                 active_wins,
@@ -3431,12 +3649,16 @@ def _run_daemon() -> int:
             if not should_show:
                 if state["visible"]:
                     state["visible"] = False
+                    state["pointer_inside"] = False
                     win.set_visible(False)
+                _call_sync_peek_timer()
                 return False
 
             render_key = json.dumps({
                 "ws": ws_id,
                 "auto": autohide,
+                "focused": focused_addr,
+                "expanded": sorted(state["expanded_desks"]),
                 "active": [(c.get("address"), c.get("title")) for c in active_wins],
                 "staged": [
                     (
@@ -3467,6 +3689,7 @@ def _run_daemon() -> int:
                 ],
             })
             if not force and state["visible"] and render_key == state["last_render_key"]:
+                _call_sync_peek_timer()
                 return False
             state["last_render_key"] = render_key
 
@@ -3492,10 +3715,25 @@ def _run_daemon() -> int:
                     _, title = clean_app_label(cls, str(c.get("title") or ""), max_len=20)
                     chip = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                     chip.add_css_class("stage-active-chip")
+                    if addr and (addr == focused_addr or len(active_wins) == 1):
+                        chip.add_css_class("is-focused")
                     lbl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {title}", xalign=0.0)
                     lbl.add_css_class("stage-active-title")
                     lbl.set_ellipsize(Pango.EllipsizeMode.END)
                     lbl.set_hexpand(True)
+                    lbl.set_cursor_from_name("pointer")
+                    lbl.set_tooltip_text(f"Focus {title}")
+                    achip_click = Gtk.GestureClick.new()
+                    achip_click.connect(
+                        "pressed",
+                        lambda _g, _n, _x, _y, a=addr: _async_action(
+                            lambda: hypr_batch([
+                                f"dispatch alterzorder top,address:{a}",
+                                f"dispatch focuswindow address:{a}",
+                            ])
+                        ),
+                    )
+                    lbl.add_controller(achip_click)
                     chip.append(lbl)
                     b_pk = Gtk.Button(label="−")
                     b_pk.add_css_class("stage-mini-btn")
@@ -3544,14 +3782,20 @@ def _run_daemon() -> int:
                     foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                     meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
                     meta.set_hexpand(True)
+                    meta.set_cursor_from_name("pointer")
+                    tframe.set_cursor_from_name("pointer")
                     albl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {app_name}", xalign=0.0)
                     albl.add_css_class("stage-card-app")
                     albl.set_ellipsize(Pango.EllipsizeMode.END)
-                    tlbl = Gtk.Label(label=title, xalign=0.0)
-                    tlbl.add_css_class("stage-card-title")
-                    tlbl.set_ellipsize(Pango.EllipsizeMode.END)
                     meta.append(albl)
-                    meta.append(tlbl)
+                    if title.strip().lower() != app_name.strip().lower():
+                        tlbl = Gtk.Label(label=title, xalign=0.0)
+                        tlbl.add_css_class("stage-card-title")
+                        tlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                        meta.append(tlbl)
+                    card.set_tooltip_text(
+                        f"{title} · Left-click: Focus · Right-click or Shift+Click: Pair side-by-side · Middle-click: Close"
+                    )
                     foot.append(meta)
 
                     btn_pair = Gtk.Button(label="+")
@@ -3574,10 +3818,17 @@ def _run_daemon() -> int:
 
                     card.append(foot)
 
-                    # Click thumbnail / card body -> promote (Shift+Click -> pair!)
+                    # Click thumbnail / card body -> promote (Shift+Click or Right-click -> pair; Middle-click -> close)
                     click = Gtk.GestureClick.new()
+                    click.set_button(0)
 
                     def _on_card_click(gesture: Any, _n: int, _x: float, _y: float, a: str = addr) -> None:
+                        btn_num = int(gesture.get_current_button() or 1)
+                        if btn_num == 2:
+                            _async_action(
+                                lambda: _awnix_wm.close_window(a) if _awnix_wm is not None else hypr_batch([f"dispatch closewindow address:{a}"])
+                            )
+                            return
                         ev = gesture.get_current_event()
                         shift = False
                         if ev is not None:
@@ -3585,7 +3836,7 @@ def _run_daemon() -> int:
                                 shift = bool(ev.get_modifier_state() & Gdk.ModifierType.SHIFT_MASK)
                             except Exception:
                                 shift = False
-                        if shift:
+                        if btn_num == 3 or shift:
                             _async_action(lambda: pair_window_onto_stage(a))
                         else:
                             _async_action(lambda: stage_workspace(state["ws_id"], focus_addr=a))
@@ -3593,6 +3844,7 @@ def _run_daemon() -> int:
                     click.connect("pressed", _on_card_click)
                     tframe.add_controller(click)
                     meta_click = Gtk.GestureClick.new()
+                    meta_click.set_button(0)
                     meta_click.connect("pressed", _on_card_click)
                     meta.add_controller(meta_click)
 
@@ -3623,6 +3875,7 @@ def _run_daemon() -> int:
                         )
 
                         top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                        top_row.set_cursor_from_name("pointer")
                         mbadge = Gtk.Label(label="⬇ UNHOMED" if is_orphan else "⬇ MINIMIZED", xalign=0.0)
                         mbadge.add_css_class("stage-min-badge")
                         top_row.append(mbadge)
@@ -3638,6 +3891,7 @@ def _run_daemon() -> int:
                         mtlbl.add_css_class("stage-card-title")
                         mtlbl.set_ellipsize(Pango.EllipsizeMode.END)
                         mtlbl.set_hexpand(True)
+                        mtlbl.set_cursor_from_name("pointer")
                         mfoot.append(mtlbl)
 
                         mbtn_pair = Gtk.Button(label="+")
@@ -3663,8 +3917,15 @@ def _run_daemon() -> int:
                         mcard.append(mfoot)
 
                         mclick = Gtk.GestureClick.new()
+                        mclick.set_button(0)
 
                         def _on_min_click(gesture: Any, _n: int, _x: float, _y: float, a: str = maddr) -> None:
+                            btn_num = int(gesture.get_current_button() or 1)
+                            if btn_num == 2:
+                                _async_action(
+                                    lambda: _awnix_wm.close_window(a) if _awnix_wm is not None else hypr_batch([f"dispatch closewindow address:{a}"])
+                                )
+                                return
                             ev = gesture.get_current_event()
                             shift = False
                             if ev is not None:
@@ -3672,11 +3933,12 @@ def _run_daemon() -> int:
                                     shift = bool(ev.get_modifier_state() & Gdk.ModifierType.SHIFT_MASK)
                                 except Exception:
                                     shift = False
-                            _async_action(lambda: restore_minimized_onto_stage(a, ws_id=state["ws_id"], pair=shift))
+                            _async_action(lambda: restore_minimized_onto_stage(a, ws_id=state["ws_id"], pair=(btn_num == 3 or shift)))
 
                         mclick.connect("pressed", _on_min_click)
                         top_row.add_controller(mclick)
                         mt_click = Gtk.GestureClick.new()
+                        mt_click.set_button(0)
                         mt_click.connect("pressed", _on_min_click)
                         mtlbl.add_controller(mt_click)
 
@@ -3716,6 +3978,7 @@ def _run_daemon() -> int:
                     # 1. Clickable Desktop Header: [D1] Desktop 1   (3 apps)
                     dhdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
                     dhdr.add_css_class("stage-desk-hdr")
+                    dhdr.set_cursor_from_name("pointer")
                     dhdr.set_tooltip_text(
                         f"Desktop {ows_id} ({total_apps} {'app' if total_apps == 1 else 'apps'}): {all_names} — click to switch"
                     )
@@ -3734,8 +3997,9 @@ def _run_daemon() -> int:
                     dhdr.add_controller(hdr_click)
                     dcard.append(dhdr)
 
-                    # 2. True Fanned Multi-Window Visual Stack Deck (macOS Stage Manager style — up to 3 overlapping window cards)
+                    # 2. Aitherium Stage Manager Fanned Multi-Window Visual Stack Deck (up to 3 overlapping window cards)
                     deck = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+                    deck.set_cursor_from_name("pointer")
                     deck.set_tooltip_text(f"Switch to Desktop {ows_id} ({all_names})")
                     deck.append(
                         _make_desktop_stack_widget(
@@ -3764,6 +4028,7 @@ def _run_daemon() -> int:
                     slbl.add_css_class("stage-desk-app-lbl")
                     slbl.set_ellipsize(Pango.EllipsizeMode.END)
                     slbl.set_hexpand(True)
+                    slbl.set_cursor_from_name("pointer")
                     s_click = Gtk.GestureClick.new()
                     s_click.connect("pressed", lambda _g, _n, _x, _y, fn=_switch_desktop: _async_action(fn))
                     slbl.add_controller(s_click)
@@ -3780,7 +4045,7 @@ def _run_daemon() -> int:
                             else:
                                 state["expanded_desks"].add(wid)
                             state["last_render_key"] = ""
-                            GLib.idle_add(_refresh_strip)
+                            GLib.idle_add(lambda: (_render_strip(force=True), False)[1])
 
                         exp_btn.connect("clicked", _toggle_desk_expand)
                         summary_row.append(exp_btn)
@@ -3799,6 +4064,7 @@ def _run_daemon() -> int:
 
                         arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
                         arow.add_css_class("stage-desk-app-row")
+                        arow.set_cursor_from_name("pointer")
                         if oact:
                             arow.add_css_class("is-active")
                         state_desc = "active" if oact else ("staged" if ostg else "minimized")
@@ -3868,13 +4134,21 @@ def _run_daemon() -> int:
 
             state["visible"] = True
             win.set_visible(True)
+            _call_sync_peek_timer()
             return False
 
         def _schedule_refresh(*, force: bool = False, delay_ms: int = 40) -> None:
             if state["refresh_pending"] and not force:
                 return
+            prev_sid = int(state.get("refresh_source_id") or 0)
+            if prev_sid:
+                try:
+                    GLib.source_remove(prev_sid)
+                except Exception:
+                    pass
+                state["refresh_source_id"] = 0
             state["refresh_pending"] = True
-            GLib.timeout_add(delay_ms, lambda: _render_strip(force=force))
+            state["refresh_source_id"] = GLib.timeout_add(delay_ms, lambda: _render_strip(force=force))
 
         def _async_action(fn: Any) -> None:
             def _worker() -> None:
@@ -3892,6 +4166,7 @@ def _run_daemon() -> int:
             save_stage_config(cfg)
             if not cfg["autohide"]:
                 state["peek_until"] = 0.0
+            _call_sync_peek_timer()
             _async_action(lambda: stage_workspace(state["ws_id"]) if load_layout_mode() == "cascade" else None)
 
         btn_auto.connect("clicked", _toggle_autohide)
@@ -3939,7 +4214,7 @@ def _run_daemon() -> int:
                 act_now, _ = collect_workspace_stage_state(ws_now, cls_now)
                 if not act_now:
                     return
-                mons_now = hypr_json(["monitors"]) or []
+                mons_now = _get_cached_monitors()
                 now_m = time.monotonic()
                 for c in act_now[:2]:
                     tp = _thumb_path_for_client(c)
@@ -3998,6 +4273,10 @@ def _run_daemon() -> int:
                         buf += chunk.decode("utf-8", errors="ignore")
                         while "\n" in buf:
                             line, buf = buf.split("\n", 1)
+                            if line.startswith(("focusedmon>>", "focusedmonv2>>", "monitoradded>>", "monitoraddedv2>>", "monitorremoved>>", "monitorremovedv2>>", "configreloaded>>")):
+                                invalidate_monitor_cache()
+                            if line.startswith(("workspace>>", "workspacev2>>", "activewindowv2>>", "openwindow>>", "closewindow>>", "movewindow>>", "movewindowv2>>", "fullscreen>>")):
+                                state["last_activity_ts"] = time.monotonic()
                             if line.startswith("closewindow>>"):
                                 raw_c = line.split(">>", 1)[1].strip()
                                 if raw_c:
@@ -4214,30 +4493,49 @@ def _run_daemon() -> int:
                 except OSError:
                     time.sleep(1.5)
 
-        # Left-edge hover peek poller: works in autohide mode AND whenever pinned strip is hidden
-        # behind a wide/maximized window while staged windows exist (so staged windows are NEVER trapped!).
+        # Demand-driven left-edge hover peek poller: disarms to 0 wakeups/s when not needed
+        # (tile mode, or pinned strip visible, or 0 staged items), and uses cached monitor geometry
+        # (zero 6.25Hz hyprctl monitors -j IPC or disk JSON re-reads).
+        def _needs_peek_polling() -> bool:
+            cfg = load_stage_config()
+            return needs_peek_polling(
+                mode=load_layout_mode(),
+                autohide=bool(cfg.get("autohide", False)),
+                staged_count=int(state.get("staged_count") or 0),
+                minimized_count=int(state.get("minimized_count") or 0),
+                strip_visible=bool(state.get("visible")),
+                peek_until=float(state.get("peek_until") or 0.0),
+                now=time.monotonic(),
+            )
+
         def _autohide_peek_tick() -> bool:
-            if load_layout_mode() != "cascade":
-                return True
+            now_m = time.monotonic()
+            if (not state["visible"]) and state["peek_until"] > 0.0 and now_m >= state["peek_until"]:
+                state["peek_until"] = 0.0
+            if not _needs_peek_polling():
+                state["peek_source_id"] = 0
+                return False
             cfg = load_stage_config()
             autohide = bool(cfg.get("autohide", False))
-            strip_items = int(state.get("staged_count") or 0) + int(state.get("minimized_count") or 0)
-            hidden_with_staged = (not autohide) and (strip_items > 0) and (not state["visible"] or time.monotonic() < state["peek_until"])
-            if not autohide and not hidden_with_staged:
-                return True
             raw = hypr_socket_cmd("cursorpos", timeout=0.15)
             if raw and "," in raw:
                 try:
                     cx = int(raw.split(",", 1)[0].strip())
-                    if cx <= 8 and not state["visible"]:
-                        state["peek_until"] = time.monotonic() + 3.5
+                    mons_now = _get_cached_monitors()
+                    mon_now = next((m for m in mons_now if m.get("focused")), mons_now[0] if mons_now else None)
+                    mon_x = int((mon_now or {}).get("x") or 0)
+                    rel_x = cx - mon_x
+                    if 0 <= rel_x <= 8 and not state["visible"]:
+                        state["peek_until"] = time.monotonic() + 3.0
+                        state["last_activity_ts"] = time.monotonic()
                         _schedule_refresh(force=True, delay_ms=10)
-                    elif state["visible"] and cx <= (STRIP_W + 24) and time.monotonic() < state["peek_until"]:
-                        state["peek_until"] = time.monotonic() + 1.4
-                    elif state["visible"] and cx > (STRIP_W + 32) and state["peek_until"] > 0.0 and time.monotonic() >= state["peek_until"]:
+                    elif state["visible"] and (state["pointer_inside"] or (0 <= rel_x <= (STRIP_W + 24))) and time.monotonic() < state["peek_until"]:
+                        state["peek_until"] = time.monotonic() + 1.2
+                    elif state["visible"] and (not state["pointer_inside"]) and rel_x > (STRIP_W + 32) and state["peek_until"] > 0.0 and time.monotonic() >= state["peek_until"]:
                         state["peek_until"] = 0.0
                         if autohide:
                             state["visible"] = False
+                            state["pointer_inside"] = False
                             win.set_visible(False)
                         else:
                             _schedule_refresh(force=True, delay_ms=10)
@@ -4245,14 +4543,35 @@ def _run_daemon() -> int:
                     pass
             return True
 
-        GLib.timeout_add(160, _autohide_peek_tick)
+        def _sync_peek_timer() -> None:
+            want = _needs_peek_polling()
+            cur_id = int(state.get("peek_source_id") or 0)
+            if want and not cur_id:
+                state["peek_source_id"] = GLib.timeout_add(200, _autohide_peek_tick)
+            elif (not want) and cur_id:
+                try:
+                    GLib.source_remove(cur_id)
+                except Exception:
+                    pass
+                state["peek_source_id"] = 0
+
+        state["sync_peek_timer"] = _sync_peek_timer
+        _sync_peek_timer()
 
         def _periodic_active_thumb_tick() -> bool:
-            if load_layout_mode() == "cascade":
+            if should_run_periodic_thumb_capture(
+                mode=load_layout_mode(),
+                capture_enabled=bool(load_stage_config().get("capture_thumbnails", True)),
+                strip_visible=bool(state.get("visible")),
+                staged_count=int(state.get("staged_count") or 0),
+                minimized_count=int(state.get("minimized_count") or 0),
+                last_activity_ts=float(state.get("last_activity_ts") or 0.0),
+                now=time.monotonic(),
+            ):
                 threading.Thread(target=_capture_active_stage_thumbs, daemon=True).start()
             return True
 
-        GLib.timeout_add_seconds(10, _periodic_active_thumb_tick)
+        GLib.timeout_add_seconds(20, _periodic_active_thumb_tick)
 
         # IPC command handler
         def _handle_ipc_cmd(msg: Dict[str, Any]) -> Dict[str, Any]:

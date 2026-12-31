@@ -38,6 +38,9 @@ const STATUS_ORDER = Object.freeze({
   // session_directory.NEEDS_OWNER: the daemon's "maybe blocked" -- still the owner's first look.
   "blocked?": 2,
   working: 3,
+  busy: 3,
+  running: 3,
+  thinking: 3,
   idle: 4,
 });
 const HIDDEN_STATUS = new Set(["exited", "dead", "ended"]);
@@ -49,8 +52,56 @@ const STATUS_TEXT = Object.freeze({
   "waiting-input": "needs you",
   "blocked?": "maybe blocked",
   working: "working",
+  busy: "working",
+  running: "working",
+  thinking: "working",
   idle: "idle",
 });
+
+/** Canonical fairy/panel status ring tone for a session status. */
+function sessionRingTone(status) {
+  const s = String(status == null ? "" : status).trim().toLowerCase();
+  if (NEEDS_OWNER.includes(s)) return "waiting";
+  if (s === "working" || s === "busy" || s === "running" || s === "thinking") return "working";
+  return "idle";
+}
+
+/** Intuitive 1-click quick actions for a live agent session (summon / focus / mute / dismiss). */
+function sessionQuickActions(session, { muted = false, summoned = false } = {}) {
+  const who = clip((session && (session.title || session.id)) || "Session", 60);
+  const isMuted = Boolean(muted);
+  const isSummoned = Boolean(summoned);
+  return [
+    {
+      id: "focus",
+      label: "Focus",
+      shortcut: "Enter",
+      active: false,
+      ariaLabel: `Focus ${who}`,
+    },
+    {
+      id: "summon",
+      label: isSummoned ? "On stage" : "Summon",
+      shortcut: "S",
+      active: isSummoned,
+      ariaLabel: isSummoned ? `${who} is on stage` : `Summon ${who} companion`,
+    },
+    {
+      id: "mute",
+      label: isMuted ? "Unmute" : "Mute",
+      shortcut: "M",
+      active: isMuted,
+      ariaLabel: isMuted ? `Unmute ${who}` : `Mute ${who}`,
+    },
+    {
+      id: "dismiss",
+      label: "Dismiss",
+      shortcut: "D",
+      active: false,
+      ariaLabel: `Dismiss ${who}`,
+    },
+  ];
+}
 
 function clip(value, n = TEXT_MAX) {
   const s = String(value == null ? "" : value).replace(/\s+/g, " ").trim();
@@ -76,6 +127,7 @@ function shapeSession(row) {
     harness: clip(row.harness || "", 40),
     status,
     statusText: STATUS_TEXT[status] || status,
+    statusRing: sessionRingTone(status),
     summary: clip(row.last_activity_summary || ""),
     goal: clip(focus.goal || ""),
     next: clip(focus.next || ""),
@@ -268,6 +320,11 @@ function createAgentsSource({
       }
       return checkAnswer(cards, id, choice);
     },
+    /** Drop the cached sessions read so an explicit owner refresh or action reads fresh state. */
+    invalidate() {
+      cached = null;
+      cachedAt = 0;
+    },
   };
   if (typeof answer === "function") {
     source.answer = async (id, choice, parent) => {
@@ -295,6 +352,8 @@ module.exports = {
   MAX_SESSIONS,
   MAX_CARDS,
   MAX_ROOM,
+  sessionRingTone,
+  sessionQuickActions,
   shapeSession,
   shapeSessions,
   shapeCard,

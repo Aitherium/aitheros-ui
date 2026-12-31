@@ -47,7 +47,7 @@ def _short(text: str, limit: int = 22) -> str:
     clean = " ".join(str(text or "").split()).strip()
     if len(clean) <= limit:
         return clean
-    return clean[: max(4, limit - 1)].rstrip() + "…"
+    return clean[: max(4, limit - 1)].rstrip(" ,;:-") + "…"
 
 
 def _genesis_urls() -> List[str]:
@@ -269,14 +269,22 @@ def format_waybar_payload(state: Dict[str, Any], *, now: Optional[float] = None)
     if cls == "running":
         short_lbl = _short(label or "Aither working", 22)
         text = f"✦ {short_lbl}" if running_cnt <= 1 else f"✦ {short_lbl} (+{running_cnt - 1})"
-        hdr = f"AitherMesh · Running ({node_id})" if node_id else "AitherMesh · Running"
+        if running_cnt > 1:
+            hdr = f"AitherMesh · {running_cnt} active tasks"
+        elif node_id:
+            hdr = f"AitherMesh · Running ({node_id})"
+        else:
+            hdr = "AitherMesh · Running"
         tip_lines.append(hdr)
         if running_map:
-            for item in list(running_map.values())[:4]:
+            items = list(running_map.values())
+            for item in items[:4]:
                 if isinstance(item, dict):
                     ilbl = str(item.get("label") or "Working…").strip()
                     inode = str(item.get("node_id") or "").strip()
                     tip_lines.append(f"• {ilbl}" + (f" [{inode}]" if inode else ""))
+            if len(items) > 4:
+                tip_lines.append(f"• +{len(items) - 4} more active")
         elif detail:
             tip_lines.append(detail[:160])
     elif cls == "nudge":
@@ -297,12 +305,12 @@ def format_waybar_payload(state: Dict[str, Any], *, now: Optional[float] = None)
 
     meta_bits: List[str] = []
     if sid:
-        meta_bits.append(f"Thread: {sid}")
+        meta_bits.append(f"Thread: {_short(sid, 24)}")
     if speaker:
         meta_bits.append(f"Speaker: {speaker}")
     if meta_bits:
         tip_lines.append(" · ".join(meta_bits))
-    tip_lines.append("Click: Open Aither (app.aitherium.com)")
+    tip_lines.append("Left-click: Open Aither (app.aitherium.com) · Right-click: Mission Control")
 
     return {
         "text": _pango_escape(text),

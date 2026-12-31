@@ -39,11 +39,42 @@
   --text-2xl: calc(24px * var(--ui-scale));
   --text-3xl: calc(30px * var(--ui-scale));
   --radius: 0.5rem;
-  --fk-bg: #050507;
-  --fk-ink: #EDEFF5;
-  --fk-dim: rgba(237,239,245,.55);
-  --fk-hairline: rgba(255,255,255,.08);
-  --fk-raise: rgba(255,255,255,.025);
+  /* Canonical Obsidian DarkGlass radius scale */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  /* Canonical Obsidian DarkGlass surface, hairline & semantic tokens */
+  --dg-canvas: #07080b;
+  --dg-base: #090b10;
+  --dg-surface: #0c0e13;
+  --dg-elevated: #141824;
+  --dg-border-subtle: rgba(255, 255, 255, 0.06);
+  --dg-border: rgba(255, 255, 255, 0.09);
+  --dg-border-hover: rgba(255, 255, 255, 0.18);
+  --dg-specular: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --dg-ink: #f1f5f9;
+  --dg-dim: #94a3b8;
+  --dg-muted: #7b8ba1;
+  --dg-ok: #34d399;
+  --dg-warn: #f5a642;
+  --dg-danger: #f87171;
+  --dg-accent-aither: #38bdf8;
+  --dg-accent-hearth: #f5a642;
+  --dg-accent-uprize: #34d399;
+  --dg-accent-fairies: #e8b04a;
+  /* Canonical fluid motion tokens (smooth deceleration, zero bounce jitter) */
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.2, 0.92, 0.28, 1.04);
+  --dur-fast: 140ms;
+  --dur-pop: 180ms;
+  --dur-panel: 220ms;
+  --fk-bg: #07080b;
+  --fk-ink: #f1f5f9;
+  --fk-dim: rgba(237,239,245,.68);
+  --fk-hairline: rgba(255,255,255,.09);
+  --fk-raise: rgba(255,255,255,.03);
   --brand-sky: #B0DAFF;
   --brand-sky-soft: #C3D4F6;
   --brand-blush: #F9C6DD;
@@ -167,11 +198,11 @@
 }
 
 [data-theme="family"], [data-theme="dark-glass"] {
-  --fk-bg: #050507;
-  --fk-ink: #EDEFF5;
-  --fk-dim: rgba(237,239,245,.55);
-  --fk-hairline: rgba(255,255,255,.08);
-  --fk-raise: rgba(255,255,255,.025);
+  --fk-bg: #07080b;
+  --fk-ink: #f1f5f9;
+  --fk-dim: rgba(237,239,245,.68);
+  --fk-hairline: rgba(255,255,255,.09);
+  --fk-raise: rgba(255,255,255,.03);
   --fk-accent: #B0DAFF;
 }
 
@@ -275,14 +306,32 @@ body {
   font-size: var(--text-base);
   -webkit-font-smoothing: antialiased;
 }
-code, kbd, pre, samp, .mono { font-family: var(--font-mono); }
+code, kbd, pre, samp, .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 ::selection { background: color-mix(in oklch, var(--theme-accent), transparent 60%); }
+
+/* Reduced-motion support across every desk pane and surface */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+[data-reduce-motion="true"] *,
+[data-reduce-motion="true"] *::before,
+[data-reduce-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
 
 /* Scrollbars: the OS-white default inside a dark pane was one of the things that
    made the console read as unfinished (owner screenshots, 2026-09-20). */
 * { scrollbar-width: thin; scrollbar-color: var(--surface-700) transparent; }
-::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb {
   background: var(--surface-700);

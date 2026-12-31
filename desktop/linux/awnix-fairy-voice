@@ -29,6 +29,7 @@ import base64
 import fcntl
 import json
 import math
+import operator
 import os
 import queue
 import re
@@ -47,6 +48,8 @@ import urllib.request
 import wave
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 _FV_SELF_DIR = str(Path(__file__).resolve().parent)
 if _FV_SELF_DIR in sys.path:
@@ -791,6 +794,27 @@ def _test_voice_profile(duration_s: float = 3.0, unmute: bool = False) -> Dict[s
     }
 FAIRY_PLAY_PID_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "awnix-fairy-play.pid"
 _EXT_CALL_CACHE: Dict[str, Any] = {"ts": 0.0, "busy": False, "app": ""}
+_MIC_MUTE_CACHE: Dict[str, Any] = {"ts": 0.0, "muted": False}
+_VOICE_ROOM_CACHE: Dict[str, Any] = {"ts": 0.0, "active": False}
+
+
+def compute_idle_backoff_s(streak: int, *, base_s: float = 1.0, max_s: float = 5.0) -> float:
+    """Smooth exponential backoff for idle/muted polling loops without sacrificing wake responsiveness."""
+    n = max(0, min(int(streak), 8))
+    base = max(0.25, float(base_s))
+    cap = max(base, float(max_s))
+    return round(min(cap, base * (1.5 ** n)), 3)
+
+
+def _sleep_interruptible(stop: Dict[str, Any], seconds: float) -> None:
+    wait_s = max(0.0, float(seconds))
+    if wait_s <= 0.0:
+        return
+    ev = stop.get("event") if isinstance(stop, dict) else None
+    if isinstance(ev, threading.Event):
+        ev.wait(wait_s)
+        return
+    time.sleep(wait_s)
 VOICE_BIN = Path.home() / ".local/bin/awnix-voice"
 CLOUD_DECISIONS_URL = os.environ.get("AITHER_CLOUD_DECISIONS_URL", "https://app.aitherium.com/api/decisions")
 HOME_SENTINEL_BASE = os.environ.get("AITHER_HOME_SENTINEL_URL", "https://app.aitherium.com/api/tutor").rstrip("/")
@@ -1978,10 +2002,11 @@ def _is_external_mic_busy(
     return (False, "")
 
 
-def _cached_external_call_busy(force: bool = False) -> Tuple[bool, str]:
-    """Cached wrapper over _is_external_mic_busy (2s TTL) to avoid spawning pw-dump excessively."""
+def _cached_external_call_busy(force: bool = False, ttl_s: float = 3.0) -> Tuple[bool, str]:
+    """Cached wrapper over _is_external_mic_busy (default 3s TTL, longer when idle) to avoid spawning pw-dump excessively."""
     now = time.monotonic()
-    if not force and (now - float(_EXT_CALL_CACHE.get("ts") or 0.0)) < 2.0:
+    eff_ttl = max(0.5, float(ttl_s))
+    if not force and (now - float(_EXT_CALL_CACHE.get("ts") or 0.0)) < eff_ttl:
         return (bool(_EXT_CALL_CACHE.get("busy")), str(_EXT_CALL_CACHE.get("app") or ""))
     busy, app = _is_external_mic_busy()
     _EXT_CALL_CACHE["ts"] = now
@@ -2850,17 +2875,14 @@ def _mesh_continuous_thread_worker(speech_q: "queue.Queue[Tuple[Any, ...]]", sto
                         "kind": kind,
                         "label": host,
                         "focused": True,
-                        "mic_live": not _is_mic_muted(),
+                        "mic_live": not _cached_is_mic_muted(ttl_s=2.0),
                         "audio_capable": True,
                     },
                     timeout=5.0,
                 )
             except Exception:
                 pass
-            for _ in range(30):
-                if (stop.get("flag") or stop.get("stop")):
-                    return
-                time.sleep(1.0)
+            _sleep_interruptible(stop, 30.0)
 
     threading.Thread(target=_heartbeat_loop, daemon=True, name="fairy-mesh-presence").start()
 
@@ -3604,6 +3626,30 @@ def _is_mic_muted() -> bool:
         return "[MUTED]" in out
     except Exception:
         return False
+
+
+def _cached_is_mic_muted(ttl_s: float = 1.5, *, force: bool = False) -> bool:
+    """Cached wrapper over _is_mic_muted to avoid forking wpctl on every 20ms audio frame."""
+    now = time.monotonic()
+    eff_ttl = max(0.2, float(ttl_s))
+    if not force and (now - float(_MIC_MUTE_CACHE.get("ts") or 0.0)) < eff_ttl:
+        return bool(_MIC_MUTE_CACHE.get("muted"))
+    muted = bool(_is_mic_muted())
+    _MIC_MUTE_CACHE["ts"] = now
+    _MIC_MUTE_CACHE["muted"] = muted
+    return muted
+
+
+def _cached_voice_room_active(ttl_s: float = 0.5, *, force: bool = False) -> bool:
+    """Cached wrapper over _voice_room_active to avoid repeated stat/JSON reads inside 20ms audio loops."""
+    now = time.monotonic()
+    eff_ttl = max(0.1, float(ttl_s))
+    if not force and (now - float(_VOICE_ROOM_CACHE.get("ts") or 0.0)) < eff_ttl:
+        return bool(_VOICE_ROOM_CACHE.get("active"))
+    active = bool(_voice_room_active())
+    _VOICE_ROOM_CACHE["ts"] = now
+    _VOICE_ROOM_CACHE["active"] = active
+    return active
 
 
 def _osd(title: str, body: str) -> None:
@@ -7549,7 +7595,7 @@ def _frame_rms(pcm: bytes) -> float:
     arr.frombytes(pcm)
     if not arr:
         return 0.0
-    s = sum(x * x for x in arr)
+    s = sum(map(operator.mul, arr, arr))
     return math.sqrt(s / len(arr))
 
 
@@ -7829,8 +7875,8 @@ def _voice_room_active() -> bool:
 
 def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) -> Optional[str]:
     _LAST_ACOUSTIC["raw_pcm"] = b""
-    if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _voice_room_active():
-        time.sleep(0.5)
+    if _cached_is_mic_muted(ttl_s=1.5) or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _cached_voice_room_active(ttl_s=0.5):
+        time.sleep(1.0)
         return None
     proc = subprocess.Popen(
         ["pw-record", "--rate", str(SAMPLE_RATE), "--channels", "1", "--format", "s16", "-"],
@@ -7849,7 +7895,11 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
         thresh = 520.0
         metric_tick = 0
         while (time.monotonic() - t0) < max_wait_s:
-            if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _voice_room_active():
+            if _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
+                return None
+            # Gate wpctl/voice-room checks to ~2 Hz (every 25 x 20ms frames) with 1.5s wpctl TTL,
+            # preventing 50 forks/sec (180k/hr) inside the hot audio loop while keeping wake latency 20ms.
+            if (metric_tick % 25) == 0 and (_cached_is_mic_muted(ttl_s=1.5) or _cached_voice_room_active(ttl_s=0.5)):
                 return None
             chunk = proc.stdout.read(FRAME_BYTES)
             if not chunk or len(chunk) < FRAME_BYTES:
@@ -7952,7 +8002,7 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
     last_post = 0.0
     spike_ms = 0
 
-    def _consume_level(db_rms: float, db_peak: float) -> None:
+    def _consume_level(db_rms: float, db_peak: float, *, step_ms: int = 250) -> None:
         nonlocal floor_db, quiet_since, last_post, spike_ms
         if db_rms < floor_db + 6.0:
             floor_db = floor_db * 0.96 + db_rms * 0.04
@@ -7963,7 +8013,7 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
         if db_rms >= max(-45.0, floor_db + 10.0):
             quiet_since = now_m
         quiet_s = max(0.0, now_m - quiet_since)
-        spike_ms = (spike_ms + 250) if is_loud else 0
+        spike_ms = (spike_ms + step_ms) if is_loud else 0
         hp = _home_presence_state()
         urgent_spike = is_loud and spike_ms >= 250 and bool(hp.get("acoustic_guard_armed"))
         if urgent_spike or (now_m - last_post) >= 30.0:
@@ -7974,18 +8024,22 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
                 duration_ms=spike_ms,
             )
 
+    idle_streak = 0
     while not stop["flag"]:
-        ext_busy, _ = _cached_external_call_busy()
-        if _is_mic_muted() or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy or _voice_room_active():
-            time.sleep(2.0)
+        ext_busy, _ = _cached_external_call_busy(ttl_s=4.0)
+        if _cached_is_mic_muted(ttl_s=2.0) or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or not _alerts_enabled() or ext_busy or _cached_voice_room_active(ttl_s=1.0):
+            _sleep_interruptible(stop, compute_idle_backoff_s(idle_streak, base_s=2.0, max_s=8.0))
+            idle_streak += 1
             continue
+        idle_streak = 0
         # Reuse primary listener audio metrics when active — zero duplicate pw-record CPU waste!
         if (time.monotonic() - float(_LIVE_AUDIO_METRICS.get("ts") or 0.0)) < 1.5:
             _consume_level(
                 float(_LIVE_AUDIO_METRICS.get("rms_db", -60.0)),
                 float(_LIVE_AUDIO_METRICS.get("peak_db", -60.0)),
+                step_ms=500,
             )
-            time.sleep(0.25)
+            _sleep_interruptible(stop, 0.5)
             continue
         proc = None
         try:
@@ -7997,14 +8051,14 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
             chunk_n = SAMPLE_RATE // 4  # 250ms window
             chunk_bytes = chunk_n * 2
             while not stop["flag"]:
-                ext_busy_in, _ = _cached_external_call_busy()
+                ext_busy_in, _ = _cached_external_call_busy(ttl_s=4.0)
                 if (
-                    _is_mic_muted()
+                    _cached_is_mic_muted(ttl_s=2.0)
                     or _SPEAKING_EV.is_set()
                     or time.monotonic() < _LAST_SPOKE_MONO
                     or not _alerts_enabled()
                     or ext_busy_in
-                    or _voice_room_active()
+                    or _cached_voice_room_active(ttl_s=1.0)
                     or (time.monotonic() - float(_LIVE_AUDIO_METRICS.get("ts") or 0.0)) < 1.0
                 ):
                     break
@@ -8013,13 +8067,13 @@ def _ambient_sentinel_worker(stop: Dict[str, bool]) -> None:
                     break
                 arr = array.array("h")
                 arr.frombytes(buf)
-                rms = math.sqrt(sum(x * x for x in arr) / max(1, len(arr)))
+                rms = math.sqrt(sum(map(operator.mul, arr, arr)) / max(1, len(arr)))
                 peak = max((abs(x) for x in arr), default=1)
                 db_rms = 20.0 * math.log10(max(1.0, rms) / 32768.0)
                 db_peak = 20.0 * math.log10(max(1.0, float(peak)) / 32768.0)
-                _consume_level(db_rms, db_peak)
+                _consume_level(db_rms, db_peak, step_ms=250)
         except Exception:
-            time.sleep(4.0)
+            _sleep_interruptible(stop, 5.0)
         finally:
             if proc is not None:
                 try:
@@ -9183,9 +9237,15 @@ def main(argv: List[str]) -> int:
             )
         return 0
 
-    stop = {"flag": False}
-    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("flag", True))
-    signal.signal(signal.SIGINT, lambda *_: stop.__setitem__("flag", True))
+    stop_ev = threading.Event()
+    stop: Dict[str, Any] = {"flag": False, "event": stop_ev}
+
+    def _request_stop(*_args: Any) -> None:
+        stop["flag"] = True
+        stop_ev.set()
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
 
     # Replace boring mako notifications with fly-in visual fairies while fairies are enabled!
     last_mako_state: List[Optional[bool]] = [None]
@@ -9197,7 +9257,7 @@ def main(argv: List[str]) -> int:
     def _speech_worker() -> None:
         while not stop["flag"]:
             try:
-                item = speech_q.get(timeout=0.5)
+                item = speech_q.get(timeout=1.5)
             except queue.Empty:
                 continue
             try:
@@ -9337,7 +9397,10 @@ def main(argv: List[str]) -> int:
 
     def _bubble_reconcile_worker() -> None:
         while not stop["flag"]:
-            time.sleep(4.0)
+            has_bubble = BUBBLE_STATE_FILE.is_file()
+            _sleep_interruptible(stop, 4.0 if has_bubble else 8.0)
+            if stop["flag"]:
+                break
             if not BUBBLE_STATE_FILE.is_file():
                 bubble_miss_counts.clear()
                 continue
@@ -9355,11 +9418,13 @@ def main(argv: List[str]) -> int:
         """Subscribe to awnix-contextd SSE for awpredict vision.attention_flagged cues."""
         nonlocal convo_until, convo_mode
         last_nudge_mono = 0.0
+        err_streak = 0
         _NUDGE_CUES = {"waving", "holding_up_fingers", "showing_object", "error_dialog", "build_failed", "terminal_traceback"}
         while not stop["flag"]:
             try:
                 req = urllib.request.Request(CONTEXTD_EVENTS_URL, headers={"Accept": "text/event-stream"})
                 with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    err_streak = 0
                     cur_event = ""
                     for raw_ln in resp:
                         if stop["flag"]:
@@ -9406,38 +9471,57 @@ def main(argv: List[str]) -> int:
                                     convo_mode = "free"
                                     convo_until = max(convo_until, time.monotonic() + FOLLOWUP_WINDOW_S)
             except Exception:
-                time.sleep(3.0)
+                _sleep_interruptible(stop, compute_idle_backoff_s(err_streak, base_s=3.0, max_s=20.0))
+                err_streak += 1
 
     threading.Thread(target=_vision_attention_watcher, daemon=True, name="fairy-vision-sse").start()
 
     last_call_state: List[Optional[bool]] = [None]
+    idle_streak = 0
+    last_card_fetch_mono = 0.0
+    cached_raw_cards: List[Dict[str, Any]] = []
+    cached_fetch_ok = False
 
     while not stop["flag"]:
         now = time.monotonic()
         cur_enabled = _alerts_enabled()
-        ext_busy, ext_app = _cached_external_call_busy()
+        ext_busy, ext_app = _cached_external_call_busy(ttl_s=5.0 if idle_streak > 0 else 3.0)
         if cur_enabled != last_mako_state[0]:
             _sync_mako_fairy_mode(cur_enabled and not ext_busy)
             last_mako_state[0] = cur_enabled
             _signal_waybar_dnd()
+            idle_streak = 0
         if ext_busy != last_call_state[0]:
             last_call_state[0] = ext_busy
             _sync_mako_fairy_mode(cur_enabled and not ext_busy)
             _signal_waybar_dnd()
+            idle_streak = 0
             if ext_busy:
                 print(f"[awnix-fairy-voice] active call/camera detected ({ext_app}) — auto-muting fairy speech & mic", flush=True)
             else:
                 print("[awnix-fairy-voice] call/camera ended — fairy voice ready", flush=True)
         if now < paused_until:
-            time.sleep(1.5)
+            _sleep_interruptible(stop, min(max(1.0, paused_until - now), 4.0))
             continue
 
+        mic_muted = _cached_is_mic_muted(ttl_s=2.0 if idle_streak > 0 else 1.5)
+        dictate_active = _is_dictate_active()
+        is_idle_muted = (not cur_enabled) or mic_muted or dictate_active or ext_busy
+
         skipped_ids = {k: v for k, v in skipped_ids.items() if v > now}
+        card_poll_s = 12.0 if is_idle_muted else 6.0
+        if last_card_fetch_mono <= 0.0 or (now - last_card_fetch_mono) >= card_poll_s:
+            raw_cards, fetch_ok = _fetch_open_cards_with_status()
+            cached_raw_cards = raw_cards
+            cached_fetch_ok = fetch_ok
+            last_card_fetch_mono = now
+            dismissed_cid = _reconcile_live_bubble(raw_cards, fetch_ok, bubble_miss_counts)
+            if dismissed_cid:
+                print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed_cid} (answered on another device)", flush=True)
+        else:
+            raw_cards, fetch_ok = cached_raw_cards, cached_fetch_ok
+
         file_snoozed = _load_snoozed_cards()
-        raw_cards, fetch_ok = _fetch_open_cards_with_status()
-        dismissed_cid = _reconcile_live_bubble(raw_cards, fetch_ok, bubble_miss_counts)
-        if dismissed_cid:
-            print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed_cid} (answered on another device)", flush=True)
         cards = [
             c for c in raw_cards
             if str(c.get("id") or "") not in skipped_ids
@@ -9481,21 +9565,25 @@ def main(argv: List[str]) -> int:
             reason = f"call active: {ext_app}" if ext_busy else "manual DND"
             print(f"[awnix-fairy-voice] silently queued {len(to_announce)} new card(s) to Inbox ({reason})", flush=True)
 
-        if not cur_enabled or _is_mic_muted() or _is_dictate_active() or ext_busy:
+        if is_idle_muted:
             if ext_busy and last_yielded_ext[0] != ext_app:
                 print(f"[awnix-fairy-voice] yielded to external mic/camera capture ({ext_app})", flush=True)
                 last_yielded_ext[0] = ext_app
-            time.sleep(1.0)
+            _sleep_interruptible(stop, compute_idle_backoff_s(idle_streak, base_s=1.0, max_s=5.0))
+            idle_streak += 1
             continue
+        idle_streak = 0
         last_yielded_ext[0] = ""
 
         # Unified listen loop: biometrics ALWAYS runs (blocking TV/room speakers).
         # Start-of-utterance wake word required for cold wake so mid-sentence dictation never triggers Aither.
         in_window = time.monotonic() < convo_until
         txt = _listen_one_utterance(max_wait_s=8.0 if not cards else 10.0, active_convo=in_window)
-        ext_busy_post, ext_app_post = _is_external_mic_busy()
-        if not txt or _is_dictate_active() or ext_busy_post:
-            if ext_busy_post and last_yielded_ext[0] != ext_app_post:
+        if not txt or _is_dictate_active():
+            continue
+        ext_busy_post, ext_app_post = _cached_external_call_busy(ttl_s=1.5)
+        if ext_busy_post:
+            if last_yielded_ext[0] != ext_app_post:
                 print(f"[awnix-fairy-voice] yielded to external mic capture ({ext_app_post})", flush=True)
                 last_yielded_ext[0] = ext_app_post
             continue

@@ -7,20 +7,23 @@ Pure-stdlib + optional PyYAML aggregator serving unified `NeuralNetFrameV1`
   - Direct unit/integration tests and CLI probes
 
 Data sources (strictly honest attribution; never fabricates live numbers):
-  1. AitherNet Galaxy (`http://100.64.0.2:3000/api/aithernet/galaxy?view=public` -> `https://app.aitherium.com/api/aithernet/galaxy?view=public`)
-  2. AitherFlux (`https://100.64.0.2:8117/mailboxes` & `/stats`) — 374 live mailboxes with real delta rates
+  1. AitherNet Galaxy (`http://<mesh-host>:3000/api/aithernet/galaxy?view=public` -> `https://app.aitherium.com/api/aithernet/galaxy?view=public`)
+  2. AitherFlux (`https://<mesh-host>:8117/mailboxes` & `/stats`) — 374 live mailboxes with real delta rates
   3. AitherPulse (`https://127.0.0.1:8081` when reachable, or local host/GPU/unit pulse telemetry + `awlert` pain state)
   4. Canonical L0-L12 ServiceGraph (`~/dev/AitherOS/AitherOS/config/services.yaml`, with compact built-in blueprint fallback)
-  5. Live Silicon & Local Daemon Probes (RTX 5090 `:8126`, DGX Spark `:8124/:8131`, Onyx Zero `:10000`, `awnode :8310`, `awsh :8362`, `mcp :8182`, `microsec :8240`)
+  5. Live Silicon & Local Daemon Probes (Fleet GPU `:8126`, Spark Compute `:8124/:8131`, Local GPU `:10000`, `awnode :8310`, `awsh :8362`, `mcp :8182`, `microsec :8240`)
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -136,34 +139,60 @@ SILICON_NODES: Tuple[Dict[str, Any], ...] = (
     {
         "id": "gpu:rtx5090",
         "label": "RTX 5090 · Fleet Host",
-        "host": "100.64.0.2",
+        "host_role": "mesh_core",
+        "host": "127.0.0.1",
         "port": 8126,
         "vram_gb": 32,
         "model": "AitherZeal-35B v3 + 8 LoRAs",
         "role": "Primary $0 local reasoning & vision spine",
-        "probe_url": "http://100.64.0.2:8126/health",
     },
     {
-        "id": "gpu:dgx-spark",
+        "id": "gpu:dgx_spark",
         "label": "DGX Spark · 128GB Unified",
-        "host": "100.64.0.1",
+        "host_role": "spark",
+        "host": "127.0.0.1",
         "port": 8124,
         "vram_gb": 128,
         "model": "AitherZeal-35B-Engineer + Bonsai-2.5-27B",
         "role": "Overflow engineering, PXE boot & QAT node",
-        "probe_url": "http://100.64.0.1:8124/health",
     },
     {
         "id": "gpu:onyx-zero",
         "label": "Onyx Zero · RTX 5070 Laptop",
+        "host_role": "local",
         "host": "127.0.0.1",
         "port": 10000,
         "vram_gb": 8,
         "model": "AitherCore-14B Anima Omni",
         "role": "Interactive mobile workstation & voice/vision",
-        "probe_url": "http://127.0.0.1:10000/health",
     },
 )
+
+HEALTH_LABELS: Dict[str, str] = {
+    "ok": "Healthy",
+    "degraded": "Degraded",
+    "down": "Offline",
+    "parked": "Idle / Parked",
+    "unknown": "Unverified",
+}
+
+PAIN_LEVEL_LABELS: Dict[str, str] = {
+    "calm": "Calm",
+    "low": "Mild",
+    "medium": "Elevated",
+    "high": "Critical",
+}
+
+MODE_LABELS: Dict[str, str] = {
+    "live_mesh": "Live AitherMesh",
+    "live_local": "Local Node (Mesh Offline)",
+}
+
+_ENDPOINT_COOLDOWN_S = float(os.environ.get("AITHER_NN_COOLDOWN_S", "15.0"))
+_SNAPSHOT_FRESH_TTL_S = 1.5
+_SNAPSHOT_STALE_TTL_S = 15.0
+_SYSTEMD_CACHE_TTL_S = 5.0
+_PROBE_HTTP_TIMEOUT_S = float(os.environ.get("AITHER_NN_HTTP_TIMEOUT_S", "1.2"))
 
 AGENT_CONSTELLATION: Tuple[Dict[str, Any], ...] = (
     {"id": "agent:aither", "label": "Aither · Prime Spirit", "division": "Executive", "deps": ["svc:AitherRouter", "svc:MCPGateway", "svc:Pulse"]},
@@ -200,10 +229,111 @@ _CACHE: Dict[str, Any] = {
     "pulse_history": [],
     "galaxy_ts": 0.0,
     "galaxy": None,
+    "systemd_ts": 0.0,
+    "systemd": None,
+    "cooldowns": {},
+    "refresh_inflight": False,
 }
 
 
-def _default_http_json(url: str, timeout: float = 2.5, headers: Optional[Dict[str, str]] = None) -> Tuple[bool, int, Any, Optional[str]]:
+def clear_caches() -> None:
+    """Reset in-memory caches and unreachable endpoint cooldowns (tests & forced refreshes)."""
+    with _STATE_LOCK:
+        _CACHE["services_ts"] = 0.0
+        _CACHE["services"] = None
+        _CACHE["prev_flux"] = None
+        _CACHE["prev_flux_ts"] = 0.0
+        _CACHE["snapshot_ts"] = 0.0
+        _CACHE["snapshot"] = None
+        _CACHE["galaxy_ts"] = 0.0
+        _CACHE["galaxy"] = None
+        _CACHE["systemd_ts"] = 0.0
+        _CACHE["systemd"] = None
+        _CACHE["cooldowns"] = {}
+        _CACHE["refresh_inflight"] = False
+
+
+def _is_test_offline() -> bool:
+    return os.environ.get("AITHER_TEST_OFFLINE") == "1"
+
+
+def _in_cooldown(key: str) -> bool:
+    with _STATE_LOCK:
+        until = float((_CACHE.get("cooldowns") or {}).get(key) or 0.0)
+    return time.monotonic() < until
+
+
+def _mark_cooldown(key: str, seconds: float = _ENDPOINT_COOLDOWN_S) -> None:
+    with _STATE_LOCK:
+        _CACHE.setdefault("cooldowns", {})[key] = time.monotonic() + max(1.0, float(seconds))
+
+
+def _clear_cooldown(key: str) -> None:
+    with _STATE_LOCK:
+        (_CACHE.get("cooldowns") or {}).pop(key, None)
+
+
+def _load_mesh_cfg(home: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        import awnix_mesh_config as _mc
+        return _mc.load_mesh_config(home=home)
+    except Exception:
+        sdir = str(Path(__file__).resolve().parent)
+        if sdir not in sys.path:
+            sys.path.insert(0, sdir)
+        try:
+            import awnix_mesh_config as _mc  # type: ignore
+            return _mc.load_mesh_config(home=home)
+        except Exception:
+            return {}
+
+
+def _resolve_mesh_host(home: Optional[Path] = None) -> str:
+    for key in ("AITHER_MESH_CORE_HOST", "AWNIX_FLEET_HOST", "AWNIX_5090_HOST"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    cfg = _load_mesh_cfg(home=home)
+    gpu_h = str(cfg.get("gpu_host") or "").strip()
+    if gpu_h:
+        return gpu_h
+    return "127.0.0.1"
+
+
+def _resolve_spark_host(home: Optional[Path] = None) -> str:
+    val = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    if val:
+        return val
+    cfg = _load_mesh_cfg(home=home)
+    spark_h = str(cfg.get("spark_host") or "").strip()
+    if spark_h:
+        return spark_h
+    return "127.0.0.1"
+
+
+def _resolve_silicon_nodes(home: Optional[Path] = None) -> List[Dict[str, Any]]:
+    mesh_host = _resolve_mesh_host(home=home)
+    spark_host = _resolve_spark_host(home=home)
+    resolved: List[Dict[str, Any]] = []
+    for raw in SILICON_NODES:
+        item = dict(raw)
+        role = item.get("host_role", "local")
+        if role == "mesh_core":
+            item["host"] = mesh_host
+        elif role == "spark":
+            item["host"] = spark_host
+        else:
+            item["host"] = "127.0.0.1"
+        item["probe_url"] = f"http://{item['host']}:{item['port']}/health"
+        resolved.append(item)
+    return resolved
+
+
+def _health_label(health: str) -> str:
+    return HEALTH_LABELS.get(str(health or "").lower(), "Unknown")
+
+
+def _default_http_json(url: str, timeout: float = _PROBE_HTTP_TIMEOUT_S, headers: Optional[Dict[str, str]] = None) -> Tuple[bool, int, Any, Optional[str]]:
     ctx = ssl._create_unverified_context() if url.startswith("https://") else None
     hdrs = {"Accept": "application/json", "User-Agent": "awnix-neuralnet-bridge/1.0"}
     if headers:
@@ -211,7 +341,7 @@ def _default_http_json(url: str, timeout: float = 2.5, headers: Optional[Dict[st
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", "replace")
+            raw = resp.read(524288).decode("utf-8", "replace")
             try:
                 data = json.loads(raw)
             except Exception:
@@ -223,7 +353,9 @@ def _default_http_json(url: str, timeout: float = 2.5, headers: Optional[Dict[st
         return False, 0, {}, str(exc)
 
 
-def _tcp_probe(host: str, port: int, timeout: float = 0.35) -> Tuple[bool, float]:
+def _tcp_probe(host: str, port: int, timeout: float = 0.25) -> Tuple[bool, float]:
+    if _is_test_offline():
+        return False, 0.0
     t0 = time.monotonic()
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -253,7 +385,25 @@ def _save_pain_state(state: Dict[str, Any], home: Optional[Path] = None) -> None
     p = _pain_state_path(home)
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(prefix=".nn-pain.", suffix=".tmp", dir=str(p.parent))
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(state, indent=2) + "\n")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, p)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except Exception:
         pass
 
@@ -264,7 +414,6 @@ def _find_services_yaml(home: Optional[Path] = None) -> Optional[Path]:
     candidates = [
         Path(env_p) if env_p else None,
         h / "dev" / "AitherOS" / "AitherOS" / "config" / "services.yaml",
-        Path("/var/mnt/c/AitherOS-Fresh/AitherOS/config/services.yaml"),
         Path("/app/config/services.yaml"),
     ]
     for c in candidates:
@@ -390,64 +539,137 @@ def _read_local_host_vitals() -> Dict[str, Any]:
     return {"cpu_percent": cpu_pct, "memory_percent": mem_pct, "memory_mb": mem_mb, "disk_percent": disk_pct}
 
 
-def _query_systemd_units(systemctl_runner: Optional[Callable[[str], str]] = None) -> Dict[str, str]:
-    statuses: Dict[str, str] = {}
-    for svc_key, (unit, _port) in LOCAL_LIVE_UNIT_MAP.items():
-        if systemctl_runner is not None:
+def _query_systemd_units(
+    systemctl_runner: Optional[Callable[[str], str]] = None,
+    *,
+    force: bool = False,
+) -> Dict[str, str]:
+    if systemctl_runner is not None:
+        statuses: Dict[str, str] = {}
+        for svc_key, (unit, _port) in LOCAL_LIVE_UNIT_MAP.items():
             try:
                 statuses[svc_key] = str(systemctl_runner(unit) or "unknown").strip().lower()
-                continue
             except Exception:
-                pass
-        try:
-            proc = subprocess.run(
-                ["systemctl", "--user", "is-active", unit],
-                capture_output=True,
-                text=True,
-                timeout=1.2,
-            )
-            val = (proc.stdout or proc.stderr or "").strip().lower()
-            statuses[svc_key] = val or "unknown"
-        except Exception:
-            statuses[svc_key] = "unknown"
-    return statuses
+                statuses[svc_key] = "unknown"
+        return statuses
 
+    if _is_test_offline():
+        return {svc_key: "inactive" for svc_key in LOCAL_LIVE_UNIT_MAP}
 
-def _fetch_galaxy(http_fn: Callable[..., Tuple[bool, int, Any, Optional[str]]], force: bool = False) -> Tuple[Dict[str, Any], str]:
-    now = time.time()
+    now = time.monotonic()
     with _STATE_LOCK:
-        if not force and _CACHE["galaxy"] is not None and (now - _CACHE["galaxy_ts"] < 10.0):
-            return dict(_CACHE["galaxy"][0]), str(_CACHE["galaxy"][1])
+        if not force and _CACHE["systemd"] is not None and (now - _CACHE["systemd_ts"] < _SYSTEMD_CACHE_TTL_S):
+            return dict(_CACHE["systemd"])
 
-    mesh_host = os.environ.get("AITHER_MESH_CORE_HOST", "100.64.0.2").strip() or "100.64.0.2"
+    sc = shutil.which("systemctl")
+    if not sc:
+        out = {svc_key: "unavailable" for svc_key in LOCAL_LIVE_UNIT_MAP}
+        with _STATE_LOCK:
+            _CACHE["systemd"] = out
+            _CACHE["systemd_ts"] = now
+        return dict(out)
+
+    keys = list(LOCAL_LIVE_UNIT_MAP.keys())
+    units = [LOCAL_LIVE_UNIT_MAP[k][0] for k in keys]
+    statuses = {k: "unknown" for k in keys}
+    try:
+        # Single batched systemctl invocation (~5ms vs 9 sequential forks)
+        proc = subprocess.run(
+            [sc, "--user", "is-active", *units],
+            capture_output=True,
+            text=True,
+            timeout=1.2,
+            check=False,
+        )
+        lines = [ln.strip().lower() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if len(lines) == len(keys):
+            for k, val in zip(keys, lines):
+                statuses[k] = val or "unknown"
+        else:
+            for k, val in zip(keys, lines):
+                statuses[k] = val or "unknown"
+    except Exception:
+        pass
+
+    with _STATE_LOCK:
+        _CACHE["systemd"] = statuses
+        _CACHE["systemd_ts"] = now
+    return dict(statuses)
+
+
+def _fetch_galaxy(
+    http_fn: Callable[..., Tuple[bool, int, Any, Optional[str]]],
+    force: bool = False,
+    *,
+    home: Optional[Path] = None,
+    use_cooldown: bool = False,
+) -> Tuple[Dict[str, Any], str]:
+    now = time.time()
+    fallback = {
+        "schema": "aither.aithernet-galaxy/1",
+        "view": "public",
+        "totals": {"meshes": 1, "devices": len(SILICON_NODES), "devices_online": str(len(SILICON_NODES)), "inference_per_sec": None},
+        "universe": {"nodes": [], "links": []},
+    }
+    if not force:
+        with _STATE_LOCK:
+            if _CACHE["galaxy"] is not None and (now - _CACHE["galaxy_ts"] < 10.0):
+                return dict(_CACHE["galaxy"][0]), str(_CACHE["galaxy"][1])
+
+    if use_cooldown and _is_test_offline():
+        return fallback, "fallback"
+    if use_cooldown and not force and _in_cooldown("galaxy"):
+        with _STATE_LOCK:
+            if _CACHE["galaxy"] is not None:
+                return dict(_CACHE["galaxy"][0]), str(_CACHE["galaxy"][1])
+        return fallback, "fallback"
+
+    mesh_host = _resolve_mesh_host(home=home)
     urls = [
         ("veil_mesh", f"http://{mesh_host}:3000/api/aithernet/galaxy?view=public"),
         ("veil_public", "https://app.aitherium.com/api/aithernet/galaxy?view=public"),
     ]
     for src_name, url in urls:
-        ok, code, data, _err = http_fn(url, 2.5)
+        ok, code, data, _err = http_fn(url, _PROBE_HTTP_TIMEOUT_S)
         if ok and code == 200 and isinstance(data, dict) and data.get("totals"):
+            if use_cooldown:
+                _clear_cooldown("galaxy")
             with _STATE_LOCK:
                 _CACHE["galaxy"] = (data, src_name)
                 _CACHE["galaxy_ts"] = now
             return data, src_name
 
-    fallback = {
-        "schema": "aither.aithernet-galaxy/1",
-        "view": "public",
-        "totals": {"meshes": 1, "devices": 3, "devices_online": "3", "inference_per_sec": None},
-        "universe": {"nodes": [], "links": []},
-    }
+    if use_cooldown:
+        _mark_cooldown("galaxy")
     return fallback, "fallback"
 
 
-def _fetch_flux(http_fn: Callable[..., Tuple[bool, int, Any, Optional[str]]]) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], str]:
-    mesh_host = os.environ.get("AITHER_MESH_CORE_HOST", "100.64.0.2").strip() or "100.64.0.2"
-    flux_base = os.environ.get("AITHER_FLUX_URL", f"https://{mesh_host}:8117").rstrip("/")
-    ok_s, _, stats, _ = http_fn(f"{flux_base}/stats", 2.0)
-    ok_m, _, mbs_doc, _ = http_fn(f"{flux_base}/mailboxes", 2.5)
-    if not ok_s and not ok_m:
+def _fetch_flux(
+    http_fn: Callable[..., Tuple[bool, int, Any, Optional[str]]],
+    *,
+    home: Optional[Path] = None,
+    force: bool = False,
+    use_cooldown: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]], str]:
+    if use_cooldown and _is_test_offline():
         return {}, {}, "offline"
+    if use_cooldown and not force and _in_cooldown("flux"):
+        return {}, {}, "offline"
+
+    mesh_host = _resolve_mesh_host(home=home)
+    flux_base = os.environ.get("AITHER_FLUX_URL", f"https://{mesh_host}:8117").rstrip("/")
+    ok_s, code_s, stats, _ = http_fn(f"{flux_base}/stats", _PROBE_HTTP_TIMEOUT_S)
+    if not ok_s and code_s == 0:
+        if use_cooldown:
+            _mark_cooldown("flux")
+        return {}, {}, "offline"
+    ok_m, _, mbs_doc, _ = http_fn(f"{flux_base}/mailboxes", _PROBE_HTTP_TIMEOUT_S)
+    if not ok_s and not ok_m:
+        if use_cooldown:
+            _mark_cooldown("flux")
+        return {}, {}, "offline"
+    if use_cooldown:
+        _clear_cooldown("flux")
 
     now = time.monotonic()
     mb_list = mbs_doc.get("mailboxes", []) if isinstance(mbs_doc, dict) else []
@@ -493,11 +715,24 @@ def _fetch_pulse(
     unit_statuses: Dict[str, str],
     flux_stats: Dict[str, Any],
     home: Optional[Path] = None,
+    *,
+    force: bool = False,
+    use_cooldown: bool = False,
 ) -> Tuple[Dict[str, Any], str]:
     pulse_base = os.environ.get("AITHER_PULSE_URL", "https://127.0.0.1:8081").rstrip("/")
-    ok_m, _, metrics, _ = http_fn(f"{pulse_base}/metrics/json", 1.5)
-    ok_p, _, pain, _ = http_fn(f"{pulse_base}/pain/dashboard", 1.5)
-    ok_e, _, events, _ = http_fn(f"{pulse_base}/events/history?limit=15", 1.5)
+    skip_remote = use_cooldown and (_is_test_offline() or (not force and _in_cooldown("pulse")))
+    ok_m, code_m, metrics = False, 0, {}
+    ok_p, pain = False, {}
+    ok_e, events = False, {}
+    if not skip_remote:
+        ok_m, code_m, metrics, _ = http_fn(f"{pulse_base}/metrics/json", min(1.0, _PROBE_HTTP_TIMEOUT_S))
+        if ok_m or code_m != 0:
+            ok_p, _, pain, _ = http_fn(f"{pulse_base}/pain/dashboard", min(1.0, _PROBE_HTTP_TIMEOUT_S))
+            ok_e, _, events, _ = http_fn(f"{pulse_base}/events/history?limit=15", min(1.0, _PROBE_HTTP_TIMEOUT_S))
+            if use_cooldown and (ok_m or ok_p):
+                _clear_cooldown("pulse")
+        elif use_cooldown:
+            _mark_cooldown("pulse")
 
     pain_state = _load_pain_state(home)
     now = time.time()
@@ -545,6 +780,7 @@ def _fetch_pulse(
         ev_list = events.get("events", []) if (ok_e and isinstance(events, dict)) else []
         score = float(p.get("total_pain_score") or m.get("total_pain_score") or 0.0)
         level = str(p.get("pain_level") or ("high" if score >= 0.75 else "medium" if score >= 0.4 else "low" if score > 0 else "calm"))
+        eff_level = level if active_pts else "calm"
         doc = {
             "source": "live_pulse",
             "cpu_percent": round(float(m.get("cpu_percent") or 0.0), 1),
@@ -553,7 +789,8 @@ def _fetch_pulse(
             "disk_percent": round(float(m.get("disk_percent") or 0.0), 1),
             "events_per_minute": round(float(m.get("events_per_minute") or 0.0), 1),
             "total_pain_score": round(score, 3),
-            "pain_level": level if active_pts else "calm",
+            "pain_level": eff_level,
+            "pain_level_label": PAIN_LEVEL_LABELS.get(eff_level, eff_level.title()),
             "active_pain_signals": len(active_pts),
             "pain_points": pts,
             "recent_events": ev_list[:15],
@@ -604,6 +841,7 @@ def _fetch_pulse(
         "events_per_minute": epm,
         "total_pain_score": round(max_sev, 3),
         "pain_level": level,
+        "pain_level_label": PAIN_LEVEL_LABELS.get(level, level.title()),
         "active_pain_signals": len(active_pts),
         "pain_points": pts,
         "recent_events": [
@@ -620,6 +858,24 @@ def _fetch_pulse(
     return doc, "local_host_pulse"
 
 
+def _schedule_bg_snapshot_refresh(home: Optional[Path]) -> None:
+    with _STATE_LOCK:
+        if _CACHE.get("refresh_inflight"):
+            return
+        _CACHE["refresh_inflight"] = True
+
+    def _run() -> None:
+        try:
+            build_neuralnet_snapshot(force=True, home=home)
+        except Exception:
+            pass
+        finally:
+            with _STATE_LOCK:
+                _CACHE["refresh_inflight"] = False
+
+    threading.Thread(target=_run, name="awnix-nn-swr", daemon=True).start()
+
+
 def build_neuralnet_snapshot(
     *,
     force: bool = False,
@@ -628,28 +884,65 @@ def build_neuralnet_snapshot(
     http_fn: Optional[Callable[..., Tuple[bool, int, Any, Optional[str]]]] = None,
     systemctl_runner: Optional[Callable[[str], str]] = None,
     tcp_probe_fn: Optional[Callable[[str, int, float], Tuple[bool, float]]] = None,
+    refresh_catalog: bool = False,
 ) -> Dict[str, Any]:
     """Build unified `NeuralNetFrameV1` fusing AitherNet Galaxy, L0-L12 Stack, Flux & Pulse."""
     global _SEQ
     now = time.time()
-    if not force and not layer_filter:
+    custom_injectors = http_fn is not None or systemctl_runner is not None or tcp_probe_fn is not None
+    if not force and not layer_filter and not custom_injectors:
         with _STATE_LOCK:
-            if _CACHE["snapshot"] is not None and (now - _CACHE["snapshot_ts"] < 1.5):
-                return dict(_CACHE["snapshot"])
+            cached = _CACHE["snapshot"]
+            age = now - float(_CACHE["snapshot_ts"] or 0.0)
+        if cached is not None:
+            if age < _SNAPSHOT_FRESH_TTL_S:
+                return dict(cached)
+            if age < _SNAPSHOT_STALE_TTL_S:
+                _schedule_bg_snapshot_refresh(home)
+                stale_copy = dict(cached)
+                stale_copy["stale"] = True
+                return stale_copy
 
     http = http_fn or _default_http_json
     tcp = tcp_probe_fn or _tcp_probe
+    use_cooldown = http_fn is None
+    silicon_nodes = _resolve_silicon_nodes(home=home)
 
-    services, svc_source = load_canonical_services(home=home, force=force)
-    galaxy, galaxy_source = _fetch_galaxy(http, force=force)
-    flux_stats, flux_by_norm, flux_source = _fetch_flux(http)
-    unit_statuses = _query_systemd_units(systemctl_runner)
-    pulse, pulse_source = _fetch_pulse(http, unit_statuses, flux_stats, home=home)
+    # Parallelize all independent telemetry probes so worst-case latency stays bounded (<1.5s)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    try:
+        fut_svcs = pool.submit(load_canonical_services, home, force=refresh_catalog)
+        fut_galaxy = pool.submit(_fetch_galaxy, http, force and custom_injectors, home=home, use_cooldown=use_cooldown)
+        fut_flux = pool.submit(_fetch_flux, http, home=home, force=force, use_cooldown=use_cooldown)
+        fut_units = pool.submit(_query_systemd_units, systemctl_runner, force=force)
+        gpu_futs = {
+            g["id"]: pool.submit(tcp, g["host"], g["port"], 0.25)
+            for g in silicon_nodes
+        }
 
-    gpu_states: Dict[str, Tuple[str, float]] = {}
-    for g in SILICON_NODES:
-        up, rtt = tcp(g["host"], g["port"], 0.25)
-        gpu_states[g["id"]] = ("ok" if up else "parked", rtt)
+        services, svc_source = fut_svcs.result(timeout=3.0)
+        galaxy, galaxy_source = fut_galaxy.result(timeout=3.0)
+        flux_stats, flux_by_norm, flux_source = fut_flux.result(timeout=3.0)
+        unit_statuses = fut_units.result(timeout=2.0)
+
+        gpu_states: Dict[str, Tuple[str, float]] = {}
+        for g in silicon_nodes:
+            try:
+                up, rtt = gpu_futs[g["id"]].result(timeout=0.6)
+                gpu_states[g["id"]] = ("ok" if up else "parked", rtt)
+            except Exception:
+                gpu_states[g["id"]] = ("parked", 0.0)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    pulse, pulse_source = _fetch_pulse(
+        http,
+        unit_statuses,
+        flux_stats,
+        home=home,
+        force=force,
+        use_cooldown=use_cooldown,
+    )
 
     pain_by_target: Dict[str, float] = {}
     for pt in pulse.get("pain_points") or []:
@@ -689,7 +982,8 @@ def build_neuralnet_snapshot(
 
     g_totals = galaxy.get("totals") if isinstance(galaxy.get("totals"), dict) else {}
     mesh_count = int(g_totals.get("meshes") or 1)
-    dev_count = int(g_totals.get("devices") or len(SILICON_NODES))
+    dev_count = int(g_totals.get("devices") or len(silicon_nodes))
+    core_health = "degraded" if pulse.get("active_pain_signals", 0) > 0 else "ok"
     nodes.append({
         "id": "mesh:aitherium-core",
         "label": "Aitherium Core",
@@ -697,7 +991,8 @@ def build_neuralnet_snapshot(
         "layer": "L10",
         "pillar": "mesh",
         "parent_id": None,
-        "health": "degraded" if pulse.get("active_pain_signals", 0) > 0 else "ok",
+        "health": core_health,
+        "health_label": _health_label(core_health),
         "role": f"Primary sovereign mesh · {len(services)} services across L0-L12",
         "metric": f"{dev_count} devices · {int(flux_stats.get('mailboxes') or 0)} Flux mailboxes",
         "pain_score": float(pulse.get("total_pain_score") or 0.0),
@@ -705,7 +1000,7 @@ def build_neuralnet_snapshot(
         "flux_dropped": 0.0,
         "flux_inbox": 0,
         "deps": [],
-        "dependents": ["gpu:rtx5090", "gpu:dgx-spark", "gpu:onyx-zero", "mesh:world-model"],
+        "dependents": [g["id"] for g in silicon_nodes] + ["mesh:world-model"],
         "deep_link": {"surface": "platform_software", "label": "Open Platform Command"},
     })
     nodes.append({
@@ -716,6 +1011,7 @@ def build_neuralnet_snapshot(
         "pillar": "cognition",
         "parent_id": "mesh:aitherium-core",
         "health": "ok",
+        "health_label": _health_label("ok"),
         "role": "LeWorldModel predictive planner & continuous learning spiral",
         "metric": f"{g_totals.get('inference_per_sec') or 0} inf/s",
         "pain_score": 0.0,
@@ -737,6 +1033,7 @@ def build_neuralnet_snapshot(
             "pillar": "mesh",
             "parent_id": "mesh:aitherium-core",
             "health": "ok",
+            "health_label": _health_label("ok"),
             "role": "Federated sovereign meshes orbiting AitherNet",
             "metric": f"{mesh_count} meshes · {g_totals.get('devices_online', 'live')} online",
             "pain_score": 0.0,
@@ -749,9 +1046,10 @@ def build_neuralnet_snapshot(
         })
         add_edge("mesh:federation", "mesh:aitherium-core", "mesh", rps=0.2, hot=False)
 
-    for g in SILICON_NODES:
+    for g in silicon_nodes:
         g_health, g_rtt = gpu_states.get(g["id"], ("unknown", 0.0))
         g_pain = pain_by_target.get(g["id"], 0.0)
+        eff_g_health = "degraded" if g_pain >= 0.45 else g_health
         nodes.append({
             "id": g["id"],
             "label": g["label"],
@@ -759,7 +1057,8 @@ def build_neuralnet_snapshot(
             "layer": "L6",
             "pillar": "silicon",
             "parent_id": "mesh:aitherium-core",
-            "health": "degraded" if g_pain >= 0.45 else g_health,
+            "health": eff_g_health,
+            "health_label": _health_label(eff_g_health),
             "role": g["role"],
             "host": g["host"],
             "port": g["port"],
@@ -850,6 +1149,7 @@ def build_neuralnet_snapshot(
                     "pillar": LAYER_PILLAR.get(lay, "substrate"),
                     "parent_id": f"layer:{lay}",
                     "health": health,
+                    "health_label": _health_label(health),
                     "role": s.get("role") or f"{LAYER_NAMES[lay]} service",
                     "container": s.get("container") or "",
                     "port": s.get("port"),
@@ -880,6 +1180,7 @@ def build_neuralnet_snapshot(
             "flux_rps": round(l_rps, 2),
             "flux_dropped": round(l_drop, 2),
             "health": l_health,
+            "health_label": _health_label(l_health),
         })
         nodes.append({
             "id": f"layer:{lay}",
@@ -889,6 +1190,7 @@ def build_neuralnet_snapshot(
             "pillar": LAYER_PILLAR.get(lay, "substrate"),
             "parent_id": "mesh:aitherium-core",
             "health": l_health,
+            "health_label": _health_label(l_health),
             "role": f"{len(l_svcs)} platform services in {LAYER_NAMES[lay]}",
             "metric": f"{len(l_svcs)} svcs · {l_healthy} ok" + (f" · {l_degraded} alert" if l_degraded else ""),
             "service_count": len(l_svcs),
@@ -911,6 +1213,7 @@ def build_neuralnet_snapshot(
             "pillar": "agents",
             "parent_id": "layer:L5",
             "health": "ok",
+            "health_label": _health_label("ok"),
             "role": f"{ag['division']} division lead · 62 Forge personas",
             "division": ag["division"],
             "metric": ag["division"],
@@ -943,12 +1246,21 @@ def build_neuralnet_snapshot(
     pulse_with_hist["history"] = hist
 
     mode = "live_mesh" if (flux_source == "live_flux" or pulse_source == "live_pulse") else "live_local"
+    mode_label = MODE_LABELS.get(mode, "Local Node")
+    status_label = (
+        f"{mode_label} · {int(pulse.get('active_pain_signals') or 0)} alert(s)"
+        if int(pulse.get("active_pain_signals") or 0) > 0
+        else f"{mode_label} · Calm"
+    )
     snapshot = {
         "ok": True,
         "schema": SCHEMA_VERSION,
         "seq": seq,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         "mode": mode,
+        "mode_label": mode_label,
+        "status_label": status_label,
+        "stale": False,
         "sources": {
             "services": svc_source,
             "galaxy": galaxy_source,
@@ -978,7 +1290,7 @@ def build_neuralnet_snapshot(
         "edges": edges,
     }
 
-    if not layer_filter:
+    if not layer_filter and not custom_injectors:
         with _STATE_LOCK:
             _CACHE["snapshot"] = snapshot
             _CACHE["snapshot_ts"] = now
@@ -991,13 +1303,22 @@ def build_neuralnet_delta(
     home: Optional[Path] = None,
     http_fn: Optional[Callable[..., Tuple[bool, int, Any, Optional[str]]]] = None,
     systemctl_runner: Optional[Callable[[str], str]] = None,
+    tcp_probe_fn: Optional[Callable[[str, int, float], Tuple[bool, float]]] = None,
 ) -> Dict[str, Any]:
-    """Compact live delta (pulse + hot nodes + active edges) for 1-2s UI ticks."""
-    snap = build_neuralnet_snapshot(force=True, home=home, http_fn=http_fn, systemctl_runner=systemctl_runner)
+    """Compact live delta (pulse + hot nodes + active edges) for 1-2s UI ticks (non-blocking)."""
+    snap = build_neuralnet_snapshot(
+        force=False,
+        refresh_catalog=False,
+        home=home,
+        http_fn=http_fn,
+        systemctl_runner=systemctl_runner,
+        tcp_probe_fn=tcp_probe_fn,
+    )
     hot_nodes = [
         {
             "id": n["id"],
             "health": n["health"],
+            "health_label": _health_label(n["health"]),
             "pain_score": n.get("pain_score", 0.0),
             "flux_rps": n.get("flux_rps", 0.0),
             "flux_dropped": n.get("flux_dropped", 0.0),
@@ -1013,6 +1334,9 @@ def build_neuralnet_delta(
         "seq": snap["seq"],
         "generated_at": snap["generated_at"],
         "mode": snap["mode"],
+        "mode_label": snap.get("mode_label", MODE_LABELS.get(snap["mode"], "Local Node")),
+        "status_label": snap.get("status_label", ""),
+        "stale": bool(snap.get("stale", False)),
         "totals": snap["totals"],
         "pulse": snap["pulse"],
         "layers": snap["layers"],
@@ -1038,18 +1362,22 @@ def execute_neuralnet_verb(
         pain_id = str(b.get("pain_id") or b.get("id") or "").strip()
         if not pain_id:
             return 400, {"ok": False, "error": "missing_pain_id"}
-        state = _load_pain_state(home)
-        if act == "ack_pain":
-            state.setdefault("acked", {})[pain_id] = now
-        elif act == "snooze_pain":
-            mins = max(1, min(1440, int(b.get("minutes") or 15)))
-            state.setdefault("snoozed", {})[pain_id] = now + mins * 60
-        elif act == "resolve_pain":
-            state.setdefault("resolved", {})[pain_id] = now
-        state.setdefault("audit", []).append({"ts": now, "action": act, "pain_id": pain_id})
-        state["audit"] = state["audit"][-100:]
-        _save_pain_state(state, home)
         with _STATE_LOCK:
+            state = _load_pain_state(home)
+            if act == "ack_pain":
+                state.setdefault("acked", {})[pain_id] = now
+            elif act == "snooze_pain":
+                try:
+                    raw_mins = int(b.get("minutes") or 15)
+                except (ValueError, TypeError):
+                    raw_mins = 15
+                mins = max(1, min(1440, raw_mins))
+                state.setdefault("snoozed", {})[pain_id] = now + mins * 60
+            elif act == "resolve_pain":
+                state.setdefault("resolved", {})[pain_id] = now
+            state.setdefault("audit", []).append({"ts": now, "action": act, "pain_id": pain_id})
+            state["audit"] = state["audit"][-100:]
+            _save_pain_state(state, home)
             _CACHE["snapshot_ts"] = 0.0
         return 200, {
             "ok": True,
@@ -1058,13 +1386,53 @@ def execute_neuralnet_verb(
             "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         }
 
+    if act == "inspect_deps":
+        node_id = str(b.get("node_id") or "").strip()
+        if not node_id:
+            return 400, {"ok": False, "error": "missing_node_id"}
+        transitive = bool(b.get("transitive", False))
+        svcs, _ = load_canonical_services(home=home)
+        key_by_lower = {s["key"].lower(): s["key"] for s in svcs}
+        deps_map: Dict[str, List[str]] = {}
+        rev_map: Dict[str, List[str]] = {}
+        for s in svcs:
+            sk = s["key"]
+            rdeps = [key_by_lower[d.lower()] for d in (s.get("deps") or []) if d.lower() in key_by_lower and key_by_lower[d.lower()] != sk]
+            deps_map[f"svc:{sk}"] = [f"svc:{d}" for d in rdeps]
+            for d in rdeps:
+                rev_map.setdefault(f"svc:{d}", []).append(f"svc:{sk}")
+        direct_deps = list(deps_map.get(node_id, []))
+        direct_dependents = list(rev_map.get(node_id, []))
+        all_deps = list(direct_deps)
+        if transitive:
+            seen = set(all_deps) | {node_id}
+            queue = list(all_deps)
+            while queue:
+                cur = queue.pop(0)
+                for nxt in deps_map.get(cur, []):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        all_deps.append(nxt)
+                        queue.append(nxt)
+        return 200, {
+            "ok": True,
+            "action": "inspect_deps",
+            "node_id": node_id,
+            "transitive": transitive,
+            "deps": all_deps,
+            "direct_deps": direct_deps,
+            "dependents": direct_dependents[:32],
+        }
+
     if act == "probe_node":
         node_id = str(b.get("node_id") or "").strip()
         host = str(b.get("host") or "").strip() or "127.0.0.1"
         port = b.get("port")
+        silicon_nodes = _resolve_silicon_nodes(home=home)
         if node_id.startswith("gpu:"):
-            for g in SILICON_NODES:
-                if g["id"] == node_id:
+            norm_nid = node_id.replace("-", "_")
+            for g in silicon_nodes:
+                if g["id"] == node_id or g["id"].replace("-", "_") == norm_nid:
                     host, port = g["host"], g["port"]
                     break
         elif not port and node_id.startswith("svc:"):
@@ -1074,28 +1442,35 @@ def execute_neuralnet_verb(
                 if s["key"].lower() == svc_name.lower() and s.get("port"):
                     port = s["port"]
                     if svc_name in ("Flux", "Genesis", "AitherVeil", "Awzeal5090"):
-                        host = os.environ.get("AITHER_MESH_CORE_HOST", "100.64.0.2")
+                        host = _resolve_mesh_host(home=home)
                     elif svc_name == "AwzealSpark":
-                        host = "100.64.0.1"
+                        host = _resolve_spark_host(home=home)
                     break
-        if not port:
+        try:
+            port_i = int(port) if port is not None else 0
+        except (ValueError, TypeError):
+            port_i = 0
+        if port_i < 1 or port_i > 65535:
             return 200, {
                 "ok": True,
                 "action": "probe_node",
                 "node_id": node_id,
                 "reachable": False,
                 "rtt_ms": 0.0,
+                "status_label": "No Port Bound",
                 "detail": "No TCP port bound for this neuron",
             }
-        up, rtt = tcp(host, int(port), 0.6)
+        up, rtt = tcp(host, port_i, 0.5)
         return 200, {
             "ok": True,
             "action": "probe_node",
             "node_id": node_id,
             "host": host,
-            "port": int(port),
+            "port": port_i,
             "reachable": up,
             "rtt_ms": rtt,
+            "status_label": f"Reachable ({rtt:.1f} ms)" if up else "Offline",
+            "detail": f"Connected in {rtt:.1f} ms" if up else "Node port unreachable (local-first fallback active)",
             "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
         }
 
@@ -1109,6 +1484,7 @@ def execute_neuralnet_verb(
             "ok": True,
             "action": "stage_remediation",
             "status": "pending_approval",
+            "status_label": "Awaiting Approval",
             "decision_card_id": card_id,
             "node_id": node_id,
             "kind": kind,

@@ -53,8 +53,72 @@ MATERIALIZE_COUNT = 36
 DEMATERIALIZE_COUNT = 44
 MATERIALIZE_SMOKE_COUNT = 22
 DEMATERIALIZE_SMOKE_COUNT = 28
+MAX_CONCURRENT_BURSTS = 6
+BURST_DEDUP_WINDOW_S = 0.045
 
-def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.0, 0.898, 1.0)) -> Tuple[float, float, float]:
+_REDUCED_MOTION_CACHE: Tuple[float, bool] = (0.0, False)
+
+
+def is_reduced_motion(
+    *,
+    home: Optional[Path | str] = None,
+    env: Optional[Dict[str, str]] = None,
+    gtk_enable_animations: Optional[bool] = None,
+    bypass_cache: bool = False,
+) -> bool:
+    """Return True when reduced-motion / disabled-animations is active (cached, zero per-frame I/O)."""
+    global _REDUCED_MOTION_CACHE
+    use_cache = (home is None and env is None and gtk_enable_animations is None and not bypass_cache)
+    now = time.monotonic()
+    if use_cache and (now - _REDUCED_MOTION_CACHE[0]) < 2.0:
+        return _REDUCED_MOTION_CACHE[1]
+
+    e = env if env is not None else os.environ
+    for key in ("AWNIX_REDUCED_MOTION", "PREFERS_REDUCED_MOTION"):
+        raw = str(e.get(key) or "").strip().lower()
+        if raw in ("1", "true", "yes", "on", "reduce"):
+            if use_cache:
+                _REDUCED_MOTION_CACHE = (now, True)
+            return True
+        if raw in ("0", "false", "no", "off", "no-preference"):
+            if use_cache:
+                _REDUCED_MOTION_CACHE = (now, False)
+            return False
+
+    if gtk_enable_animations is False:
+        if use_cache:
+            _REDUCED_MOTION_CACHE = (now, True)
+        return True
+
+    base = Path(home) if home is not None else Path.home()
+    reduced = False
+    for cfg_rel in ("desktop.json", "accessibility.json", "fx.json"):
+        cfg_p = base / ".config" / "awnix" / cfg_rel
+        try:
+            if not cfg_p.is_file():
+                continue
+            doc = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if not isinstance(doc, dict):
+                continue
+            if bool(doc.get("reduced_motion") or doc.get("reduce_motion")):
+                reduced = True
+                break
+            if doc.get("window_fx") is False or doc.get("animations") is False:
+                reduced = True
+                break
+            mods = doc.get("modules")
+            if isinstance(mods, dict) and mods.get("window_fx") is False:
+                reduced = True
+                break
+        except Exception:
+            continue
+
+    if use_cache:
+        _REDUCED_MOTION_CACHE = (now, reduced)
+    return reduced
+
+
+def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.220, 0.741, 0.973)) -> Tuple[float, float, float]:
     try:
         dg_p = Path.home() / ".config" / "awnix" / "theme" / "darkglass-live.json"
         if dg_p.is_file():
@@ -68,7 +132,7 @@ def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.0, 0.898, 1.0
     return default
 
 
-CYAN_RGB = _load_live_accent_rgb((0.0, 0.898, 1.0))  # Live DarkGlass accent (#38BDF8 AitherOS / #10B981 UprizeOS / #F4B740 Custom Tenant)
+CYAN_RGB = _load_live_accent_rgb((0.220, 0.741, 0.973))  # Live DarkGlass accent (#38BDF8 AitherOS / #34D399 UprizeOS / #F5A642 HomeOS)
 ICE_WHITE_RGB = (0.878, 0.949, 0.996)      # #E0F2FE
 VIOLET_RGB = (0.753, 0.518, 0.988)         # #C084FC
 AMETHYST_RGB = (0.486, 0.227, 0.929)       # #7C3AED
@@ -127,6 +191,7 @@ uniform float u_progress; // 0.0 -> 1.0
 uniform float u_kind;     // 0.0 = materialize (in), 1.0 = dematerialize (out / BAMF)
 uniform float u_seed;
 uniform float u_has_tex;
+uniform vec3 u_accent;
 uniform sampler2D u_tex;
 
 float hash21(vec2 p) {
@@ -215,11 +280,11 @@ void main() {
     float plume = smoothstep(0.24, 0.82, f) * smokeMask * smokeEnv;
     float wisp = smoothstep(0.56, 0.90, f + 0.18 * length(r - vec2(0.5))) * smokeMask * smokeEnv;
 
-    // Luminous Nightcrawler palette (high contrast on #07080B!)
+    // Luminous Obsidian DarkGlass Nightcrawler palette (high contrast on #07080B)
     vec3 colCore     = vec3(0.118, 0.063, 0.251); // #1e1040 deep nightcrawler indigo
     vec3 colAmethyst = vec3(0.486, 0.227, 0.929); // #7c3aed vivid amethyst body
     vec3 colLavender = vec3(0.753, 0.518, 0.988); // #c084fc bright wispy violet
-    vec3 colCyan     = vec3(0.000, 0.898, 1.000); // #38bdf8 electric cyan rim wisps
+    vec3 colCyan     = u_accent;                  // live DarkGlass accent (#38bdf8 default)
     vec3 colIce      = vec3(0.878, 0.949, 0.996); // #e0f2fe ice-white frontier sparks
 
     vec3 smokeCol = mix(colCore, colAmethyst, smoothstep(0.25, 0.68, f));
@@ -459,12 +524,37 @@ class ParticleBurst:
     snap_path: str = ""
     gl_tex_id: int = 0
     tex_loaded: bool = False
+    predecoded_rgba: Optional[Tuple[bytes, int, int]] = None
     particles: List[Particle] = field(default_factory=list)
     smoke_puffs: List[SmokePuff] = field(default_factory=list)
 
     @property
     def end_t(self) -> float:
         return self.start_t + self.duration_s + 0.030
+
+
+def preload_burst_snapshot(burst: ParticleBurst) -> bool:
+    """Decode snapshot PNG into raw RGBA bytes off the GTK main thread so GL upload never blocks."""
+    if not burst.snap_path or burst.predecoded_rgba is not None:
+        return bool(burst.predecoded_rgba)
+    p = Path(burst.snap_path)
+    if not p.is_file():
+        return False
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            rgba = im.convert("RGBA")
+            burst.predecoded_rgba = (rgba.tobytes(), int(rgba.width), int(rgba.height))
+            return True
+    except Exception:
+        return False
+    finally:
+        try:
+            if str(p).startswith("/tmp/awnix-fx-"):
+                p.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _perimeter_point_and_outward_normal(
@@ -722,14 +812,30 @@ def sample_particle(p: Particle, elapsed_s: float, kind: str) -> Optional[Tuple[
 
 
 class BurstEngine:
-    """Tracks active Nightcrawler shader/particle bursts with zero-idle-timer semantics."""
+    """Tracks active Nightcrawler shader/particle bursts with zero-idle-timer & reduced-motion semantics."""
 
-    def __init__(self, on_timer_start: Optional[Callable[[], None]] = None) -> None:
+    def __init__(
+        self,
+        on_timer_start: Optional[Callable[[], None]] = None,
+        *,
+        reduced_motion_fn: Optional[Callable[[], bool]] = None,
+        max_concurrent: int = MAX_CONCURRENT_BURSTS,
+    ) -> None:
         self._lock = threading.Lock()
         self.bursts: List[ParticleBurst] = []
         self.expired_tex_ids: List[int] = []
         self.timer_running: bool = False
         self._on_timer_start = on_timer_start
+        self._reduced_motion_fn = reduced_motion_fn
+        self._max_concurrent = max(1, int(max_concurrent))
+
+    def reduced_motion_active(self) -> bool:
+        if self._reduced_motion_fn is None:
+            return False
+        try:
+            return bool(self._reduced_motion_fn())
+        except Exception:
+            return False
 
     def spawn_in(
         self,
@@ -740,8 +846,11 @@ class BurstEngine:
         *,
         now_t: Optional[float] = None,
         snap_path: str = "",
-    ) -> ParticleBurst:
-        return self._add(create_materialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path))
+    ) -> Optional[ParticleBurst]:
+        if self.reduced_motion_active():
+            return None
+        burst = create_materialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path)
+        return self._add(burst)
 
     def spawn_out(
         self,
@@ -752,12 +861,31 @@ class BurstEngine:
         *,
         now_t: Optional[float] = None,
         snap_path: str = "",
-    ) -> ParticleBurst:
-        return self._add(create_dematerialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path))
+    ) -> Optional[ParticleBurst]:
+        if self.reduced_motion_active():
+            return None
+        burst = create_dematerialize_burst(x, y, w, h, now_t=now_t, snap_path=snap_path)
+        return self._add(burst)
 
     def _add(self, burst: ParticleBurst) -> ParticleBurst:
         should_start = False
         with self._lock:
+            # Coalesce duplicate events on the exact same rect within BURST_DEDUP_WINDOW_S
+            for existing in self.bursts:
+                if (
+                    existing.kind == burst.kind
+                    and abs(burst.start_t - existing.start_t) <= BURST_DEDUP_WINDOW_S
+                    and abs(existing.x - burst.x) <= 4.0
+                    and abs(existing.y - burst.y) <= 4.0
+                    and abs(existing.w - burst.w) <= 4.0
+                    and abs(existing.h - burst.h) <= 4.0
+                ):
+                    return existing
+            # Bound concurrent shader passes so batch open/close storms never drop frames
+            while len(self.bursts) >= self._max_concurrent:
+                evicted = self.bursts.pop(0)
+                if evicted.gl_tex_id:
+                    self.expired_tex_ids.append(evicted.gl_tex_id)
             self.bursts.append(burst)
             if not self.timer_running:
                 self.timer_running = True
@@ -830,8 +958,9 @@ def handle_movewindowv2(
                     on_minimize_fn(prev.address, int(prev.workspace_id), prev.cls, prev.title)
                 except Exception:
                     pass
+            spawned = None
             if not suppress_fx:
-                engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
+                spawned = engine.spawn_out(prev.x, prev.y, prev.w, prev.h, now_t=now_t)
             cache.upsert(
                 WindowBox(
                     address=prev.address,
@@ -845,7 +974,7 @@ def handle_movewindowv2(
                     workspace_name=ws_name,
                 )
             )
-            return None if suppress_fx else "out"
+            return None if (suppress_fx or spawned is None) else "out"
         return None
 
     if not dest_special and prev_special:
@@ -858,8 +987,8 @@ def handle_movewindowv2(
             cache.sync_clients(refresh_clients_fn())
         cur = cache.get(address) or prev
         if cur is not None:
-            engine.spawn_in(cur.x, cur.y, cur.w, cur.h, now_t=now_t)
-            return "in"
+            spawned = engine.spawn_in(cur.x, cur.y, cur.w, cur.h, now_t=now_t)
+            return "in" if spawned is not None else None
         return None
 
     if refresh_clients_fn is not None:
@@ -1008,6 +1137,8 @@ class EpoxyGLRenderer:
         self.glUniform1i.argtypes = [ctypes.c_int, ctypes.c_int]
         self.glUniform2f = fn("glUniform2f")
         self.glUniform2f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float]
+        self.glUniform3f = fn("glUniform3f")
+        self.glUniform3f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float]
         self.glUniform4f = fn("glUniform4f")
         self.glUniform4f.argtypes = [ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
         self.glGenVertexArrays = fn("glGenVertexArrays")
@@ -1082,7 +1213,7 @@ class EpoxyGLRenderer:
         self.glGenVertexArrays(1, ctypes.byref(vao))
         self.vao = int(vao.value)
 
-        for name in ("u_resolution", "u_rect", "u_progress", "u_kind", "u_seed", "u_has_tex", "u_tex"):
+        for name in ("u_resolution", "u_rect", "u_progress", "u_kind", "u_seed", "u_has_tex", "u_accent", "u_tex"):
             self.uniforms[name] = int(self.glGetUniformLocation(prog, name.encode("ascii")))
 
         self.dummy_tex = self._upload_rgba_texture(b"\x00\x00\x00\x00", 1, 1)
@@ -1107,6 +1238,14 @@ class EpoxyGLRenderer:
         if burst.tex_loaded:
             return
         burst.tex_loaded = True
+        if burst.predecoded_rgba is not None:
+            raw_bytes, tw, th = burst.predecoded_rgba
+            burst.predecoded_rgba = None
+            try:
+                burst.gl_tex_id = self._upload_rgba_texture(raw_bytes, tw, th)
+            except Exception:
+                burst.gl_tex_id = 0
+            return
         if not burst.snap_path:
             return
         p = Path(burst.snap_path)
@@ -1155,6 +1294,9 @@ class EpoxyGLRenderer:
         self.glUseProgram(self.program)
         self.glBindVertexArray(self.vao)
         self.glUniform2f(self.uniforms["u_resolution"], float(logical_w), float(logical_h))
+        if self.uniforms.get("u_accent", -1) >= 0:
+            ar, ag, ab = CYAN_RGB
+            self.glUniform3f(self.uniforms["u_accent"], float(ar), float(ag), float(ab))
         self.glActiveTexture(GL_TEXTURE0)
         self.glUniform1i(self.uniforms["u_tex"], 0)
 
@@ -1192,12 +1334,26 @@ def _run_daemon() -> int:
 
     app = Gtk.Application(application_id="ai.aitheros.awnix.windowfx")
     widget_ref: List[Any] = []
+    win_ref: List[Any] = []
+    bound_surfaces: set[int] = set()
     gl_renderer_ref: List[Optional[EpoxyGLRenderer]] = [None]
+
+    def _gtk_animations_enabled() -> Optional[bool]:
+        try:
+            settings = Gtk.Settings.get_default()
+            if settings is not None:
+                return bool(settings.get_property("gtk-enable-animations"))
+        except Exception:
+            pass
+        return None
+
+    def _daemon_reduced_motion() -> bool:
+        return is_reduced_motion(gtk_enable_animations=_gtk_animations_enabled())
 
     def _schedule_timer() -> None:
         GLib.idle_add(_start_tick)
 
-    engine = BurstEngine(on_timer_start=_schedule_timer)
+    engine = BurstEngine(on_timer_start=_schedule_timer, reduced_motion_fn=_daemon_reduced_motion)
 
     def _queue_redraw() -> None:
         if not widget_ref:
@@ -1214,6 +1370,8 @@ def _run_daemon() -> int:
         return alive
 
     def _start_tick() -> bool:
+        if win_ref:
+            _apply_click_through(win_ref[0])
         _queue_redraw()
         GLib.timeout_add(16, _tick)
         return False
@@ -1262,10 +1420,22 @@ def _run_daemon() -> int:
 
     def _apply_click_through(win: Any) -> None:
         try:
+            win.set_can_target(False)
             native = win.get_native()
             surface = native.get_surface() if native else None
             if surface is not None:
                 surface.set_input_region(cairo.Region())
+                sid = id(surface)
+                if sid not in bound_surfaces:
+                    bound_surfaces.add(sid)
+                    try:
+                        surface.connect("layout", lambda s, _w, _h: s.set_input_region(cairo.Region()))
+                    except Exception:
+                        pass
+                    try:
+                        surface.connect("enter-monitor", lambda s, _m: s.set_input_region(cairo.Region()))
+                    except Exception:
+                        pass
         except Exception:
             pass
 
@@ -1274,6 +1444,9 @@ def _run_daemon() -> int:
         win.set_decorated(False)
         win.set_can_focus(False)
         win.set_focusable(False)
+        win.set_can_target(False)
+        win_ref.clear()
+        win_ref.append(win)
 
         css = Gtk.CssProvider()
         css.load_from_data(b"window, window.background { background: transparent; background-color: transparent; }")
@@ -1353,6 +1526,7 @@ def _run_daemon() -> int:
 
         win.connect("realize", lambda w: _apply_click_through(w))
         win.connect("map", lambda w: _apply_click_through(w))
+        win.connect("notify::scale-factor", lambda w, _ps: _apply_click_through(w))
         win.present()
         GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
 
@@ -1393,6 +1567,16 @@ def _run_daemon() -> int:
         if box is not None and not _is_transient_popup(box.cls, box.title, box.w, box.h):
             engine.spawn_in(box.x, box.y, box.w, box.h)
 
+    _open_sem = threading.Semaphore(4)
+
+    def _handle_open_bounded(addr: str, cls: str, title: str, ws_name: str = "") -> None:
+        if not _open_sem.acquire(blocking=False):
+            return
+        try:
+            _handle_open(addr, cls, title, ws_name)
+        finally:
+            _open_sem.release()
+
     def _socket2_loop() -> None:
         while True:
             env = _hypr_env()
@@ -1423,7 +1607,7 @@ def _run_daemon() -> int:
                                 cls = parts[2] if len(parts) > 2 else ""
                                 title = parts[3] if len(parts) > 3 else ""
                                 threading.Thread(
-                                    target=_handle_open,
+                                    target=_handle_open_bounded,
                                     args=(addr, cls, title, ws_name),
                                     daemon=True,
                                 ).start()
@@ -1528,10 +1712,16 @@ def _run_daemon() -> int:
                             continue
                         try:
                             x, y, w, h, kind, snap = parse_burst_spec(raw)
-                            if kind == "in":
-                                engine.spawn_in(x, y, w, h, snap_path=snap)
-                            else:
-                                engine.spawn_out(x, y, w, h, snap_path=snap)
+                            if engine.reduced_motion_active():
+                                continue
+                            burst = (
+                                create_materialize_burst(x, y, w, h, snap_path=snap)
+                                if kind == "in"
+                                else create_dematerialize_burst(x, y, w, h, snap_path=snap)
+                            )
+                            if snap:
+                                preload_burst_snapshot(burst)
+                            engine._add(burst)
                         except ValueError:
                             pass
         except OSError:

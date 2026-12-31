@@ -38,7 +38,28 @@ def translate_args(argv: Sequence[str]) -> List[str]:
     return [mapped, *argv[2:]]
 
 
+def _usage_text() -> str:
+    return (
+        "awnix-screenshot — Compatibility wrapper for awnix-capture\n\n"
+        "Usage: awnix-screenshot [mode] [options]\n\n"
+        "Modes:\n"
+        "  bar (default)    Open floating Obsidian Capture HUD overlay\n"
+        "  region | area    Capture selected region\n"
+        "  window           Capture active window\n"
+        "  screen | full    Capture full focused screen\n"
+        "  annotate | edit  Capture region and open Markup Canvas\n"
+        "  ocr | text       Capture region and copy recognized text\n"
+        "  vision           Capture region and Ask Aither Vision\n"
+        "  color            Pick pixel hex color to clipboard\n"
+        "  record           Launch awnix-record HUD or recording\n"
+        "  gallery | view   Open Capture Studio gallery\n"
+    )
+
+
 def main(argv: Sequence[str]) -> int:
+    if len(argv) > 1 and argv[1].strip() in ("-h", "--help"):
+        print(_usage_text().rstrip())
+        return 0
     translated = translate_args(argv)
     sibling = Path(__file__).resolve().parent / "awnix-capture"
     installed = Path.home() / ".local/bin/awnix-capture"

@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
-import { calculateFullBodyFraming } from './camera-framing';
+import {
+  calculateFullBodyFraming,
+  dampFraming,
+  FRAMING_DEADBAND,
+  framingDelta,
+  shouldReframe,
+} from './camera-framing';
 
 describe('calculateFullBodyFraming', () => {
   it('centers and fits a full-height avatar in a portrait window', () => {
@@ -49,5 +55,43 @@ describe('calculateFullBodyFraming', () => {
       1.5,
     );
     expect(zoomed.target.toArray()).toEqual(normal.target.toArray());
+  });
+
+  it('guards degenerate FOV, aspect, and zoom without returning NaN', () => {
+    const box = new THREE.Box3(
+      new THREE.Vector3(-0.4, 0, -0.2),
+      new THREE.Vector3(0.4, 2, 0.2),
+    );
+    const framing = calculateFullBodyFraming(box, Number.NaN, 0, -1, 0);
+    expect(Number.isFinite(framing.distance)).toBe(true);
+    expect(framing.position.toArray().every(Number.isFinite)).toBe(true);
+    expect(framing.target.toArray().every(Number.isFinite)).toBe(true);
+  });
+
+  it('applies hysteresis deadband to suppress idle micro-jitter and glides smoothly when reframing', () => {
+    const box = new THREE.Box3(
+      new THREE.Vector3(-0.4, 0, -0.2),
+      new THREE.Vector3(0.4, 2, 0.2),
+    );
+    const desired = calculateFullBodyFraming(box, 20, 430 / 680);
+    const tinyShiftPos = desired.position.clone().add(new THREE.Vector3(0.004, 0, 0));
+    const tinyShiftTarget = desired.target.clone();
+    expect(framingDelta(tinyShiftPos, tinyShiftTarget, desired)).toBeLessThan(FRAMING_DEADBAND);
+    expect(shouldReframe(tinyShiftPos, tinyShiftTarget, desired)).toBe(false);
+
+    const pos = desired.position.clone().add(new THREE.Vector3(1.0, 0.4, 0.8));
+    const tgt = desired.target.clone().add(new THREE.Vector3(0.6, 0, 0));
+    expect(shouldReframe(pos, tgt, desired)).toBe(true);
+
+    let settled = false;
+    for (let i = 0; i < 90; i += 1) {
+      if (dampFraming(pos, tgt, desired, 1 / 60, 12, 0.002)) {
+        settled = true;
+        break;
+      }
+    }
+    expect(settled).toBe(true);
+    expect(pos.distanceTo(desired.position)).toBeLessThan(1e-6);
+    expect(tgt.distanceTo(desired.target)).toBeLessThan(1e-6);
   });
 });

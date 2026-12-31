@@ -6,7 +6,12 @@ import dawnEnvironment from '@pmndrs/assets/hdri/dawn.exr';
 import * as THREE from 'three';
 import { Avatar, type AvatarProps } from './Avatar';
 import type { AnimationType } from '../animation-catalog';
-import { calculateFullBodyFraming } from '../camera-framing';
+import {
+  calculateFullBodyFraming,
+  dampFraming,
+  shouldReframe,
+  type FullBodyFraming,
+} from '../camera-framing';
 import { clampBodyScale, outsideView } from '../body-norm';
 import { POSITION_BOUND, useAvatarLayout, type AvatarTransform } from '../hooks/useAvatarLayout';
 import { arrange, isArrangement } from '../stage/arrangements';
@@ -140,25 +145,19 @@ function FullBodyCamera({
   // The person moved the camera (orbit, pan, wheel zoom): the fit watch leaves it alone until
   // the stage itself changes (the next frame() from the effect below).
   const userCamera = useRef(false);
-  const frame = useCallback(() => {
-    userCamera.current = false;
-    const { camera, controls } = getThreeState();
-    if (
-      framed.length === 0 ||
-      !(camera instanceof THREE.PerspectiveCamera) ||
-      !supportsTarget(controls)
-    ) {
-      return;
-    }
+  const initializedRef = useRef(false);
+  const desiredFramingRef = useRef<FullBodyFraming | null>(null);
 
-    const box = new THREE.Box3();
+  const computeUnionBox = useCallback((targetBox: THREE.Box3) => {
+    targetBox.makeEmpty();
     const bonePos = new THREE.Vector3();
+    const crownVec = new THREE.Vector3();
     for (const object of framed) {
       object.updateWorldMatrix(true, true);
       const objBox = new THREE.Box3().setFromObject(object);
       // SkinnedMesh Box3.setFromObject uses bind-pose geometry and can underestimate
       // the animated head crown + hair height; expand explicitly using live bone world
-      // positions (head + 0.30m crown/hair headroom, feet floor) so Aither's head is
+      // positions (head + 0.32m crown/hair headroom, feet floor) so Aither's head is
       // never sliced off at the top edge of the companion window.
       object.traverse((node) => {
         const n = (node.name || '').toLowerCase();
@@ -167,13 +166,29 @@ function FullBodyCamera({
           if (Number.isFinite(bonePos.x) && Number.isFinite(bonePos.y) && Number.isFinite(bonePos.z)) {
             objBox.expandByPoint(bonePos);
             if (n.includes('head')) {
-              objBox.expandByPoint(new THREE.Vector3(bonePos.x, bonePos.y + 0.32, bonePos.z));
+              crownVec.set(bonePos.x, bonePos.y + 0.32, bonePos.z);
+              objBox.expandByPoint(crownVec);
             }
           }
         }
       });
-      box.union(objBox);
+      targetBox.union(objBox);
     }
+    return targetBox;
+  }, [framed]);
+
+  const frame = useCallback((opts?: { immediate?: boolean }) => {
+    userCamera.current = false;
+    const { camera, controls, invalidate } = getThreeState();
+    if (
+      framed.length === 0 ||
+      !(camera instanceof THREE.PerspectiveCamera) ||
+      !supportsTarget(controls)
+    ) {
+      return;
+    }
+
+    const box = computeUnionBox(new THREE.Box3());
     if (box.isEmpty()) return;
 
     // Fit the full head-to-toe bounding box with generous crown headroom (margin=1.22, zoom=1)
@@ -184,18 +199,44 @@ function FullBodyCamera({
       1.22,
       1,
     );
-    camera.position.copy(framing.position);
+    const reduced =
+      typeof window !== 'undefined'
+      && (document.documentElement.dataset.reduceMotion === 'true'
+        || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches));
+    const immediate = Boolean(opts?.immediate) || !initializedRef.current || reduced;
+
+    if (!immediate && !shouldReframe(camera.position, controls.target, framing)) {
+      return;
+    }
+
     camera.near = Math.max(0.01, framing.distance / 100);
     camera.far = Math.max(100, framing.distance * 100);
-    camera.lookAt(framing.target);
     camera.updateProjectionMatrix();
-    camera.updateMatrixWorld();
-    controls.target.copy(framing.target);
-    controls.update();
-  }, [framed, getThreeState]);
 
+    if (immediate) {
+      initializedRef.current = true;
+      desiredFramingRef.current = null;
+      camera.position.copy(framing.position);
+      camera.lookAt(framing.target);
+      camera.updateMatrixWorld();
+      controls.target.copy(framing.target);
+      controls.update();
+      invalidate();
+      return;
+    }
+
+    desiredFramingRef.current = framing;
+    invalidate();
+  }, [computeUnionBox, framed.length, getThreeState]);
+
+  const prevSizeKey = useRef(`${size.width}x${size.height}`);
   useLayoutEffect(() => {
-    frame();
+    const sizeKey = `${size.width}x${size.height}`;
+    const resized = prevSizeKey.current !== sizeKey;
+    prevSizeKey.current = sizeKey;
+    // Snap immediately on first mount or live window resize so resizing never lags;
+    // glide smoothly when stage membership or focus changes.
+    frame({ immediate: !initializedRef.current || resized });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- objectsKey stands in for objects' identities
   }, [controlsReady, getThreeState, objectsKey, focusUuid, size.width, size.height]);
 
@@ -203,28 +244,37 @@ function FullBodyCamera({
   // The frame above is computed when the SET of bodies changes; a body placed, tweened, grown or
   // finished loading afterwards could stand outside it. Twice a second, while no button is held
   // (a drag owns the camera's frame of reference), a body whose projected box leaves the view
-  // re-frames the stage so everything fits. One body is framed at zoom 1.5 on purpose (it fills
-  // the window top to bottom), so for one body only a SIDEWAYS overflow counts.
+  // smoothly re-frames the stage so everything fits without snapping or jitter.
   useEffect(() => {
     const { controls } = getThreeState();
     const target = controls as unknown as { addEventListener?: (t: string, f: () => void) => void; removeEventListener?: (t: string, f: () => void) => void } | null;
     if (!target || typeof target.addEventListener !== 'function') return;
-    const mark = () => { userCamera.current = true; };
+    const mark = () => {
+      userCamera.current = true;
+      desiredFramingRef.current = null;
+    };
     target.addEventListener('start', mark);
     return () => target.removeEventListener?.('start', mark);
   }, [controlsReady, getThreeState]);
   const lastFitCheck = useRef(0);
   const fitBoxScratch = useRef(new THREE.Box3());
-  const fitObjBoxScratch = useRef(new THREE.Box3());
   const fitVecScratch = useRef(new THREE.Vector3());
-  useFrame(({ camera, clock }) => {
-    if (framed.length === 0 || pointerHeld || userCamera.current) return;
+  useFrame(({ camera, controls, clock, invalidate }, delta) => {
+    // Advance any active smooth camera glide first.
+    const desired = desiredFramingRef.current;
+    if (desired && !pointerHeld && !userCamera.current && supportsTarget(controls)) {
+      const settled = dampFraming(camera.position, controls.target, desired, delta, 12, 0.002);
+      camera.lookAt(controls.target);
+      camera.updateMatrixWorld();
+      controls.update();
+      if (settled) desiredFramingRef.current = null;
+      else invalidate();
+    }
+    if (framed.length === 0 || pointerHeld || userCamera.current || desiredFramingRef.current) return;
     const t = clock.getElapsedTime();
     if (t - lastFitCheck.current < 0.5) return;
     lastFitCheck.current = t;
-    const box = fitBoxScratch.current.makeEmpty();
-    const objBox = fitObjBoxScratch.current;
-    for (const object of framed) box.union(objBox.setFromObject(object));
+    const box = computeUnionBox(fitBoxScratch.current);
     if (box.isEmpty()) return;
     const corners: Array<{ x: number; y: number; z: number }> = [];
     const vec = fitVecScratch.current;
@@ -232,8 +282,8 @@ function FullBodyCamera({
       const p = vec.set(x, y, z).project(camera);
       corners.push({ x: p.x, y: p.y, z: p.z });
     }
-    // A 2% allowance: the frame's own depth padding must not read as a clip and re-frame forever.
-    if (outsideView(corners, -0.02)) frame();
+    // A 3% allowance: idle sway and depth padding must never trigger a re-frame jitter loop.
+    if (outsideView(corners, -0.03)) frame({ immediate: false });
   });
   return null;
 }
@@ -639,10 +689,16 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
               const startX = event.nativeEvent.clientX;
               const startYaw = groupRef.current?.rotation.y ?? transformRef.current.yaw ?? 0;
               rightTravelRef.current = 0;
+              const prevCursor = document.body.style.cursor;
               const onMove = (move: PointerEvent) => {
-                rightTravelRef.current = Math.max(rightTravelRef.current, Math.abs(move.clientX - startX));
+                const travel = Math.abs(move.clientX - startX);
+                rightTravelRef.current = Math.max(rightTravelRef.current, travel);
+                if (travel >= 3) document.body.style.cursor = 'ew-resize';
                 const group = groupRef.current;
-                if (group) group.rotation.y = startYaw + (move.clientX - startX) * 0.012;
+                if (group) {
+                  group.rotation.y = startYaw + (move.clientX - startX) * 0.012;
+                  getThreeState().invalidate();
+                }
               };
               let turned = false;
               let stopAbort: () => void = () => {};
@@ -652,6 +708,7 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
                 window.removeEventListener('pointermove', onMove);
                 window.removeEventListener('pointerup', onUp);
                 stopAbort();
+                document.body.style.cursor = prevCursor === 'ew-resize' ? '' : prevCursor;
                 draggingRef.current = false;
                 resumeOrbit(orbit);
                 const group = groupRef.current;
@@ -688,26 +745,40 @@ function PlacedAvatar({ slotId, transform, onDrag, onDragMove, onDropped, onScal
               }
               let winDragActive = false;
               let ended = false;
+              let moveRaf = 0;
               let stopAbort: () => void = () => {};
+              const flushWinMove = () => {
+                moveRaf = 0;
+                if (!ended && winDragActive) bridge.moveWindowDrag?.();
+              };
               const onWinMove = (move: PointerEvent) => {
                 if (!winDragActive) {
                   if (Math.hypot(move.clientX - startX, move.clientY - startY) < 3) return;
                   winDragActive = true;
                   document.body.style.cursor = 'grabbing';
                   bridge.startWindowDrag?.('move');
+                  bridge.moveWindowDrag?.();
+                  return;
                 }
-                bridge.moveWindowDrag?.();
+                if (!moveRaf) moveRaf = window.requestAnimationFrame(flushWinMove);
               };
               const onWinUp = () => {
                 if (ended) return;
                 ended = true;
+                if (moveRaf) {
+                  window.cancelAnimationFrame(moveRaf);
+                  moveRaf = 0;
+                }
                 window.removeEventListener('pointermove', onWinMove);
                 window.removeEventListener('pointerup', onWinUp);
                 stopAbort();
                 if (captured && captureEl && typeof captureEl.releasePointerCapture === 'function' && typeof pointerId === 'number') {
                   try { captureEl.releasePointerCapture(pointerId); } catch { /* ignore */ }
                 }
-                if (winDragActive) bridge.endWindowDrag?.();
+                if (winDragActive) {
+                  bridge.moveWindowDrag?.();
+                  bridge.endWindowDrag?.();
+                }
                 document.body.style.cursor = '';
                 draggingRef.current = false;
                 resumeOrbit(orbit);
@@ -1089,26 +1160,40 @@ export function Scene(props: SceneProps) {
       }
       let winDragActive = false;
       let ended = false;
+      let moveRaf = 0;
       let stopAbort: () => void = () => {};
+      const flushWinMove = () => {
+        moveRaf = 0;
+        if (!ended && winDragActive) bridge.moveWindowDrag?.();
+      };
       const onWinMove = (move: PointerEvent) => {
         if (!winDragActive) {
           if (Math.hypot(move.clientX - startX, move.clientY - startY) < 3) return;
           winDragActive = true;
           document.body.style.cursor = 'grabbing';
           bridge.startWindowDrag?.('move');
+          bridge.moveWindowDrag?.();
+          return;
         }
-        bridge.moveWindowDrag?.();
+        if (!moveRaf) moveRaf = window.requestAnimationFrame(flushWinMove);
       };
       const onWinUp = () => {
         if (ended) return;
         ended = true;
+        if (moveRaf) {
+          window.cancelAnimationFrame(moveRaf);
+          moveRaf = 0;
+        }
         window.removeEventListener('pointermove', onWinMove);
         window.removeEventListener('pointerup', onWinUp);
         stopAbort();
         if (captured && typeof target.releasePointerCapture === 'function' && typeof pointerId === 'number') {
           try { target.releasePointerCapture(pointerId); } catch { /* ignore */ }
         }
-        if (winDragActive) bridge.endWindowDrag?.();
+        if (winDragActive) {
+          bridge.moveWindowDrag?.();
+          bridge.endWindowDrag?.();
+        }
         document.body.style.cursor = '';
       };
       window.addEventListener('pointermove', onWinMove);

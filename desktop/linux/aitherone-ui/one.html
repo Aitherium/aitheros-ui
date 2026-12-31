@@ -97,8 +97,8 @@
             <span class="one-pill one-pill-ok">Aitherium Free</span>
           </div>
           <p class="one-muted">Scoped to your openAW Space. Switch to <code>s/aitherium</code> for the Aitherium Content OS.</p>
-          <form id="form-nb" class="one-row">
-            <input id="inp-nb-title" type="text" placeholder="New notebook title (e.g. Q4 Engineering Specs)" required>
+          <form id="form-nb" class="one-col">
+            <input id="inp-nb-title" type="text" placeholder="Notebook title (e.g. Q4 Engineering Specs)" required>
             <input id="inp-nb-desc" type="text" placeholder="Short description (optional)">
             <button type="submit">New Notebook</button>
           </form>
@@ -116,8 +116,8 @@
               </label>
             </div>
           </div>
-          <form id="form-doc-new" class="one-row">
-            <input id="inp-doc-title" type="text" placeholder="New document title (synced with openAW Docs)" required>
+          <form id="form-doc-new" class="one-col">
+            <input id="inp-doc-title" type="text" placeholder="New document title…" required>
             <button type="submit">Create Doc</button>
           </form>
           <div id="out-docs" class="one-feed"></div>
@@ -127,17 +127,19 @@
           <div class="one-row-between">
             <h2 id="editor-heading">Document Editor</h2>
             <div class="one-btn-group">
+              <span id="doc-save-state" class="one-save-state" hidden>Saved</span>
               <div class="one-seg" role="group" aria-label="Editor view mode">
-                <button type="button" id="btn-doc-mode-edit" class="one-seg-btn active" data-doc-mode="edit" disabled>Edit</button>
-                <button type="button" id="btn-doc-mode-split" class="one-seg-btn" data-doc-mode="split" disabled>Split</button>
-                <button type="button" id="btn-doc-mode-preview" class="one-seg-btn" data-doc-mode="preview" disabled>Preview</button>
+                <button type="button" id="btn-doc-mode-edit" class="one-seg-btn active" data-doc-mode="edit" title="Edit mode (Ctrl+Shift+P to cycle)" disabled>Edit</button>
+                <button type="button" id="btn-doc-mode-split" class="one-seg-btn" data-doc-mode="split" title="Split live preview (Ctrl+Shift+P)" disabled>Split</button>
+                <button type="button" id="btn-doc-mode-preview" class="one-seg-btn" data-doc-mode="preview" title="Reading preview (Ctrl+Shift+P)" disabled>Preview</button>
               </div>
+              <button type="button" id="btn-doc-focus" class="one-btn-ghost" title="Toggle distraction-free Focus Mode (Alt+F)" aria-pressed="false">Focus</button>
               <button type="button" id="btn-doc-vim" class="one-btn-ghost" title="Toggle Vim modal editing (NORMAL / INSERT / VISUAL / :w /search)" aria-pressed="false" disabled>Vim: OFF</button>
               <button type="button" id="btn-doc-open-vim" class="one-btn-ghost" title="Open this document in classic terminal Vim" disabled>&gt;_ Vim</button>
-              <a id="btn-export-docx" class="one-btn-link one-btn-ok" href="#" hidden>Export .docx</a>
-              <a id="btn-export-doc" class="one-btn-link" href="#" hidden>.doc</a>
-              <a id="btn-export-md" class="one-btn-link" href="#" hidden>.md</a>
-              <button type="button" id="btn-doc-print" class="one-btn-ghost" disabled>Print / PDF</button>
+              <a id="btn-export-docx" class="one-btn-link one-btn-ok" href="#" title="Export native Microsoft Word .docx" hidden>Export .docx</a>
+              <a id="btn-export-doc" class="one-btn-link" href="#" title="Export legacy Word .doc" hidden>.doc</a>
+              <a id="btn-export-md" class="one-btn-link" href="#" title="Export Markdown .md" hidden>.md</a>
+              <button type="button" id="btn-doc-print" class="one-btn-ghost" title="Print or Save as PDF" disabled>Print / PDF</button>
             </div>
           </div>
           <p id="editor-meta" class="one-muted">Select a document to edit with Markdown toolbar, Vim Mode, Split View, native .docx/.odt/.pdf/.md support, or open in classic Vim.</p>
@@ -147,23 +149,27 @@
             <input id="inp-edit-title" type="text" placeholder="Document title" disabled>
 
             <div id="doc-toolbar" class="one-toolbar" role="toolbar" aria-label="Document formatting">
-              <button type="button" class="one-tb-btn" data-fmt="h1" title="Heading 1" disabled>H1</button>
-              <button type="button" class="one-tb-btn" data-fmt="h2" title="Heading 2" disabled>H2</button>
-              <button type="button" class="one-tb-btn" data-fmt="h3" title="Heading 3" disabled>H3</button>
-              <span class="one-tb-sep"></span>
-              <button type="button" class="one-tb-btn" data-fmt="bold" title="Bold (Ctrl+B)" disabled><strong>B</strong></button>
-              <button type="button" class="one-tb-btn" data-fmt="italic" title="Italic (Ctrl+I)" disabled><em>I</em></button>
-              <button type="button" class="one-tb-btn" data-fmt="code" title="Code / Code Block" disabled>&lt;/&gt;</button>
-              <button type="button" class="one-tb-btn" data-fmt="quote" title="Blockquote" disabled>❝</button>
-              <span class="one-tb-sep"></span>
-              <button type="button" class="one-tb-btn" data-fmt="ul" title="Bullet List" disabled>• List</button>
-              <button type="button" class="one-tb-btn" data-fmt="check" title="Checklist" disabled>☑ Check</button>
-              <button type="button" class="one-tb-btn" data-fmt="table" title="Insert Table" disabled>▦ Table</button>
-              <button type="button" class="one-tb-btn" data-fmt="link" title="Insert Link" disabled>🔗 Link</button>
-              <label class="one-tb-btn one-file-btn" id="lbl-doc-img" title="Upload &amp; insert inline image (PNG/JPEG/WebP/GIF &le; 750 KB)">
-                🖼 Image
-                <input type="file" id="inp-doc-img" accept="image/png,image/jpeg,image/webp,image/gif" hidden disabled>
-              </label>
+              <div class="one-tb-group" role="group" aria-label="Headings">
+                <button type="button" class="one-tb-btn" data-fmt="h1" title="Heading 1 (#)" disabled>H1</button>
+                <button type="button" class="one-tb-btn" data-fmt="h2" title="Heading 2 (##)" disabled>H2</button>
+                <button type="button" class="one-tb-btn" data-fmt="h3" title="Heading 3 (###)" disabled>H3</button>
+              </div>
+              <div class="one-tb-group" role="group" aria-label="Text style">
+                <button type="button" class="one-tb-btn" data-fmt="bold" title="Bold (Ctrl+B)" disabled><strong>B</strong></button>
+                <button type="button" class="one-tb-btn" data-fmt="italic" title="Italic (Ctrl+I)" disabled><em>I</em></button>
+                <button type="button" class="one-tb-btn" data-fmt="code" title="Code / Code Block (Ctrl+E)" disabled>&lt;/&gt;</button>
+                <button type="button" class="one-tb-btn" data-fmt="quote" title="Blockquote" disabled>Quote</button>
+              </div>
+              <div class="one-tb-group" role="group" aria-label="Blocks and media">
+                <button type="button" class="one-tb-btn" data-fmt="ul" title="Bullet List" disabled>• List</button>
+                <button type="button" class="one-tb-btn" data-fmt="check" title="Checklist" disabled>☑ Check</button>
+                <button type="button" class="one-tb-btn" data-fmt="table" title="Insert Markdown Table" disabled>▦ Table</button>
+                <button type="button" class="one-tb-btn" data-fmt="link" title="Insert Link (Ctrl+K)" disabled>🔗 Link</button>
+                <label class="one-tb-btn one-file-btn" id="lbl-doc-img" title="Upload &amp; insert inline image (PNG/JPEG/WebP/GIF &le; 750 KB)">
+                  🖼 Image
+                  <input type="file" id="inp-doc-img" accept="image/png,image/jpeg,image/webp,image/gif" hidden disabled>
+                </label>
+              </div>
               <span class="one-tb-spacer"></span>
               <span id="doc-word-stats" class="one-muted-mono">0 words · 0 chars</span>
             </div>
@@ -374,35 +380,41 @@
               <p id="sheet-meta" class="one-muted" style="margin-bottom:0">Click a cell, Shift+Click a range, Ctrl+C/V TSV, or click Chart.</p>
             </div>
             <div class="one-btn-group">
-              <button type="button" id="btn-sheet-add-row" class="one-btn-ghost" disabled>+ Row</button>
-              <button type="button" id="btn-sheet-add-col" class="one-btn-ghost" disabled>+ Col</button>
+              <span id="sheet-save-state" class="one-save-state" hidden>Saved</span>
+              <button type="button" id="btn-sheet-focus" class="one-btn-ghost" title="Toggle Focus Mode (Alt+F)" aria-pressed="false">Focus</button>
+              <button type="button" id="btn-sheet-add-row" class="one-btn-ghost" title="Append 4 rows" disabled>+ Row</button>
+              <button type="button" id="btn-sheet-add-col" class="one-btn-ghost" title="Append 2 columns" disabled>+ Col</button>
               <label class="one-btn-link one-file-btn" title="Import native Excel .xlsx workbook">
                 Import .xlsx
                 <input type="file" id="inp-sheet-xlsx" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden>
               </label>
-              <label class="one-btn-link one-file-btn" id="lbl-sheet-import">
+              <label class="one-btn-link one-file-btn" id="lbl-sheet-import" title="Import CSV or TSV file into active tab">
                 Import CSV
                 <input type="file" id="inp-sheet-csv" accept=".csv,.tsv,text/csv" hidden>
               </label>
-              <a id="btn-sheet-xlsx" class="one-btn-link one-btn-ok" href="#" hidden>Export .xlsx</a>
-              <a id="btn-sheet-csv" class="one-btn-link" href="#" hidden>.csv</a>
-              <a id="btn-sheet-xls" class="one-btn-link" href="#" hidden>.xls</a>
-              <button type="button" id="btn-sheet-save" class="one-btn-ok" disabled>Save Sheet</button>
+              <a id="btn-sheet-xlsx" class="one-btn-link one-btn-ok" href="#" title="Export native Excel .xlsx" hidden>Export .xlsx</a>
+              <a id="btn-sheet-csv" class="one-btn-link" href="#" title="Export active tab as .csv" hidden>.csv</a>
+              <a id="btn-sheet-xls" class="one-btn-link" href="#" title="Export legacy Excel .xls" hidden>.xls</a>
+              <button type="button" id="btn-sheet-save" class="one-btn-ok" title="Save workbook (Ctrl+S)" disabled>Save Sheet</button>
             </div>
           </div>
 
           <div id="sheet-style-bar" class="one-toolbar" role="toolbar" aria-label="Spreadsheet formatting and tools">
-            <button type="button" id="btn-sh-undo" class="one-tb-btn" title="Undo (Ctrl+Z)" disabled>↶</button>
-            <button type="button" id="btn-sh-redo" class="one-tb-btn" title="Redo (Ctrl+Y)" disabled>↷</button>
-            <span class="one-tb-sep"></span>
-            <button type="button" id="btn-sh-bold" class="one-tb-btn" title="Toggle Bold" disabled><strong>B</strong></button>
-            <button type="button" id="btn-sh-curr" class="one-tb-btn" title="Currency ($)" disabled>$</button>
-            <button type="button" id="btn-sh-pct" class="one-tb-btn" title="Percent (%)" disabled>%</button>
-            <span class="one-tb-sep"></span>
-            <button type="button" class="one-tb-btn" data-sh-align="left" title="Align Left" disabled>◧</button>
-            <button type="button" class="one-tb-btn" data-sh-align="center" title="Align Center" disabled>◫</button>
-            <button type="button" class="one-tb-btn" data-sh-align="right" title="Align Right" disabled>◨</button>
-            <select id="sel-sh-fill" class="one-tb-select" aria-label="Cell fill tint" disabled>
+            <div class="one-tb-group" role="group" aria-label="History">
+              <button type="button" id="btn-sh-undo" class="one-tb-btn" title="Undo (Ctrl+Z)" disabled>↶</button>
+              <button type="button" id="btn-sh-redo" class="one-tb-btn" title="Redo (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷</button>
+            </div>
+            <div class="one-tb-group" role="group" aria-label="Format">
+              <button type="button" id="btn-sh-bold" class="one-tb-btn" title="Toggle Bold" disabled><strong>B</strong></button>
+              <button type="button" id="btn-sh-curr" class="one-tb-btn" title="Format as Currency ($)" disabled>$</button>
+              <button type="button" id="btn-sh-pct" class="one-tb-btn" title="Format as Percent (%)" disabled>%</button>
+            </div>
+            <div class="one-tb-group" role="group" aria-label="Alignment">
+              <button type="button" class="one-tb-btn" data-sh-align="left" title="Align Left" disabled>◧</button>
+              <button type="button" class="one-tb-btn" data-sh-align="center" title="Align Center" disabled>◫</button>
+              <button type="button" class="one-tb-btn" data-sh-align="right" title="Align Right" disabled>◨</button>
+            </div>
+            <select id="sel-sh-fill" class="one-tb-select" aria-label="Cell fill tint" title="Cell background tint" disabled>
               <option value="">Fill: None</option>
               <option value="accent">Fill: Cobalt</option>
               <option value="ok">Fill: Emerald</option>
@@ -410,9 +422,10 @@
               <option value="bad">Fill: Crimson</option>
               <option value="muted">Fill: Slate</option>
             </select>
-            <span class="one-tb-sep"></span>
-            <button type="button" id="btn-sh-copy" class="one-tb-btn" title="Copy selected range as TSV (Ctrl+C)" disabled>Copy TSV</button>
-            <button type="button" id="btn-sh-paste" class="one-tb-btn" title="Paste TSV from Excel/Sheets (Ctrl+V)" disabled>Paste TSV</button>
+            <div class="one-tb-group" role="group" aria-label="Clipboard">
+              <button type="button" id="btn-sh-copy" class="one-tb-btn" title="Copy selected range as TSV (Ctrl+C)" disabled>Copy TSV</button>
+              <button type="button" id="btn-sh-paste" class="one-tb-btn" title="Paste TSV from Excel/Sheets (Ctrl+V)" disabled>Paste TSV</button>
+            </div>
             <span class="one-tb-spacer"></span>
             <button type="button" id="btn-sh-chart" class="one-tb-btn" title="Toggle inline SVG chart for selected range" disabled>📊 Chart</button>
           </div>
@@ -490,16 +503,18 @@
               <p id="deck-meta" class="one-muted" style="margin-bottom:0">6 visual layouts, uploaded slide media, speaker timer Presenter Mode, and native .pptx export.</p>
             </div>
             <div class="one-btn-group">
-              <select id="sel-deck-theme" aria-label="Theme" disabled style="flex:0 0 auto;width:auto">
+              <span id="deck-save-state" class="one-save-state" hidden>Saved</span>
+              <button type="button" id="btn-slide-focus" class="one-btn-ghost" title="Toggle Focus Mode (Alt+F)" aria-pressed="false">Focus</button>
+              <select id="sel-deck-theme" aria-label="Theme" title="Presentation canvas theme" disabled style="flex:0 0 auto;width:auto">
                 <option value="obsidian">Obsidian</option>
                 <option value="cobalt">Cobalt</option>
                 <option value="emerald">Emerald</option>
                 <option value="amber">Amber</option>
               </select>
-              <button type="button" id="btn-slide-present" disabled>▶ Present</button>
-              <a id="btn-deck-pptx" class="one-btn-link one-btn-ok" href="#" hidden>Export .pptx</a>
-              <a id="btn-deck-export" class="one-btn-link" href="#" hidden>HTML/PDF</a>
-              <button type="button" id="btn-deck-save" class="one-btn-ok" disabled>Save Deck</button>
+              <button type="button" id="btn-slide-present" title="Launch Full-Screen Presenter Mode (Arrow keys / Space to advance, Esc to exit)" disabled>▶ Present</button>
+              <a id="btn-deck-pptx" class="one-btn-link one-btn-ok" href="#" title="Export native PowerPoint .pptx" hidden>Export .pptx</a>
+              <a id="btn-deck-export" class="one-btn-link" href="#" title="Export standalone HTML / PDF deck" hidden>HTML/PDF</a>
+              <button type="button" id="btn-deck-save" class="one-btn-ok" title="Save presentation (Ctrl+S)" disabled>Save Deck</button>
             </div>
           </div>
 
@@ -617,12 +632,12 @@
               <div class="one-item-meta">Split Engineering (/blog/engineering/rss.xml) vs. Journal + Substack (/blog/journal/rss.xml) publishing studio</div>
             </div>
             <div class="one-item">
-              <div class="one-item-title"><a href="http://127.0.0.1:9445/" target="_blank" rel="noopener">AitherStrata, Mail, Calendar &amp; Local Workspace ↗</a> <span class="one-pill one-pill-ok">Local-First :9445</span></div>
-              <div class="one-item-meta">Sovereign Proton Bridge mail, calendar, Strata Drive (:9445), Company Brain (:8225) &amp; SalesCompel CRM · Local awnix app on <code>127.0.0.1:8224</code></div>
+              <div class="one-item-title"><a href="http://127.0.0.1:9445/" target="_blank" rel="noopener">AitherStrata, Mail, Calendar &amp; Local Workspace ↗</a> <span class="one-pill one-pill-ok" title="Local Strata Files :9445 · AitherOne :8224">Local-First</span></div>
+              <div class="one-item-meta">Sovereign Proton Bridge mail, calendar, AitherStrata Files, Company Brain &amp; SalesCompel CRM — local-first desktop apps with optional mesh sync.</div>
             </div>
             <div class="one-item">
-              <div class="one-item-title"><a href="#studio" data-tab="studio">ArtCraft · Iris · Eusyra Creative Studio</a> <span class="one-pill one-pill-ok">Live Bridge :12345</span></div>
-              <div class="one-item-meta">Generate visuals through Iris (:8786) &amp; ArtCraft Bridge (:12345), browse Eusyra Studio (:8765) assets, insert directly into Docs/Slides, or launch native <code>~/.local/bin/artcraft</code></div>
+              <div class="one-item-title"><a href="#studio" data-tab="studio">ArtCraft · Iris · Eusyra Creative Studio</a> <span class="one-pill one-pill-ok" title="Local ArtCraft Bridge :12345 · Iris :8786 · Eusyra :8765">Live Bridge</span></div>
+              <div class="one-item-meta">Generate visuals through Iris &amp; ArtCraft Bridge, browse Eusyra Studio assets, insert directly into Docs/Slides, or launch native ArtCraft Studio.</div>
             </div>
           </div>
         </div>
@@ -652,7 +667,7 @@
         <div class="one-row-between" style="flex-wrap:wrap;gap:10px">
           <div>
             <h2>ArtCraft · Iris · Eusyra Creative Studio</h2>
-            <p class="one-muted" style="margin:4px 0 0">Live local bridge across ArtCraft (<code>:12345</code>), consolidated Iris / MediaForge (<code>:8786</code>), Eusyra Studio (<code>:8765</code>), and AitherOne Docs &amp; Slides.</p>
+            <p class="one-muted" style="margin:4px 0 0" title="ArtCraft :12345 · Iris :8786 · Eusyra :8765">Live local creative bridge across ArtCraft, Iris Media Studio, Eusyra Studio, and AitherOne Docs &amp; Slides.</p>
           </div>
           <div class="one-btn-group" style="flex-wrap:wrap;gap:6px">
             <span class="one-pill one-pill-warn" id="st-pill-bridge">Bridge: checking…</span>

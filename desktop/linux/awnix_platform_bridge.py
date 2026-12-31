@@ -263,7 +263,7 @@ NAMESPACE_PRIMARY_OWNER: Dict[str, str] = {
     "agent_skills": "demiurge",
 }
 
-# OccupySaaS & core systemd user units monitored on awnix0
+# OccupySaaS & core systemd user units monitored on the local awnix host
 OCCUPYSAAS_SYSTEMD_UNITS: Tuple[Dict[str, Any], ...] = (
     {"id": "salescompel", "unit": "aither-salescompel.service", "label": "SalesCompel CRM", "port": 8080, "category": "crm", "tiers": ["uprizeos", "aitheros"]},
     {"id": "signxline", "unit": "aither-signxline.service", "label": "SignXLine eSign", "port": 8444, "category": "legal", "tiers": ["uprizeos"]},
@@ -392,7 +392,7 @@ CANONICAL_AWSKILLS: Tuple[Tuple[str, str], ...] = (
     ("character-forge", "Consistent character identity, animation rigs, and talking VRM avatars."),
     ("claude-code-hooks-fast", "Eliminate shell-hook process-spawn overhead on Windows and Linux."),
     ("claude-model-switcher", "Switch coding harnesses seamlessly between local AitherOS models and providers."),
-    ("code-like-david", "Alias for awknowledge measured coding-agent operating doctrine."),
+    ("operator-doctrine", "Alias for awknowledge measured coding-agent operating doctrine."),
     ("compare-versions", "Compare files, commits, or releases with structural and behavioral diffs."),
     ("concurrent-safe-git", "Commit safely in shared multi-agent worktrees without clobbering peers."),
     ("debt-ledger", "Maintain a collision-free master tech-debt ledger with severity tables."),
@@ -400,7 +400,7 @@ CANONICAL_AWSKILLS: Tuple[Tuple[str, str], ...] = (
     ("deer-flow", "Operate DeerFlow LangGraph super-agent workflows for research and coding."),
     ("dependencies", "Audit project dependencies, upgrades, and vulnerability advisories."),
     ("deploy-tree", "Respect deploy-tree isolation rules so live containers stay clean."),
-    ("dgx-spark-deepseek-v4", "Serve 284B sparse MoE at ~30 tok/s on a single DGX Spark desk node."),
+    ("dgx_spark-deepseek-v4", "Serve 284B sparse MoE at ~30 tok/s on a single DGX Spark desk node."),
     ("do-my-taxes", "Privacy-first local 1040 tax preparation from W-2/1099/broker ingestion."),
     ("docker-network-ops", "Diagnose container DNS and overlay latency issues systematically."),
     ("docker-wsl2-build-safety", "Prevent bulk Docker builds from wedging WSL2 hosts."),
@@ -581,7 +581,7 @@ CANONICAL_FORGE_DIVISIONS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("social", ("aeon", "genesis", "love", "malfoid", "mrrobot", "wrath")),
     ("sins", ("envy", "gluttony", "greed", "pride", "sloth")),
     ("civic", ("civic_clerk", "civic_herald", "civic_registrar", "civic_scout")),
-    ("unassigned", ("analyst", "claude-code", "edge-worker", "gargbot", "genesis_sovereign", "hermes", "jgames", "openclaw", "polyanalyst", "polytrader", "reasoner", "steamdeck", "system")),
+    ("unassigned", ("analyst", "claude-code", "edge-worker", "guildbot", "genesis_sovereign", "hermes", "jgames", "openclaw", "polyanalyst", "polytrader", "reasoner", "steamdeck", "system")),
 )
 
 _PERSONA_ROLES: Dict[str, str] = {
@@ -656,7 +656,7 @@ CANONICAL_MCP_TOOLS: Tuple[Dict[str, Any], ...] = (
     {"name": "fleet_status", "module": "fleet", "tier": "fairies", "description": "Inspect live AitherMesh fleet node reachability and GPU silicon posture.", "input_schema": {"type": "object", "properties": {"include_offline": {"type": "boolean", "default": True}}, "required": [], "additionalProperties": False}},
     {"name": "infrastructure_status", "module": "infrastructure", "tier": "fairies", "description": "Inspect local and fleet infrastructure services and health probes.", "input_schema": {"type": "object", "properties": {"service": {"type": "string"}}, "required": [], "additionalProperties": False}},
     {"name": "flow_list_runs", "module": "flow", "tier": "aitheros", "description": "List recent deterministic awflow workflow runs and journal checkpoints.", "input_schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}, "required": [], "additionalProperties": False}},
-    {"name": "infrastructure_deploy_unit", "module": "infrastructure", "tier": "fairies", "description": "Deploy or restart a managed infrastructure service unit (Decision-Card gated).", "input_schema": {"type": "object", "properties": {"unit": {"type": "string"}, "node": {"type": "string", "default": "awnix0"}}, "required": ["unit"], "additionalProperties": False}},
+    {"name": "infrastructure_deploy_unit", "module": "infrastructure", "tier": "fairies", "description": "Deploy or restart a managed infrastructure service unit (Decision-Card gated).", "input_schema": {"type": "object", "properties": {"unit": {"type": "string"}, "node": {"type": "string", "default": "local"}}, "required": ["unit"], "additionalProperties": False}},
     # Athena / MicroSec (Identity / Security / Signed Patching)
     {"name": "zeroauthy_status", "module": "zeroauthy", "tier": "uprizeos", "description": "Check ZeroAuthy OIDC Domain Controller health and issuer discovery.", "input_schema": {"type": "object", "properties": {"tenant_id": {"type": "string", "default": "default"}}, "required": [], "additionalProperties": False}},
     {"name": "microsec_status", "module": "microsec", "tier": "aitheros", "description": "Inspect AitherMicroSec (:8240) Autonomous SOC status and advisory counts.", "input_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False}},
@@ -678,16 +678,22 @@ CANONICAL_MCP_TOOLS: Tuple[Dict[str, Any], ...] = (
     {"name": "notebooks_list_items", "module": "notebooks", "tier": "aitheros", "description": "List re-runnable Aither Agent Notebooks and run status.", "input_schema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 10}}, "required": [], "additionalProperties": False}},
 )
 
-# ── Thread-Safe TTL Cache ────────────────────────────────────────────────────
+# ── Thread-Safe TTL + Stale-While-Revalidate Cache & Peer Cooldowns ──────────
 
 _TTL_LOCK = threading.Lock()
 _TTL_CACHE: Dict[str, Tuple[float, Any]] = {}
+_SWR_INFLIGHT: set[str] = set()
+_HOST_COOLDOWN: Dict[str, float] = {}
+STALE_TTL_S = float(os.environ.get("AWNIX_BRIDGE_STALE_TTL_S", "60.0"))
+HOST_COOLDOWN_S = float(os.environ.get("AWNIX_BRIDGE_HOST_COOLDOWN_S", "20.0"))
 
 
 def clear_caches() -> None:
-    """Clear all internal TTL caches (useful for unit tests and ?force=1 refreshes)."""
+    """Clear all internal TTL caches and peer cooldowns (tests and ?force=1 refreshes)."""
     with _TTL_LOCK:
         _TTL_CACHE.clear()
+        _HOST_COOLDOWN.clear()
+        _SWR_INFLIGHT.clear()
 
 
 def _cache_get(key: str, ttl: float = CACHE_TTL_S) -> Tuple[bool, Any]:
@@ -699,9 +705,113 @@ def _cache_get(key: str, ttl: float = CACHE_TTL_S) -> Tuple[bool, Any]:
     return False, None
 
 
+def _cache_get_swr(
+    key: str,
+    fresh_ttl: float = CACHE_TTL_S,
+    stale_ttl: float = STALE_TTL_S,
+) -> Tuple[str, Any]:
+    """Return ('fresh'|'stale'|'miss', value) for non-blocking UI reads."""
+    now = time.monotonic()
+    with _TTL_LOCK:
+        entry = _TTL_CACHE.get(key)
+        if entry is not None:
+            age = now - entry[0]
+            if age < fresh_ttl:
+                return "fresh", copy.deepcopy(entry[1])
+            if age < stale_ttl:
+                return "stale", copy.deepcopy(entry[1])
+    return "miss", None
+
+
+def _schedule_swr_refresh(key: str, refresh_fn: Callable[[], Any]) -> None:
+    with _TTL_LOCK:
+        if key in _SWR_INFLIGHT:
+            return
+        _SWR_INFLIGHT.add(key)
+
+    def _run() -> None:
+        try:
+            refresh_fn()
+        except Exception:
+            pass
+        finally:
+            with _TTL_LOCK:
+                _SWR_INFLIGHT.discard(key)
+
+    threading.Thread(target=_run, name=f"awnix-swr-{key[:24]}", daemon=True).start()
+
+
 def _cache_set(key: str, val: Any) -> None:
     with _TTL_LOCK:
         _TTL_CACHE[key] = (time.monotonic(), copy.deepcopy(val))
+
+
+def _host_from_url(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host in ("127.0.0.1", "localhost", "::1", "")
+
+
+def _is_host_cooled_down(host: str) -> bool:
+    if _is_loopback_host(host):
+        return False
+    with _TTL_LOCK:
+        until = _HOST_COOLDOWN.get(host, 0.0)
+    return time.monotonic() < until
+
+
+def _mark_host_cooldown(host: str, seconds: float = HOST_COOLDOWN_S) -> None:
+    if _is_loopback_host(host):
+        return
+    with _TTL_LOCK:
+        _HOST_COOLDOWN[host] = time.monotonic() + max(1.0, float(seconds))
+
+
+def _clear_host_cooldown(host: str) -> None:
+    if not host:
+        return
+    with _TTL_LOCK:
+        _HOST_COOLDOWN.pop(host, None)
+
+
+def _clear_all_host_cooldowns() -> None:
+    with _TTL_LOCK:
+        _HOST_COOLDOWN.clear()
+
+
+def _try_load_awnix_wm(script_dir: Optional[Path] = None):
+    try:
+        import awnix_wm as _wm
+        return _wm
+    except Exception:
+        sdir = str(_script_dir(script_dir))
+        if sdir not in sys.path:
+            sys.path.insert(0, sdir)
+        try:
+            import awnix_wm as _wm  # type: ignore
+            return _wm
+        except Exception:
+            return None
+
+
+def _load_mesh_cfg(home: Optional[Path] = None) -> Dict[str, Any]:
+    try:
+        import awnix_mesh_config as _mc
+        return _mc.load_mesh_config(home=home)
+    except Exception:
+        sdir = str(_script_dir())
+        if sdir not in sys.path:
+            sys.path.insert(0, sdir)
+        try:
+            import awnix_mesh_config as _mc  # type: ignore
+            return _mc.load_mesh_config(home=home)
+        except Exception:
+            return {}
 
 
 # ── General Helpers ──────────────────────────────────────────────────────────
@@ -845,18 +955,27 @@ def _tcp_open(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def _fleet_host() -> str:
-    return (os.environ.get("AWNIX_FLEET_HOST") or "100.64.0.2").strip()
+def _fleet_host(home: Optional[Path] = None) -> str:
+    for key in ("AWNIX_FLEET_HOST", "AWNIX_5090_HOST", "AITHER_MESH_CORE_HOST"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    cfg = _load_mesh_cfg(home=home)
+    return str(cfg.get("gpu_host") or "").strip()
 
 
-def _spark_host() -> str:
-    return (os.environ.get("AWNIX_SPARK_HOST") or "100.64.0.1").strip()
+def _spark_host(home: Optional[Path] = None) -> str:
+    val = os.environ.get("AWNIX_SPARK_HOST", "").strip()
+    if val:
+        return val
+    cfg = _load_mesh_cfg(home=home)
+    return str(cfg.get("spark_host") or "").strip()
 
 
-def _candidate_service_urls(port: int, *, include_fleet: bool = True) -> List[str]:
+def _candidate_service_urls(port: int, *, include_fleet: bool = True, home: Optional[Path] = None) -> List[str]:
     urls = [f"http://127.0.0.1:{int(port)}"]
     if include_fleet:
-        fh = _fleet_host()
+        fh = _fleet_host(home=home)
         if fh and fh not in ("127.0.0.1", "localhost", "::1"):
             urls.append(f"http://{fh}:{int(port)}")
     return urls
@@ -876,13 +995,21 @@ def _probe_first_healthy(
     per_try = max(0.35, min(timeout, PROBE_TIMEOUT_S))
     for base in urls:
         last_url = base
+        host = _host_from_url(base)
+        if probe_fn is None and _is_host_cooled_down(host):
+            last_err = "peer_cooldown"
+            continue
         full = f"{base.rstrip('/')}{path}"
         if probe_fn is not None:
-            ok, _code, data, err = probe_fn(full, per_try)
+            ok, code, data, err = probe_fn(full, per_try)
         else:
-            ok, _code, data, err = _http_probe_json(full, timeout=per_try)
+            ok, code, data, err = _http_probe_json(full, timeout=per_try)
         if ok:
+            if probe_fn is None:
+                _clear_host_cooldown(host)
             return True, base, data, None
+        if probe_fn is None and code == 0:
+            _mark_host_cooldown(host)
         last_err = err or "unreachable"
     return False, last_url, {}, last_err
 
@@ -972,6 +1099,51 @@ def _check_systemd_unit(
         return out or ("active" if proc.returncode == 0 else "inactive")
     except Exception:
         return "unknown"
+
+
+def _batch_check_systemd_units(
+    units: Sequence[str],
+    *,
+    systemctl_runner: Optional[Callable[[str], str]] = None,
+    force: bool = False,
+) -> Dict[str, str]:
+    """Query multiple systemd --user units in ONE subprocess call (cached 5s) instead of N forks."""
+    unit_list = [str(u) for u in units if str(u).strip()]
+    if not unit_list:
+        return {}
+    if systemctl_runner is not None:
+        return {u: _check_systemd_unit(u, systemctl_runner=systemctl_runner) for u in unit_list}
+    if _is_test_offline():
+        return {u: "inactive" for u in unit_list}
+
+    cache_key = "systemd_batch:" + ",".join(unit_list)
+    if not force:
+        hit, cached = _cache_get(cache_key, ttl=5.0)
+        if hit and isinstance(cached, dict):
+            return cached
+
+    sc = shutil.which("systemctl")
+    if not sc:
+        out = {u: "unavailable" for u in unit_list}
+        _cache_set(cache_key, out)
+        return out
+
+    out = {u: "unknown" for u in unit_list}
+    try:
+        proc = subprocess.run(
+            [sc, "--user", "is-active", *unit_list],
+            capture_output=True,
+            text=True,
+            timeout=min(1.2, PROBE_TIMEOUT_S),
+            check=False,
+        )
+        lines = [ln.strip().lower() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        for u, val in zip(unit_list, lines):
+            out[u] = val or "unknown"
+    except Exception:
+        pass
+    _cache_set(cache_key, out)
+    return out
 
 
 # ── Deliverable 1: GET /api/apps/catalog & POST /api/apps/launch ─────────────
@@ -1227,12 +1399,14 @@ def build_apps_catalog(
             "service_active": False,
         }
 
-    # Merge OccupySaaS & local systemd service apps (attach service_unit + service_active)
-    svc_states: Dict[str, str] = {}
+    # Merge OccupySaaS & local systemd service apps (attach service_unit + service_active via single batched check)
+    svc_states = _batch_check_systemd_units(
+        [str(svc["unit"]) for svc in OCCUPYSAAS_SYSTEMD_UNITS],
+        systemctl_runner=systemctl_runner,
+    )
     for svc in OCCUPYSAAS_SYSTEMD_UNITS:
         unit = str(svc["unit"])
-        st = _check_systemd_unit(unit, systemctl_runner=systemctl_runner)
-        svc_states[unit] = st
+        st = svc_states.get(unit, "unknown")
         sid = str(svc["id"])
         active = st == "active"
         if sid in by_id:
@@ -1399,13 +1573,13 @@ def launch_catalog_app(
     h = _home_dir(home)
     lbin = h / ".local" / "bin"
 
-    # 1. Focus existing Hyprland window if already running
+    # 1. Focus existing Hyprland window if already running (delegates to canonical awnix_wm in production)
     wins = entry.get("windows") or []
     if wins:
         addr = str(wins[0].get("address") or "").strip()
         if _HEX_ADDR_RE.match(addr):
-            hyprctl = shutil.which("hyprctl")
-            if hyprctl or spawner is not None:
+            if spawner is not None:
+                hyprctl = shutil.which("hyprctl")
                 argv = [hyprctl or "hyprctl", "dispatch", "focuswindow", f"address:{addr}"]
                 ok, pid, err = spawn(argv)
                 return (200 if ok else 500), {
@@ -1417,6 +1591,25 @@ def launch_catalog_app(
                     "method": "hypr-focus",
                     "pid": pid,
                     "error": err,
+                }
+            wm = _try_load_awnix_wm(script_dir=script_dir)
+            if wm is not None and hasattr(wm, "focus_or_raise"):
+                fres = wm.focus_or_raise(addr, home=h)
+                if isinstance(fres, dict):
+                    ok = bool(fres.get("ok"))
+                    ferr = None if ok else str(fres.get("error") or "focus_failed")
+                else:
+                    ok = bool(fres)
+                    ferr = None if ok else "focus_failed"
+                return (200 if ok else 500), {
+                    "ok": ok,
+                    "id": raw_id,
+                    "tier": eff_tier,
+                    "launched": ok,
+                    "focused": ok,
+                    "method": "hypr-focus",
+                    "pid": None,
+                    "error": ferr,
                 }
 
     # 2. Flagship app (:9446 / ~/.local/bin/awnix-<id>)
@@ -1569,24 +1762,34 @@ def build_platform_summary(
     hypr_runner: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     systemctl_runner: Optional[Callable[[str], str]] = None,
 ) -> Dict[str, Any]:
-    """Real-time fleet & local stack snapshot with 1.5s concurrent probes and 15s TTL cache."""
-    cache_key = f"platform_summary:{_home_dir(home)}"
-    if not force and probe_fn is None and hypr_runner is None and systemctl_runner is None:
-        hit, cached = _cache_get(cache_key)
-        if hit and isinstance(cached, dict):
+    """Real-time fleet & local stack snapshot with 1.5s concurrent probes and non-blocking SWR cache."""
+    h = _home_dir(home)
+    cache_key = f"platform_summary:{h}"
+    can_cache = probe_fn is None and hypr_runner is None and systemctl_runner is None
+    if force and can_cache:
+        _clear_all_host_cooldowns()
+    if not force and can_cache:
+        state, cached = _cache_get_swr(cache_key)
+        if state == "fresh" and isinstance(cached, dict):
             cached["cached"] = True
+            cached["stale"] = False
+            return cached
+        if state == "stale" and isinstance(cached, dict):
+            _schedule_swr_refresh(cache_key, lambda: build_platform_summary(force=True, home=h))
+            cached["cached"] = True
+            cached["stale"] = True
             return cached
 
-    h = _home_dir(home)
-    spark = _spark_host()
+    spark = _spark_host(home=h) or "127.0.0.1"
 
     def _p_awsh() -> Dict[str, Any]:
-        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8362), "/health", probe_fn=probe_fn)
+        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8362, home=h), "/health", probe_fn=probe_fn)
         data = _scrub_secrets(data)
         spool = data.get("spool") if isinstance(data.get("spool"), dict) else {}
         sc = data.get("swarm_capacity") if isinstance(data.get("swarm_capacity"), dict) else {}
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "sessions": int(data.get("sessions") or 0),
             "active_sessions": int(sc.get("active_sessions") or data.get("sessions") or 0),
@@ -1596,14 +1799,16 @@ def build_platform_summary(
         }
 
     def _p_mcp() -> Dict[str, Any]:
-        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8182), "/health", probe_fn=probe_fn)
+        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8182, home=h), "/health", probe_fn=probe_fn)
         data = _scrub_secrets(data)
         bks = data.get("backends") if isinstance(data.get("backends"), dict) else {}
         decoys = load_decoy_tools(home=h)
+        st = str(data.get("status") or ("healthy" if ok else "offline"))
         return {
             "ok": ok,
+            "status_label": "Healthy" if ok else "Local Catalog Fallback",
             "url": url,
-            "status": str(data.get("status") or ("healthy" if ok else "offline")),
+            "status": st,
             "modules_count": int(data.get("modules_count") or MCP_TOTAL_MODULES),
             "tools_count": int(data.get("tools_count") or MCP_TOTAL_TOOLS),
             "backends_checked": int(bks.get("checked") or 0),
@@ -1616,11 +1821,12 @@ def build_platform_summary(
         }
 
     def _p_rtx5090() -> Dict[str, Any]:
-        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8126), "/health", probe_fn=probe_fn)
+        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8126, home=h), "/health", probe_fn=probe_fn)
         data = _scrub_secrets(data)
         gpu = data.get("gpu") if isinstance(data.get("gpu"), dict) else {}
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "model": str(data.get("gguf") or data.get("model") or "AitherZeal-35B"),
             "active_slots": int(data.get("active_slots") or 0),
@@ -1636,6 +1842,7 @@ def build_platform_summary(
         gpu = data.get("gpu") if isinstance(data.get("gpu"), dict) else {}
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "model": str(data.get("gguf") or data.get("model") or "AitherZeal-35B-Engineer-v1-Mixed"),
             "active_slots": int(data.get("active_slots") or 0),
@@ -1649,6 +1856,7 @@ def build_platform_summary(
         comp = data.get("compute") if isinstance(data.get("compute"), dict) else {}
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "model": str(data.get("gguf") or data.get("model") or "AitherApex-284B / Bonsai-27B"),
             "active_slots": int(data.get("active_slots") or 0),
@@ -1661,6 +1869,7 @@ def build_platform_summary(
         data = _scrub_secrets(data)
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "model": str(data.get("gguf") or data.get("model") or "AitherZeal-35B-Local"),
             "active_slots": int(data.get("active_slots") or 0),
@@ -1669,10 +1878,11 @@ def build_platform_summary(
         }
 
     def _p_microsec() -> Dict[str, Any]:
-        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8240), "/health", probe_fn=probe_fn)
+        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8240, home=h), "/health", probe_fn=probe_fn)
         data = _scrub_secrets(data)
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "service": str(data.get("service") or "AitherThreatFeed"),
             "advisory_count": int(data.get("advisory_count") or 0),
@@ -1681,18 +1891,19 @@ def build_platform_summary(
         }
 
     def _p_lyra() -> Dict[str, Any]:
-        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8270), "/health", probe_fn=probe_fn)
+        ok, url, data, err = _probe_first_healthy(_candidate_service_urls(8270, home=h), "/health", probe_fn=probe_fn)
         data = _scrub_secrets(data)
         return {
             "ok": ok,
+            "status_label": "Online" if ok else "Offline",
             "url": url,
             "service": str(data.get("service") or "Lyra"),
             "agent_available": bool(data.get("agent_available", ok)),
             "error": err,
         }
 
-    # Concurrent probes so worst-case wall latency is bounded to ~1.5s
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    # Concurrent probes + batched systemd + parallel local port probes so worst-case wall latency stays <= 1.5s
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         f_awsh = pool.submit(_p_awsh)
         f_mcp = pool.submit(_p_mcp)
         f_5090 = pool.submit(_p_rtx5090)
@@ -1701,6 +1912,16 @@ def build_platform_summary(
         f_onyx = pool.submit(_p_onyx_local)
         f_ms = pool.submit(_p_microsec)
         f_lyra = pool.submit(_p_lyra)
+        f_units = pool.submit(
+            _batch_check_systemd_units,
+            [str(svc["unit"]) for svc in OCCUPYSAAS_SYSTEMD_UNITS],
+            systemctl_runner=systemctl_runner,
+            force=force,
+        )
+        port_futs = {
+            svc["id"]: pool.submit(_tcp_open, "127.0.0.1", int(svc["port"]), 0.10)
+            for svc in OCCUPYSAAS_SYSTEMD_UNITS
+        }
 
         awsh_res = f_awsh.result()
         mcp_res = f_mcp.result()
@@ -1710,21 +1931,35 @@ def build_platform_summary(
         onyx_res = f_onyx.result()
         ms_res = f_ms.result()
         lyra_res = f_lyra.result()
+        unit_states = f_units.result()
+        port_states = {sid: fut.result() for sid, fut in port_futs.items()}
 
     jobs = _collect_awrise_jobs(home=h)
     occ_units: List[Dict[str, Any]] = []
     for svc in OCCUPYSAAS_SYSTEMD_UNITS:
-        st = _check_systemd_unit(svc["unit"], systemctl_runner=systemctl_runner)
-        p_open = _tcp_open("127.0.0.1", int(svc["port"]), timeout=0.12)
+        st = unit_states.get(str(svc["unit"]), "unknown")
+        p_open = bool(port_states.get(svc["id"], False))
+        active = st == "active"
         occ_units.append({
             "id": svc["id"],
             "unit": svc["unit"],
             "label": svc["label"],
-            "active": st == "active",
+            "active": active,
             "state": st,
+            "status_label": "Running" if active else ("Listening" if p_open else "Stopped"),
             "port": int(svc["port"]),
             "port_open": p_open,
         })
+
+    core_probes = (awsh_res, mcp_res, rtx_res, sp35_res, sp284_res, onyx_res, ms_res, lyra_res)
+    online_count = sum(1 for item in core_probes if item.get("ok"))
+    total_count = len(core_probes)
+    if online_count == total_count:
+        health_mode, health_label = "healthy", f"All {total_count} Core Services Online"
+    elif online_count > 0:
+        health_mode, health_label = "partial", f"{online_count}/{total_count} Services Online"
+    else:
+        health_mode, health_label = "local_fallback", "Local-First Mode (Mesh Offline)"
 
     windows = collect_hyprland_windows(hypr_runner=hypr_runner, force=force)
     persona_total = sum(len(a) for _, a in CANONICAL_FORGE_DIVISIONS)
@@ -1734,7 +1969,15 @@ def build_platform_summary(
         "ok": True,
         "ts": round(time.time(), 2),
         "cached": False,
+        "stale": False,
+        "status_label": health_label,
         "host": socket.gethostname(),
+        "health_summary": {
+            "mode": health_mode,
+            "online_count": online_count,
+            "total_count": total_count,
+            "status_label": health_label,
+        },
         "awsh": awsh_res,
         "mcp_gateway": mcp_res,
         "silicon": {
@@ -1769,7 +2012,7 @@ def build_platform_summary(
             "divisions": len(CANONICAL_FORGE_DIVISIONS),
         },
     }
-    if probe_fn is None and hypr_runner is None and systemctl_runner is None:
+    if can_cache:
         _cache_set(cache_key, summary)
     return summary
 
@@ -2769,10 +3012,22 @@ def build_packs_skills_catalog(
             "path": spath,
         })
 
+    # Single-pass PATH directory index instead of 102 sequential shutil.which() calls
+    path_bins: Dict[str, str] = {}
+    for pdir in (str(lbin), *(os.environ.get("PATH", "").split(os.pathsep))):
+        if not pdir:
+            continue
+        try:
+            with os.scandir(pdir) as it:
+                for entry in it:
+                    if entry.name not in path_bins and entry.is_file():
+                        path_bins[entry.name] = entry.path
+        except OSError:
+            continue
+
     bricks: List[Dict[str, Any]] = []
     for bid, layer, st, summ in CANONICAL_BRICKS:
-        cand = lbin / bid
-        bin_path = str(cand) if cand.is_file() else (shutil.which(bid) or None)
+        bin_path = path_bins.get(bid)
         bricks.append({
             "id": bid,
             "name": bid,
@@ -2965,9 +3220,35 @@ DISPATCH_ACTIONS = frozenset({
 ALLOWED_HARNESSES = frozenset({"awsh", "awdk", "claude", "codex", "gemini", "aither", "aither-tui", "terminal"})
 
 
-def _collect_local_worktrees(home: Optional[Path] = None, limit: int = 12) -> List[Dict[str, Any]]:
+def _probe_single_worktree(p: Path, run_git: bool) -> Dict[str, Any]:
+    branch = "main"
+    head = ""
+    dirty = 0
+    if run_git:
+        try:
+            br = subprocess.run(["git", "-C", str(p), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=0.6, check=False)
+            if br.returncode == 0 and br.stdout.strip():
+                branch = br.stdout.strip()
+            lg = subprocess.run(["git", "-C", str(p), "log", "-n", "1", "--format=%h %s"], capture_output=True, text=True, timeout=0.6, check=False)
+            if lg.returncode == 0:
+                head = lg.stdout.strip()[:90]
+            st = subprocess.run(["git", "-C", str(p), "status", "--porcelain"], capture_output=True, text=True, timeout=0.6, check=False)
+            if st.returncode == 0:
+                dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()])
+        except Exception:
+            pass
+    return {"name": p.name, "path": str(p), "branch": branch, "dirty": dirty, "head": head}
+
+
+def _collect_local_worktrees(home: Optional[Path] = None, limit: int = 12, *, force: bool = False) -> List[Dict[str, Any]]:
     h = _home_dir(home)
-    out: List[Dict[str, Any]] = []
+    cache_key = f"worktrees:{h}:{limit}"
+    if not force:
+        hit, cached = _cache_get(cache_key)
+        if hit and isinstance(cached, list):
+            return cached
+
+    candidates: List[Path] = []
     seen: set[str] = set()
     for root in (h / "dev", h):
         if not root.is_dir():
@@ -2977,7 +3258,7 @@ def _collect_local_worktrees(home: Optional[Path] = None, limit: int = 12) -> Li
         except OSError:
             continue
         for p in entries:
-            if len(out) >= limit:
+            if len(candidates) >= limit:
                 break
             if not p.is_dir() or p.name.startswith(".") or not (p / ".git").exists():
                 continue
@@ -2985,23 +3266,15 @@ def _collect_local_worktrees(home: Optional[Path] = None, limit: int = 12) -> Li
             if rp in seen:
                 continue
             seen.add(rp)
-            branch = "main"
-            head = ""
-            dirty = 0
-            if not _is_test_offline() and shutil.which("git"):
-                try:
-                    br = subprocess.run(["git", "-C", str(p), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True, timeout=0.6, check=False)
-                    if br.returncode == 0 and br.stdout.strip():
-                        branch = br.stdout.strip()
-                    lg = subprocess.run(["git", "-C", str(p), "log", "-n", "1", "--format=%h %s"], capture_output=True, text=True, timeout=0.6, check=False)
-                    if lg.returncode == 0:
-                        head = lg.stdout.strip()[:90]
-                    st = subprocess.run(["git", "-C", str(p), "status", "--porcelain"], capture_output=True, text=True, timeout=0.6, check=False)
-                    if st.returncode == 0:
-                        dirty = len([ln for ln in st.stdout.splitlines() if ln.strip()])
-                except Exception:
-                    pass
-            out.append({"name": p.name, "path": str(p), "branch": branch, "dirty": dirty, "head": head})
+            candidates.append(p)
+
+    run_git = not _is_test_offline() and bool(shutil.which("git"))
+    if run_git and len(candidates) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(candidates))) as pool:
+            out = list(pool.map(lambda p: _probe_single_worktree(p, True), candidates))
+    else:
+        out = [_probe_single_worktree(p, run_git) for p in candidates]
+    _cache_set(cache_key, out)
     return out
 
 
@@ -3058,9 +3331,15 @@ def build_software_factory_snapshot(
     h = _home_dir(home)
     cache_key = f"software_factory:{h}"
     if not force and probe_fn is None:
-        hit, cached = _cache_get(cache_key)
-        if hit and isinstance(cached, dict):
+        state, cached = _cache_get_swr(cache_key)
+        if state == "fresh" and isinstance(cached, dict):
             cached["cached"] = True
+            cached["stale"] = False
+            return cached
+        if state == "stale" and isinstance(cached, dict):
+            _schedule_swr_refresh(cache_key, lambda: build_software_factory_snapshot(force=True, home=h))
+            cached["cached"] = True
+            cached["stale"] = True
             return cached
 
     summary = build_platform_summary(force=force, home=h, probe_fn=probe_fn)
@@ -3070,20 +3349,23 @@ def build_software_factory_snapshot(
 
     wm_ok, wm_url, _wm_data, _wm_err = _probe_first_healthy(["http://127.0.0.1:8197"], "/health", probe_fn=probe_fn)
     lanes = [
-        {"id": "rtx5090", "label": "RTX 5090 · AitherZeal-35B", "url": sil["rtx5090"]["url"], "ok": sil["rtx5090"]["ok"], "active_slots": sil["rtx5090"]["active_slots"], "model": sil["rtx5090"]["model"]},
-        {"id": "dgx_spark_35b", "label": "DGX Spark · AitherZeal-35B-Engineer", "url": sil["dgx_spark_35b"]["url"], "ok": sil["dgx_spark_35b"]["ok"], "active_slots": sil["dgx_spark_35b"]["active_slots"], "model": sil["dgx_spark_35b"]["model"]},
-        {"id": "dgx_spark_284b", "label": "DGX Spark · AitherApex-284B", "url": sil["dgx_spark_284b"]["url"], "ok": sil["dgx_spark_284b"]["ok"], "active_slots": sil["dgx_spark_284b"]["active_slots"], "model": sil["dgx_spark_284b"]["model"]},
+        {"id": "rtx5090", "label": "RTX 5090 · AitherZeal-35B", "url": sil["rtx5090"]["url"], "ok": sil["rtx5090"]["ok"], "status_label": "Online" if sil["rtx5090"]["ok"] else "Offline", "active_slots": sil["rtx5090"]["active_slots"], "model": sil["rtx5090"]["model"]},
+        {"id": "dgx_spark_35b", "label": "DGX Spark · AitherZeal-35B-Engineer", "url": sil["dgx_spark_35b"]["url"], "ok": sil["dgx_spark_35b"]["ok"], "status_label": "Online" if sil["dgx_spark_35b"]["ok"] else "Offline", "active_slots": sil["dgx_spark_35b"]["active_slots"], "model": sil["dgx_spark_35b"]["model"]},
+        {"id": "dgx_spark_284b", "label": "DGX Spark · AitherApex-284B", "url": sil["dgx_spark_284b"]["url"], "ok": sil["dgx_spark_284b"]["ok"], "status_label": "Online" if sil["dgx_spark_284b"]["ok"] else "Offline", "active_slots": sil["dgx_spark_284b"]["active_slots"], "model": sil["dgx_spark_284b"]["model"]},
     ]
     reports = _collect_deep_research_reports(home=h)
     harbor_jobs = _collect_harbor_jobs(home=h)
-    worktrees = _collect_local_worktrees(home=h)
+    worktrees = _collect_local_worktrees(home=h, force=force)
 
     snap = {
         "ok": True,
         "ts": round(time.time(), 2),
         "cached": False,
+        "stale": False,
+        "status_label": "Sovereign Factory Online" if any(ln["ok"] for ln in lanes) or awsh["ok"] else "Local Workspace Ready",
         "awsh": {
             "ok": awsh["ok"],
+            "status_label": "Online" if awsh["ok"] else "Offline",
             "url": awsh["url"],
             "sessions_count": awsh["sessions"],
             "harnesses_installed": awsh["harnesses_installed"],
@@ -3091,6 +3373,7 @@ def build_software_factory_snapshot(
         },
         "fusion_sovereign": {
             "ok": any(ln["ok"] for ln in lanes),
+            "status_label": "Ready ($0 Local Silicon)" if any(ln["ok"] for ln in lanes) else "Local Queue Fallback ($0)",
             "preset": "sovereign",
             "cost_usd": 0.0,
             "lanes": lanes,
@@ -3110,6 +3393,7 @@ def build_software_factory_snapshot(
             },
             "lyra_brain": {
                 "ok": lyra["ok"],
+                "status_label": "Online" if lyra["ok"] else "Offline",
                 "url": lyra["url"],
                 "agent_available": lyra["agent_available"],
             },
@@ -3121,7 +3405,8 @@ def build_software_factory_snapshot(
             "world_model": {
                 "ok": wm_ok,
                 "url": wm_url,
-                "status": "online" if wm_ok else "standby",
+                "status": "online" if wm_ok else "offline",
+                "status_label": "Online" if wm_ok else "Offline",
             },
         },
         "dispatch_actions": sorted(DISPATCH_ACTIONS),
@@ -3183,16 +3468,24 @@ def dispatch_platform_action(
             "temperature": 0.2,
         }
         if not _is_test_offline():
-            for url in (
-                "http://127.0.0.1:8150/v1/chat/completions",
-                f"http://{_fleet_host()}:8126/v1/chat/completions",
-                f"http://{_spark_host()}:8124/v1/chat/completions",
-            ):
+            fusion_urls = ["http://127.0.0.1:8150/v1/chat/completions"]
+            fh = _fleet_host(home=h)
+            if fh and fh not in ("127.0.0.1", "localhost", "::1"):
+                fusion_urls.append(f"http://{fh}:8126/v1/chat/completions")
+            sh = _spark_host(home=h)
+            if sh and sh not in ("127.0.0.1", "localhost", "::1"):
+                fusion_urls.append(f"http://{sh}:8124/v1/chat/completions")
+            for url in fusion_urls:
+                host = _host_from_url(url)
+                if probe_fn is None and _is_host_cooled_down(host):
+                    continue
                 if probe_fn is not None:
-                    ok, _code, data, _err = probe_fn(url, PROBE_TIMEOUT_S)
+                    ok, code, data, _err = probe_fn(url, PROBE_TIMEOUT_S)
                 else:
-                    ok, _code, data, _err = _http_probe_json(url, method="POST", payload=req_body, timeout=PROBE_TIMEOUT_S)
+                    ok, code, data, _err = _http_probe_json(url, method="POST", payload=req_body, timeout=PROBE_TIMEOUT_S)
                 if ok:
+                    if probe_fn is None:
+                        _clear_host_cooldown(host)
                     return 200, {
                         "ok": True,
                         "action": act,
@@ -3202,6 +3495,8 @@ def dispatch_platform_action(
                         "cost_usd": 0.0,
                         "error": None,
                     }
+                if probe_fn is None and code == 0:
+                    _mark_host_cooldown(host)
         job_id = f"fusion_{uuid.uuid4().hex[:10]}"
         return 200, {
             "ok": True,
@@ -4591,16 +4886,32 @@ def _extract_active_local_spines(models_doc: Dict[str, Any], zeal_doc: Dict[str,
     return spines[:6]
 
 
+_STACK_STATUS_LABELS: Dict[str, str] = {
+    "connected": "Connected",
+    "live": "Online",
+    "detected": "Installed — Ready to Connect",
+    "offline": "Offline",
+}
+
+
 def build_connect_stack_status(
     *,
     workspace: str = "openaw",
     home: Optional[Path] = None,
     probe_fn: Optional[Callable[[str, float], Tuple[bool, int, Dict[str, Any], Optional[str]]]] = None,
     mesh_ip_fn: Optional[Callable[[], Optional[str]]] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """GET /api/connect/stack — fast loopback-only probe (<=1.2s) of awdk, awsh, awnode & awdaemons."""
     h = _home_dir(home)
     ws = _sanitize_workspace_slug(workspace, default="openaw")
+    cache_key = f"connect_stack:{h}:{ws}"
+    can_cache = probe_fn is None and mesh_ip_fn is None
+    if not force and can_cache:
+        hit, cached = _cache_get(cache_key, ttl=5.0)
+        if hit and isinstance(cached, dict):
+            return cached
+
     mcp_url = f"https://mcp.aitherium.com/w/{ws}/mcp"
     stack_cmd = f"adk connect w/{ws} --stack"
     bindings = _load_stack_bindings(home=h)
@@ -4615,13 +4926,16 @@ def build_connect_stack_status(
         probe_urls[f"daemon:{dspec['id']}"] = f"http://127.0.0.1:{dspec['port']}{dspec['path']}"
 
     probed: Dict[str, Tuple[bool, Dict[str, Any], Optional[str]]] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=10)
+    try:
         futs = {k: pool.submit(_loopback_stack_probe, u, probe_fn=probe_fn) for k, u in probe_urls.items()}
         for k, fut in futs.items():
             try:
                 probed[k] = fut.result(timeout=_STACK_PROBE_TIMEOUT_S + 0.3)
             except Exception as exc:
                 probed[k] = (False, {}, str(exc)[:120])
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
     # 1. awdk (NEVER reads or returns ~/.aither/auth.json content — presence check only!)
     adk_bin = str(h / ".local" / "bin" / "adk") if (h / ".local" / "bin" / "adk").is_file() else shutil.which("adk")
@@ -4632,7 +4946,7 @@ def build_connect_stack_status(
     awdk_status = "connected" if awdk_bound else ("live" if awdk_8099_ok else ("detected" if (adk_bin or auth_present) else "offline"))
     awdk_detail_parts = []
     if awdk_8099_ok:
-        awdk_detail_parts.append(":8099 live")
+        awdk_detail_parts.append("daemon live")
     elif adk_bin:
         awdk_detail_parts.append("adk installed")
     else:
@@ -4646,6 +4960,7 @@ def build_connect_stack_status(
         "role": "Agent SDK, CLI & Toolpacks Runtime",
         "port": 8099,
         "status": awdk_status,
+        "status_label": _STACK_STATUS_LABELS.get(awdk_status, awdk_status.title()),
         "healthy": awdk_healthy,
         "connected": awdk_bound,
         "endpoint": "http://127.0.0.1:8099",
@@ -4670,9 +4985,9 @@ def build_connect_stack_status(
     awsh_bound = _is_component_bound(bindings, ws, "awsh", h)
     awsh_status = "connected" if awsh_bound else ("live" if awsh_ok else ("detected" if awsh_bin else "offline"))
     awsh_detail = (
-        f"{awsh_sessions} active sessions · :8362 live"
+        f"{awsh_sessions} active sessions · daemon live"
         if awsh_ok
-        else ("awsh CLI installed · daemon standby" if awsh_bin else "awsh :8362 offline")
+        else ("awsh CLI installed · daemon idle" if awsh_bin else "awsh daemon offline")
     )
     comp_awsh = {
         "id": "awsh",
@@ -4680,6 +4995,7 @@ def build_connect_stack_status(
         "role": "Multi-Harness Shell & Session Orchestrator",
         "port": 8362,
         "status": awsh_status,
+        "status_label": _STACK_STATUS_LABELS.get(awsh_status, awsh_status.title()),
         "healthy": awsh_ok,
         "connected": awsh_bound,
         "endpoint": "http://127.0.0.1:8362",
@@ -4714,13 +5030,14 @@ def build_connect_stack_status(
     elif awnode_bin:
         awnode_parts.append("awnode CLI installed")
     else:
-        awnode_parts.append("local router :8150 standby")
+        awnode_parts.append("local model router offline")
     comp_awnode = {
         "id": "awnode",
         "name": "awnode",
         "role": "Local Hardware Body, AitherMesh & Model Spine",
         "port": 8150,
         "status": awnode_status,
+        "status_label": _STACK_STATUS_LABELS.get(awnode_status, awnode_status.title()),
         "healthy": awnode_healthy,
         "connected": awnode_bound,
         "endpoint": "http://127.0.0.1:8150",
@@ -4745,6 +5062,7 @@ def build_connect_stack_status(
             "name": dspec["name"],
             "port": int(dspec["port"]),
             "healthy": bool(d_ok),
+            "status_label": "Online" if d_ok else "Offline",
             "role": dspec["role"],
         })
     live_daemons = sum(1 for d in daemons if d["healthy"])
@@ -4758,6 +5076,7 @@ def build_connect_stack_status(
         "role": "Sovereign Fleet Daemons & Local Control Plane",
         "port": 47942,
         "status": awdaemons_status,
+        "status_label": _STACK_STATUS_LABELS.get(awdaemons_status, awdaemons_status.title()),
         "healthy": awdaemons_healthy,
         "connected": awdaemons_bound,
         "endpoint": "http://127.0.0.1:47942",
@@ -4772,7 +5091,7 @@ def build_connect_stack_status(
     }
 
     components = [comp_awdk, comp_awsh, comp_awnode, comp_awdaemons]
-    return {
+    result = {
         "ok": True,
         "ts": round(time.time(), 2),
         "workspace": ws,
@@ -4787,6 +5106,9 @@ def build_connect_stack_status(
         "components": components,
         "daemons": daemons,
     }
+    if can_cache:
+        _cache_set(cache_key, result)
+    return result
 
 
 def mutate_connect_stack(
@@ -4866,7 +5188,7 @@ def mutate_connect_stack(
         }
         _atomic_write_json(_workspace_binding_path(ws, home=h), ws_doc, mode=0o600)
 
-    stack_doc = build_connect_stack_status(workspace=ws, home=h, probe_fn=probe_fn, mesh_ip_fn=mesh_ip_fn)
+    stack_doc = build_connect_stack_status(workspace=ws, home=h, probe_fn=probe_fn, mesh_ip_fn=mesh_ip_fn, force=True)
     return 200, {
         "ok": True,
         "action": act,
@@ -4896,9 +5218,11 @@ BRIDGE_ROUTE_PATHS: Tuple[str, ...] = (
     "/api/connect/mcp",
     "/api/connect/agent",
     "/api/connect/remove",
+    "/api/neuralnet/frame",
     "/api/neuralnet/snapshot",
     "/api/neuralnet/delta",
     "/api/neuralnet/pulse",
+    "/api/neuralnet/action",
     "/api/neuralnet/verb",
 )
 
@@ -4928,8 +5252,13 @@ def dispatch_bridge_http(
 ) -> Optional[Tuple[int, Dict[str, Any]]]:
     """Unified pure-stdlib route dispatcher for all 6 platform bridge endpoints."""
     m = str(method or "GET").upper()
-    p = str(path or "").rstrip("/") or "/"
-    qs = query or {}
+    raw_path = str(path or "")
+    qs: Dict[str, List[str]] = dict(query) if query is not None else {}
+    if "?" in raw_path:
+        raw_path, embedded_qs = raw_path.split("?", 1)
+        if not qs and embedded_qs:
+            qs = urllib.parse.parse_qs(embedded_qs, keep_blank_values=True)
+    p = raw_path.rstrip("/") or "/"
     b = body if isinstance(body, dict) else {}
 
     def q1(key: str, default: str = "") -> str:
@@ -5105,28 +5434,29 @@ def dispatch_bridge_http(
             home=home,
         )
 
-    if p in ("/api/neuralnet/snapshot", "/api/neuralnet/delta", "/api/neuralnet/pulse") and m == "GET":
+    if p in ("/api/neuralnet/frame", "/api/neuralnet/snapshot", "/api/neuralnet/delta", "/api/neuralnet/pulse") and m == "GET":
         try:
             import awnix_neuralnet_bridge as _nn_bridge
         except Exception:
             if script_dir is not None and str(script_dir) not in sys.path:
                 sys.path.insert(0, str(script_dir))
             import awnix_neuralnet_bridge as _nn_bridge  # type: ignore
-        if p == "/api/neuralnet/snapshot":
-            force = q1("force", "0").strip().lower() in ("1", "true", "yes")
-            return 200, _nn_bridge.build_neuralnet_snapshot(
-                force=force,
-                layer_filter=q1("layer"),
-                home=home,
-                systemctl_runner=systemctl_runner,
-            )
-        if p == "/api/neuralnet/delta":
+        is_delta = p == "/api/neuralnet/delta" or (p == "/api/neuralnet/frame" and q1("delta", "0") == "1")
+        if is_delta:
             try:
                 since_seq = int(q1("since_seq", "0"))
             except ValueError:
                 since_seq = 0
             return 200, _nn_bridge.build_neuralnet_delta(
                 since_seq=since_seq,
+                home=home,
+                systemctl_runner=systemctl_runner,
+            )
+        if p in ("/api/neuralnet/frame", "/api/neuralnet/snapshot"):
+            force = q1("force", "0").strip().lower() in ("1", "true", "yes")
+            return 200, _nn_bridge.build_neuralnet_snapshot(
+                force=force,
+                layer_filter=q1("layer"),
                 home=home,
                 systemctl_runner=systemctl_runner,
             )
@@ -5141,11 +5471,13 @@ def dispatch_bridge_http(
             "seq": snap.get("seq"),
             "generated_at": snap.get("generated_at"),
             "mode": snap.get("mode"),
+            "mode_label": snap.get("mode_label"),
+            "status_label": snap.get("status_label"),
             "pulse": snap.get("pulse"),
             "totals": snap.get("totals"),
         }
 
-    if p == "/api/neuralnet/verb" and m == "POST":
+    if p in ("/api/neuralnet/action", "/api/neuralnet/verb") and m == "POST":
         try:
             import awnix_neuralnet_bridge as _nn_bridge
         except Exception:
