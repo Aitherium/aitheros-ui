@@ -289,8 +289,14 @@ function pruneStaleAsarBackups(dirs, { fsImpl = fs, log = () => {} } = {}) {
     const dir = path.resolve(rawDir);
     if (seen.has(dir)) continue;
     seen.add(dir);
+    const rawNorm = rawDir.replace(/\\/g, "/");
     const normalized = dir.replace(/\\/g, "/");
-    if (READONLY_SYSTEM_PREFIXES.some((p) => normalized.startsWith(p))) {
+    const normNoDrive = normalized.replace(/^[A-Za-z]:/, "");
+    if (
+      READONLY_SYSTEM_PREFIXES.some(
+        (p) => rawNorm.startsWith(p) || normalized.startsWith(p) || normNoDrive.startsWith(p)
+      )
+    ) {
       skipped.push({ dir, reason: "system-path" });
       continue;
     }

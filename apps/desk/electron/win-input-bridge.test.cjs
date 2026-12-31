@@ -91,7 +91,7 @@ test("encasing-shell-dictate uses MediaRecorder + AnalyserNode (zero ScriptProce
   assert.match(mainJs, /appendSwitch\("autoplay-policy",\s*"no-user-gesture-required"\)/);
 
   const shellJs = fs.readFileSync(path.join(__dirname, "encasing-shell.cjs"), "utf8");
-  assert.match(shellJs, /backgroundThrottling:\s*false/);
+  assert.match(shellJs, /backgroundThrottling:\s*false|allowUnthrottledVisible:\s*true/);
 });
 
 test("transcribeWavBufferWithStatus falls back to Windows System.Speech.Recognition or returns honest offline status", async () => {

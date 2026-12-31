@@ -35,7 +35,10 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+except ImportError:  # headless CI runners without Pillow
+    Image = ImageDraw = ImageFilter = ImageFont = None  # type: ignore[assignment]
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-media-director.pid"
