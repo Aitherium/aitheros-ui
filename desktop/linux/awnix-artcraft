@@ -9,6 +9,8 @@ binary exclusively (fail-closed — no web Studio or browser fallback).
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -18,11 +20,193 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 BRIDGE_PORT = int(os.environ.get("AITHER_ARTCRAFT_PORT", "12345"))
 BRIDGE_URL = f"http://127.0.0.1:{BRIDGE_PORT}"
 BRIDGE_UNIT = "aither-artcraft-bridge.service"
+LAUNCH_DEBOUNCE_S = float(os.environ.get("AWNIX_ARTCRAFT_DEBOUNCE_S", "1.5"))
+ARTCRAFT_WINDOW_CLASSES = frozenset({"artcraft", "ai.artcraft.app"})
+
+
+def _load_awnix_wm() -> Any:
+    for cand in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        s = str(cand)
+        if cand.is_dir() and s not in sys.path:
+            sys.path.insert(0, s)
+    try:
+        import awnix_wm as _wm  # type: ignore
+
+        return _wm
+    except Exception:
+        return None
+
+
+def _has_live_hypr_session() -> bool:
+    if os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1" and os.environ.get("AITHER_TEST_ALLOW_LIVE_DISPLAY") != "1":
+        return False
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return True
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    hypr_dir = rt / "hypr"
+    if hypr_dir.is_dir():
+        try:
+            return any((p / ".socket.sock").exists() for p in hypr_dir.iterdir())
+        except OSError:
+            return False
+    return False
+
+
+def _is_artcraft_client(client: Dict[str, Any], wm: Any = None) -> bool:
+    if not isinstance(client, dict):
+        return False
+    addr = str(client.get("address") or "").strip()
+    if not addr:
+        return False
+    if wm is not None and hasattr(wm, "classify_window"):
+        try:
+            if wm.classify_window(client).get("role") in ("panel", "chrome"):
+                return False
+        except Exception:
+            pass
+    cls = str(client.get("class") or "").strip().lower()
+    init_cls = str(client.get("initialClass") or "").strip().lower()
+    for token in (cls, init_cls):
+        if token in ARTCRAFT_WINDOW_CLASSES or token.startswith("artcraft"):
+            return True
+    return False
+
+
+def find_existing_artcraft_window(
+    clients: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    wm: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Return the first live ArtCraft desktop window dict, preferring mapped/focused ones."""
+    eff_wm = wm if wm is not None else _load_awnix_wm()
+    if clients is None:
+        if not _has_live_hypr_session() or eff_wm is None:
+            return None
+        try:
+            clients = eff_wm.list_clients() or []
+        except Exception:
+            return None
+    matches = [c for c in clients if _is_artcraft_client(c, eff_wm)]
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda c: (
+            0 if c.get("focused") else 1,
+            0 if not (eff_wm.is_special_workspace(c) if eff_wm is not None else str((c.get("workspace") or {}).get("name") or "").startswith("special:")) else 1,
+            int(c.get("focusHistoryID") or 9999),
+        )
+    )
+    return matches[0]
+
+
+def focus_existing_artcraft_window(
+    *,
+    clients: Optional[Sequence[Dict[str, Any]]] = None,
+    active_ws: Optional[int] = None,
+    wm: Any = None,
+    hypr_batch_fn: Optional[Callable[[Sequence[str]], bool]] = None,
+) -> Optional[str]:
+    """Focus/raise an existing ArtCraft window (restoring from special:* if minimized/staged)."""
+    eff_wm = wm if wm is not None else _load_awnix_wm()
+    if clients is None:
+        if not _has_live_hypr_session() or eff_wm is None:
+            return None
+        try:
+            clients = eff_wm.list_clients() or []
+        except Exception:
+            return None
+    hit = find_existing_artcraft_window(clients, wm=eff_wm)
+    if hit is None:
+        return None
+    addr = str(hit.get("address") or "").strip()
+    if not addr:
+        return None
+    ws_id = active_ws
+    if ws_id is None:
+        ws_id = 1
+        if eff_wm is not None and hasattr(eff_wm, "hypr_json"):
+            try:
+                aw = eff_wm.hypr_json(["activeworkspace"]) or {}
+                ws_id = max(1, int(aw.get("id") or 1))
+            except Exception:
+                ws_id = 1
+    in_special = (
+        bool(eff_wm.is_special_workspace(hit))
+        if eff_wm is not None and hasattr(eff_wm, "is_special_workspace")
+        else str((hit.get("workspace") or {}).get("name") or "").startswith("special:")
+    )
+    if eff_wm is not None:
+        kw: Dict[str, Any] = {"clients": list(clients), "active_ws": ws_id}
+        if hypr_batch_fn is not None:
+            kw["_hypr_batch_fn"] = hypr_batch_fn
+        if in_special and hasattr(eff_wm, "restore_window"):
+            eff_wm.restore_window(addr, target_ws=ws_id, retile_if_tile_mode=False, focus=True, **kw)
+            return addr
+        if hasattr(eff_wm, "focus_or_raise"):
+            eff_wm.focus_or_raise(addr, move_to_active_ws=True, **kw)
+            return addr
+    batch = hypr_batch_fn or (eff_wm.hypr_batch if eff_wm is not None else None)
+    if batch is not None:
+        cmds: List[str] = []
+        hit_ws = int((hit.get("workspace") or {}).get("id") or 0)
+        if in_special or hit_ws != ws_id:
+            cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        batch(cmds)
+        return addr
+    return None
+
+
+def acquire_launch_debounce(
+    slug: str = "artcraft",
+    *,
+    window_s: float = LAUNCH_DEBOUNCE_S,
+    runtime_dir: Optional[Path] = None,
+    scope_key: str = "",
+    now_monotonic: Optional[float] = None,
+) -> bool:
+    """Return True if launch may proceed; False if a duplicate trigger arrived within `window_s`."""
+    if window_s <= 0:
+        return True
+    rt = runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    lock_dir = rt / "awnix-launch-debounce"
+    try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return True
+    digest = hashlib.sha256(f"{slug}|{scope_key}".encode("utf-8")).hexdigest()[:16]
+    lock_file = lock_dir / f"{slug}-{digest}.lock"
+    now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    try:
+        with open(lock_file, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                prev_ts = 0.0
+                if raw:
+                    try:
+                        prev = json.loads(raw)
+                        prev_ts = float(prev.get("ts") or 0.0)
+                    except (ValueError, TypeError, AttributeError):
+                        prev_ts = 0.0
+                if prev_ts > 0.0 and 0.0 <= (now - prev_ts) < float(window_s):
+                    return False
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps({"ts": now, "pid": os.getpid(), "slug": slug, "scope": scope_key}))
+                fh.flush()
+                return True
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return True
 
 
 def _bridge_health(timeout: float = 1.5) -> Optional[Dict[str, Any]]:
@@ -123,6 +307,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Launch native AitherOS ArtCraft Studio (local AI)")
     parser.add_argument("--check-runtime", action="store_true", help="Print runtime & bridge diagnostics as JSON and exit")
     parser.add_argument("--status", action="store_true", help="Alias for --check-runtime")
+    parser.add_argument("--new-window", action="store_true", help="Force a new ArtCraft window instead of focusing an existing one")
     args, extra = parser.parse_known_args(argv)
 
     home = Path.home()
@@ -147,10 +332,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 1
 
+    # Singleton focus-or-raise + rapid-click launch debounce (unless --new-window is requested).
+    if not args.new_window:
+        focused_addr = focus_existing_artcraft_window()
+        if focused_addr:
+            return 0
+        if not acquire_launch_debounce("artcraft", window_s=LAUNCH_DEBOUNCE_S, scope_key=str(home)):
+            return 0
+
     ensure_env_config(home)
     sanitize_wayland_window_state(home)
     ensure_bridge_running()
 
+    # Keep glibc arena fragmentation bounded in the WebKitGTK child process.
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     os.execv(str(native_bin), [str(native_bin), *extra])
     return 0
 

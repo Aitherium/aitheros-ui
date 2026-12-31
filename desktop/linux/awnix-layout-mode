@@ -216,9 +216,22 @@ def _load_mode() -> str:
 def _save_mode(mode: str) -> None:
     if mode == "stage":
         mode = "cascade"
+    prev: Dict[str, Any] = {}
+    try:
+        if STATE_FILE.is_file():
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                prev = raw
+    except Exception:
+        prev = {}
+    payload: Dict[str, Any] = {"mode": mode}
+    if mode == "tile" and prev.get("manual"):
+        payload["manual"] = True
+    if mode == "cascade" and prev.get("hearth_opt_in"):
+        payload["hearth_opt_in"] = True
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STATE_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps({"mode": mode}), encoding="utf-8")
+    tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
 
 
@@ -744,7 +757,7 @@ def set_mode(mode: str, announce: bool = True) -> Dict[str, Any]:
         except Exception:
             pass
         if announce:
-            _osd("✦ Activity Mode", "11-verb telescoping radial · F1-F10 context deck")
+            _osd("✦ Activity Mode", "Activity radial · Context action bar")
         return {"mode": mode, "windows": n, "ui_tier": "activity"}
 
     return {"mode": mode}
@@ -1028,9 +1041,11 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
         _osd("◫ Normal Layout", "Exited fullscreen")
     elif plan["action"] == "fullscreen_isolate":
         if plan["moved"] and plan["target_ws"] is not None:
+            n_moved = len(plan["moved"])
+            app_word = "app" if n_moved == 1 else "apps"
             _osd(
                 "⤢ Full Screen (Isolated)",
-                f"Moved {len(plan['moved'])} app(s) -> Desktop {plan['target_ws']}",
+                f"Moved {n_moved} {app_word} to Desktop {plan['target_ws']}",
             )
         else:
             _osd("⤢ Full Screen")

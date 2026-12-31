@@ -1,78 +1,70 @@
 /**
- * Portal-kit CSS custom properties.
+ * Portal-kit CSS custom properties — Canonical Aitherium Obsidian DarkGlass.
  *
  * Products that already define these (tenant apps via index.css) override them;
  * products using different styling systems (e.g. a tenant with Tailwind) import this
  * file and override to match their palette.
  *
- * The ThemeProvider (./ui/ThemeProvider) overrides any of these at runtime by
+ * The ThemeProvider (./ThemeProvider) overrides any of these at runtime by
  * reading /api/config/embed.theme.palette and writing CSS variables on :root. It
- * ALSO writes `data-theme="dark"|"light"` (ThemeProvider.tsx) — until now nothing
- * consumed that attribute, so light mode was wired end-to-end and completely inert.
- * The `[data-theme="light"]` block at the bottom is what activates it.
+ * ALSO writes `data-theme="dark"|"light"`. The `[data-theme="light"]` block at
+ * the bottom activates light mode seamlessly.
  *
  * ── The border scale is load-bearing, and it is solved, not chosen ────────────
- * The previous version collapsed borders into the surfaces they sit on:
- *     --bg-elevated:  #1A2A40
- *     --glass-border: rgba(26, 42, 64, 0.8)   <- rgb(26,42,64) IS #1A2A40
- * i.e. the border token was the elevated-surface colour at 80% opacity. Lines
- * could not help but disappear. One tenant's equivalent measured **1.14:1** against
- * its own surface, where WCAG 1.4.11 asks 3:1 of a UI component boundary.
- *
- * These values cannot be picked by eye: oklch `L` is perceptual lightness while
- * WCAG compares sRGB relative luminance, and near black a large L step buys very
- * little luminance (two hand-picked replacements at L=0.34 and L=0.46 still only
- * reached 1.7:1 and 2.7:1). They are solved by bisection and then asserted by
- * `AitherOS/dev/tools/check_theme_contrast.py`, which has a --self-test that
- * reproduces the 1.14:1 border and fails on it.
+ * Borders stay on their own perceptual scale so interactive boundaries preserve
+ * WCAG 1.4.11 legibility while hairlines deliver 1px obsidian specular crispness.
  */
 :root {
-  /* ── Surface elevation (Aitherium Obsidian dark palette) ─────────────────
-   * `--bg-overlay` sits one step above `--bg-elevated` so floating window chrome
-   * separates cleanly from cards. */
-  --bg-deep: #06070a;
+  /* ── Surface elevation (Aitherium Obsidian DarkGlass palette) ──────────── */
+  --bg-deep: #07080b;
   --bg-base: #090b10;
-  --bg-surface: #0e1118;
-  --bg-elevated: #141925;
+  --bg-surface: #0c0e13;
+  --bg-elevated: #141824;
   --bg-overlay: #1a2130;
-  --bg-hover: #181f2d;
+  --bg-hover: #1a2030;
 
-  /* ── Borders: their OWN oklch scale, never equal to a surface ─────────────
-   * subtle  — hairline separators inside a card (decorative, perceptible only)
-   * default — card/window/input outlines (WCAG 1.4.11, 3:1)
-   * strong  — focused window chrome, emphasis
-   * focus   — keyboard focus ring; accent-coloured on purpose */
+  /* ── Borders & 1px Obsidian Specular Hairlines ─────────────────────────── */
   --border-subtle: oklch(0.42 0.015 250);
   --border-default: oklch(0.62 0.015 250);
   --border-strong: oklch(0.74 0.015 250);
   --border-focus: var(--accent-primary);
 
-  /* ── Typography colours ──────────────────────────────────────────────────
-   * `--text-muted` is the most-used token in the package, so its contrast
-   * decides how most of the UI reads. */
-  --text-primary: #e8edf5;
-  --text-secondary: oklch(0.84 0.015 250);
-  --text-muted: oklch(0.74 0.015 250);
-  --text-ghost: oklch(0.56 0.015 250);
+  --hairline-subtle: rgba(255, 255, 255, 0.06);
+  --hairline-default: rgba(255, 255, 255, 0.09);
+  --hairline-hover: rgba(255, 255, 255, 0.18);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 
-  /* ── Accents — Aitherium Obsidian semantic tokens ───────────────────────── */
-  --accent-primary: #00E5FF;      /* Cyan Glow */
-  --accent-secondary: #b8c6db;    /* Cool Obsidian Hairline */
-  --accent-cyan: #40C4FF;         /* Soft Cyan */
-  --accent-bridge: #38bdf8;       /* Sky Bridge */
-  --accent-green: #22c55e;
-  --accent-success: #22c55e;
-  --accent-coral: #ef4444;
+  /* ── Typography ink (WCAG AA+ >= 4.5:1 on #07080b / #0c0e13 / #141824) ─── */
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-dim: #94a3b8;
+  --text-muted: #7b8ba1;
+  --text-ghost: #7b8ba1;
+
+  /* ── Accents — Aitherium Obsidian semantic & 4-tier tokens ─────────────── */
+  --accent-primary: #38bdf8;      /* AitherOS Electric Cyan */
+  --accent-secondary: #8b5cf6;    /* Obsidian Violet Secondary */
+  --accent-cyan: #38bdf8;
+  --accent-bridge: #38bdf8;
+  --accent-green: #34d399;
+  --accent-success: #34d399;
+  --accent-coral: #f87171;
   --accent-rose: #ec4899;
-  --accent-warm: #f59e0b;
-  --accent-warn: #f59e0b;
-  --accent-danger: #ef4444;
+  --accent-warm: #f5a642;
+  --accent-warn: #f5a642;
+  --accent-danger: #f87171;
   --accent-sky: #38bdf8;
   --accent-sage: #7ab08a;
 
+  /* 4-Tier OS Accents */
+  --tier-hearth: #f5a642;
+  --tier-aitheros: #38bdf8;
+  --tier-uprizeos: #34d399;
+  --tier-fairies: #e8b04a;
+
   /* ── Legacy & Obsidian canonical aliases ───────────────────────────────── */
   --glass-border: var(--border-default);
-  --divider: var(--border-subtle);
+  --divider: var(--hairline-subtle);
   --border: var(--border-default);
   --border-color: var(--border-default);
   --accent: var(--accent-primary);
@@ -92,7 +84,7 @@
   --surface: var(--bg-surface);
   --surface-2: var(--bg-elevated);
   --ink: var(--text-primary);
-  --ink-dim: var(--text-secondary);
+  --ink-dim: var(--text-dim);
   --ok: var(--accent-success);
   --warn: var(--accent-warn);
   --err: var(--accent-danger);
@@ -104,43 +96,65 @@
 
   /* AitherOS DarkGlass translucent chrome (derived from base + accent tokens) */
   --dg-blur: 14px;
-  --dg-glass-bg: color-mix(in srgb, var(--bg-base) 88%, transparent);
-  --dg-glass-surface: color-mix(in srgb, var(--bg-surface) 84%, transparent);
-  --dg-glass-elevated: color-mix(in srgb, var(--bg-elevated) 90%, transparent);
+  --dg-glass-bg: color-mix(in srgb, var(--bg-base) 90%, transparent);
+  --dg-glass-surface: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  --dg-glass-elevated: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
   --dg-accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
   --dg-accent-border: color-mix(in srgb, var(--accent-primary) 42%, transparent);
 
   /* Sidebar */
   --sidebar-bg: linear-gradient(180deg, var(--bg-base) 0%, var(--bg-surface) 100%);
-  --sidebar-border: var(--border-default);
+  --sidebar-border: var(--hairline-default);
   --sidebar-section-label: var(--text-muted);
-  --sidebar-row-hover: rgba(232, 237, 245, 0.06);
+  --sidebar-row-hover: rgba(241, 245, 249, 0.06);
   --sidebar-row-active-bg: var(--bg-elevated);
-  --brand-glow: 0 0 0 1px color-mix(in srgb, var(--accent-primary) 18%, transparent), 0 8px 24px color-mix(in srgb, var(--accent-primary) 8%, transparent);
-  --card-hover: rgba(232, 237, 245, 0.06);
+  --brand-glow: var(--specular-top), 0 0 0 1px color-mix(in srgb, var(--accent-primary) 18%, transparent), 0 8px 24px color-mix(in srgb, var(--accent-primary) 8%, transparent);
+  --card-hover: rgba(241, 245, 249, 0.06);
 
-  /* Shape */
-  --radius: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
-  --shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
-  --shadow-window: 0 16px 48px rgba(0, 0, 0, 0.55);
+  /* Canonical Shape Scale (6 / 8 / 12 / 16 / 999px) */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+  --radius: var(--radius-sm);
+  --radius-xl: var(--radius-lg);
 
-  /* Type — Inter for everything, JetBrains Mono for data/code */
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
-  --font-display: 'Inter', -apple-system, sans-serif;
+  /* Elevation & Focus Ring */
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.42);
+  --shadow-window: 0 18px 52px rgba(0, 0, 0, 0.62);
+  --focus-ring: 0 0 0 2px var(--accent-primary);
+
+  /* Fluid Motion */
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-popover: 180ms;
+  --dur-modal: 220ms;
+
+  /* Type — Inter for UI, JetBrains Mono for tabular metrics & code */
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --font-display: "Inter", system-ui, sans-serif;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-popover: 0ms;
+    --dur-modal: 0ms;
+  }
+}
+
+:root[data-reduce-motion="true"] {
+  --dur-fast: 0ms;
+  --dur-popover: 0ms;
+  --dur-modal: 0ms;
 }
 
 /**
  * ── Light mode ──────────────────────────────────────────────────────────────
  * Activated by ThemeProvider writing data-theme="light" on :root. Only the values
- * that must change are redefined; every alias above (--glass-border, --border,
- * --divider, ...) points at these names and therefore follows automatically.
- *
- * Elevation inverts: in dark mode a raised surface gets LIGHTER, in light mode it
- * gets whiter while the page itself sits slightly grey, so a card still reads as
- * lifted rather than merging into the page.
+ * that must change are redefined; every alias above follows automatically.
  */
 :root[data-theme="light"] {
   --bg-deep: oklch(0.95 0.006 250);
@@ -148,26 +162,31 @@
   --bg-surface: oklch(0.995 0.002 250);
   --bg-elevated: oklch(1 0 0);
   --bg-overlay: oklch(1 0 0);
+  --bg-hover: oklch(0.955 0.008 250);
 
   --border-subtle: oklch(0.79 0.012 250);
   --border-default: oklch(0.62 0.025 250);
   --border-strong: oklch(0.48 0.03 250);
+  --hairline-subtle: rgba(15, 23, 42, 0.07);
+  --hairline-default: rgba(15, 23, 42, 0.12);
+  --hairline-hover: rgba(15, 23, 42, 0.24);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.85);
 
   --text-primary: oklch(0.24 0.02 250);
   --text-secondary: oklch(0.40 0.02 250);
-  --text-muted: oklch(0.50 0.02 250);
-  --text-ghost: oklch(0.62 0.02 250);
+  --text-dim: oklch(0.44 0.02 250);
+  --text-muted: oklch(0.48 0.02 250);
+  --text-ghost: oklch(0.54 0.02 250);
 
-  /* Neon-on-black accents are unreadable on white; darken to hold 4.5:1 as text
-   * while keeping the brand hue. */
-  --accent-primary: oklch(0.55 0.13 230);
-  --accent-cyan: oklch(0.58 0.12 235);
-  --accent-green: oklch(0.55 0.15 150);
-  --accent-success: oklch(0.55 0.15 150);
-  --accent-coral: oklch(0.55 0.17 25);
-  --accent-danger: oklch(0.55 0.17 25);
-  --accent-warm: oklch(0.60 0.14 70);
-  --accent-warn: oklch(0.60 0.14 70);
+  /* Darken accents on light surfaces to hold >= 4.5:1 WCAG AA contrast */
+  --accent-primary: oklch(0.52 0.13 230);
+  --accent-cyan: oklch(0.54 0.12 235);
+  --accent-green: oklch(0.52 0.15 150);
+  --accent-success: oklch(0.52 0.15 150);
+  --accent-coral: oklch(0.52 0.17 25);
+  --accent-danger: oklch(0.52 0.17 25);
+  --accent-warm: oklch(0.56 0.14 70);
+  --accent-warn: oklch(0.56 0.14 70);
 
   --sidebar-bg: linear-gradient(180deg, var(--bg-base) 0%, var(--bg-surface) 100%);
   --sidebar-row-hover: rgba(10, 22, 40, 0.05);

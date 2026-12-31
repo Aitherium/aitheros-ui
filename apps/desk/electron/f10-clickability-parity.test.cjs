@@ -102,127 +102,209 @@ test("F10.1 Assertion 2: Preload <-> Main IPC direction & producer parity", () =
 
 test("F10.1 Assertion 3: Zero silent command drops & cross-OS input/audio parity across linux/win32/darwin", async () => {
   const { EventEmitter } = require("node:events");
-  const { createEncasingShell } = require("./encasing-shell.cjs");
-  const { sendKeyOs } = require("./win-input-bridge.cjs");
-  const { createCrossOsAudioAdapter } = require("./system-audio.cjs");
+  const childProcess = require("node:child_process");
 
-  // Extract commands from all awkit-shell surfaces
-  const cmds = new Set();
-  for (const file of fs.readdirSync(SURFACES_DIR)) {
-    if (!file.endsWith(".html")) continue;
-    const html = readFile(path.join(SURFACES_DIR, file));
-    for (const m of html.matchAll(/data-cmd=["']([^"']+)["']/g)) cmds.add(m[1]);
-    for (const m of html.matchAll(/\bcmd:\s*["']([^"']+)["']/g)) cmds.add(m[1]);
-    for (const m of html.matchAll(/\bapi\.run\??\(["']([^"']+)["']/g)) cmds.add(m[1]);
-  }
-  assert.ok(cmds.size >= 50, `Expected >=50 UI commands across surfaces, got ${cmds.size}`);
+  // Mock node:child_process BEFORE loading encasing-shell.cjs (which destructures
+  // { execFile, spawn } at module load) so looping all UI commands across linux/win32/darwin
+  // never spawns live desktop apps (ArtCraft, ZeroAuthy, SalesCompel, foot, browsers) on the host.
+  const origSpawn = childProcess.spawn;
+  const origExecFile = childProcess.execFile;
+  const origExec = childProcess.exec;
+  const origSpawnSync = childProcess.spawnSync;
+  const origExecSync = childProcess.execSync;
+  const origEnv = {
+    WAYLAND_DISPLAY: process.env.WAYLAND_DISPLAY,
+    DISPLAY: process.env.DISPLAY,
+    HYPRLAND_INSTANCE_SIGNATURE: process.env.HYPRLAND_INSTANCE_SIGNATURE,
+    AWNIX_HEADLESS_TEST_GUARD: process.env.AWNIX_HEADLESS_TEST_GUARD,
+  };
+  const spawnedCalls = [];
+  const makeFakeChild = () => {
+    const child = new EventEmitter();
+    child.pid = 99999;
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { write() {}, end() {} };
+    child.kill = () => true;
+    child.unref = () => {};
+    queueMicrotask(() => child.emit("exit", 0, null));
+    return child;
+  };
+  childProcess.spawn = (bin, args = []) => {
+    spawnedCalls.push([String(bin), Array.isArray(args) ? args.map(String) : []]);
+    return makeFakeChild();
+  };
+  childProcess.execFile = (bin, args, opts, cb) => {
+    const callback = typeof args === "function" ? args : (typeof opts === "function" ? opts : cb);
+    spawnedCalls.push([String(bin), Array.isArray(args) ? args.map(String) : []]);
+    if (typeof callback === "function") queueMicrotask(() => callback(null, "", ""));
+    return makeFakeChild();
+  };
+  childProcess.exec = (cmd, opts, cb) => {
+    const callback = typeof opts === "function" ? opts : cb;
+    spawnedCalls.push([String(cmd), []]);
+    if (typeof callback === "function") queueMicrotask(() => callback(null, "", ""));
+    return makeFakeChild();
+  };
+  childProcess.spawnSync = (bin, args = []) => {
+    spawnedCalls.push([String(bin), Array.isArray(args) ? args.map(String) : []]);
+    return { status: 0, stdout: "", stderr: "", pid: 99999, output: [null, "", ""] };
+  };
+  childProcess.execSync = (cmd) => {
+    spawnedCalls.push([String(cmd), []]);
+    return Buffer.from("");
+  };
+  delete process.env.WAYLAND_DISPLAY;
+  delete process.env.DISPLAY;
+  delete process.env.HYPRLAND_INSTANCE_SIGNATURE;
+  process.env.AWNIX_HEADLESS_TEST_GUARD = "1";
 
-  const mainSrc = readFile(path.join(ELECTRON_DIR, "main.cjs"));
-  const registry = require("./command-registry.cjs");
-  const mainCases = new Set([...mainSrc.matchAll(/case\s+["']([^"']+)["']\s*:/g)].map((m) => m[1]));
-
-  for (const platform of ["linux", "win32", "darwin"]) {
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), `f10-${platform}-`));
-    const openedUrls = [];
-    const unhandled = [];
-    let shellRef = null;
-    class FakeWin extends EventEmitter {
-      constructor() { super(); this.destroyed = false; this.webContents = { isDestroyed: () => false, send: () => {}, once: () => {}, setWindowOpenHandler: () => {} }; }
-      loadFile() {}
-      loadURL() {}
-      show() {}
-      showInactive() {}
-      hide() {}
-      focus() {}
-      isMinimized() { return false; }
-      restore() {}
-      getBounds() { return { x: 0, y: 0, width: 800, height: 600 }; }
-      isFocused() { return false; }
-      setBounds() {}
-      setAlwaysOnTop() {}
-      setIgnoreMouseEvents() {}
-      setSkipTaskbar() {}
-      setVisibleOnAllWorkspaces() {}
-      getNativeWindowHandle() { return Buffer.alloc(8); }
-      close() { this.destroyed = true; this.emit("closed"); }
-      isDestroyed() { return this.destroyed; }
-      isVisible() { return false; }
+  // Clear cached encasing-shell + helpers so they bind to the stubbed child_process
+  const clearedModules = [];
+  for (const key of Object.keys(require.cache)) {
+    if (key.startsWith(ELECTRON_DIR) && !key.endsWith(".test.cjs")) {
+      clearedModules.push(key);
+      delete require.cache[key];
     }
-    const fakeElectron = {
-      BrowserWindow: FakeWin,
-      screen: {
-        getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
-        getCursorScreenPoint: () => ({ x: 100, y: 100 }),
-        getDisplayNearestPoint: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
-        getAllDisplays: () => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }],
-      },
-      ipcMain: { handle: () => {}, on: () => {} },
-      Menu: { buildFromTemplate: () => ({ popup: () => {} }) },
-      shell: { openExternal: (u) => openedUrls.push(u), openPath: async () => "" },
-    };
-    shellRef = createEncasingShell({
-      electron: fakeElectron,
-      platform,
-      homeDir: tmpHome,
-      statePath: path.join(tmpHome, "state.json"),
-      themePath: path.join(tmpHome, "theme.json"),
-      openBrowser: () => true,
-      openUrl: (u) => openedUrls.push(u),
-      runCommand: (id, arg) => {
-        if (mainCases.has(id)) return { ok: true, id };
-        const rec = registry.byId(id);
-        if (rec && (rec.orb || rec.osApp || rec.layout || rec.browser || rec.assist || rec.size || rec.arrangement)) return { ok: true, id };
-        const re = shellRef.dispatchAction(id, arg);
-        if (re && re.unhandled) unhandled.push(id);
-        return re;
-      },
-    });
-    try {
-      const localTermChips = new Set(["awsh status", "gpu", "adk doctor", "fleet", "clear"]);
-      for (const cmd of cmds) {
-        // "__rolodex" (launcher mode), "blade:*" (mission-control blade view), and .t-chip (attached awsh terminal presets) are handled locally inside their surfaces
-        if (cmd === "__rolodex" || cmd.startsWith("blade:") || localTermChips.has(cmd)) continue;
-        const res = shellRef.dispatchAction(cmd);
-        assert.equal(Boolean(res && res.unhandled), false, `Command "${cmd}" dropped on ${platform}`);
+  }
+
+  try {
+    const { createEncasingShell } = require("./encasing-shell.cjs");
+    const { sendKeyOs } = require("./win-input-bridge.cjs");
+    const { createCrossOsAudioAdapter } = require("./system-audio.cjs");
+
+    // Extract commands from all awkit-shell surfaces
+    const cmds = new Set();
+    for (const file of fs.readdirSync(SURFACES_DIR)) {
+      if (!file.endsWith(".html")) continue;
+      const html = readFile(path.join(SURFACES_DIR, file));
+      for (const m of html.matchAll(/data-cmd=["']([^"']+)["']/g)) cmds.add(m[1]);
+      for (const m of html.matchAll(/\bcmd:\s*["']([^"']+)["']/g)) cmds.add(m[1]);
+      for (const m of html.matchAll(/\bapi\.run\??\(["']([^"']+)["']/g)) cmds.add(m[1]);
+    }
+    assert.ok(cmds.size >= 50, `Expected >=50 UI commands across surfaces, got ${cmds.size}`);
+
+    const mainSrc = readFile(path.join(ELECTRON_DIR, "main.cjs"));
+    const registry = require("./command-registry.cjs");
+    const mainCases = new Set([...mainSrc.matchAll(/case\s+["']([^"']+)["']\s*:/g)].map((m) => m[1]));
+
+    for (const platform of ["linux", "win32", "darwin"]) {
+      const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), `f10-${platform}-`));
+      const openedUrls = [];
+      const unhandled = [];
+      let shellRef = null;
+      class FakeWin extends EventEmitter {
+        constructor() { super(); this.destroyed = false; this.webContents = { isDestroyed: () => false, send: () => {}, once: () => {}, setWindowOpenHandler: () => {} }; }
+        loadFile() {}
+        loadURL() {}
+        show() {}
+        showInactive() {}
+        hide() {}
+        focus() {}
+        isMinimized() { return false; }
+        restore() {}
+        getBounds() { return { x: 0, y: 0, width: 800, height: 600 }; }
+        isFocused() { return false; }
+        setBounds() {}
+        setAlwaysOnTop() {}
+        setIgnoreMouseEvents() {}
+        setSkipTaskbar() {}
+        setVisibleOnAllWorkspaces() {}
+        getNativeWindowHandle() { return Buffer.alloc(8); }
+        close() { this.destroyed = true; this.emit("closed"); }
+        isDestroyed() { return this.destroyed; }
+        isVisible() { return false; }
       }
-      assert.deepEqual(unhandled, [], `Unhandled re-entries on ${platform}: ${unhandled.join(", ")}`);
-      // Unknown command must explicitly report unhandled instead of silently returning undefined
-      const unk = shellRef.dispatchAction("app.nonexistent_test_verb");
-      assert.equal(unk && unk.unhandled, true);
-    } finally {
-      await shellRef.shutdown();
-      try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+      const fakeElectron = {
+        BrowserWindow: FakeWin,
+        screen: {
+          getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+          getCursorScreenPoint: () => ({ x: 100, y: 100 }),
+          getDisplayNearestPoint: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+          getAllDisplays: () => [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }],
+        },
+        ipcMain: { handle: () => {}, on: () => {} },
+        Menu: { buildFromTemplate: () => ({ popup: () => {} }) },
+        shell: { openExternal: (u) => openedUrls.push(u), openPath: async () => "" },
+      };
+      shellRef = createEncasingShell({
+        electron: fakeElectron,
+        platform,
+        homeDir: tmpHome,
+        statePath: path.join(tmpHome, "state.json"),
+        themePath: path.join(tmpHome, "theme.json"),
+        openBrowser: () => true,
+        openUrl: (u) => openedUrls.push(u),
+        runCommand: (id, arg) => {
+          if (mainCases.has(id)) return { ok: true, id };
+          const rec = registry.byId(id);
+          if (rec && (rec.orb || rec.osApp || rec.layout || rec.browser || rec.assist || rec.size || rec.arrangement)) return { ok: true, id };
+          const re = shellRef.dispatchAction(id, arg);
+          if (re && re.unhandled) unhandled.push(id);
+          return re;
+        },
+      });
+      try {
+        const localTermChips = new Set(["awsh status", "gpu", "adk doctor", "fleet", "clear"]);
+        for (const cmd of cmds) {
+          // "__rolodex" (launcher mode), "blade:*" (mission-control blade view), and .t-chip (attached awsh terminal presets) are handled locally inside their surfaces
+          if (cmd === "__rolodex" || cmd.startsWith("blade:") || localTermChips.has(cmd)) continue;
+          const res = shellRef.dispatchAction(cmd);
+          assert.equal(Boolean(res && res.unhandled), false, `Command "${cmd}" dropped on ${platform}`);
+        }
+        assert.deepEqual(unhandled, [], `Unhandled re-entries on ${platform}: ${unhandled.join(", ")}`);
+        // Unknown command must explicitly report unhandled instead of silently returning undefined
+        const unk = shellRef.dispatchAction("app.nonexistent_test_verb");
+        assert.equal(unk && unk.unhandled, true);
+      } finally {
+        await shellRef.shutdown();
+        try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
     }
-  }
 
-  // Cross-OS volume/media keys & Linux/macOS audio adapters work
-  for (const plat of ["linux", "win32", "darwin"]) {
-    const calls = [];
-    const fakeExec = (bin, args, _opts, cb) => {
-      calls.push([bin, args]);
-      cb(null, "Volume: 0.50");
-    };
-    for (const k of ["volume_mute", "volume_up", "volume_down", "media_play_pause", "enter"]) {
-      const ok = await sendKeyOs(k, { platform: plat, execFn: fakeExec });
-      assert.equal(ok, true, `sendKeyOs(${k}) must succeed on ${plat}`);
+    // Cross-OS volume/media keys & Linux/macOS audio adapters work
+    for (const plat of ["linux", "win32", "darwin"]) {
+      const calls = [];
+      const fakeExec = (bin, args, _opts, cb) => {
+        calls.push([bin, args]);
+        cb(null, "Volume: 0.50");
+      };
+      for (const k of ["volume_mute", "volume_up", "volume_down", "media_play_pause", "enter"]) {
+        const ok = await sendKeyOs(k, { platform: plat, execFn: fakeExec });
+        assert.equal(ok, true, `sendKeyOs(${k}) must succeed on ${plat}`);
+      }
+      assert.ok(calls.length >= 5);
     }
-    assert.ok(calls.length >= 5);
-  }
-  const linuxAudio = createCrossOsAudioAdapter({
-    platform: "linux",
-    execFn: (_b, _a, _o, cb) => cb(null, "Volume: 0.42"),
-  });
-  const lState = await linuxAudio.handle("state");
-  assert.equal(lState.ok, true);
-  assert.equal(lState.render.volume, 42);
+    const linuxAudio = createCrossOsAudioAdapter({
+      platform: "linux",
+      execFn: (_b, _a, _o, cb) => cb(null, "Volume: 0.42"),
+    });
+    const lState = await linuxAudio.handle("state");
+    assert.equal(lState.ok, true);
+    assert.equal(lState.render.volume, 42);
 
-  const macAudio = createCrossOsAudioAdapter({
-    platform: "darwin",
-    execFn: (_b, _a, _o, cb) => cb(null, "output volume:65, input volume:50, alert volume:100, output muted:false"),
-  });
-  const mState = await macAudio.handle("state");
-  assert.equal(mState.ok, true);
-  assert.equal(mState.render.volume, 65);
+    const macAudio = createCrossOsAudioAdapter({
+      platform: "darwin",
+      execFn: (_b, _a, _o, cb) => cb(null, "output volume:65, input volume:50, alert volume:100, output muted:false"),
+    });
+    const mState = await macAudio.handle("state");
+    assert.equal(mState.ok, true);
+    assert.equal(mState.render.volume, 65);
+  } finally {
+    childProcess.spawn = origSpawn;
+    childProcess.execFile = origExecFile;
+    childProcess.exec = origExec;
+    childProcess.spawnSync = origSpawnSync;
+    childProcess.execSync = origExecSync;
+    for (const [k, v] of Object.entries(origEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    for (const key of Object.keys(require.cache)) {
+      if (key.startsWith(ELECTRON_DIR) && !key.endsWith(".test.cjs")) delete require.cache[key];
+    }
+    void clearedModules;
+  }
 });
 
 test("F10.1 Assertion 4: No fake UI echoes, no dead :9452/spawn, and no hardcoded tunnel IDs", () => {

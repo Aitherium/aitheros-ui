@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { BUBBLE_MAX_CHARS, bubbleDurationMs, bubbleText, captionLines, clampIntoViewport, stackOffset } from './speech-bubble';
+import {
+  BUBBLE_MAX_CHARS,
+  bubbleDurationMs,
+  bubbleText,
+  captionLines,
+  clampIntoViewport,
+  isCompactBubble,
+  roundNudge,
+  shouldUpdateNudge,
+  stackOffset,
+} from './speech-bubble';
 
 describe('bubbleText', () => {
   it('collapses whitespace and leaves a short line alone', () => {
@@ -103,5 +113,21 @@ describe('captionLines (docked: keep clear of the body)', () => {
   it('never throws on garbage measurements', () => {
     expect(captionLines(Number.NaN, 15)).toBe(1);
     expect(captionLines(100, 0)).toBe(1);
+  });
+});
+
+describe('speech bubble typography & crisp pixel positioning helpers', () => {
+  it('identifies compact single-line quips vs multi-line paragraphs', () => {
+    expect(isCompactBubble('Build is green.')).toBe(true);
+    expect(isCompactBubble('')).toBe(false);
+    expect(isCompactBubble('Line one\nLine two')).toBe(false);
+    expect(isCompactBubble('This is a much longer status caption that wraps cleanly onto two lines.')).toBe(false);
+  });
+
+  it('rounds viewport nudges to integer pixels and ignores sub-half-pixel sway', () => {
+    expect(roundNudge({ dx: 12.6, dy: -4.4 })).toEqual({ dx: 13, dy: -4 });
+    expect(roundNudge({ dx: Number.NaN, dy: Number.POSITIVE_INFINITY })).toEqual({ dx: 0, dy: 0 });
+    expect(shouldUpdateNudge({ dx: 10, dy: 4 }, { dx: 10.3, dy: 4.2 })).toBe(false);
+    expect(shouldUpdateNudge({ dx: 10, dy: 4 }, { dx: 11, dy: 4 })).toBe(true);
   });
 });

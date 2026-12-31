@@ -4179,9 +4179,20 @@
     }
   }
 
-  // --- Power-Aware Main Animation Loop (pauses when hidden/occluded; <=12fps calm idle, 60fps active) ---
+  // --- Power-Aware Main Animation Loop (pauses when hidden/occluded/reduced-motion; <=12fps calm idle, 60fps active) ---
+  const _reduceMotionMq = (typeof window !== "undefined" && typeof window.matchMedia === "function")
+    ? window.matchMedia("(prefers-reduced-motion: reduce)")
+    : null;
+
+  function isReducedMotion() {
+    if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset.reduceMotion === "true") {
+      return true;
+    }
+    return Boolean(_reduceMotionMq && _reduceMotionMq.matches);
+  }
+
   function isAnimationPaused() {
-    return Boolean(document.hidden || anim.occluded);
+    return Boolean(document.hidden || anim.occluded || isReducedMotion());
   }
 
   function isHighActivity(now) {
@@ -4224,6 +4235,14 @@
   function bumpActivity() {
     const now = performance.now();
     anim.lastInteractionAt = now;
+    if (isReducedMotion()) {
+      anim.shockwaves = [];
+      if (!document.hidden && !anim.occluded && !anim.rafId) {
+        anim.lastTs = now;
+        anim.rafId = requestAnimationFrame(tick);
+      }
+      return;
+    }
     if (!isAnimationPaused() && !anim.rafId) {
       if (anim.idleTimer) {
         clearTimeout(anim.idleTimer);
@@ -4232,6 +4251,17 @@
       anim.lastTs = now;
       anim.rafId = requestAnimationFrame(tick);
     }
+  }
+
+  if (_reduceMotionMq && typeof _reduceMotionMq.addEventListener === "function") {
+    _reduceMotionMq.addEventListener("change", () => {
+      if (isReducedMotion()) {
+        stopAnimLoop();
+        anim.shockwaves = [];
+      } else {
+        bumpActivity();
+      }
+    });
   }
 
   function tick(now) {
@@ -4285,6 +4315,17 @@
     state.toastTimer = setTimeout(() => {
       if (dom.hearthToast) dom.hearthToast.hidden = true;
     }, durationMs);
+  }
+
+  function buildSkeletonHtml(label = "Loading…", lines = 3) {
+    const widths = ["dg-skeleton-med", "dg-skeleton-full", "dg-skeleton-short"];
+    const bars = Array.from({ length: Math.max(1, Math.min(4, lines)) }, (_, i) => `<div class="dg-skeleton-line ${widths[i % widths.length]}"></div>`).join("");
+    return `<div class="dg-skeleton-card" role="status" aria-live="polite" aria-busy="true"><span class="dg-skeleton-label">${escapeHtml(label)}</span>${bars}</div>`;
+  }
+
+  function buildErrorRecoveryHtml(title, detail, retryAttr = "") {
+    const btn = retryAttr ? `<button type="button" class="dg-retry-btn" ${retryAttr}>↻ Retry</button>` : "";
+    return `<div class="dg-error-card" role="alert"><div class="dg-error-main"><span class="dg-error-title">${escapeHtml(title)}</span><span class="dg-error-desc">${escapeHtml(detail)}</span></div>${btn}</div>`;
   }
 
   function closeAllDrawers() {
@@ -5612,7 +5653,7 @@
       showHearthToast("Enter a query to search the web");
       return;
     }
-    dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-desc">${deep ? "Running deep web synthesis…" : "Searching locally via AitherSearch…"}</div></div>`;
+    dom.brainResults.innerHTML = buildSkeletonHtml(deep ? "Running deep web synthesis…" : "Searching locally via AitherSearch…", 3);
     let res = isRemoteWebRuntime()
       ? { ok: false, offline: true }
       : await api(deep ? "/api/search/deep" : "/api/search/web", {
@@ -5644,10 +5685,21 @@
       dom.brainResults.appendChild(ansCard);
     }
     if (!results.length) {
-      const empty = document.createElement("div");
-      empty.className = "brain-hit-card";
-      empty.innerHTML = `<div class="ext-item-name">${res && res.source === "offline" ? "Local Search Offline" : "No web results"}</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start local search or Nexus service for live web search.")}</div>`;
-      dom.brainResults.appendChild(empty);
+      const isOff = Boolean(!res || res.offline || res.source === "offline");
+      if (isOff) {
+        dom.brainResults.innerHTML = buildErrorRecoveryHtml(
+          "Local Search Offline",
+          (res && res.error) || "Start local search or Nexus service for live web search.",
+          'data-retry-web-search="1"'
+        );
+        const rBtn = dom.brainResults.querySelector("[data-retry-web-search]");
+        if (rBtn) rBtn.addEventListener("click", () => runWebSearch(q, deep));
+      } else {
+        const empty = document.createElement("div");
+        empty.className = "brain-hit-card";
+        empty.innerHTML = `<div class="ext-item-name">No web results</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Try broadening your search terms.")}</div>`;
+        dom.brainResults.appendChild(empty);
+      }
       return;
     }
     results.forEach((hit) => {
@@ -5789,13 +5841,22 @@
       clearTimeout(state.researchPollTimer);
       state.researchPollTimer = 0;
     }
+    if (dom.brainResults) {
+      dom.brainResults.innerHTML = buildSkeletonHtml("Starting local Deep Research synthesis…", 3);
+    }
     const res = await api("/api/research/start", {
       method: "POST",
       body: JSON.stringify({ question: q, depth: state.researchDepth }),
     });
     if (!res || !res.ok || !res.job_id) {
       if (dom.brainResults) {
-        dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">Deep Research Unavailable</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Start aither-nexus.service (:8225) to run Deep Research.")}</div></div>`;
+        dom.brainResults.innerHTML = buildErrorRecoveryHtml(
+          "Deep Research Unavailable",
+          (res && res.error) || "Start aither-nexus.service (:8225) to run Deep Research.",
+          'data-retry-deep-research="1"'
+        );
+        const rBtn = dom.brainResults.querySelector("[data-retry-deep-research]");
+        if (rBtn) rBtn.addEventListener("click", () => startDeepResearch(q));
       }
       return;
     }
@@ -5827,7 +5888,7 @@
 
   async function loadCodeGraphStats() {
     if (!dom.brainResults) return;
-    dom.brainResults.innerHTML = '<div class="brain-hit-card"><div class="ext-item-desc">Checking local awgraph code index…</div></div>';
+    dom.brainResults.innerHTML = buildSkeletonHtml("Checking local awgraph code index…", 2);
     const res = await api("/api/graph/stats");
     const stats = (res && res.stats && typeof res.stats === "object") ? res.stats : {};
     const keys = Object.keys(stats);
@@ -5852,7 +5913,7 @@
       loadCodeGraphStats();
       return;
     }
-    dom.brainResults.innerHTML = '<div class="brain-hit-card"><div class="ext-item-desc">Querying local awgraph…</div></div>';
+    dom.brainResults.innerHTML = buildSkeletonHtml("Querying local awgraph…", 3);
     const res = await api("/api/graph/query", {
       method: "POST",
       body: JSON.stringify({ query: q, k: 12 }),
@@ -5860,7 +5921,13 @@
     const hits = (res && Array.isArray(res.results)) ? res.results : [];
     dom.brainResults.innerHTML = "";
     if (!hits.length) {
-      dom.brainResults.innerHTML = `<div class="brain-hit-card"><div class="ext-item-name">No code graph matches</div><div class="ext-item-desc">${escapeHtml((res && res.error) || "Run awgraph index in your workspace or try a different symbol name.")}</div></div>`;
+      dom.brainResults.innerHTML = buildErrorRecoveryHtml(
+        "No code graph matches",
+        (res && res.error) || "Run awgraph index in your workspace or try a different symbol name.",
+        'data-retry-graph-query="1"'
+      );
+      const rBtn = dom.brainResults.querySelector("[data-retry-graph-query]");
+      if (rBtn) rBtn.addEventListener("click", () => runCodeGraphQuery(q));
       return;
     }
     hits.forEach((h) => {
@@ -7456,17 +7523,27 @@
             resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${sub === "guide" ? "Step-by-Step Safe Guide" : "HomeOS Ask &amp; Search"}</span><span class="dg-row-desc">Choose a quick starter on the left or ask any question above — stays private on your device.</span></div></div>`;
             return;
           }
-          resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Thinking &amp; searching…</span></div>`;
+          resEl.innerHTML = buildSkeletonHtml(sub === "guide" ? "Preparing step-by-step guidance…" : "Thinking & searching locally…", 3);
           let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/ask", { method: "POST", body: JSON.stringify({ query: qText }) });
           if (!res || res.offline || res.ok === false) {
             res = await askRemoteOrParentAi(sub === "guide" ? `Give clear beginner-friendly step-by-step guidance for: ${qText}` : qText, { mode: sub, needWebSearch: true });
           }
           const blocks = [];
-          if (res && res.answer) blocks.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(res.engine || "HomeOS")}</span><span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span></div></div>`);
+          if (res && res.answer) blocks.push(`<div class="dg-row dg-row-answer" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(res.engine || "HomeOS")}</span><span style="white-space:pre-wrap;font-size:12.5px;line-height:1.5;color:var(--dg-fg-dim)">${escapeHtml(res.answer)}</span></div></div>`);
           (res && Array.isArray(res.results) ? res.results : []).forEach((r) => {
-            blocks.push(`<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(r.title || "Source")}</span><span class="dg-row-desc">${escapeHtml(r.snippet || r.url || "")}</span></div></div>`);
+            blocks.push(`<div class="dg-row dg-row-answer" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(r.title || "Source")}</span><span class="dg-row-desc">${escapeHtml(r.snippet || r.url || "")}</span></div></div>`);
           });
-          resEl.innerHTML = blocks.join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">No answer returned right now.</span></div>`;
+          if (blocks.length) {
+            resEl.innerHTML = blocks.join("");
+          } else {
+            resEl.innerHTML = buildErrorRecoveryHtml(
+              "No answer returned right now",
+              "Local AI or network search may be temporarily unavailable.",
+              'data-fh-retry="1"'
+            );
+            const rBtn = resEl.querySelector("[data-fh-retry]");
+            if (rBtn) rBtn.addEventListener("click", () => renderFh(qText));
+          }
         } else if (sub === "chat") {
           if (inOsWmState.chatHistory.length === 0) {
             inOsWmState.chatHistory = lsGetJson("hearth.homeos.chat", []);
@@ -7474,7 +7551,7 @@
           if (qText) {
             inOsWmState.chatHistory.push({ role: "user", content: qText });
             lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
-            resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") + `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Replying…</span></div>`;
+            resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") + buildSkeletonHtml("Replying locally…", 2);
             let res = isRemoteWebRuntime() ? { ok: false, offline: true } : await api("/api/openaw/chat", { method: "POST", body: JSON.stringify({ message: qText, history: inOsWmState.chatHistory.slice(-6) }) });
             if (!res || res.offline || res.ok === false) {
               const aiRes = await askRemoteOrParentAi(qText, { mode: "chat", needWebSearch: true });
@@ -7483,9 +7560,9 @@
             inOsWmState.chatHistory.push({ role: "assistant", content: res.reply || res.answer || "Ready.", model: res.model || "HomeOS" });
             lsSetJson("hearth.homeos.chat", inOsWmState.chatHistory.slice(-24));
           }
-          resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Start a conversation in HomeOS Chat — messages persist locally and route through $0 local or OpenAW.</span></div>`;
+          resEl.innerHTML = inOsWmState.chatHistory.map((m) => `<div class="dg-row dg-row-answer" style="grid-template-columns:1fr"><div class="dg-row-main"><span class="dg-row-name" style="font-family:var(--font-sans)">${escapeHtml(m.role === "user" ? "You" : (m.model || "HomeOS"))}</span><span style="white-space:pre-wrap;font-size:12.5px;color:var(--dg-fg-dim)">${escapeHtml(m.content)}</span></div></div>`).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Start a conversation in HomeOS Chat — messages persist locally and route through $0 local or OpenAW.</span></div>`;
         } else if (sub === "feed") {
-          resEl.innerHTML = `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Loading feed…</span></div>`;
+          resEl.innerHTML = buildSkeletonHtml("Loading household feed…", 3);
           let items = [];
           if (!isRemoteWebRuntime()) {
             const res = await api("/api/openaw/feed");
@@ -8522,7 +8599,7 @@
             if (r && r.ok && (r.launched || r.focused)) {
               showHearthToast(r.focused ? `Focused ${targetId}` : `Launched ${targetId} (${r.method || "native"})`);
             } else {
-              showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${targetId}` : `${targetId} not installed locally — using in-OS ForgeIDE`);
+              showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect local awnix to launch native ${targetId}` : `${targetId} not installed locally — using in-OS ForgeIDE`);
             }
           });
         });
@@ -8659,7 +8736,7 @@
           if (r && r.ok && (r.launched || r.focused)) {
             showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
           } else {
-            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `Could not launch ${appId} natively — console ready below`);
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect local awnix to launch native ${appId}` : `Could not launch ${appId} natively — console ready below`);
           }
         });
       });
@@ -8670,7 +8747,7 @@
         stEl.innerHTML = awsh.ok
           ? `<span class="dg-dot ok"></span><span><strong>AWSH :8362 LIVE</strong> · ${Number(awsh.active_sessions || 0)} SESSIONS</span>`
           : (sum.preview
-            ? `<span class="dg-dot"></span><span>STATIC PREVIEW · CONNECT AWNIX0 FOR LIVE PTY</span>`
+            ? `<span class="dg-dot"></span><span>STATIC PREVIEW · CONNECT LOCAL AWNIX FOR LIVE PTY</span>`
             : `<span class="dg-dot ok"></span><span>AWSH :8362 READY</span>`);
       });
       bodyEl.querySelectorAll("[data-sh-tab]").forEach((b) => b.addEventListener("click", () => {
@@ -8954,8 +9031,8 @@
             const labelTxt = isLiveGw
               ? "Gateway :8182 LIVE"
               : (isLocalFallback
-                ? `awnix0 Local Catalog (${Number(res.total_tools || 2568).toLocaleString()} tools)`
-                : "Static Preview · Connect awnix0");
+                ? `Local awnix Catalog (${Number(res.total_tools || 2568).toLocaleString()} tools)`
+                : "Static Preview · Connect local awnix");
             srcEl.innerHTML = `<span class="dg-dot ${dotCls}"></span>${escapeHtml(labelTxt)}`;
           }
           if (hygieneEl && res.hygiene) {
@@ -9069,7 +9146,7 @@
             </div>
             ${a.id || a.slug ? `<button type="button" class="dg-row-act" data-mp-install="${escapeHtml(a.id || a.slug || "")}">${a.installed ? "Installed" : "Install ↵"}</button>` : ""}
           </div>
-        `).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Connect OpenAW or awnix0 to browse store &amp; agent templates.</span></div>`}</div>`;
+        `).join("") || `<div class="dg-row" style="grid-template-columns:1fr"><span class="dg-row-desc">Connect OpenAW or local awnix to browse store &amp; agent templates.</span></div>`}</div>`;
         listEl.querySelectorAll("[data-mp-install]").forEach((b) => b.addEventListener("click", async () => {
           const aid = b.dataset.mpInstall;
           await workspaceFetch("/api/store/install", { method: "POST", body: JSON.stringify({ app_id: aid, workspace_id: slug || "local" }) });
@@ -9225,7 +9302,7 @@
           if (r && r.ok && (r.launched || r.focused)) {
             showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
           } else {
-            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `${appId} unavailable natively — triage active below`);
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect local awnix to launch native ${appId}` : `${appId} unavailable natively — triage active below`);
           }
         });
       });
@@ -9300,7 +9377,7 @@
           if (r && r.ok && (r.launched || r.focused)) {
             showHearthToast(r.focused ? `Focused ${appId}` : `Launched ${appId}`);
           } else {
-            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect awnix0 to launch native ${appId}` : `Could not launch ${appId} natively`);
+            showHearthToast(isRemoteWebRuntime() ? `Static Preview · Connect local awnix to launch native ${appId}` : `Could not launch ${appId} natively`);
           }
         });
       });
@@ -9418,7 +9495,7 @@
           </div>
           <span class="dg-status-inline">
             <span class="dg-dot ${isLive ? "ok" : "accent"}"></span>
-            ${isLive ? "live · awnix0" : "web · copy &amp; pair"}
+            ${isLive ? "live · local awnix" : "web · copy &amp; pair"}
           </span>
         </div>
         <div class="win-tabs">
@@ -10380,8 +10457,8 @@
     mcp_gateway: { ok: false, url: "http://127.0.0.1:8182", status: "preview", modules_count: 336, tools_count: 2568, routed_mode: true, top_cap: 8, decoy_quarantined_count: 14, tool_reach_score: 96.8 },
     silicon: {
       rtx5090: { ok: false, url: "http://127.0.0.1:8126", model: "AitherZeal-35B-PTQ1_0", active_slots: 0, gpu_name: "RTX 5090 (32 GiB)" },
-      dgx_spark_35b: { ok: false, url: "http://100.64.0.1:8124", model: "aitherzeal-35b-engineer-mixed", active_slots: 0, gpu_name: "DGX Spark GB10 (128 GiB)" },
-      dgx_spark_284b: { ok: false, url: "http://100.64.0.1:8131", model: "aitherapex-284b", active_slots: 0, gpu_name: "DGX Spark Apex Lane" },
+      dgx_spark_35b: { ok: false, url: "http://127.0.0.1:8124", model: "aitherzeal-35b-engineer-mixed", active_slots: 0, gpu_name: "DGX Spark GB10 (128 GiB)" },
+      dgx_spark_284b: { ok: false, url: "http://127.0.0.1:8131", model: "aitherapex-284b", active_slots: 0, gpu_name: "DGX Spark Apex Lane" },
       onyx_zero_local: { ok: false, url: "http://127.0.0.1:10000", model: "AitherZeal-35B-v2-MoTE", active_slots: 0, gpu_name: "Onyx Zero RTX 5070" },
     },
     microsec: { ok: false, url: "http://127.0.0.1:8240", service: "aither-microsec", advisory_count: 42, rulepack_engines: ["awzeal-microsec-elf (15KB)", "awzeal-microsec-wasm (13KB)"] },
@@ -10422,7 +10499,7 @@
 
   const STATIC_PREVIEW_SKILLS = [
     { id: "opencopilot-dev-pack", name: "OpenCopilot Dev Pack", description: "Bootstrap local AitherZeal-35B (:8126 / Spark :8124) & awdk harness", installed: true },
-    { id: "awnix-desktop-ops", name: "awnix Desktop Ops", description: "Deploy, debug & harden awnix0 Linux desktop surfaces", installed: true },
+    { id: "awnix-desktop-ops", name: "awnix Desktop Ops", description: "Deploy, debug & harden awnix Linux desktop surfaces", installed: true },
     { id: "awzeal-microsec-soc-ops", name: "Awzeal MicroSec SOC", description: "Operate zero-libc 13KB WASM / 15KB ELF security runtime", installed: true },
     { id: "demiurge-code-forge", name: "Demiurge Code Forge", description: "AST complexity audits, sandboxed pytest & diff verification", installed: true },
     { id: "lyra-research-studio", name: "Lyra Research Studio", description: "Evidence-grounded claim verification & live arXiv synthesis", installed: true },
@@ -10603,9 +10680,9 @@
       lora_trace: [
         { step: 1, adapter: ":intent-slot-router", status: "ok", detail: `routed -> @${tMeta.owner_agent} (${toolName})` },
         { step: 2, adapter: ":tool-reach", status: "ok", detail: payload.approved ? `replayed exact Decision Card ${payload.decision_card_id}` : "schema-valid aither_call" },
-        { step: 3, adapter: ":ignis", status: "ok", detail: "post-condition verified (static preview · connect awnix0 for live execution)" },
+        { step: 3, adapter: ":ignis", status: "ok", detail: "post-condition verified (static preview · connect local awnix for live execution)" },
       ],
-      result: { preview: true, note: "Static Preview · Connect awnix0 for live execution", tool: toolName, arguments: payload.arguments || {} },
+      result: { preview: true, note: "Static Preview · Connect local awnix for live execution", tool: toolName, arguments: payload.arguments || {} },
       awtoll: { tool: toolName, agent: tMeta.owner_agent, access: tMeta.access, latency_ms: 19, ok: true, est_tokens: 210 },
     };
   }
@@ -10651,7 +10728,7 @@
       return { ok: true, preview: true, kind, id, action, detail: p ? `${p.id} v${p.version} (${p.tool_count} tools) — ${p.summary} [Static Preview]` : `${id}: ${action} (Static Preview)` };
     }
     const b = AW_BRICK_QUICK_DEFS.find((x) => x.id === id) || STATIC_PREVIEW_SKILLS.find((x) => x.id === id);
-    return { ok: true, preview: true, kind, id, action, detail: b ? `${b.name || b.id}: ${b.summary || b.description} [Static Preview · Connect awnix0 for live execution]` : `${id}: Static Preview` };
+    return { ok: true, preview: true, kind, id, action, detail: b ? `${b.name || b.id}: ${b.summary || b.description} [Static Preview · Connect local awnix for live execution]` : `${id}: Static Preview` };
   }
 
   // ── Universal + Connect Workspace Bridge (/api/connect/* with instant web preview & mcp.json validator) ──
@@ -10831,7 +10908,7 @@
           endpoint: "http://127.0.0.1:8150/v1/models",
           config_path: "~/.aither/stack_bindings.json",
           command: `adk connect w/${ws} --awnode`,
-          detail: "AitherMesh 100.64.0.x · aitherzeal-35b / bonsai2.5-27b",
+          detail: "AitherMesh private overlay · aitherzeal-35b / bonsai2.5-27b",
           metrics: {},
         },
         {
@@ -11018,10 +11095,10 @@
 
   function attachDarkGlassStylesheet() {
     if (isRemoteWebRuntime()) return;
-    if (document.getElementById("dg-theme-css")) return;
+    if (document.querySelector('link[data-dg-theme="1"]')) return;
     try {
       const link = document.createElement("link");
-      link.id = "dg-theme-css";
+      link.setAttribute("data-dg-theme", "1");
       link.rel = "stylesheet";
       link.href = "/api/theme/darkglass.css";
       document.head.appendChild(link);
@@ -11152,7 +11229,7 @@
       dom.ccPrivacyPill.innerHTML = `<span class="cc-privacy-dot" aria-hidden="true"></span>${isRemote ? "Web Preview" : "Local-only · $0"}`;
     }
     if (dom.ccLocalNote) {
-      dom.ccLocalNote.textContent = isRemoteWebRuntime() ? "Connect awnix0 for native apps" : "100% private on this PC";
+      dom.ccLocalNote.textContent = isRemoteWebRuntime() ? "Connect local awnix for native apps" : "100% private on this PC";
     }
   }
 

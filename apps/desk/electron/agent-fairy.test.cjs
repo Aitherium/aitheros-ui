@@ -257,3 +257,22 @@ test("every Claude session gets its own fairy: its cards, its name, beside the p
   assert.ok(byAgent.atlas && byAgent.lyra, "platform and Discord agents stay beside the sessions");
   assert.notEqual(byAgent["session-1143e745"].color, byAgent["session-be49a0d9"].color);
 });
+
+test("statusRingFor and fairyQuickActions provide crisp Obsidian DarkGlass status rings and 1-click actions", () => {
+  assert.equal(agentFairy.statusRingFor("waiting").color, "#f5a642");
+  assert.equal(agentFairy.statusRingFor("working").color, "#38bdf8");
+  assert.equal(agentFairy.statusRingFor("speaking").color, "#f1f5f9");
+  assert.equal(agentFairy.statusRingFor("idle").color, "#7b8ba1");
+  assert.deepEqual(agentFairy.statusRingFor("mystery"), agentFairy.STATUS_RINGS.idle);
+
+  const actions = agentFairy.fairyQuickActions({ agent: "lyra", label: "Lyra" }, { muted: false, summoned: false });
+  assert.deepEqual(actions.map((a) => a.id), ["summon", "focus", "mute", "dismiss"]);
+  assert.equal(actions[0].label, "Summon");
+  assert.equal(actions[2].label, "Mute");
+  const active = agentFairy.fairyQuickActions({ agent: "lyra", label: "Lyra" }, { muted: true, summoned: true, canDismiss: false });
+  assert.equal(active[0].label, "On stage");
+  assert.equal(active[0].active, true);
+  assert.equal(active[2].label, "Unmute");
+  assert.equal(active[2].active, true);
+  assert.equal(active[3].disabled, true);
+});

@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import socket
 import sqlite3
 import ssl
@@ -116,6 +118,52 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
         return float(val)
     except (TypeError, ValueError):
         return default
+
+
+def _atomic_write_text(path: Path, text: str, *, label: str = "", mode: int = 0o600) -> Path:
+    """Atomically write UTF-8 text via PID+UUID temp file and enforce owner-only permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(tmp, mode)
+        except OSError as exc:
+            tag = f" ({label})" if label else ""
+            print(f"awnix-clipboard: chmod warning{tag}: {exc}", file=sys.stderr)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return path
+
+
+def _is_url_text(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or "\n" in s or " " in s:
+        return False
+    return s.startswith(("http://", "https://"))
+
+
+def _format_age(ts: float, now: Optional[float] = None) -> str:
+    if not ts or ts <= 0:
+        return ""
+    cur = time.time() if now is None else float(now)
+    delta = max(0.0, cur - float(ts))
+    if delta < 45:
+        return "just now"
+    if delta < 3600:
+        return f"{int(delta // 60)}m ago"
+    if delta < 86400:
+        return f"{int(delta // 3600)}h ago"
+    if delta < 172800:
+        return "yesterday"
+    if delta < 86400 * 7:
+        return f"{int(delta // 86400)}d ago"
+    return time.strftime("%b %d", time.localtime(ts))
 
 
 def secret_marker_path(override: Optional[Path] = None) -> Path:
@@ -782,53 +830,74 @@ def list_history(
     query: str = "",
     limit: int = 50,
     data_dir: Optional[Path] = None,
+    *,
+    kind: Optional[str] = None,
+    pinned_only: bool = False,
 ) -> List[Dict[str, Any]]:
     conn = _connect(data_dir)
     try:
-        q = query.strip().lower()
+        tokens = [t for t in query.strip().lower().split() if t]
         cap = max(1, min(int(limit), MAX_HISTORY))
-        if q:
-            like = f"%{q}%"
-            rows = conn.execute(
-                """
-                SELECT id, sha256, content, preview, pinned, created_at, updated_at
-                FROM history
-                WHERE lower(content) LIKE ? OR lower(preview) LIKE ?
-                ORDER BY pinned DESC, updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (like, like, cap),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT id, sha256, content, preview, pinned, created_at, updated_at
-                FROM history
-                ORDER BY pinned DESC, updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (cap,),
-            ).fetchall()
+        clauses: List[str] = []
+        params: List[Any] = []
+        if pinned_only:
+            clauses.append("pinned = 1")
+        k_norm = (kind or "").strip().lower()
+        if k_norm == "image":
+            clauses.append("content LIKE ?")
+            params.append(f"{IMAGE_PREFIX}%")
+        elif k_norm == "text":
+            clauses.append("content NOT LIKE ?")
+            params.append(f"{IMAGE_PREFIX}%")
+        elif k_norm == "url":
+            clauses.append(
+                "(content NOT LIKE ? AND (lower(trim(content)) LIKE 'http://%' OR lower(trim(content)) LIKE 'https://%'))"
+            )
+            params.append(f"{IMAGE_PREFIX}%")
+        for tok in tokens:
+            like = f"%{tok}%"
+            clauses.append("(lower(content) LIKE ? OR lower(preview) LIKE ?)")
+            params.extend([like, like])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, sha256, content, preview, pinned, created_at, updated_at
+            FROM history
+            {where_sql}
+            ORDER BY pinned DESC, updated_at DESC, id DESC
+            LIMIT ?
+        """
+        params.append(cap)
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        now_ts = time.time()
         out: List[Dict[str, Any]] = []
         for r in rows:
             content = str(r["content"])
             img_p = image_path_from_content(content)
             if is_image_content(content) and img_p is None:
                 continue
-            w, h = image_dimensions(img_p) if img_p is not None else (0, 0)
+            is_img = img_p is not None
+            w, h = image_dimensions(img_p) if is_img else (0, 0)
+            is_url = (not is_img) and _is_url_text(content)
+            if k_norm == "url" and not is_url:
+                continue
+            updated_at = float(r["updated_at"])
             out.append(
                 {
                     "id": int(r["id"]),
                     "sha256": str(r["sha256"]),
                     "content": content,
                     "preview": str(r["preview"]),
-                    "kind": "image" if img_p is not None else "text",
-                    "image_path": str(img_p) if img_p is not None else "",
+                    "kind": "image" if is_img else "text",
+                    "image_path": str(img_p) if is_img else "",
                     "width": w,
                     "height": h,
+                    "is_url": is_url,
+                    "char_count": 0 if is_img else len(content),
+                    "line_count": 0 if is_img else (content.count("\n") + 1),
+                    "age_label": _format_age(updated_at, now=now_ts),
                     "pinned": bool(r["pinned"]),
                     "created_at": float(r["created_at"]),
-                    "updated_at": float(r["updated_at"]),
+                    "updated_at": updated_at,
                 }
             )
         return out
@@ -904,6 +973,59 @@ def copy_entry(entry_id: int, data_dir: Optional[Path] = None) -> Optional[str]:
     return content
 
 
+def _notify_clipboard(title: str, body: str = "") -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "awnix-clipboard", "-t", "2200", title, body],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
+def paste_entry(
+    entry_id: int,
+    data_dir: Optional[Path] = None,
+    *,
+    auto_paste: bool = False,
+    notify: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Copy a history entry to the Wayland clipboard and optionally trigger Ctrl+V paste."""
+    content = copy_entry(entry_id, data_dir=data_dir)
+    if content is None:
+        return None
+    pasted = False
+    if auto_paste and os.environ.get("WAYLAND_DISPLAY"):
+        wtype = shutil.which("wtype")
+        if wtype:
+            try:
+                # Delay briefly so focus returns to the previously focused window after HUD closes.
+                subprocess.Popen(
+                    ["/bin/sh", "-c", f'sleep 0.08 && "{wtype}" -M ctrl -k v -m ctrl'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                pasted = True
+            except OSError:
+                pasted = False
+    if notify:
+        img_p = image_path_from_content(content)
+        label = img_p.name if img_p is not None else _make_preview(content)
+        _notify_clipboard("Pasted from Clipboard" if pasted else "Copied to Clipboard", label)
+    return {
+        "ok": True,
+        "id": int(entry_id),
+        "content": content,
+        "copied": True,
+        "pasted": pasted,
+    }
+
+
 def toggle_pin(entry_id: int, data_dir: Optional[Path] = None) -> Optional[bool]:
     conn = _connect(data_dir)
     try:
@@ -923,8 +1045,15 @@ def toggle_pin(entry_id: int, data_dir: Optional[Path] = None) -> Optional[bool]
 def delete_entry(entry_id: int, data_dir: Optional[Path] = None) -> bool:
     conn = _connect(data_dir)
     try:
+        row = conn.execute("SELECT content FROM history WHERE id = ?", (int(entry_id),)).fetchone()
+        if not row:
+            return False
+        drop_contents = [str(row["content"] or "")]
         cur = conn.execute("DELETE FROM history WHERE id = ?", (int(entry_id),))
+        rem_rows = conn.execute("SELECT content FROM history WHERE content LIKE ?", (f"{IMAGE_PREFIX}%",)).fetchall()
+        rem_contents = [str(r["content"] or "") for r in rem_rows]
         conn.commit()
+        _unlink_orphan_clipboard_images(drop_contents, rem_contents, data_dir=data_dir)
         return cur.rowcount > 0
     finally:
         conn.close()
@@ -934,10 +1063,18 @@ def clear_history(keep_pinned: bool = True, data_dir: Optional[Path] = None) -> 
     conn = _connect(data_dir)
     try:
         if keep_pinned:
+            drop_rows = conn.execute("SELECT content FROM history WHERE pinned = 0").fetchall()
             cur = conn.execute("DELETE FROM history WHERE pinned = 0")
         else:
+            drop_rows = conn.execute("SELECT content FROM history").fetchall()
             cur = conn.execute("DELETE FROM history")
+        rem_rows = conn.execute("SELECT content FROM history WHERE content LIKE ?", (f"{IMAGE_PREFIX}%",)).fetchall()
         conn.commit()
+        _unlink_orphan_clipboard_images(
+            [str(r["content"] or "") for r in drop_rows],
+            [str(r["content"] or "") for r in rem_rows],
+            data_dir=data_dir,
+        )
         return int(cur.rowcount)
     finally:
         conn.close()
@@ -955,13 +1092,7 @@ def load_scratchpad(data_dir: Optional[Path] = None) -> str:
 
 
 def save_scratchpad(text: str, data_dir: Optional[Path] = None) -> Path:
-    p = scratchpad_path(data_dir)
-    p.write_text(text, encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)
-    except OSError as exc:
-        print(f"awnix-clipboard: scratchpad chmod warning: {exc}", file=sys.stderr)
-    return p
+    return _atomic_write_text(scratchpad_path(data_dir), text, label="scratchpad", mode=0o600)
 
 
 def _notes_json_path(data_dir: Optional[Path] = None) -> Path:
@@ -981,12 +1112,12 @@ def list_notes(data_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
 
 
 def _write_notes(notes: Sequence[Dict[str, Any]], data_dir: Optional[Path] = None) -> None:
-    p = _notes_json_path(data_dir)
-    p.write_text(json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        os.chmod(p, 0o600)
-    except OSError as exc:
-        print(f"awnix-clipboard: notes chmod warning: {exc}", file=sys.stderr)
+    _atomic_write_text(
+        _notes_json_path(data_dir),
+        json.dumps(list(notes), indent=2, ensure_ascii=False) + "\n",
+        label="notes",
+        mode=0o600,
+    )
 
 
 def upsert_note(
@@ -1043,10 +1174,13 @@ def _echo_marker_path(data_dir: Optional[Path] = None) -> Path:
 
 def _mark_echo_suppressed(sha256: str, ttl_s: float = 15.0, data_dir: Optional[Path] = None) -> None:
     p = _echo_marker_path(data_dir)
-    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        p.write_text(json.dumps({"sha256": sha256, "expires_at": time.time() + ttl_s}), encoding="utf-8")
-        os.chmod(p, 0o600)
+        _atomic_write_text(
+            p,
+            json.dumps({"sha256": sha256, "expires_at": time.time() + ttl_s}),
+            label="echo-marker",
+            mode=0o600,
+        )
     except OSError:
         pass
 
@@ -1434,6 +1568,826 @@ def sync_daemon(data_dir: Optional[Path] = None, cfg_path: Optional[Path] = None
         time.sleep(interval)
 
 
+# ── Obsidian DarkGlass GTK4 LayerShell Clipboard History HUD ──────────────────
+
+
+def _load_gtk4():
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    try:
+        ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
+    except OSError:
+        try:
+            ctypes.CDLL("libgtk4-layer-shell.so", mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    layer_shell = None
+    try:
+        gi.require_version("Gtk4LayerShell", "1.0")
+        from gi.repository import Gtk4LayerShell as layer_shell  # type: ignore
+    except Exception:
+        layer_shell = None
+    from gi.repository import Gdk, Gio, GLib, Gtk
+
+    return Gdk, Gio, GLib, Gtk, layer_shell
+
+
+def _resolve_clipboard_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Resolve live Obsidian DarkGlass tokens for the Clipboard History HUD."""
+    h_dir = home or Path.home()
+    ui_shell = "aitheros"
+    try:
+        dc_p = h_dir / ".config" / "awnix" / "desktop.json"
+        if dc_p.is_file():
+            dc = json.loads(dc_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dc, dict):
+                raw_sh = str(dc.get("ui_shell") or "aitheros").strip().lower()
+                if raw_sh in ("hearth", "family", "seed", "aither-hearth"):
+                    ui_shell = "hearth"
+                elif raw_sh in ("uprizeos", "uprize", "activity", "spatial"):
+                    ui_shell = "uprizeos"
+    except Exception:
+        pass
+
+    shell_defaults: Dict[str, Dict[str, str]] = {
+        "hearth": {
+            "accent": "#F5A642",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "bg_elevated": "#141824",
+            "fg": "#F1F5F9",
+            "kicker_brand": "HEARTH",
+            "kicker_glyph": "✿",
+        },
+        "uprizeos": {
+            "accent": "#34D399",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "bg_elevated": "#141824",
+            "fg": "#F1F5F9",
+            "kicker_brand": "UPRIZEOS",
+            "kicker_glyph": "▲",
+        },
+        "aitheros": {
+            "accent": "#38BDF8",
+            "bg_deep": "#07080B",
+            "bg_surface": "#0C0E13",
+            "bg_elevated": "#141824",
+            "fg": "#F1F5F9",
+            "kicker_brand": "AITHEROS",
+            "kicker_glyph": "◈",
+        },
+    }
+    base = dict(shell_defaults.get(ui_shell, shell_defaults["aitheros"]))
+    try:
+        dg_p = h_dir / ".config" / "awnix" / "theme" / "darkglass-live.json"
+        if dg_p.is_file():
+            dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(dg, dict):
+                for key in ("accent", "bg_deep", "bg_surface", "fg"):
+                    val = str(dg.get(key) or "").strip()
+                    if val.startswith("#") and len(val) == 7:
+                        base[key] = val.upper()
+                kb = str(dg.get("kicker_brand") or "").strip()
+                if kb:
+                    base["kicker_brand"] = kb.upper()
+                kg = str(dg.get("kicker_glyph") or "").strip()
+                if kg:
+                    base["kicker_glyph"] = kg
+    except Exception:
+        pass
+
+    ah = base["accent"].lstrip("#")
+    r, g, b = int(ah[0:2], 16), int(ah[2:4], 16), int(ah[4:6], 16)
+    dh = base["bg_deep"].lstrip("#")
+    dr, dg_c, db = int(dh[0:2], 16), int(dh[2:4], 16), int(dh[4:6], 16)
+    base.update({"r": r, "g": g, "b": b, "dr": dr, "dg": dg_c, "db": db, "ui_shell": ui_shell})
+    return base
+
+
+def _build_clipboard_hud_css(th: Dict[str, Any]) -> bytes:
+    return f"""
+window.awnix-clip-hud {{
+    background-color: transparent;
+}}
+.clip-shell {{
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-top: 2px solid {th['accent']};
+    border-radius: 16px;
+    padding: 14px 16px;
+    color: {th['fg']};
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.80);
+    font-family: "Inter", "Noto Sans", sans-serif;
+}}
+.clip-kicker {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+    color: {th['accent']};
+}}
+.clip-title {{
+    font-size: 15px;
+    font-weight: 700;
+    color: {th['fg']};
+}}
+.clip-count-pill {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {th['accent']};
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.12);
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.36);
+    border-radius: 999px;
+    padding: 2px 9px;
+}}
+.clip-secret-banner {{
+    background-color: rgba(245, 166, 66, 0.14);
+    border: 1px solid rgba(245, 166, 66, 0.48);
+    border-radius: 8px;
+    padding: 6px 10px;
+    color: #FCD34D;
+    font-size: 11.5px;
+    font-weight: 600;
+}}
+entry.clip-search {{
+    background-color: {th['bg_surface']};
+    color: {th['fg']};
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 8px;
+    padding: 7px 11px;
+    font-size: 13px;
+    transition: border-color 140ms ease;
+}}
+entry.clip-search:focus-within {{
+    border-color: {th['accent']};
+    outline: 2px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.28);
+}}
+button.clip-filter {{
+    background-color: {th['bg_surface']};
+    background-image: none;
+    color: #94A3B8;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    padding: 3px 11px;
+    font-size: 11.5px;
+    font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}}
+button.clip-filter:hover {{
+    color: {th['fg']};
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.44);
+}}
+button.clip-filter:focus-visible,
+button.clip-btn:focus-visible,
+button.clip-primary:focus-visible,
+button.clip-danger:focus-visible,
+button.clip-close:focus-visible {{
+    outline: 2px solid {th['accent']};
+    outline-offset: 2px;
+}}
+button.clip-filter-active {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.18);
+    color: {th['accent']};
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.62);
+}}
+listbox.clip-list {{
+    background-color: transparent;
+}}
+listbox.clip-list row {{
+    background-color: {th['bg_surface']};
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    padding: 8px 10px;
+    margin-bottom: 6px;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+listbox.clip-list row:hover {{
+    background-color: {th['bg_elevated']};
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.38);
+}}
+listbox.clip-list row:selected {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.13);
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.64);
+}}
+.clip-badge {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    padding: 2px 6px;
+    border-radius: 6px;
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #94A3B8;
+}}
+.clip-badge-pin {{
+    background-color: rgba(245, 166, 66, 0.18);
+    color: #F5A642;
+}}
+.clip-badge-img {{
+    background-color: rgba(52, 211, 153, 0.16);
+    color: #34D399;
+}}
+.clip-badge-url {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
+    color: {th['accent']};
+}}
+.clip-preview {{
+    font-size: 12.5px;
+    font-weight: 500;
+    color: {th['fg']};
+}}
+.clip-meta {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #94A3B8;
+}}
+.clip-thumb {{
+    background-color: {th['bg_deep']};
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+}}
+button.clip-primary {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.16);
+    background-image: none;
+    color: {th['accent']};
+    border: 1px solid rgba({th['r']}, {th['g']}, {th['b']}, 0.55);
+    border-radius: 8px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 700;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+button.clip-primary:hover {{
+    background-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.28);
+    color: #FFFFFF;
+}}
+button.clip-btn {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    color: #CBD5E1;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}}
+button.clip-btn:hover {{
+    border-color: rgba({th['r']}, {th['g']}, {th['b']}, 0.45);
+    color: #FFFFFF;
+}}
+button.clip-pin-active {{
+    color: #F5A642;
+    border-color: rgba(245, 166, 66, 0.52);
+    background-color: rgba(245, 166, 66, 0.14);
+}}
+button.clip-danger {{
+    background-color: rgba(248, 113, 113, 0.08);
+    background-image: none;
+    color: #FCA5A5;
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease;
+}}
+button.clip-danger:hover {{
+    background-color: rgba(248, 113, 113, 0.22);
+    border-color: rgba(248, 113, 113, 0.65);
+    color: #FFFFFF;
+}}
+button.clip-close {{
+    background-color: rgba(255, 255, 255, 0.04);
+    background-image: none;
+    color: #94A3B8;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    font-size: 14px;
+    min-width: 26px;
+    min-height: 24px;
+    padding: 0 5px;
+}}
+button.clip-close:hover {{
+    background-color: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #FCA5A5;
+}}
+.clip-empty {{
+    padding: 28px 18px;
+    color: #94A3B8;
+}}
+.clip-empty-title {{
+    font-size: 13.5px;
+    font-weight: 700;
+    color: {th['fg']};
+}}
+.clip-foot {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    color: #94A3B8;
+    padding-top: 4px;
+}}
+.clip-toast {{
+    background-color: rgba(52, 211, 153, 0.15);
+    border: 1px solid rgba(52, 211, 153, 0.45);
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #A7F3D0;
+}}
+""".encode("utf-8")
+
+
+def show_clipboard_hud(
+    data_dir: Optional[Path] = None,
+    *,
+    auto_paste: bool = True,
+) -> int:
+    """Open the Obsidian DarkGlass GTK4 LayerShell Clipboard History HUD (single-instance toggle)."""
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    pid_file = rt / "awnix-clipboard-hud.pid"
+    if pid_file.is_file():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGTERM)
+                pid_file.unlink(missing_ok=True)
+                return 0
+        except ProcessLookupError:
+            try:
+                pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        except Exception:
+            pass
+
+    try:
+        Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
+    except Exception as exc:
+        print(f"awnix-clipboard: GTK4 HUD unavailable: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.clipboard.hud",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+    state: Dict[str, Any] = {
+        "filter": "all",
+        "rows": [],
+        "filter_btns": {},
+        "toast_timer": 0,
+    }
+
+    def on_activate(a: Any) -> None:
+        dg = _resolve_clipboard_darkglass()
+        prov = Gtk.CssProvider()
+        prov.load_from_data(_build_clipboard_hud_css(dg))
+        disp = Gdk.Display.get_default()
+        if disp is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                disp, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        win = Gtk.ApplicationWindow(application=a, title="Aither Clipboard History")
+        win.add_css_class("awnix-clip-hud")
+        win.set_decorated(False)
+        win.set_default_size(560, 520)
+
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(win)
+            layer_shell.set_namespace(win, "awnix-clipboard")
+            layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            layer_shell.set_exclusive_zone(win, 0)
+            layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        def _close_hud() -> bool:
+            tid = int(state.get("toast_timer") or 0)
+            if tid:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                state["toast_timer"] = 0
+            try:
+                if layer_shell is not None and layer_shell.is_supported():
+                    layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
+            except Exception:
+                pass
+            win.set_visible(False)
+            win.close()
+            a.quit()
+            return False
+
+        try:
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, _close_hud)
+        except Exception:
+            pass
+
+        shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        shell.add_css_class("clip-shell")
+        win.set_child(shell)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_l.set_hexpand(True)
+        kicker = Gtk.Label(label=f"{dg['kicker_glyph']} {dg['kicker_brand']} // CLIPBOARD", xalign=0.0)
+        kicker.add_css_class("clip-kicker")
+        title_lbl = Gtk.Label(label="Clipboard History", xalign=0.0)
+        title_lbl.add_css_class("clip-title")
+        hdr_l.append(kicker)
+        hdr_l.append(title_lbl)
+
+        count_pill = Gtk.Label(label="0 clips")
+        count_pill.add_css_class("clip-count-pill")
+        count_pill.set_valign(Gtk.Align.CENTER)
+
+        clear_btn = Gtk.Button(label="Clear Unpinned")
+        clear_btn.add_css_class("clip-danger")
+        clear_btn.set_valign(Gtk.Align.CENTER)
+        clear_btn.set_tooltip_text("Remove all unpinned entries (pinned items stay safe)")
+
+        close_btn = Gtk.Button(label="×")
+        close_btn.add_css_class("clip-close")
+        close_btn.set_valign(Gtk.Align.CENTER)
+        close_btn.set_tooltip_text("Close (Esc)")
+        close_btn.connect("clicked", lambda _b: _close_hud())
+
+        hdr.append(hdr_l)
+        hdr.append(count_pill)
+        hdr.append(clear_btn)
+        hdr.append(close_btn)
+        shell.append(hdr)
+
+        # Optional active secret-guard banner
+        sec = secret_status()
+        if sec.get("active"):
+            sec_lbl = Gtk.Label(
+                label=f"Secret Guard active: {sec.get('kind', 'Credential')} hidden from history · clears in {sec.get('remaining_s', 0)}s",
+                xalign=0.0,
+            )
+            sec_lbl.add_css_class("clip-secret-banner")
+            shell.append(sec_lbl)
+
+        # Instant search bar
+        search = Gtk.Entry()
+        search.add_css_class("clip-search")
+        search.set_placeholder_text("Search clipboard… (Enter paste · Ctrl+P pin · Del remove)")
+        search.set_hexpand(True)
+        shell.append(search)
+
+        # Filter pills
+        fbar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for fkey, flabel in (
+            ("all", "All"),
+            ("pinned", "Pinned"),
+            ("text", "Text"),
+            ("image", "Images"),
+            ("url", "Links"),
+        ):
+            fb = Gtk.Button(label=flabel)
+            fb.add_css_class("clip-filter")
+            if fkey == "all":
+                fb.add_css_class("clip-filter-active")
+            state["filter_btns"][fkey] = fb
+            fbar.append(fb)
+        shell.append(fbar)
+
+        # Inline toast bar
+        toast_lbl = Gtk.Label(label="", xalign=0.0)
+        toast_lbl.add_css_class("clip-toast")
+        toast_lbl.set_visible(False)
+        shell.append(toast_lbl)
+
+        def _hide_toast() -> bool:
+            toast_lbl.set_visible(False)
+            state["toast_timer"] = 0
+            return False
+
+        def _flash_toast(msg: str) -> None:
+            tid = int(state.get("toast_timer") or 0)
+            if tid:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+            toast_lbl.set_label(msg)
+            toast_lbl.set_visible(True)
+            state["toast_timer"] = int(GLib.timeout_add(1800, _hide_toast))
+
+        # Scrollable list
+        listbox = Gtk.ListBox()
+        listbox.add_css_class("clip-list")
+        listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        listbox.set_activate_on_single_click(False)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_vexpand(True)
+        scroller.set_hexpand(True)
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(listbox)
+        shell.append(scroller)
+
+        # Footer hints
+        foot = Gtk.Label(
+            label="Click Paste or Enter · Shift+Enter copy only · Ctrl+P pin · Del remove · Esc close",
+            xalign=0.0,
+        )
+        foot.add_css_class("clip-foot")
+        shell.append(foot)
+
+        try:
+            from gi.repository import Pango  # type: ignore
+            ellip_end = Pango.EllipsizeMode.END
+        except Exception:
+            ellip_end = None
+
+        def _do_paste(entry_id: int, *, do_auto: bool = auto_paste) -> None:
+            res = paste_entry(entry_id, data_dir=data_dir, auto_paste=do_auto, notify=True)
+            if res is not None:
+                _close_hud()
+
+        def _do_pin(entry_id: int) -> None:
+            pinned = toggle_pin(entry_id, data_dir=data_dir)
+            if pinned is not None:
+                _flash_toast("★ Pinned to top" if pinned else "Unpinned clip")
+                _refresh_list()
+
+        def _do_delete(entry_id: int) -> None:
+            if delete_entry(entry_id, data_dir=data_dir):
+                _flash_toast("Deleted clip from history")
+                _refresh_list()
+
+        def _selected_entry_id() -> Optional[int]:
+            row = listbox.get_selected_row()
+            if row is None:
+                return None
+            idx = row.get_index()
+            items = state["rows"]
+            if 0 <= idx < len(items):
+                return int(items[idx]["id"])
+            return None
+
+        def _refresh_list() -> None:
+            child = listbox.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                listbox.remove(child)
+                child = nxt
+
+            q = search.get_text().strip()
+            flt = state["filter"]
+            rows = list_history(
+                query=q,
+                limit=80,
+                data_dir=data_dir,
+                kind=flt if flt in ("text", "image", "url") else None,
+                pinned_only=(flt == "pinned"),
+            )
+            state["rows"] = rows
+            count_pill.set_label(f"{len(rows)} {'clip' if len(rows) == 1 else 'clips'}")
+
+            if not rows:
+                empty_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                empty_box.add_css_class("clip-empty")
+                empty_box.set_halign(Gtk.Align.CENTER)
+                e_title = Gtk.Label(label="No matching clips" if (q or flt != "all") else "Clipboard history is empty")
+                e_title.add_css_class("clip-empty-title")
+                e_sub = Gtk.Label(
+                    label="Try clearing your search or switching filters."
+                    if (q or flt != "all")
+                    else "Copy text, links, or screenshots anywhere to see them here."
+                )
+                e_sub.add_css_class("clip-meta")
+                empty_box.append(e_title)
+                empty_box.append(e_sub)
+                if q or flt != "all":
+                    reset_b = Gtk.Button(label="Reset Search & Filters")
+                    reset_b.add_css_class("clip-primary")
+                    reset_b.set_halign(Gtk.Align.CENTER)
+
+                    def _reset_all(_b: Any) -> None:
+                        search.set_text("")
+                        _set_filter("all")
+
+                    reset_b.connect("clicked", _reset_all)
+                    empty_box.append(reset_b)
+                listbox.append(empty_box)
+                return
+
+            for item in rows:
+                eid = int(item["id"])
+                row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row_box.set_valign(Gtk.Align.CENTER)
+
+                # Optional miniature thumbnail for image rows
+                if item.get("kind") == "image" and item.get("image_path"):
+                    tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                    tbox.add_css_class("clip-thumb")
+                    tbox.set_size_request(48, 34)
+                    tbox.set_valign(Gtk.Align.CENTER)
+                    try:
+                        tex = Gdk.Texture.new_from_filename(str(item["image_path"]))
+                        pic = Gtk.Picture.new_for_paintable(tex)
+                        pic.set_size_request(48, 34)
+                        pic.set_can_shrink(True)
+                        if hasattr(Gtk, "ContentFit"):
+                            pic.set_content_fit(Gtk.ContentFit.COVER)
+                        tbox.append(pic)
+                        row_box.append(tbox)
+                    except Exception:
+                        pass
+
+                mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                mid.set_hexpand(True)
+
+                prev_lbl = Gtk.Label(label=str(item.get("preview") or ""), xalign=0.0)
+                prev_lbl.add_css_class("clip-preview")
+                if ellip_end is not None:
+                    prev_lbl.set_ellipsize(ellip_end)
+                prev_lbl.set_max_width_chars(46)
+                mid.append(prev_lbl)
+
+                meta_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                if item.get("pinned"):
+                    pb = Gtk.Label(label="PIN")
+                    pb.add_css_class("clip-badge")
+                    pb.add_css_class("clip-badge-pin")
+                    meta_row.append(pb)
+                if item.get("kind") == "image":
+                    kb = Gtk.Label(label="IMG")
+                    kb.add_css_class("clip-badge")
+                    kb.add_css_class("clip-badge-img")
+                    meta_row.append(kb)
+                    meta_txt = f"{item.get('width', 0)}×{item.get('height', 0)}"
+                elif item.get("is_url"):
+                    kb = Gtk.Label(label="URL")
+                    kb.add_css_class("clip-badge")
+                    kb.add_css_class("clip-badge-url")
+                    meta_row.append(kb)
+                    meta_txt = f"{item.get('char_count', 0)} chars"
+                else:
+                    kb = Gtk.Label(label="TXT")
+                    kb.add_css_class("clip-badge")
+                    meta_row.append(kb)
+                    lines = int(item.get("line_count") or 1)
+                    meta_txt = f"{item.get('char_count', 0)} chars" + (f" · {lines}L" if lines > 1 else "")
+                age = str(item.get("age_label") or "")
+                if age:
+                    meta_txt = f"{meta_txt} · {age}"
+                ml = Gtk.Label(label=meta_txt, xalign=0.0)
+                ml.add_css_class("clip-meta")
+                meta_row.append(ml)
+                mid.append(meta_row)
+                row_box.append(mid)
+
+                # 1-click Paste / Pin / Delete actions
+                acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                acts.set_valign(Gtk.Align.CENTER)
+                paste_b = Gtk.Button(label="Paste" if auto_paste else "Copy")
+                paste_b.add_css_class("clip-primary")
+                paste_b.set_tooltip_text("Paste immediately (Enter)")
+                paste_b.connect("clicked", lambda _b, i=eid: _do_paste(i))
+
+                pin_b = Gtk.Button(label="★" if item.get("pinned") else "☆")
+                pin_b.add_css_class("clip-btn")
+                if item.get("pinned"):
+                    pin_b.add_css_class("clip-pin-active")
+                pin_b.set_tooltip_text("Unpin (Ctrl+P)" if item.get("pinned") else "Pin to top (Ctrl+P)")
+                pin_b.connect("clicked", lambda _b, i=eid: _do_pin(i))
+
+                del_b = Gtk.Button(label="×")
+                del_b.add_css_class("clip-danger")
+                del_b.set_tooltip_text("Delete entry (Del)")
+                del_b.connect("clicked", lambda _b, i=eid: _do_delete(i))
+
+                acts.append(paste_b)
+                acts.append(pin_b)
+                acts.append(del_b)
+                row_box.append(acts)
+                listbox.append(row_box)
+
+            first = listbox.get_row_at_index(0)
+            if first is not None:
+                listbox.select_row(first)
+
+        def _set_filter(fkey: str) -> None:
+            state["filter"] = fkey
+            for k, btn in state["filter_btns"].items():
+                if k == fkey:
+                    btn.add_css_class("clip-filter-active")
+                else:
+                    btn.remove_css_class("clip-filter-active")
+            _refresh_list()
+
+        for k, btn in state["filter_btns"].items():
+            btn.connect("clicked", lambda _b, fk=k: _set_filter(fk))
+
+        def _on_clear_unpinned(_b: Any) -> None:
+            removed = clear_history(keep_pinned=True, data_dir=data_dir)
+            _flash_toast(
+                f"Cleared {removed} unpinned {'clip' if removed == 1 else 'clips'}"
+                if removed
+                else "No unpinned clips to clear"
+            )
+            _refresh_list()
+
+        clear_btn.connect("clicked", _on_clear_unpinned)
+        search.connect("changed", lambda _e: _refresh_list())
+        listbox.connect(
+            "row-activated",
+            lambda _lb, row: _do_paste(int(state["rows"][row.get_index()]["id"]))
+            if row is not None and 0 <= row.get_index() < len(state["rows"])
+            else None,
+        )
+
+        def _move_selection(delta: int) -> None:
+            n = len(state["rows"])
+            if n <= 0:
+                return
+            cur = listbox.get_selected_row()
+            idx = cur.get_index() if cur is not None else 0
+            nxt = max(0, min(n - 1, idx + delta))
+            row = listbox.get_row_at_index(nxt)
+            if row is not None:
+                listbox.select_row(row)
+
+        def _on_key(_c: Any, kv: int, _kc: int, mods: Any) -> bool:
+            ctrl = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+            shift = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+            if kv == Gdk.KEY_Escape:
+                if search.get_text().strip():
+                    search.set_text("")
+                    search.grab_focus()
+                    return True
+                _close_hud()
+                return True
+            if kv == Gdk.KEY_Down:
+                _move_selection(1)
+                return True
+            if kv == Gdk.KEY_Up:
+                _move_selection(-1)
+                return True
+            if kv in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                eid = _selected_entry_id()
+                if eid is not None:
+                    _do_paste(eid, do_auto=(auto_paste and not shift))
+                    return True
+                return False
+            if ctrl and kv in (Gdk.KEY_f, Gdk.KEY_F):
+                search.grab_focus()
+                return True
+            if ctrl and kv in (Gdk.KEY_p, Gdk.KEY_P):
+                eid = _selected_entry_id()
+                if eid is not None:
+                    _do_pin(eid)
+                    return True
+            if kv == Gdk.KEY_Delete and (ctrl or not search.has_focus()):
+                eid = _selected_entry_id()
+                if eid is not None:
+                    _do_delete(eid)
+                    return True
+            return False
+
+        kc = Gtk.EventControllerKey()
+        kc.connect("key-pressed", _on_key)
+        win.add_controller(kc)
+
+        _refresh_list()
+        win.present()
+        search.grab_focus()
+
+    def _safe_activate(a: Any) -> None:
+        try:
+            on_activate(a)
+        except Exception as exc:
+            print(f"awnix-clipboard HUD error: {exc}", file=sys.stderr)
+            a.quit()
+
+    app.connect("activate", _safe_activate)
+    try:
+        return int(app.run([]))
+    finally:
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="awnix-clip-test-") as td:
         dd = Path(td)
@@ -1537,7 +2491,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     sub.add_parser("store", help="read text from stdin and append to clipboard history")
 
-    p_simg = sub.add_parser("store-image", help="read PNG/image from stdin or --file into clipboard history")
+    p_simg = sub.add_parser("store-image", help="read PNG/image from stdin, path, or --file into clipboard history")
+    p_simg.add_argument("path", nargs="?", type=Path, default=None)
     p_simg.add_argument("--file", type=Path, default=None)
     p_simg.add_argument("--label", default="")
 
@@ -1546,11 +2501,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_list = sub.add_parser("list", help="list clipboard history")
     p_list.add_argument("--query", default="")
+    p_list.add_argument("--kind", choices=["text", "image", "url"], default=None)
+    p_list.add_argument("--pinned", action="store_true")
     p_list.add_argument("--limit", type=int, default=50)
     p_list.add_argument("--json", action="store_true")
 
     p_copy = sub.add_parser("copy", help="copy history entry back to clipboard")
     p_copy.add_argument("id", type=int)
+
+    p_paste = sub.add_parser("paste", help="copy and optionally paste history entry into focused window")
+    p_paste.add_argument("id", type=int)
+    p_paste.add_argument("--copy-only", action="store_true")
+    p_paste.add_argument("--notify", action="store_true")
+
+    for hud_cmd in ("ui", "hud", "picker"):
+        p_hud = sub.add_parser(hud_cmd, help="open Obsidian DarkGlass Clipboard History HUD")
+        p_hud.add_argument("--copy-only", action="store_true")
 
     p_pin = sub.add_parser("pin", help="toggle pin on history entry")
     p_pin.add_argument("id", type=int)
@@ -1626,8 +2592,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         store_text(data, data_dir=dd)
         return 0
     if args.cmd == "store-image":
-        if args.file is not None:
-            store_image_file(args.file, label=args.label, preserve_mtime=False, data_dir=dd)
+        img_file = args.file or getattr(args, "path", None)
+        if img_file is not None:
+            store_image_file(img_file, label=args.label, preserve_mtime=False, data_dir=dd)
             return 0
         raw_stream = getattr(sys.stdin, "buffer", None)
         raw = raw_stream.read() if raw_stream is not None else b""
@@ -1638,7 +2605,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"synced {n} screenshot(s)")
         return 0
     if args.cmd == "list":
-        rows = list_history(query=args.query, limit=args.limit, data_dir=dd)
+        rows = list_history(
+            query=args.query,
+            limit=args.limit,
+            data_dir=dd,
+            kind=getattr(args, "kind", None),
+            pinned_only=bool(getattr(args, "pinned", False)),
+        )
         if args.json:
             print(json.dumps(rows, indent=2))
         else:
@@ -1652,6 +2625,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         print(val)
         return 0
+    if args.cmd == "paste":
+        res = paste_entry(args.id, data_dir=dd, auto_paste=not args.copy_only, notify=args.notify)
+        if res is None:
+            return 1
+        print(res["content"])
+        return 0
+    if args.cmd in ("ui", "hud", "picker"):
+        return show_clipboard_hud(data_dir=dd, auto_paste=not getattr(args, "copy_only", False))
     if args.cmd == "pin":
         res = toggle_pin(args.id, data_dir=dd)
         return 0 if res is not None else 1
@@ -1748,6 +2729,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p_notes.print_help()
         return 0
 
+    if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("AWNIX_CLIPBOARD_NO_HUD"):
+        rc = show_clipboard_hud(data_dir=dd, auto_paste=True)
+        if rc == 0:
+            return 0
     ap.print_help()
     return 0
 

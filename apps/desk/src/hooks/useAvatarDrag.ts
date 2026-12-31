@@ -6,9 +6,21 @@ import { POSITION_BOUND as DRAG_BOUND } from './useAvatarLayout';
 import { onDragAbort } from './dragSafety';
 import {
   activated as dragActivated,
+  dampPoint,
   dragTarget,
   worldPerPixel,
 } from './avatarDragMath';
+
+function prefersReducedMotion(): boolean {
+  try {
+    return (
+      document.documentElement.dataset.reduceMotion === 'true'
+      || Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Drag an avatar across the ground (X/Z) plane.
@@ -41,7 +53,7 @@ export function useAvatarDrag(
   onMove: (x: number, z: number) => void,
   getStart: () => { x: number; z: number },
 ) {
-  const { camera, gl } = useThree();
+  const { camera, gl, invalidate } = useThree();
   const draggingRef = useRef(false);
 
   /** Call from onPointerDown with the native event's clientX/clientY. `onEnd` fires
@@ -72,6 +84,25 @@ export function useAvatarDrag(
         wpp,
         bound: DRAG_BOUND,
       };
+      const instant = prefersReducedMotion();
+      let current = { x: start.x, z: start.z };
+      let desired = { x: start.x, z: start.z };
+      let raf = 0;
+      let lastTs = 0;
+      const prevCursor = document.body.style.cursor;
+
+      const stepFollow = (ts: number) => {
+        raf = 0;
+        const dt = lastTs ? Math.max(0.004, (ts - lastTs) / 1000) : 1 / 60;
+        lastTs = ts;
+        const next = dampPoint(current, desired, dt, 30, 0.0008);
+        current = { x: next.x, z: next.z };
+        onMove(current.x, current.z);
+        invalidate();
+        if (!next.settled && draggingRef.current) {
+          raf = window.requestAnimationFrame(stepFollow);
+        }
+      };
 
       const handleMove = (event: PointerEvent) => {
         if (!isActive) {
@@ -81,9 +112,19 @@ export function useAvatarDrag(
           );
           if (!dragActivated(travelled)) return; // click-sized wiggle: not a drag
           isActive = true;
+          document.body.style.cursor = 'grabbing';
         }
-        const target = dragTarget(frame, event.clientX, event.clientY);
-        onMove(target.x, target.z);
+        desired = dragTarget(frame, event.clientX, event.clientY);
+        if (instant) {
+          current = desired;
+          onMove(current.x, current.z);
+          invalidate();
+          return;
+        }
+        if (!raf) {
+          lastTs = performance.now();
+          raf = window.requestAnimationFrame(stepFollow);
+        }
       };
       let released = false;
       let stopAbort: () => void = () => {};
@@ -91,9 +132,20 @@ export function useAvatarDrag(
         if (released) return; // the release can arrive twice (pointerup then mouseup): end once
         released = true;
         draggingRef.current = false;
+        if (raf) {
+          window.cancelAnimationFrame(raf);
+          raf = 0;
+        }
         window.removeEventListener('pointermove', handleMove);
         window.removeEventListener('pointerup', handleUp);
         stopAbort();
+        // Snap cleanly to the exact final pointer target so persisted layout never lags.
+        if (isActive && (current.x !== desired.x || current.z !== desired.z)) {
+          current = desired;
+          onMove(current.x, current.z);
+          invalidate();
+        }
+        document.body.style.cursor = prevCursor === 'grabbing' ? '' : prevCursor;
         onEnd();
       };
       window.addEventListener('pointermove', handleMove);
@@ -104,7 +156,7 @@ export function useAvatarDrag(
       // window, blur, the window hiding, Escape -- and a move that arrives with NO button held.
       stopAbort = onDragAbort(handleUp, handleMove);
     },
-    [camera, getStart, gl, onMove],
+    [camera, getStart, gl, invalidate, onMove],
   );
 
   return { beginDrag, isDragging: () => draggingRef.current };

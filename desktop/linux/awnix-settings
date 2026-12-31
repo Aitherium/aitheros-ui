@@ -1,48 +1,1418 @@
-#!/bin/sh
-# awnix-settings -- Open unified AitherOS Settings & Stack Control Center.
-# Defaults directly to native awnix-control-center (--tab aither) with zero pkexec
-# clipboard friction and zero foot terminal dependency. Pass --console for legacy :9443.
-set -u
+#!/usr/bin/env python3
+"""awnix-settings — Unified AitherOS System Settings with Obsidian DarkGlass Sidebar UI.
 
-want_console=0
-tab="aither"
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --console) want_console=1 ;;
-        --tab)
-            shift || true
-            if [ -n "${1:-}" ]; then
-                case "$1" in
-                    *[!a-z0-9-]*) ;;
-                    *) tab="$1" ;;
-                esac
-            fi
-            ;;
-        -h|--help)
-            echo "Usage: awnix-settings [--tab aither|wifi|bluetooth|audio|display] [--console]"
-            exit 0
-            ;;
-    esac
-    shift || true
-done
+Features:
+  - Clean sidebar navigation across 7 plain-English categories:
+    System Care, Appearance & Theme, Display & Sound, Network & Devices,
+    Power & Sleep, Privacy & Safety, Workspace & Apps
+  - Live DarkGlass theme preview with instant commit or Esc/Cancel restore
+  - Coalesced responsive volume & brightness sliders with live numeric readouts
+  - Graceful fallback when any hardware or system backend is unavailable
+  - Safe 2-step Reset-to-Defaults (never deletes credentials, Wi-Fi keys, or snapshots)
+  - Full CLI parity: --tab <section>, --quick, --console, --reset-defaults, --self-test
+"""
+from __future__ import annotations
 
-if [ "$want_console" -eq 0 ]; then
-    if [ -x "${HOME}/.local/bin/awnix-control-center" ]; then
-        exec "${HOME}/.local/bin/awnix-control-center" --tab "$tab"
-    elif command -v awnix-control-center >/dev/null 2>&1; then
-        exec awnix-control-center --tab "$tab"
-    fi
-fi
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-# Legacy :9443 awnix console fallback (opens inside AitherBrowser — zero foot!)
-url=$(/usr/libexec/awnix/awnix-console url 2>/dev/null) || url="https://127.0.0.1:9443/"
-[ -n "$tab" ] && [ "$tab" != "aither" ] && url="${url%/}/#/${tab}"
-note() { notify-send -a awnix -t 6000 "$@" >/dev/null 2>&1 || true; }
-if code=$(pkexec /usr/libexec/awnix/awnix-console code 2>/dev/null) && [ -n "$code" ]; then
-    printf '%s' "$code" | wl-copy
-    note "Settings" "Sign-in code copied. Paste it on the page."
-fi
-if [ -x "${HOME}/.local/bin/awnix-open-browser" ]; then
-    exec "${HOME}/.local/bin/awnix-open-browser" "$url"
-fi
-exec "${HOME}/.local/bin/awdesk" browser "$url"
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+SETTINGS_SECTIONS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": "care",
+        "title": "System Care",
+        "subtitle": "Calm Mode, reduced motion, and quiet focus",
+        "icon": "◈",
+    },
+    {
+        "id": "appearance",
+        "title": "Appearance",
+        "subtitle": "DarkGlass themes, live preview, and top bar style",
+        "icon": "◐",
+    },
+    {
+        "id": "display",
+        "title": "Display & Sound",
+        "subtitle": "Brightness, Night Light, volume, and time zone",
+        "icon": "☀",
+    },
+    {
+        "id": "network",
+        "title": "Network & Devices",
+        "subtitle": "Wi-Fi, Bluetooth, AitherMesh, and GPU posture",
+        "icon": "◎",
+    },
+    {
+        "id": "power",
+        "title": "Power & Sleep",
+        "subtitle": "Stay Awake, lid behavior, and disk hibernate",
+        "icon": "⚡",
+    },
+    {
+        "id": "privacy",
+        "title": "Privacy & Safety",
+        "subtitle": "Hearth permissions, voice relisten, and security shield",
+        "icon": "⛨",
+    },
+    {
+        "id": "workspace",
+        "title": "Workspace & Apps",
+        "subtitle": "Desktop mode, default browser, and game mode",
+        "icon": "▦",
+    },
+)
+
+SECTION_ALIASES: Dict[str, str] = {
+    "care": "care",
+    "calm": "care",
+    "system-care": "care",
+    "comfort": "care",
+    "overview": "care",
+    "appearance": "appearance",
+    "theme": "appearance",
+    "themes": "appearance",
+    "darkglass": "appearance",
+    "display": "display",
+    "sound": "display",
+    "audio": "display",
+    "time": "display",
+    "timezone": "display",
+    "clock": "display",
+    "input": "display",
+    "system": "display",
+    "network": "network",
+    "wifi": "network",
+    "bluetooth": "network",
+    "fleet": "network",
+    "mesh": "network",
+    "devices": "network",
+    "fairies": "network",
+    "local_ai": "network",
+    "local-ai": "network",
+    "power": "power",
+    "battery": "power",
+    "sleep": "power",
+    "hibernate": "power",
+    "privacy": "privacy",
+    "security": "privacy",
+    "safety": "privacy",
+    "hearth": "privacy",
+    "workspace": "workspace",
+    "aither": "workspace",
+    "stack": "workspace",
+    "apps": "workspace",
+    "gaming": "workspace",
+    "browser": "workspace",
+}
+
+LID_ACTION_OPTIONS: Tuple[Tuple[str, str], ...] = (
+    ("screen-off", "Turn off display (stay awake)"),
+    ("lock", "Lock screen and turn off display"),
+    ("suspend", "Put workstation to sleep"),
+    ("suspend-then-hibernate", "Sleep, then hibernate later"),
+    ("hibernate", "Hibernate to disk"),
+    ("ignore", "Do nothing"),
+)
+
+POSTURE_OPTIONS: Tuple[Tuple[str, str, str], ...] = (
+    ("fleet-multi", "Fleet Multi", "Balanced routing across this device and nearby AitherMesh peers"),
+    ("creator", "Creator", "Prioritize GPU memory for media, 3D, and creative apps"),
+    ("quiet", "Quiet", "Lower power draw and fan noise for calm, battery-friendly work"),
+    ("heavy-moe", "Heavy Compute", "Dedicate maximum memory and compute for large local models"),
+)
+
+DESKTOP_TIER_OPTIONS: Tuple[Tuple[str, str, str, List[str]], ...] = (
+    ("hearth", "HomeOS", "Calm, warm family canvas that grows only the tools you ask for", ["set-ui", "hearth", "--open"]),
+    ("aitheros", "AitherOS", "Focused workstation with Obsidian DarkGlass chrome and quick rails", ["set-ui", "aitheros"]),
+    ("uprizeos", "UprizeOS", "Structured enterprise workspace with activity rings and operations", ["set-ui", "uprizeos", "--open"]),
+    ("fairies", "FAIRIES", "High-compute spatial cluster interface for multi-node orchestration", ["set-ui", "fairies", "--open"]),
+    ("zen", "Zen Mode", "Distraction-free single-bar workspace with minimal chrome", ["set-layout", "zen"]),
+)
+
+SETTINGS_DESCRIPTIONS: Dict[str, str] = {
+    "calm_mode": "Keeps your active app smooth by gently slowing down heavy background tasks.",
+    "reduce_motion": "Simplifies animations and transitions across windows and menus for calmer motion.",
+    "dnd": "Silences spoken Aither alerts and notification banners without muting voice calls.",
+    "top_bar": "Choose a single compact top bar or an expanded two-row bar with window tabs.",
+    "night_light": "Warms screen colors to reduce eye strain during evening work.",
+    "auto_timezone": "Automatically keeps your system clock matched to your current city.",
+    "stay_awake": "Prevents automatic sleep while builds, renders, or presentations run.",
+    "hearth_calendar": "Allow read-only calendar summaries inside Hearth without letting apps edit events.",
+    "hearth_mail": "Allow read-only inbox triage inside Hearth without sending mail automatically.",
+    "auto_relisten": "Stay ready for a quick follow-up voice reply right after Aither speaks.",
+}
+
+
+def normalize_settings_section(raw: Optional[str]) -> str:
+    key = str(raw or "").strip().lower()
+    if not key:
+        return "care"
+    return SECTION_ALIASES.get(key, "care")
+
+
+def _resolve_bin(name: str) -> str:
+    local = Path.home() / ".local" / "bin" / name
+    if local.is_file():
+        return str(local)
+    sib = SCRIPT_DIR / name
+    if sib.is_file():
+        return str(sib)
+    return shutil.which(name) or name
+
+
+def _load_sibling_module(mod_name: str, filename: str) -> Any:
+    for cand in (SCRIPT_DIR / filename, Path.home() / ".local" / "bin" / filename):
+        if cand.is_file():
+            try:
+                if mod_name in sys.modules:
+                    return sys.modules[mod_name]
+                loader = importlib.machinery.SourceFileLoader(mod_name, str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[mod_name] = mod
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                continue
+    return None
+
+
+def _read_json(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _launch_detached(cmd: List[str]) -> None:
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+def read_reduce_motion(home: Optional[Path] = None) -> bool:
+    base = home or Path.home()
+    desk = _read_json(base / ".config" / "awnix" / "desktop.json")
+    return bool(desk.get("reduce_motion", False))
+
+
+def write_reduce_motion(enabled: bool, *, home: Optional[Path] = None, apply_live: bool = True) -> Dict[str, Any]:
+    base = home or Path.home()
+    desk_p = base / ".config" / "awnix" / "desktop.json"
+    desk = _read_json(desk_p)
+    if "schema" not in desk:
+        desk["schema"] = 3
+    desk["reduce_motion"] = bool(enabled)
+    _atomic_write_json(desk_p, desk)
+    if apply_live and home is None and shutil.which("hyprctl"):
+        _launch_detached(["hyprctl", "keyword", "animations:enabled", "0" if enabled else "1"])
+    return {
+        "ok": True,
+        "reduce_motion": bool(enabled),
+        "detail": "Reduced motion enabled — simpler window transitions." if enabled else "Standard fluid motion restored.",
+    }
+
+
+def reset_settings_to_defaults(
+    section: str = "all",
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    live_reload: bool = False,
+) -> Dict[str, Any]:
+    """Safely restore user preferences to factory Obsidian DarkGlass defaults.
+
+    Preserves authentication tokens, Wi-Fi passwords, SSH keys, snapshots,
+    and organization workspace records.
+    """
+    base = (home or Path.home()).expanduser()
+    sec = "all" if str(section or "all").strip().lower() == "all" else normalize_settings_section(section)
+    changed: List[str] = []
+
+    if sec in ("all", "care"):
+        changed.append("Calm Mode -> Active")
+        changed.append("Reduce Motion -> Off")
+        changed.append("Do Not Disturb -> Off")
+        if not dry_run:
+            calm_p = base / ".config" / "awnix" / "calm.json"
+            calm_cfg = _read_json(calm_p)
+            calm_cfg["enabled"] = True
+            _atomic_write_json(calm_p, calm_cfg)
+            write_reduce_motion(False, home=base, apply_live=live_reload)
+            fa_p = base / ".config" / "awnix" / "fairy-alerts.json"
+            _atomic_write_json(fa_p, {"enabled": True, "updated_at": round(time.time(), 3)})
+
+    if sec in ("all", "appearance"):
+        changed.append("Theme -> Aitherium Obsidian")
+        changed.append("Top Bar -> Single compact bar")
+        if not dry_run:
+            desk_p = base / ".config" / "awnix" / "desktop.json"
+            desk = _read_json(desk_p)
+            desk["top_bar_mode"] = "single"
+            _atomic_write_json(desk_p, desk)
+            studio = _load_sibling_module("awnix_theme_studio_settings", "awnix-theme-studio")
+            if studio is not None:
+                try:
+                    studio.apply_theme(
+                        "aitherium-obsidian",
+                        home=base,
+                        rt_dir=base / ".cache" / "awnix-rt",
+                        live_reload=live_reload,
+                        async_bg=False,
+                        preview_only=False,
+                    )
+                except Exception:
+                    pass
+
+    if sec in ("all", "display"):
+        changed.append("Automatic Timezone -> On")
+        if not dry_run:
+            tz_p = base / ".config" / "awnix" / "timezone.json"
+            tz_cfg = _read_json(tz_p)
+            tz_cfg["auto_timezone"] = True
+            _atomic_write_json(tz_p, tz_cfg)
+
+    if sec in ("all", "network"):
+        changed.append("Mesh Target -> Auto")
+        changed.append("GPU Posture -> Fleet Multi")
+        if not dry_run:
+            cc = _load_sibling_module("awnix_cc_settings", "awnix-control-center")
+            if cc is not None:
+                cc.write_mesh_target(target="auto", posture="fleet-multi", home=base)
+            else:
+                _atomic_write_json(
+                    base / ".aither" / "mesh-target.json",
+                    {"schema_version": 1, "target": "auto", "posture": "fleet-multi"},
+                )
+
+    if sec in ("all", "power"):
+        changed.append("Stay Awake -> Off")
+        changed.append("Lid Close -> Turn off display (stay awake)")
+        if not dry_run:
+            pwr = _load_sibling_module("awnix_power_settings", "awnix-power")
+            pwr_p = base / ".config" / "aither" / "power.json"
+            if pwr is not None:
+                pwr.save_config(dict(pwr.DEFAULT_CONFIG), pwr_p)
+            else:
+                _atomic_write_json(
+                    pwr_p,
+                    {"schema": 2, "stay_awake": False, "lid_battery": "screen-off", "lid_ac": "screen-off"},
+                )
+
+    if sec in ("all", "privacy"):
+        changed.append("Hearth Calendar & Mail -> Read-only off")
+        changed.append("Auto-Relisten Voice -> Off")
+        if not dry_run:
+            cc = _load_sibling_module("awnix_cc_settings", "awnix-control-center")
+            if cc is not None:
+                pol = cc.read_device_policy(home=base)
+                if not pol.get("child_restricted"):
+                    cc.write_hearth_consent(
+                        {"calendar_read_only": False, "mail_read_only": False, "continuous_voice": False, "wear_style": "aither"},
+                        home=base,
+                    )
+
+    if sec in ("all", "workspace"):
+        changed.append("Desktop Mode -> AitherOS")
+        if not dry_run:
+            desk_p = base / ".config" / "awnix" / "desktop.json"
+            desk = _read_json(desk_p)
+            desk["ui_shell"] = "aitheros"
+            desk["layout_mode"] = "command"
+            _atomic_write_json(desk_p, desk)
+
+    return {
+        "ok": True,
+        "section": sec,
+        "dry_run": bool(dry_run),
+        "changes": changed,
+        "preserved": ["auth.json", "wifi-profiles", "snapshots", "workspace.json"],
+        "detail": (
+            f"Would restore {len(changed)} default setting(s)."
+            if dry_run
+            else f"Restored {len(changed)} default setting(s). Your accounts, Wi-Fi networks, and snapshots were kept safe."
+        ),
+    }
+
+
+def _hex_to_rgb(hx: str, default: Tuple[int, int, int] = (56, 189, 248)) -> Tuple[int, int, int]:
+    cleaned = (hx or "").strip().lstrip("#")
+    if len(cleaned) == 6:
+        try:
+            return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+        except ValueError:
+            pass
+    return default
+
+
+def resolve_settings_theme(home: Optional[Path] = None) -> Dict[str, Any]:
+    cc = _load_sibling_module("awnix_cc_settings", "awnix-control-center")
+    if cc is not None and hasattr(cc, "resolve_theme_and_brand"):
+        try:
+            return dict(cc.resolve_theme_and_brand(home=home))
+        except Exception:
+            pass
+    return {
+        "brand_name": "AitherOS",
+        "kicker": "AITHERIUM // SYSTEM SETTINGS",
+        "bg_deep": "#07080B",
+        "bg_base": "#090B10",
+        "bg_surface": "#0C0E13",
+        "bg_elevated": "#141824",
+        "fg": "#F1F5F9",
+        "fg_dim": "#CBD5E1",
+        "muted": "#7B8BA1",
+        "accent": "#38BDF8",
+        "accent_alt": "#8B5CF6",
+        "good": "#34D399",
+        "warn": "#F5A642",
+        "urgent": "#F87171",
+    }
+
+
+def build_settings_css(theme: Optional[Dict[str, Any]] = None) -> bytes:
+    """Canonical Obsidian DarkGlass GTK4 stylesheet for System Settings."""
+    t = theme or resolve_settings_theme()
+    accent = str(t.get("accent") or "#38BDF8")
+    good = str(t.get("good") or "#34D399")
+    warn = str(t.get("warn") or "#F5A642")
+    urgent = str(t.get("urgent") or "#F87171")
+    bg_deep = str(t.get("bg_deep") or "#07080B")
+    bg_base = str(t.get("bg_base") or "#090B10")
+    bg_surface = str(t.get("bg_surface") or "#0C0E13")
+    bg_elevated = str(t.get("bg_elevated") or "#141824")
+    ar, ag, ab = _hex_to_rgb(accent, (56, 189, 248))
+    gr, gg, gb = _hex_to_rgb(good, (52, 211, 153))
+    wr, wg, wb = _hex_to_rgb(warn, (245, 166, 66))
+    ur, ug, ub = _hex_to_rgb(urgent, (248, 113, 113))
+
+    return f"""
+    window, .settings-shell {{
+        background-color: {bg_deep};
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+    }}
+    button {{
+        background-image: none;
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    button:focus-visible,
+    switch:focus-visible,
+    scale:focus-visible,
+    dropdown:focus-visible {{
+        outline: 2px solid rgba({ar}, {ag}, {ab}, 0.92);
+        outline-offset: 2px;
+    }}
+    .st-sidebar {{
+        background-color: {bg_base};
+        border-right: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 16px 12px;
+    }}
+    .st-kicker {{
+        color: {accent};
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+    }}
+    .st-brand {{
+        color: #F1F5F9;
+        font-size: 16px;
+        font-weight: 700;
+    }}
+    .st-nav-btn {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 9px 10px;
+        color: #94A3B8;
+    }}
+    .st-nav-btn:hover {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: #F1F5F9;
+    }}
+    .st-nav-btn.active {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border-color: rgba({ar}, {ag}, {ab}, 0.42);
+        color: #F1F5F9;
+        box-shadow: inset 2px 0 0 {accent};
+    }}
+    .st-nav-title {{
+        color: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+    }}
+    .st-nav-icon {{
+        color: {accent};
+        font-size: 13px;
+        min-width: 18px;
+    }}
+    .st-content-wrap {{
+        background-color: {bg_deep};
+        padding: 18px 22px;
+    }}
+    .st-page-title {{
+        color: #F1F5F9;
+        font-size: 18px;
+        font-weight: 700;
+    }}
+    .st-page-sub {{
+        color: #94A3B8;
+        font-size: 12px;
+    }}
+    .st-card {{
+        background-color: {bg_surface};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 14px 16px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    }}
+    .st-row-title {{
+        color: #F1F5F9;
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    .st-row-desc {{
+        color: #94A3B8;
+        font-size: 11.5px;
+    }}
+    .st-muted {{
+        color: #7B8BA1;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 10.5px;
+    }}
+    .st-val {{
+        color: #F1F5F9;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 11.5px;
+        font-weight: 700;
+        min-width: 42px;
+    }}
+    .st-divider {{
+        background-color: rgba(255, 255, 255, 0.07);
+        min-height: 1px;
+        margin: 4px 0;
+    }}
+    .st-pill {{
+        background-color: {bg_elevated};
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 8px;
+        padding: 7px 12px;
+        color: #CBD5E1;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .st-pill:hover {{
+        background-color: rgba(255, 255, 255, 0.09);
+        border-color: rgba(255, 255, 255, 0.18);
+        color: #FFFFFF;
+    }}
+    .st-pill.accent {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.16);
+        border-color: rgba({ar}, {ag}, {ab}, 0.50);
+        color: {accent};
+    }}
+    .st-pill.accent:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.26);
+        border-color: {accent};
+        color: #FFFFFF;
+    }}
+    .st-pill.danger {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.14);
+        border-color: rgba({ur}, {ug}, {ub}, 0.45);
+        color: {urgent};
+    }}
+    .st-pill.danger:hover {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.24);
+        border-color: rgba({ur}, {ug}, {ub}, 0.72);
+        color: #FFFFFF;
+    }}
+    .st-badge {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.12);
+        border: 1px solid rgba({gr}, {gg}, {gb}, 0.38);
+        border-radius: 999px;
+        padding: 3px 10px;
+        color: {good};
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    .st-badge.warn {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.14);
+        border-color: rgba({wr}, {wg}, {wb}, 0.42);
+        color: {warn};
+    }}
+    .st-toast {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.12);
+        border: 1px solid rgba({gr}, {gg}, {gb}, 0.42);
+        border-radius: 8px;
+        padding: 8px 12px;
+        color: {good};
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    .st-toast.warn {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.14);
+        border-color: rgba({wr}, {wg}, {wb}, 0.44);
+        color: {warn};
+    }}
+    .st-theme-tile {{
+        background-color: {bg_elevated};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 10px 12px;
+        color: #F1F5F9;
+    }}
+    .st-theme-tile:hover {{
+        border-color: rgba({ar}, {ag}, {ab}, 0.50);
+    }}
+    .st-theme-tile.active {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border-color: {accent};
+    }}
+    .st-swatch {{
+        border-radius: 6px;
+        min-width: 14px;
+        min-height: 14px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+    }}
+    switch {{
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 999px;
+        min-width: 40px;
+        min-height: 22px;
+    }}
+    switch:checked {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.32);
+        border-color: rgba({ar}, {ag}, {ab}, 0.68);
+    }}
+    switch slider {{
+        background-color: #F1F5F9;
+        border-radius: 999px;
+        min-width: 16px;
+        min-height: 16px;
+    }}
+    scale trough {{
+        background-color: rgba(255, 255, 255, 0.11);
+        border-radius: 999px;
+        min-height: 6px;
+    }}
+    scale highlight {{
+        background-color: {accent};
+        border-radius: 999px;
+        min-height: 6px;
+    }}
+    scale slider {{
+        background-color: #F1F5F9;
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.65);
+        border-radius: 999px;
+        min-width: 16px;
+        min-height: 16px;
+        margin: -5px 0;
+    }}
+    scrollbar {{
+        background-color: transparent;
+    }}
+    scrollbar slider {{
+        background-color: rgba(148, 163, 184, 0.28);
+        border-radius: 6px;
+        min-width: 6px;
+        min-height: 24px;
+    }}
+    scrollbar slider:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.50);
+    }}
+    """.encode("utf-8")
+
+
+def _launch_legacy_console(tab: str) -> int:
+    """Open legacy local appliance console inside AitherBrowser."""
+    url = "https://127.0.0.1:9443/"
+    helper = Path("/usr/libexec/awnix/awnix-console")
+    if helper.is_file():
+        try:
+            r = subprocess.run([str(helper), "url"], capture_output=True, text=True, timeout=3, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                url = r.stdout.strip()
+        except Exception:
+            pass
+    if tab and tab not in ("aither", "workspace", "care"):
+        url = f"{url.rstrip('/')}/#/{tab}"
+    if helper.is_file() and shutil.which("pkexec") and shutil.which("wl-copy"):
+        try:
+            r = subprocess.run(["pkexec", str(helper), "code"], capture_output=True, text=True, timeout=15, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                subprocess.run(["wl-copy"], input=r.stdout.strip(), text=True, check=False)
+                if shutil.which("notify-send"):
+                    subprocess.run(["notify-send", "-a", "Aither Settings", "Settings", "Sign-in code copied."], check=False)
+        except Exception:
+            pass
+    browser = _resolve_bin("awnix-open-browser")
+    if Path(browser).is_file() or shutil.which(browser):
+        os.execvp(browser, [browser, url])
+    awdesk = _resolve_bin("awdesk")
+    os.execvp(awdesk, [awdesk, "browser", url])
+    return 0
+
+
+def run_settings_ui(initial_section: str = "care") -> int:
+    os.environ.setdefault("GDK_DISABLE", "vulkan")
+    os.environ.setdefault("GSK_RENDERER", "cairo")
+    try:
+        import gi
+
+        gi.require_version("Gtk", "4.0")
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    except Exception:
+        # Graceful fallback to Quick Control Center if GTK4 bindings unavailable
+        cc_bin = _resolve_bin("awnix-control-center")
+        if Path(cc_bin).is_file() or shutil.which(cc_bin):
+            os.execvp(cc_bin, [cc_bin, "--tab", "aither"])
+        print("GTK4 is required for Aither Settings UI.", file=sys.stderr)
+        return 1
+
+    cc = _load_sibling_module("awnix_cc_settings", "awnix-control-center")
+    studio = _load_sibling_module("awnix_theme_studio_settings", "awnix-theme-studio")
+    pwr = _load_sibling_module("awnix_power_settings", "awnix-power")
+
+    state: Dict[str, Any] = {
+        "section": normalize_settings_section(initial_section),
+        "reset_armed": False,
+        "toast_msg": "",
+        "toast_kind": "good",
+        "previewing_theme": None,
+        "initial_raw_theme": studio.read_desktop_theme_raw() if studio else None,
+        "initial_theme_id": studio.get_current_theme_id() if studio else "aitherium-obsidian",
+        "dispatcher": cc.CoalescedActionDispatcher(interval_s=0.035) if cc and hasattr(cc, "CoalescedActionDispatcher") else None,
+    }
+
+    app = Gtk.Application(
+        application_id="com.aitherium.awnix.SystemSettings",
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def _on_activate(a: Gtk.Application) -> None:
+        theme = resolve_settings_theme()
+        css = Gtk.CssProvider()
+        css.load_from_data(build_settings_css(theme))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        win = Gtk.ApplicationWindow(application=a)
+        win.set_title(f"{theme.get('brand_name', 'AitherOS')} Settings")
+        win.set_default_size(900, 620)
+        win.add_css_class("settings-shell")
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        outer.set_hexpand(True)
+        outer.set_vexpand(True)
+
+        # ── Left Navigation Sidebar ─────────────────────────────────────────
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        sidebar.add_css_class("st-sidebar")
+        sidebar.set_size_request(224, -1)
+
+        k_lbl = Gtk.Label(label="◈ AITHER // SETTINGS")
+        k_lbl.add_css_class("st-kicker")
+        k_lbl.set_xalign(0.0)
+        b_lbl = Gtk.Label(label=f"{theme.get('brand_name', 'AitherOS')} Settings")
+        b_lbl.add_css_class("st-brand")
+        b_lbl.set_xalign(0.0)
+        sidebar.append(k_lbl)
+        sidebar.append(b_lbl)
+
+        sdiv = Gtk.Box()
+        sdiv.add_css_class("st-divider")
+        sidebar.append(sdiv)
+
+        nav_btns: Dict[str, Gtk.Button] = {}
+        for sec in SETTINGS_SECTIONS:
+            nb = Gtk.Button()
+            nb.add_css_class("st-nav-btn")
+            nr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            ni = Gtk.Label(label=sec["icon"])
+            ni.add_css_class("st-nav-icon")
+            nt = Gtk.Label(label=sec["title"])
+            nt.add_css_class("st-nav-title")
+            nt.set_xalign(0.0)
+            nt.set_hexpand(True)
+            nr.append(ni)
+            nr.append(nt)
+            nb.set_child(nr)
+            nb.set_tooltip_text(sec["subtitle"])
+            nav_btns[sec["id"]] = nb
+            sidebar.append(nb)
+
+        spacer = Gtk.Box()
+        spacer.set_vexpand(True)
+        sidebar.append(spacer)
+
+        qcc_btn = Gtk.Button(label="Open Quick Controls")
+        qcc_btn.add_css_class("st-pill")
+        qcc_btn.set_tooltip_text("Open the compact top-right Quick Control Center flyout")
+        qcc_btn.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awnix-control-center"), "--show"]))
+        sidebar.append(qcc_btn)
+        outer.append(sidebar)
+
+        # ── Main Content Pane ───────────────────────────────────────────────
+        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        right_col.add_css_class("st-content-wrap")
+        right_col.set_hexpand(True)
+        right_col.set_vexpand(True)
+
+        hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hdr_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_txt.set_hexpand(True)
+        page_title = Gtk.Label(label="System Care")
+        page_title.add_css_class("st-page-title")
+        page_title.set_xalign(0.0)
+        page_sub = Gtk.Label(label="")
+        page_sub.add_css_class("st-page-sub")
+        page_sub.set_xalign(0.0)
+        hdr_txt.append(page_title)
+        hdr_txt.append(page_sub)
+        hdr_row.append(hdr_txt)
+        right_col.append(hdr_row)
+
+        toast_lbl = Gtk.Label(label="")
+        toast_lbl.add_css_class("st-toast")
+        toast_lbl.set_xalign(0.0)
+        toast_lbl.set_wrap(True)
+        toast_lbl.set_visible(False)
+        right_col.append(toast_lbl)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_vexpand(True)
+        scroll.set_hexpand(True)
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        scroll.set_child(content_box)
+        right_col.append(scroll)
+
+        # Safe Footer Bar with 2-Step Reset to Defaults
+        ftr_div = Gtk.Box()
+        ftr_div.add_css_class("st-divider")
+        right_col.append(ftr_div)
+
+        ftr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        reset_btn = Gtk.Button(label="Reset Section to Defaults")
+        reset_btn.add_css_class("st-pill")
+        reset_cancel_btn = Gtk.Button(label="Cancel")
+        reset_cancel_btn.add_css_class("st-pill")
+        reset_cancel_btn.set_visible(False)
+        ftr_hint = Gtk.Label(label="Changes apply immediately · Esc closes")
+        ftr_hint.add_css_class("st-muted")
+        ftr_hint.set_hexpand(True)
+        ftr_hint.set_xalign(1.0)
+        close_btn = Gtk.Button(label="Done")
+        close_btn.add_css_class("st-pill")
+        close_btn.add_css_class("accent")
+        ftr_row.append(reset_btn)
+        ftr_row.append(reset_cancel_btn)
+        ftr_row.append(ftr_hint)
+        ftr_row.append(close_btn)
+        right_col.append(ftr_row)
+        outer.append(right_col)
+
+        def _show_toast(msg: str, kind: str = "good") -> None:
+            state["toast_msg"] = msg
+            state["toast_kind"] = kind
+            toast_lbl.remove_css_class("warn")
+            if kind == "warn":
+                toast_lbl.add_css_class("warn")
+            toast_lbl.set_text(msg)
+            toast_lbl.set_visible(bool(msg))
+
+        def _clear_content() -> None:
+            ch = content_box.get_first_child()
+            while ch is not None:
+                nxt = ch.get_next_sibling()
+                content_box.remove(ch)
+                ch = nxt
+
+        def _make_card() -> Gtk.Box:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.add_css_class("st-card")
+            return box
+
+        def _make_setting_row(title: str, desc: str, control: Gtk.Widget) -> Gtk.Box:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            txt.set_hexpand(True)
+            t_l = Gtk.Label(label=title)
+            t_l.add_css_class("st-row-title")
+            t_l.set_xalign(0.0)
+            d_l = Gtk.Label(label=desc)
+            d_l.add_css_class("st-row-desc")
+            d_l.set_xalign(0.0)
+            d_l.set_wrap(True)
+            txt.append(t_l)
+            txt.append(d_l)
+            control.set_valign(Gtk.Align.CENTER)
+            row.append(txt)
+            row.append(control)
+            return row
+
+        def _reset_arm_clear() -> None:
+            state["reset_armed"] = False
+            reset_btn.set_label("Reset Section to Defaults")
+            reset_btn.remove_css_class("danger")
+            reset_cancel_btn.set_visible(False)
+
+        def _render_section() -> None:
+            _clear_content()
+            _reset_arm_clear()
+            sec_id = state["section"]
+            sec_meta = next((s for s in SETTINGS_SECTIONS if s["id"] == sec_id), SETTINGS_SECTIONS[0])
+            page_title.set_text(sec_meta["title"])
+            page_sub.set_text(sec_meta["subtitle"])
+            for sid, btn in nav_btns.items():
+                if sid == sec_id:
+                    btn.add_css_class("active")
+                else:
+                    btn.remove_css_class("active")
+
+            pol = cc.read_device_policy() if cc else {"child_restricted": False}
+            child_res = bool(pol.get("child_restricted"))
+            backends = cc.detect_control_backends() if cc and hasattr(cc, "detect_control_backends") else {}
+
+            if sec_id == "care":
+                card = _make_card()
+                calm_st = cc.read_calm_mode_state() if cc and hasattr(cc, "read_calm_mode_state") else {"enabled": True}
+                sw_calm = Gtk.Switch()
+                sw_calm.set_active(bool(calm_st.get("enabled", True)))
+
+                def _on_calm(sw: Gtk.Switch, _p: Any) -> None:
+                    if cc and hasattr(cc, "toggle_calm_mode"):
+                        res = cc.toggle_calm_mode(sw.get_active())
+                        _show_toast(str(res.get("detail") or "Calm Mode updated"), "good" if res.get("ok") else "warn")
+
+                sw_calm.connect("notify::active", _on_calm)
+                card.append(_make_setting_row("Calm Mode", SETTINGS_DESCRIPTIONS["calm_mode"], sw_calm))
+
+                sw_rm = Gtk.Switch()
+                sw_rm.set_active(read_reduce_motion())
+
+                def _on_rm(sw: Gtk.Switch, _p: Any) -> None:
+                    res = write_reduce_motion(sw.get_active(), apply_live=True)
+                    _show_toast(str(res.get("detail") or "Motion preference updated"))
+
+                sw_rm.connect("notify::active", _on_rm)
+                card.append(_make_setting_row("Reduce Motion", SETTINGS_DESCRIPTIONS["reduce_motion"], sw_rm))
+
+                dnd_st = cc.read_dnd_state() if cc and hasattr(cc, "read_dnd_state") else {"dnd": False}
+                sw_dnd = Gtk.Switch()
+                sw_dnd.set_active(bool(dnd_st.get("dnd", False)))
+
+                def _on_dnd(sw: Gtk.Switch, _p: Any) -> None:
+                    if cc and hasattr(cc, "toggle_dnd_mode"):
+                        res = cc.toggle_dnd_mode(sw.get_active())
+                        _show_toast(str(res.get("detail") or "Do Not Disturb updated"), "warn" if sw.get_active() else "good")
+
+                sw_dnd.connect("notify::active", _on_dnd)
+                card.append(_make_setting_row("Do Not Disturb", SETTINGS_DESCRIPTIONS["dnd"], sw_dnd))
+                content_box.append(card)
+
+            elif sec_id == "appearance":
+                card = _make_card()
+                cur_tid = studio.get_current_theme_id() if studio else "aitherium-obsidian"
+                themes = list(studio.load_themes()) if studio else []
+                if studio:
+                    seen = {str(t.get("id")) for t in themes}
+                    for ext in getattr(studio, "SHELL_EXTRA_THEMES", []):
+                        if ext["id"] not in seen:
+                            themes.insert(1, ext)
+                            seen.add(ext["id"])
+
+                hdr_l = Gtk.Label(label="DarkGlass Theme Presets — click to preview live, then apply")
+                hdr_l.add_css_class("st-row-desc")
+                hdr_l.set_xalign(0.0)
+                card.append(hdr_l)
+
+                tgrid = Gtk.Grid(column_spacing=8, row_spacing=8)
+                tgrid.set_column_homogeneous(True)
+                for idx, th in enumerate(themes[:12]):
+                    tb = Gtk.Button()
+                    tb.add_css_class("st-theme-tile")
+                    if th["id"] == (state["previewing_theme"] or cur_tid):
+                        tb.add_css_class("active")
+                    vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                    nl = Gtk.Label(label=str(th["name"]))
+                    nl.add_css_class("st-row-title")
+                    nl.set_xalign(0.0)
+                    nl.set_ellipsize(Pango.EllipsizeMode.END)
+                    swr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    for ck in ("bg_deep", "bg_surface", "accent", "accent_alt"):
+                        sw = Gtk.Box()
+                        sw.add_css_class("st-swatch")
+                        sp = Gtk.CssProvider()
+                        sp.load_from_data(f"box {{ background-color: {th[ck]}; }}".encode("utf-8"))
+                        sw.get_style_context().add_provider(sp, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                        swr.append(sw)
+                    vb.append(nl)
+                    vb.append(swr)
+                    tb.set_child(vb)
+
+                    def _preview_th(_b: Any, _tid: str = th["id"], _nm: str = th["name"]) -> None:
+                        if studio:
+                            studio.apply_theme(_tid, preview_only=True)
+                            state["previewing_theme"] = _tid
+                            _show_toast(f"Previewing {_nm} — click Apply Theme to keep it.")
+                            _render_section()
+
+                    tb.connect("clicked", _preview_th)
+                    tgrid.attach(tb, idx % 3, idx // 3, 1, 1)
+                card.append(tgrid)
+
+                act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                apply_th_btn = Gtk.Button(label="Apply Selected Theme")
+                apply_th_btn.add_css_class("st-pill")
+                apply_th_btn.add_css_class("accent")
+
+                def _commit_th(_b: Any) -> None:
+                    if studio:
+                        target_id = state["previewing_theme"] or cur_tid
+                        res = studio.apply_theme(target_id, preview_only=False)
+                        state["initial_theme_id"] = target_id
+                        state["initial_raw_theme"] = studio.read_desktop_theme_raw()
+                        state["previewing_theme"] = None
+                        _show_toast(f"Applied {res.get('name', target_id)} across your desktop.")
+                        _render_section()
+
+                apply_th_btn.connect("clicked", _commit_th)
+                studio_btn = Gtk.Button(label="Open Full Theme Studio")
+                studio_btn.add_css_class("st-pill")
+                studio_btn.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awnix-theme-studio")]))
+                act_row.append(apply_th_btn)
+                act_row.append(studio_btn)
+                card.append(act_row)
+                content_box.append(card)
+
+                bar_card = _make_card()
+                cur_bar = cc.read_top_bar_mode() if cc else "single"
+                bar_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                for mid, mlbl in (("single", "Single Compact Bar"), ("dual", "Dual Bar with Tabs")):
+                    bb = Gtk.Button(label=mlbl)
+                    bb.add_css_class("st-pill")
+                    if cur_bar == mid:
+                        bb.add_css_class("accent")
+                    bb.connect(
+                        "clicked",
+                        lambda _b, _m=mid, _lb=mlbl: (
+                            _launch_detached([_resolve_bin("aither-desktop"), "set-topbar", _m]),
+                            _show_toast(f"Switched top bar to {_lb}."),
+                        ),
+                    )
+                    bar_row.append(bb)
+                bar_card.append(_make_setting_row("Top Bar Style", SETTINGS_DESCRIPTIONS["top_bar"], bar_row))
+                content_box.append(bar_card)
+
+            elif sec_id == "display":
+                card = _make_card()
+                disp = state["dispatcher"]
+                # Brightness slider
+                bri_ok = bool(backends.get("brightness", False))
+                bri_val = 80
+                if bri_ok and cc:
+                    rc_b, out_b = cc._run_cmd(["brightnessctl", "-m"], timeout=1.0)
+                    if rc_b == 0:
+                        bri_val = cc.parse_brightness(out_b)
+                b_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                b_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+                b_sc.set_value(bri_val)
+                b_sc.set_draw_value(False)
+                b_sc.set_size_request(190, -1)
+                b_sc.set_sensitive(bri_ok)
+                b_lbl = Gtk.Label(label=f"{bri_val}%" if bri_ok else "External")
+                b_lbl.add_css_class("st-val")
+                b_lbl.set_xalign(1.0)
+
+                def _on_bri(sc: Gtk.Scale) -> None:
+                    v = int(round(sc.get_value()))
+                    b_lbl.set_text(f"{v}%")
+                    if cc and disp:
+                        disp.submit("settings_bri", lambda nv: cc.apply_display_brightness(int(nv)), v)
+
+                b_sc.connect("value-changed", _on_bri)
+                b_ctrl.append(b_sc)
+                b_ctrl.append(b_lbl)
+                card.append(
+                    _make_setting_row(
+                        "Display Brightness",
+                        "Adjust built-in screen brightness smoothly." if bri_ok else "Controlled directly on your external monitor.",
+                        b_ctrl,
+                    )
+                )
+
+                # Master Volume slider
+                au_ok = bool(backends.get("audio", False))
+                vol_val = 50
+                if au_ok and cc and shutil.which("wpctl"):
+                    _, sv = cc._run_cmd(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], timeout=1.0)
+                    vol_val, _ = cc.parse_wpctl_volume(sv)
+                v_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                v_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 1)
+                v_sc.set_value(vol_val)
+                v_sc.set_draw_value(False)
+                v_sc.set_size_request(190, -1)
+                v_sc.set_sensitive(au_ok)
+                v_lbl = Gtk.Label(label=f"{vol_val}%" if au_ok else "N/A")
+                v_lbl.add_css_class("st-val")
+                v_lbl.set_xalign(1.0)
+
+                def _on_vol(sc: Gtk.Scale) -> None:
+                    v = int(round(sc.get_value()))
+                    v_lbl.set_text(f"{v}%")
+                    if cc and disp:
+                        disp.submit("settings_vol", lambda nv: cc.apply_audio_volume("@DEFAULT_AUDIO_SINK@", int(nv)), v)
+
+                v_sc.connect("value-changed", _on_vol)
+                v_ctrl.append(v_sc)
+                v_ctrl.append(v_lbl)
+                card.append(
+                    _make_setting_row(
+                        "Master Volume",
+                        "Set speaker or headphone output volume with instant readout." if au_ok else "Audio mixer backend unavailable on this device.",
+                        v_ctrl,
+                    )
+                )
+
+                # Night Light
+                nl_sw = Gtk.Switch()
+                nl_sw.connect(
+                    "notify::active",
+                    lambda sw, _p: (
+                        cc._toggle_nightlight(sw.get_active()) if cc else None,
+                        _show_toast("Night Light enabled." if sw.get_active() else "Night Light turned off."),
+                    ),
+                )
+                card.append(_make_setting_row("Night Light", SETTINGS_DESCRIPTIONS["night_light"], nl_sw))
+
+                # Auto Timezone
+                tz_st = cc.get_timezone_status() if cc else {"timezone": "UTC", "auto_timezone": True}
+                tz_sw = Gtk.Switch()
+                tz_sw.set_active(bool(tz_st.get("auto_timezone", True)))
+                tz_sw.connect(
+                    "notify::active",
+                    lambda sw, _p: (
+                        threading.Thread(
+                            target=lambda: cc.set_auto_timezone(sw.get_active(), sync_now=False) if cc else None,
+                            daemon=True,
+                        ).start(),
+                        _show_toast("Automatic time zone updated."),
+                    ),
+                )
+                card.append(
+                    _make_setting_row(
+                        f"Automatic Time Zone ({tz_st.get('timezone', 'UTC')})",
+                        SETTINGS_DESCRIPTIONS["auto_timezone"],
+                        tz_sw,
+                    )
+                )
+                content_box.append(card)
+
+            elif sec_id == "network":
+                card = _make_card()
+                wifi_ok = bool(backends.get("wifi", False))
+                bt_ok = bool(backends.get("bluetooth", False))
+                w_btn = Gtk.Button(label="Manage Wi-Fi Networks" if wifi_ok else "Wi-Fi Unavailable")
+                w_btn.add_css_class("st-pill")
+                if wifi_ok:
+                    w_btn.add_css_class("accent")
+                w_btn.set_sensitive(wifi_ok)
+                w_btn.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awnix-control-center"), "--show", "--tab", "wifi"]))
+                card.append(_make_setting_row("Wi-Fi & AitherMesh", "Connect to nearby networks, Phone Link, and remote peers.", w_btn))
+
+                b_btn = Gtk.Button(label="Manage Bluetooth Devices" if bt_ok else "Bluetooth Unavailable")
+                b_btn.add_css_class("st-pill")
+                b_btn.set_sensitive(bt_ok)
+                b_btn.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awnix-control-center"), "--show", "--tab", "bluetooth"]))
+                card.append(_make_setting_row("Bluetooth", "Pair headphones, keyboards, and nearby wireless accessories.", b_btn))
+                content_box.append(card)
+
+                p_card = _make_card()
+                mt = cc.read_mesh_target() if cc else {"posture": "fleet-multi"}
+                cur_p = str(mt.get("posture") or "fleet-multi")
+                p_hdr = Gtk.Label(label="Performance & GPU Posture")
+                p_hdr.add_css_class("st-row-title")
+                p_hdr.set_xalign(0.0)
+                p_card.append(p_hdr)
+                for pid, plbl, pdesc in POSTURE_OPTIONS:
+                    pb = Gtk.Button(label="Active" if cur_p == pid else "Select")
+                    pb.add_css_class("st-pill")
+                    if cur_p == pid:
+                        pb.add_css_class("accent")
+                    pb.set_sensitive(not child_res)
+                    pb.connect(
+                        "clicked",
+                        lambda _b, _p=pid, _lb=plbl: (
+                            cc.write_mesh_target(posture=_p) if cc else None,
+                            _show_toast(f"Switched GPU posture to {_lb}."),
+                            _render_section(),
+                        ),
+                    )
+                    p_card.append(_make_setting_row(plbl, pdesc, pb))
+                content_box.append(p_card)
+
+            elif sec_id == "power":
+                card = _make_card()
+                pcfg = pwr.load_config() if pwr else {"stay_awake": False, "lid_battery": "screen-off", "lid_ac": "screen-off"}
+                hib = pwr.check_hibernate_readiness() if pwr else {"ready": False, "badge": "Setup needed"}
+
+                sw_aw = Gtk.Switch()
+                sw_aw.set_active(bool(pcfg.get("stay_awake", False)))
+
+                def _on_aw(sw: Gtk.Switch, _p: Any) -> None:
+                    if pwr:
+                        pwr.set_stay_awake("on" if sw.get_active() else "off")
+                    _show_toast("Stay Awake enabled." if sw.get_active() else "Normal sleep schedule restored.")
+
+                sw_aw.connect("notify::active", _on_aw)
+                card.append(_make_setting_row("Stay Awake", SETTINGS_DESCRIPTIONS["stay_awake"], sw_aw))
+
+                lid_labels = [lbl for _, lbl in LID_ACTION_OPTIONS]
+                lid_keys = [k for k, _ in LID_ACTION_OPTIONS]
+                cur_lb = str(pcfg.get("lid_battery") or "screen-off")
+                dd_lb = Gtk.DropDown.new_from_strings(lid_labels)
+                dd_lb.set_selected(lid_keys.index(cur_lb) if cur_lb in lid_keys else 0)
+
+                def _on_lid(dd: Gtk.DropDown, _p: Any) -> None:
+                    idx = int(dd.get_selected())
+                    if pwr and 0 <= idx < len(lid_keys):
+                        c_now = pwr.load_config()
+                        c_now["lid_battery"] = lid_keys[idx]
+                        c_now["lid_ac"] = lid_keys[idx]
+                        pwr.save_config(c_now)
+                        _show_toast(f"Lid close set to: {lid_labels[idx]}")
+
+                dd_lb.connect("notify::selected", _on_lid)
+                card.append(_make_setting_row("When Laptop Lid Closes", "Choose how your laptop behaves when you close the lid.", dd_lb))
+
+                hib_badge = Gtk.Label(label="Ready" if hib.get("ready") else "Setup Needed")
+                hib_badge.add_css_class("st-badge")
+                if not hib.get("ready"):
+                    hib_badge.add_css_class("warn")
+                card.append(_make_setting_row("Disk Hibernate", "Save your entire session to disk for zero battery drain while traveling.", hib_badge))
+
+                adv_pwr = Gtk.Button(label="Open Full Power & Timers")
+                adv_pwr.add_css_class("st-pill")
+                adv_pwr.add_css_class("accent")
+                adv_pwr.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awnix-power"), "settings"]))
+                card.append(_make_setting_row("Timers, Snapshots & Wake-on-LAN", "Configure AC/battery timers, battery warnings, and remote wake.", adv_pwr))
+                content_box.append(card)
+
+            elif sec_id == "privacy":
+                card = _make_card()
+                hc = cc.read_hearth_consent() if cc else {"calendar_read_only": False, "mail_read_only": False, "continuous_voice": False}
+                for key_c, title_c, desc_c in (
+                    ("calendar_read_only", "Hearth Calendar Summary", SETTINGS_DESCRIPTIONS["hearth_calendar"]),
+                    ("mail_read_only", "Hearth Mail Summary", SETTINGS_DESCRIPTIONS["hearth_mail"]),
+                    ("continuous_voice", "Auto-Relisten Voice", SETTINGS_DESCRIPTIONS["auto_relisten"]),
+                ):
+                    sw = Gtk.Switch()
+                    sw.set_active(bool(hc.get(key_c, False)))
+                    sw.set_sensitive(not child_res)
+                    sw.connect(
+                        "notify::active",
+                        lambda w, _p, _k=key_c, _t=title_c: (
+                            cc.write_hearth_consent({_k: w.get_active()}) if cc else None,
+                            _show_toast(f"{_t} {'enabled' if w.get_active() else 'turned off'}."),
+                        ),
+                    )
+                    card.append(_make_setting_row(title_c, desc_c, sw))
+
+                ms = cc.read_microsec_shield_fast() if cc else {"label": "Active"}
+                ms_b = Gtk.Label(label=str(ms.get("label") or "Ready"))
+                ms_b.add_css_class("st-badge")
+                card.append(_make_setting_row("Security Shield", "Verified system protection rules active on this device.", ms_b))
+                content_box.append(card)
+
+            elif sec_id == "workspace":
+                card = _make_card()
+                desk = _read_json(Path.home() / ".config" / "awnix" / "desktop.json")
+                cur_sh = str(desk.get("ui_shell") or "aitheros").strip().lower()
+                cur_lay = str(desk.get("layout_mode") or "command").strip().lower()
+                for tid, tname, tdesc, targs in DESKTOP_TIER_OPTIONS:
+                    is_cur = (tid == "zen" and cur_lay in ("zen", "minimal")) or (tid == cur_sh and cur_lay not in ("zen", "minimal"))
+                    tb = Gtk.Button(label="Current" if is_cur else "Switch")
+                    tb.add_css_class("st-pill")
+                    if is_cur:
+                        tb.add_css_class("accent")
+                    tb.connect(
+                        "clicked",
+                        lambda _b, _a=targs, _n=tname: (
+                            _launch_detached([_resolve_bin("aither-desktop"), *_a]),
+                            _show_toast(f"Switching workspace to {_n}…"),
+                        ),
+                    )
+                    card.append(_make_setting_row(tname, tdesc, tb))
+                content_box.append(card)
+
+        for sec in SETTINGS_SECTIONS:
+            sid = sec["id"]
+            nav_btns[sid].connect("clicked", lambda _b, _s=sid: (state.update({"section": _s}), _render_section()))
+
+        def _on_reset_click(_b: Any) -> None:
+            if not state["reset_armed"]:
+                state["reset_armed"] = True
+                reset_btn.set_label("Confirm Reset Defaults")
+                reset_btn.add_css_class("danger")
+                reset_cancel_btn.set_visible(True)
+                _show_toast("Click Confirm Reset Defaults to restore safe defaults for this section.", "warn")
+                return
+            res = reset_settings_to_defaults(state["section"], dry_run=False, live_reload=True)
+            _reset_arm_clear()
+            _show_toast(str(res.get("detail") or "Defaults restored."), "good")
+            _render_section()
+
+        reset_btn.connect("clicked", _on_reset_click)
+        reset_cancel_btn.connect("clicked", lambda *_: (_reset_arm_clear(), _show_toast("")))
+
+        def _close_clean(*_a: Any) -> None:
+            if state.get("previewing_theme") and studio:
+                studio.restore_initial_theme(state["initial_raw_theme"], state["initial_theme_id"])
+                state["previewing_theme"] = None
+            win.close()
+
+        close_btn.connect("clicked", _close_clean)
+
+        keys = Gtk.EventControllerKey.new()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+            if keyval == Gdk.KEY_Escape:
+                if state["reset_armed"]:
+                    _reset_arm_clear()
+                    _show_toast("")
+                    return True
+                _close_clean()
+                return True
+            num_keys = (Gdk.KEY_1, Gdk.KEY_2, Gdk.KEY_3, Gdk.KEY_4, Gdk.KEY_5, Gdk.KEY_6, Gdk.KEY_7)
+            if keyval in num_keys:
+                idx = num_keys.index(keyval)
+                if idx < len(SETTINGS_SECTIONS):
+                    state["section"] = SETTINGS_SECTIONS[idx]["id"]
+                    _render_section()
+                    return True
+            return False
+
+        keys.connect("key-pressed", _on_key)
+        win.add_controller(keys)
+
+        _render_section()
+        win.set_child(outer)
+        win.present()
+
+    app.connect("activate", _on_activate)
+    try:
+        app.run([])
+    finally:
+        if state.get("dispatcher") is not None:
+            state["dispatcher"].close()
+    return 0
+
+
+def run_self_test() -> int:
+    assert normalize_settings_section("care") == "care"
+    assert normalize_settings_section("calm") == "care"
+    assert normalize_settings_section("theme") == "appearance"
+    assert normalize_settings_section("audio") == "display"
+    assert normalize_settings_section("wifi") == "network"
+    assert normalize_settings_section("power") == "power"
+    assert normalize_settings_section("privacy") == "privacy"
+    assert normalize_settings_section("aither") == "workspace"
+
+    with tempfile.TemporaryDirectory(prefix="awnix-settings-test-") as td:
+        h = Path(td)
+        css = build_settings_css(resolve_settings_theme(home=h)).decode("utf-8")
+        assert "#07080b" in css.lower()
+        assert ":focus-visible" in css
+        auth_p = h / ".aither" / "auth.json"
+        auth_p.parent.mkdir(parents=True)
+        auth_p.write_text('{"access_token":"keep-me"}\n', encoding="utf-8")
+        res = reset_settings_to_defaults("all", home=h, dry_run=False, live_reload=False)
+        assert res["ok"] is True
+        assert json.loads(auth_p.read_text(encoding="utf-8"))["access_token"] == "keep-me"
+        assert read_reduce_motion(home=h) is False
+        write_reduce_motion(True, home=h, apply_live=False)
+        assert read_reduce_motion(home=h) is True
+
+    print("awnix-settings --self-test: PASS (sidebar sections, CSS tokens, safe reset-to-defaults)")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(prog="awnix-settings", description="AitherOS System Settings")
+    ap.add_argument("--tab", default="care", help="Section to open (care, appearance, display, network, power, privacy, workspace)")
+    ap.add_argument("--quick", action="store_true", help="Open compact Quick Control Center flyout instead")
+    ap.add_argument("--console", action="store_true", help="Open legacy appliance web console")
+    ap.add_argument("--reset-defaults", action="store_true", help="Safely restore default settings")
+    ap.add_argument("--section", default="all", help="Section for --reset-defaults (default: all)")
+    ap.add_argument("--dry-run", action="store_true", help="Preview --reset-defaults without writing")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in verification")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+    if args.reset_defaults:
+        res = reset_settings_to_defaults(args.section, dry_run=bool(args.dry_run), live_reload=not bool(args.dry_run))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.console:
+        return _launch_legacy_console(args.tab)
+    if args.quick:
+        cc_bin = _resolve_bin("awnix-control-center")
+        os.execvp(cc_bin, [cc_bin, "--tab", args.tab])
+    return run_settings_ui(initial_section=args.tab)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

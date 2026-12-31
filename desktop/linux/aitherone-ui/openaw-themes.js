@@ -42,17 +42,10 @@
 
     try {
       const saved = (localStorage.getItem(THEME_KEY) || "").trim().toLowerCase();
-      const seasonChosen = localStorage.getItem(SEASON_OPT_KEY) === "1";
-      // During Nixmas 2026 season, upgrade pre-holiday "dark"/"light" saved values to "nixmas"
-      // once unless the user explicitly picked a different theme during this season.
-      if (inSeason && !seasonChosen) {
-        if (saved === "nixmas" || saved === "frost" || saved === "hearth") return saved;
-        return "nixmas";
-      }
       if (VALID_THEMES.has(saved)) return saved;
     } catch (_) {}
 
-    if (p.startsWith("/nixmas") || inSeason) return "nixmas";
+    if (p.startsWith("/nixmas")) return "nixmas";
     return "dark";
   }
 
@@ -67,7 +60,8 @@
   let currentTheme = resolveInitialTheme();
   let snowMode = resolveInitialSnowMode();
   const reducedMotion = Boolean(
-    window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) ||
+    document.documentElement.getAttribute("data-reduce-motion") === "true"
   );
 
   // Apply immediately so first paint uses the chosen theme.
@@ -840,6 +834,7 @@
       if (e.key === "Escape" && !pop.hidden) {
         pop.hidden = true;
         trig.setAttribute("aria-expanded", "false");
+        trig.focus();
       }
     });
 

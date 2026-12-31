@@ -49,8 +49,21 @@ ROLE_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "modal": {"manageable": False, "stageable": False, "minimizable": False, "closable": True},
 }
 
-MODAL_CLASSES = frozenset({"zenity", "kdialog"})
-MODAL_CLASS_PREFIXES = ("xdg-desktop-portal", "org.freedesktop.impl.portal.")
+MODAL_CLASSES = frozenset({
+    "zenity",
+    "kdialog",
+    "hyprpolkitagent",
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "gcr-prompter",
+    "lxqt-policykit-agent",
+})
+MODAL_CLASS_PREFIXES = (
+    "xdg-desktop-portal",
+    "org.freedesktop.impl.portal.",
+    "pinentry",
+    "polkit-",
+)
 
 PANEL_CLASSES = frozenset({
     "chrome-127.0.0.1__embed_taskbar-default",
@@ -78,6 +91,8 @@ CHROME_CLASSES = frozenset({
     "awnix-palette",
     "awnix-keyhud",
     "awnix-osd",
+    "awnix-window-fx",
+    "awnix-right-handle",
     "awconnect",
 })
 
@@ -406,9 +421,67 @@ def _monitor_logical_rect(mon: Optional[Mapping[str, Any]]) -> Tuple[int, int, i
     raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
     mw = max(320, int(round(float(raw_w or 1920) / sc)))
     mh = max(240, int(round(float(raw_h or 1080) / sc)))
-    res_raw = mon.get("reserved") or [8, 32, 0, 56]
+    res_raw = mon.get("reserved")
+    if not isinstance(res_raw, (list, tuple)) or len(res_raw) == 0:
+        res_raw = [8, 32, 0, 56]
     res = [int(res_raw[i]) if i < len(res_raw) else 0 for i in range(4)]
     return (int(mon.get("x") or 0), int(mon.get("y") or 0), mw, mh, res)
+
+
+def find_monitor_for_point(
+    x: int,
+    y: int,
+    monitors: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[Mapping[str, Any]]:
+    """Return the monitor containing logical point `(x, y)` or nearest monitor if none contains it."""
+    mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    if not mons:
+        return None
+    px, py = int(x), int(y)
+    for m in mons:
+        mx, my, mw, mh, _res = _monitor_logical_rect(m)
+        if mx <= px < (mx + mw) and my <= py < (my + mh):
+            return m
+    # Nearest monitor center fallback when point is outside all monitor bounds (e.g. unplugged display)
+    def _dist_sq(m: Mapping[str, Any]) -> float:
+        mx, my, mw, mh, _ = _monitor_logical_rect(m)
+        cx = mx + mw * 0.5
+        cy = my + mh * 0.5
+        return (px - cx) ** 2 + (py - cy) ** 2
+
+    return min(mons, key=_dist_sq)
+
+
+def find_monitor_for_client(
+    client: Optional[Mapping[str, Any]],
+    monitors: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Optional[Mapping[str, Any]]:
+    """Resolve the best monitor for a Hyprland `client` (by monitor id, active rect center, or focused)."""
+    mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    if not mons:
+        return None
+    if isinstance(client, Mapping):
+        mon_val = client.get("monitor")
+        if mon_val is not None and not isinstance(mon_val, bool):
+            for m in mons:
+                if isinstance(mon_val, int) and m.get("id") == mon_val:
+                    return m
+                if isinstance(mon_val, str) and (
+                    str(m.get("name") or "") == mon_val or str(m.get("id") or "") == mon_val
+                ):
+                    return m
+        at = client.get("at")
+        sz = client.get("size")
+        if isinstance(at, (list, tuple)) and len(at) >= 2:
+            try:
+                cx = int(at[0] or 0) + (int(sz[0] or 0) // 2 if isinstance(sz, (list, tuple)) and len(sz) >= 1 else 0)
+                cy = int(at[1] or 0) + (int(sz[1] or 0) // 2 if isinstance(sz, (list, tuple)) and len(sz) >= 2 else 0)
+                hit = find_monitor_for_point(cx, cy, mons)
+                if hit is not None:
+                    return hit
+            except (TypeError, ValueError):
+                pass
+    return next((m for m in mons if m.get("focused")), mons[0])
 
 
 def work_area(
@@ -418,12 +491,27 @@ def work_area(
     strip_width: int = 226,
     zen: bool = False,
     top_bar_h: int = 32,
+    monitor_id: Optional[int] = None,
+    monitor_name: Optional[str] = None,
+    point: Optional[Tuple[int, int]] = None,
+    client: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[int, int, int, int]:
-    """Compute logical `(wx, wy, ww, wh)` usable work area on the focused monitor."""
+    """Compute logical `(wx, wy, ww, wh)` usable work area on the target or focused monitor."""
     mons = monitors if monitors is not None else (hypr_json(["monitors"]) or [])
-    mon = next((m for m in mons if isinstance(m, Mapping) and m.get("focused")), None)
-    if mon is None and mons:
-        mon = mons[0] if isinstance(mons[0], Mapping) else None
+    valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
+    mon: Optional[Mapping[str, Any]] = None
+    if monitor_id is not None:
+        mon = next((m for m in valid_mons if m.get("id") == monitor_id), None)
+    if mon is None and monitor_name:
+        mon = next((m for m in valid_mons if str(m.get("name") or "") == monitor_name), None)
+    if mon is None and point is not None:
+        mon = find_monitor_for_point(point[0], point[1], valid_mons)
+    if mon is None and client is not None:
+        mon = find_monitor_for_client(client, valid_mons)
+    if mon is None:
+        mon = next((m for m in valid_mons if m.get("focused")), None)
+    if mon is None and valid_mons:
+        mon = valid_mons[0]
     if mon is None:
         return (8, 40, 1904, 1092)
     mx, my, mw, mh, res = _monitor_logical_rect(mon)
@@ -439,6 +527,417 @@ def work_area(
     rx1 = max(8, res[2])
     ry1 = max(68, bot_res + 12) if bot_res >= 48 else max(8, bot_res + 8)
     return (mx + rx0, my + ry0, max(320, mw - rx0 - rx1), max(240, mh - ry0 - ry1))
+
+
+def clamp_window_rect(
+    rect: Tuple[int, int, int, int],
+    work_rect: Tuple[int, int, int, int],
+    *,
+    min_w: int = 240,
+    min_h: int = 160,
+    margin: int = 0,
+    allow_partial: bool = False,
+) -> Tuple[int, int, int, int]:
+    """Clamp `(x, y, w, h)` cleanly into `work_rect` so zero windows ever spawn or drift off-screen."""
+    rx, ry, rw, rh = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    wx, wy, ww, wh = (int(work_rect[0]), int(work_rect[1]), max(160, int(work_rect[2])), max(120, int(work_rect[3])))
+    pad = max(0, int(margin))
+    avail_w = max(160, ww - pad * 2)
+    avail_h = max(120, wh - pad * 2)
+    eff_min_w = min(max(120, int(min_w)), avail_w)
+    eff_min_h = min(max(96, int(min_h)), avail_h)
+
+    cw = max(eff_min_w, min(avail_w, rw))
+    ch = max(eff_min_h, min(avail_h, rh))
+
+    if allow_partial:
+        min_vis_x = min(160, max(80, cw // 2))
+        min_vis_y = min(100, max(64, ch // 2))
+        min_x = wx - max(0, int(cw * 0.40))
+        max_x = wx + ww - min_vis_x
+        if max_x < min_x:
+            min_x = max_x = wx + pad
+        min_y = wy
+        max_y = max(wy, wy + wh - min_vis_y)
+    else:
+        min_x = wx + pad
+        max_x = max(min_x, wx + ww - pad - cw)
+        min_y = wy + pad
+        max_y = max(min_y, wy + wh - pad - ch)
+
+    cx = max(min_x, min(max_x, rx))
+    cy = max(min_y, min(max_y, ry))
+    return (cx, cy, cw, ch)
+
+
+def is_rect_offscreen(
+    rect: Tuple[int, int, int, int],
+    monitors: Sequence[Mapping[str, Any]],
+    *,
+    min_visible_px: int = 64,
+) -> bool:
+    """Return True if `(x, y, w, h)` lacks at least `min_visible_px` visible intersection on any monitor."""
+    valid_mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    if not valid_mons:
+        return False
+    rx, ry, rw, rh = (int(rect[0]), int(rect[1]), max(1, int(rect[2])), max(1, int(rect[3])))
+    need_w = min(max(24, int(min_visible_px)), rw)
+    need_h = min(max(24, int(min_visible_px)), rh)
+    for m in valid_mons:
+        mx, my, mw, mh, res = _monitor_logical_rect(m)
+        top_bar = res[1] if len(res) > 1 else 0
+        vis_x = min(rx + rw, mx + mw) - max(rx, mx)
+        vis_y = min(ry + rh, my + mh) - max(ry, my + top_bar)
+        # Also ensure top grab-strip isn't trapped above the monitor's top bar
+        title_ok = ry >= (my + top_bar - 4) and ry <= (my + mh - 36)
+        if vis_x >= need_w and vis_y >= need_h and title_ok:
+            return False
+    return True
+
+
+def infer_surface_kind(client_or_kind: Any, *, home: Optional[Path | str] = None) -> str:
+    """Infer semantic geometry profile (`app`, `dialog`, `popover`, `utility`, `terminal`, `pip`, `media`)."""
+    if isinstance(client_or_kind, str):
+        k = client_or_kind.strip().lower()
+        if k in ("app", "dialog", "modal", "popover", "utility", "terminal", "pip", "media"):
+            return "dialog" if k == "modal" else k
+        return "app"
+    if not isinstance(client_or_kind, Mapping):
+        return "app"
+    info = classify_window(client_or_kind, home=home)
+    role = str(info.get("role") or "app")
+    if role == "modal":
+        return "dialog"
+    if client_or_kind.get("pinned"):
+        return "pip"
+    cls = str(client_or_kind.get("class") or client_or_kind.get("initialClass") or "").strip().lower()
+    title = str(client_or_kind.get("title") or client_or_kind.get("initialTitle") or "").strip().lower()
+    hay = f"{cls} {title}"
+    if any(tok in hay for tok in ("popover", "quick menu", "picker", "tooltip", "drawer")):
+        return "popover"
+    if role == "utility" or any(tok in hay for tok in ("pavucontrol", "volume", "calculator", "assistant panel", "inspector")):
+        return "utility"
+    if any(tok in hay for tok in ("aithershell", "terminal", "foot", "kitty", "ghostty", "alacritty", "wezterm", "awsh")):
+        return "terminal"
+    if any(tok in hay for tok in ("capture", "iris", "media", "mpv", "vlc", "loupe")):
+        return "media"
+    if any(tok in hay for tok in ("settings", "preferences", "confirm", "dialog", "open file", "save as")):
+        return "dialog"
+    return "app"
+
+
+def compute_default_geometry(
+    kind_or_client: Any = "app",
+    work_rect: Optional[Tuple[int, int, int, int]] = None,
+    *,
+    monitors: Optional[List[Dict[str, Any]]] = None,
+    existing_clients: Optional[Sequence[Mapping[str, Any]]] = None,
+    cascade_index: int = 0,
+    preferred_size: Optional[Tuple[int, int]] = None,
+    parent_rect: Optional[Tuple[int, int, int, int]] = None,
+    home: Optional[Path | str] = None,
+) -> Tuple[int, int, int, int]:
+    """Compute smart, optically centered, strictly on-screen `(x, y, w, h)` for any surface kind."""
+    client_arg = kind_or_client if isinstance(kind_or_client, Mapping) else None
+    wa = (
+        tuple(int(v) for v in work_rect[:4])
+        if work_rect is not None
+        else work_area(monitors=monitors, client=client_arg)
+    )
+    wx, wy, ww, wh = wa[0], wa[1], max(320, wa[2]), max(240, wa[3])
+    kind = infer_surface_kind(kind_or_client, home=home)
+
+    profiles: Dict[str, Tuple[float, float, int, int, int, int, float]] = {
+        # kind: (w_ratio, h_ratio, min_w, max_w, min_h, max_h, y_optical_bias)
+        "app": (0.78, 0.82, 720, 1440, 480, 920, 0.0),
+        "dialog": (0.42, 0.50, 420, 680, 280, 560, -0.03),
+        "popover": (0.28, 0.44, 340, 460, 260, 520, -0.02),
+        "utility": (0.36, 0.72, 420, 640, 440, 840, 0.0),
+        "terminal": (0.64, 0.68, 640, 1120, 400, 720, 0.0),
+        "media": (0.74, 0.78, 680, 1360, 460, 880, 0.0),
+        "pip": (0.34, 0.36, 360, 640, 220, 400, 0.0),
+    }
+    wr, hr, min_w, max_w, min_h, max_h, y_bias = profiles.get(kind, profiles["app"])
+    margin = 12 if kind in ("popover", "dialog", "pip") else 8
+
+    if preferred_size is not None and len(preferred_size) >= 2:
+        tw = int(preferred_size[0] or 0)
+        th = int(preferred_size[1] or 0)
+    else:
+        tw = max(min_w, min(max_w, int(round(ww * wr))))
+        th = max(min_h, min(max_h, int(round(wh * hr))))
+
+    tw = min(tw, max(160, ww - margin * 2))
+    th = min(th, max(120, wh - margin * 2))
+
+    if kind == "pip":
+        tx = wx + ww - tw - 16
+        ty = wy + 12
+    elif parent_rect is not None and len(parent_rect) >= 4 and kind in ("dialog", "popover"):
+        px, py, pw, ph = (int(parent_rect[0]), int(parent_rect[1]), int(parent_rect[2]), int(parent_rect[3]))
+        tx = px + (pw - tw) // 2
+        ty = py + (ph - th) // 2 + int(round(ph * y_bias))
+    else:
+        tx = wx + (ww - tw) // 2
+        ty = wy + (wh - th) // 2 + int(round(wh * y_bias))
+
+    # Gentle anti-stack cascade offset when multiple main/terminal windows share the exact origin
+    step = max(0, int(cascade_index))
+    if step == 0 and existing_clients and kind in ("app", "terminal", "media"):
+        origins = set()
+        for c in existing_clients:
+            if not isinstance(c, Mapping):
+                continue
+            at = c.get("at")
+            if isinstance(at, (list, tuple)) and len(at) >= 2:
+                try:
+                    origins.add((int(at[0] or 0), int(at[1] or 0)))
+                except (TypeError, ValueError):
+                    pass
+        while step < 6 and any(abs(tx + step * 28 - ox) <= 18 and abs(ty + step * 24 - oy) <= 18 for ox, oy in origins):
+            step += 1
+    if step > 0 and kind not in ("dialog", "popover", "pip"):
+        tx += (step % 6) * 28
+        ty += (step % 6) * 24
+
+    return clamp_window_rect((tx, ty, tw, th), (wx, wy, ww, wh), min_w=min(min_w, tw), min_h=min(min_h, th), margin=margin)
+
+
+SNAP_LAYOUTS = frozenset({
+    "left",
+    "right",
+    "top",
+    "bottom",
+    "center",
+    "max",
+    "left-wide",
+    "right-narrow",
+    "top-left",
+    "top-right",
+    "bottom-left",
+    "bottom-right",
+})
+
+
+def compute_snap_rect(
+    layout: str,
+    work_rect: Tuple[int, int, int, int],
+    *,
+    gap: int = 8,
+) -> Tuple[int, int, int, int]:
+    """Compute crisp, strictly on-screen `(x, y, w, h)` for any Aitherium snap/tile layout."""
+    wx, wy, ww, wh = (int(work_rect[0]), int(work_rect[1]), max(320, int(work_rect[2])), max(240, int(work_rect[3])))
+    g = max(0, int(gap))
+    key = str(layout or "center").strip().lower()
+    half_w = max(160, (ww - g) // 2)
+    half_h = max(120, (wh - g) // 2)
+
+    if key == "left":
+        rect = (wx, wy, half_w, wh)
+    elif key == "right":
+        rect = (wx + ww - half_w, wy, half_w, wh)
+    elif key == "top":
+        rect = (wx, wy, ww, half_h)
+    elif key == "bottom":
+        rect = (wx, wy + wh - half_h, ww, half_h)
+    elif key == "left-wide":
+        w_wide = max(240, int(round((ww - g) * 0.65)))
+        rect = (wx, wy, w_wide, wh)
+    elif key == "right-narrow":
+        w_wide = max(240, int(round((ww - g) * 0.65)))
+        w_nar = max(200, ww - g - w_wide)
+        rect = (wx + ww - w_nar, wy, w_nar, wh)
+    elif key == "top-left":
+        rect = (wx, wy, half_w, half_h)
+    elif key == "top-right":
+        rect = (wx + ww - half_w, wy, half_w, half_h)
+    elif key == "bottom-left":
+        rect = (wx, wy + wh - half_h, half_w, half_h)
+    elif key == "bottom-right":
+        rect = (wx + ww - half_w, wy + wh - half_h, half_w, half_h)
+    elif key == "max":
+        rect = (wx, wy, ww, wh)
+    else:
+        # "center": calm obsidian stage focus (~80% x 86%, strictly centered)
+        cw = max(480, min(ww, int(round(ww * 0.80))))
+        ch = max(320, min(wh, int(round(wh * 0.86))))
+        rect = (wx + (ww - cw) // 2, wy + (wh - ch) // 2, cw, ch)
+    return clamp_window_rect(rect, (wx, wy, ww, wh), min_w=160, min_h=120, margin=0)
+
+
+def snap_window(
+    addr: str,
+    layout: str,
+    *,
+    client: Optional[Mapping[str, Any]] = None,
+    monitors: Optional[List[Dict[str, Any]]] = None,
+    sleep_s: float = 0.02,
+    _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
+    _hypr_batch_fn: Optional[Callable[[List[str]], Any]] = None,
+    _sleep_fn: Optional[Callable[[float], Any]] = None,
+) -> Dict[str, Any]:
+    """Snap a manageable window cleanly to an Aitherium tile layout on its active monitor."""
+    clean_addr = str(addr or "").strip()
+    key = str(layout or "").strip().lower()
+    if not clean_addr:
+        return {"ok": False, "address": "", "error": "empty_address"}
+    if key not in SNAP_LAYOUTS:
+        return {"ok": False, "address": clean_addr, "error": f"unsupported_layout:{key}"}
+
+    h_json = _hypr_json_fn or hypr_json
+    h_batch = _hypr_batch_fn or hypr_batch
+    sleep_fn = _sleep_fn or time.sleep
+
+    cur_win: Optional[Mapping[str, Any]] = client
+    if cur_win is None:
+        raw_clients = h_json(["clients"]) or []
+        if isinstance(raw_clients, list):
+            cur_win = next(
+                (c for c in raw_clients if isinstance(c, Mapping) and str(c.get("address") or "").strip() == clean_addr),
+                None,
+            )
+    if cur_win is not None:
+        info = classify_window(cur_win)
+        if not info.get("manageable"):
+            return {"ok": False, "address": clean_addr, "error": f"not_manageable:{info['role']}"}
+        if is_special_workspace(cur_win):
+            return {"ok": False, "address": clean_addr, "error": "special_workspace"}
+
+    mons = monitors if monitors is not None else (h_json(["monitors"]) or [])
+    wa = work_area(monitors=mons if isinstance(mons, list) else None, client=cur_win)
+    rx, ry, rw, rh = compute_snap_rect(key, wa)
+
+    phase1: List[str] = []
+    was_fullscreen = bool(
+        cur_win is not None
+        and (int(cur_win.get("fullscreen") or 0) > 0 or int(cur_win.get("fullscreenClient") or 0) > 0)
+    )
+    was_floating = bool(cur_win.get("floating")) if cur_win is not None else False
+    if was_fullscreen:
+        phase1.append(f"dispatch focuswindow address:{clean_addr}")
+        phase1.append("dispatch fullscreenstate 0 0")
+    if not was_floating:
+        phase1.append(f"dispatch setfloating address:{clean_addr}")
+    if phase1:
+        h_batch(phase1)
+        if sleep_s > 0:
+            sleep_fn(sleep_s)
+
+    phase2: List[str] = [
+        f"dispatch resizewindowpixel exact {rw} {rh},address:{clean_addr}",
+        f"dispatch movewindowpixel exact {rx} {ry},address:{clean_addr}",
+        f"dispatch alterzorder top,address:{clean_addr}",
+        f"dispatch focuswindow address:{clean_addr}",
+    ]
+    h_batch(phase2)
+    return {
+        "ok": True,
+        "address": clean_addr,
+        "layout": key,
+        "rect": (rx, ry, rw, rh),
+        "phase1": phase1,
+        "phase2": phase2,
+    }
+
+
+def ensure_on_screen(
+    addr: str,
+    *,
+    client: Optional[Mapping[str, Any]] = None,
+    monitors: Optional[List[Dict[str, Any]]] = None,
+    _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
+    _hypr_batch_fn: Optional[Callable[[List[str]], Any]] = None,
+) -> Dict[str, Any]:
+    """Clamp an off-screen floating window safely back onto its nearest connected monitor."""
+    clean_addr = str(addr or "").strip()
+    if not clean_addr:
+        return {"ok": False, "address": "", "moved": False, "error": "empty_address"}
+    h_json = _hypr_json_fn or hypr_json
+    h_batch = _hypr_batch_fn or hypr_batch
+
+    cur_win: Optional[Mapping[str, Any]] = client
+    if cur_win is None:
+        raw_clients = h_json(["clients"]) or []
+        if isinstance(raw_clients, list):
+            cur_win = next(
+                (c for c in raw_clients if isinstance(c, Mapping) and str(c.get("address") or "").strip() == clean_addr),
+                None,
+            )
+    if cur_win is None:
+        return {"ok": False, "address": clean_addr, "moved": False, "error": "not_found"}
+
+    at = cur_win.get("at") or [0, 0]
+    sz = cur_win.get("size") or [0, 0]
+    if len(at) < 2 or len(sz) < 2:
+        return {"ok": True, "address": clean_addr, "moved": False}
+    rect = (int(at[0] or 0), int(at[1] or 0), int(sz[0] or 0), int(sz[1] or 0))
+    if rect[2] <= 0 or rect[3] <= 0:
+        return {"ok": True, "address": clean_addr, "moved": False}
+
+    mons = monitors if monitors is not None else (h_json(["monitors"]) or [])
+    valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
+    if not valid_mons or not is_rect_offscreen(rect, valid_mons):
+        return {"ok": True, "address": clean_addr, "moved": False, "rect": rect}
+
+    wa = work_area(monitors=valid_mons, client=cur_win)
+    nx, ny, nw, nh = clamp_window_rect(rect, wa, margin=8)
+    cmds = [
+        f"dispatch resizewindowpixel exact {nw} {nh},address:{clean_addr}",
+        f"dispatch movewindowpixel exact {nx} {ny},address:{clean_addr}",
+    ]
+    h_batch(cmds)
+    return {"ok": True, "address": clean_addr, "moved": True, "rect": (nx, ny, nw, nh), "cmds": cmds}
+
+
+def pick_focus_fallback(
+    clients: Sequence[Mapping[str, Any]],
+    *,
+    exclude_addr: str = "",
+    workspace_id: Optional[int] = None,
+    monitor_id: Optional[int] = None,
+    home: Optional[Path | str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Choose the cleanest next window to focus after closing/minimizing a window.
+
+    Prefers open modal/portal dialogs on the same workspace first, then the most recently
+    focused manageable user window on the same workspace (favoring the same monitor).
+    Never picks unmapped, hidden, special-workspace, or protected chrome/panel windows.
+    """
+    ex = _norm_addr(exclude_addr)
+    modals: List[Dict[str, Any]] = []
+    apps: List[Dict[str, Any]] = []
+    for c in clients or ():
+        if not isinstance(c, Mapping):
+            continue
+        if c.get("mapped") is False or c.get("hidden") is True:
+            continue
+        if is_special_workspace(c):
+            continue
+        addr = str(c.get("address") or "").strip()
+        if not addr or _norm_addr(addr) == ex:
+            continue
+        ws_id = int((c.get("workspace") or {}).get("id") or 0)
+        if workspace_id is not None and ws_id != int(workspace_id):
+            continue
+        info = classify_window(c, home=home)
+        if info["role"] == "modal":
+            modals.append(dict(c))
+        elif info.get("manageable"):
+            apps.append(dict(c))
+
+    def _sort_key(w: Mapping[str, Any]) -> Tuple[int, int, int, str]:
+        same_mon = 0 if (monitor_id is not None and w.get("monitor") == monitor_id) else 1
+        fhid = int(w.get("focusHistoryID") if w.get("focusHistoryID") is not None else 9999)
+        is_float = 0 if w.get("floating") else 1
+        return (same_mon, fhid, is_float, _norm_addr(w.get("address")))
+
+    if modals:
+        modals.sort(key=_sort_key)
+        return modals[0]
+    if apps:
+        apps.sort(key=_sort_key)
+        return apps[0]
+    return None
 
 
 # ── Extension Manifest Registry Reader & Window Classification ──────────────
@@ -1310,8 +1809,10 @@ def restore_window(
     retile_if_tile_mode: bool = True,
     focus: bool = True,
     switch_ws: bool = True,
+    ensure_onscreen: bool = True,
     home: Optional[Path | str] = None,
     clients: Optional[List[Dict[str, Any]]] = None,
+    monitors: Optional[List[Dict[str, Any]]] = None,
     active_ws: Optional[int] = None,
     sleep_s: float = 0.025,
     extra_phase2_cmds: Optional[Sequence[str]] = None,
@@ -1325,8 +1826,9 @@ def restore_window(
     """Two-phase restore out of `special:hotbar` / `special:minimized` onto a real workspace.
 
     Phase 1: `movetoworkspacesilent <dest_ws>` (+ `workspace <dest_ws>` if needed), then sleep 25ms.
-    Phase 2: `settiled` ONLY when in tile mode and non-portal/modal, `alpha 1.00 lock`,
-             and `alterzorder top` + `focuswindow` when `focus=True`.
+    Phase 2: `settiled` ONLY when in tile mode and non-portal/modal, off-screen floating clamp if
+             the previous monitor disappeared, `alpha 1.00 lock`, and `alterzorder top` + `focuswindow`
+             when `focus=True`.
     """
     clean_addr = str(addr or "").strip()
     if not clean_addr:
@@ -1384,7 +1886,7 @@ def restore_window(
     except Exception:
         pass
 
-    # Phase 2: retile ONLY in tile mode for non-portal/modal windows, restore alpha, raise & focus
+    # Phase 2: retile ONLY in tile mode for non-portal/modal windows, clamp off-screen floats, restore alpha, raise & focus
     mode = str(mode_fn() or "cascade").strip().lower()
     is_tile = mode == "tile"
     info = classify_window(cur_win, home=home) if cur_win is not None else _result("app")
@@ -1397,6 +1899,7 @@ def restore_window(
     )
 
     phase2: List[str] = []
+    clamped_rect: Optional[Tuple[int, int, int, int]] = None
     if should_retile:
         phase2.append(f"dispatch settiled address:{clean_addr}")
         # Hyprland 0.45+ `settiled` pulls an inactive-WS floating window onto the currently active WS;
@@ -1404,6 +1907,20 @@ def restore_window(
         # the now-tiled window onto `dest_ws` in the same batch!
         if not switched_ws and dest_ws != cur_active_ws:
             phase2.append(f"dispatch movetoworkspacesilent {dest_ws},address:{clean_addr}")
+    elif ensure_onscreen and cur_win is not None and cur_win.get("at") and cur_win.get("size"):
+        at = cur_win.get("at") or [0, 0]
+        sz = cur_win.get("size") or [0, 0]
+        if len(at) >= 2 and len(sz) >= 2:
+            rect = (int(at[0] or 0), int(at[1] or 0), int(sz[0] or 0), int(sz[1] or 0))
+            if rect[2] > 0 and rect[3] > 0:
+                mons = monitors if monitors is not None else (h_json(["monitors"]) or [])
+                valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
+                if valid_mons and is_rect_offscreen(rect, valid_mons):
+                    wa = work_area(monitors=valid_mons, client=cur_win)
+                    nx, ny, nw, nh = clamp_window_rect(rect, wa, margin=8)
+                    clamped_rect = (nx, ny, nw, nh)
+                    phase2.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{clean_addr}")
+                    phase2.append(f"dispatch movewindowpixel exact {nx} {ny},address:{clean_addr}")
     if extra_phase2_cmds:
         phase2.extend(str(c).strip() for c in extra_phase2_cmds if str(c or "").strip())
     phase2.append(f"dispatch setprop address:{clean_addr} alpha 1.00 lock")
@@ -1414,7 +1931,7 @@ def restore_window(
     if home is None and _hypr_batch_fn is None:
         notify_waybar_strip()
 
-    return {
+    res: Dict[str, Any] = {
         "ok": True,
         "address": clean_addr,
         "target_ws": dest_ws,
@@ -1423,20 +1940,29 @@ def restore_window(
         "phase1": phase1,
         "phase2": phase2,
     }
+    if clamped_rect is not None:
+        res["clamped_rect"] = clamped_rect
+    return res
 
 
 def close_window(
     addr: str,
     *,
     force_allow_chrome: bool = False,
+    restore_focus: bool = False,
     home: Optional[Path | str] = None,
     client: Optional[Mapping[str, Any]] = None,
+    clients: Optional[List[Dict[str, Any]]] = None,
     _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
     _hypr_batch_fn: Optional[Callable[[List[str]], Any]] = None,
     _hypr_dispatch_fn: Optional[Callable[[str, str], Any]] = None,
     _release_home_fn: Optional[Callable[[str], Any]] = None,
 ) -> Dict[str, Any]:
-    """Close a window cleanly while refusing to close protected OS chrome or panels."""
+    """Close a window cleanly while refusing to close protected OS chrome or panels.
+
+    When `restore_focus=True`, cleanly raises and focuses the next manageable window
+    (or active modal) on the same workspace so focus is never stranded on empty wallpaper.
+    """
     clean_addr = str(addr or "").strip()
     if not clean_addr:
         return {"ok": False, "address": "", "closed": False, "error": "empty_address"}
@@ -1445,20 +1971,27 @@ def close_window(
     h_batch = _hypr_batch_fn or hypr_batch
     release_fn = _release_home_fn or (lambda a: release_minimized_home(a, home=home))
 
+    all_clients: List[Dict[str, Any]] = []
+    if clients is not None:
+        all_clients = [c for c in clients if isinstance(c, dict)]
+
     cur_win: Optional[Mapping[str, Any]] = client
-    if cur_win is None:
+    if cur_win is None or (restore_focus and not all_clients):
         try:
-            raw_clients = h_json(["clients"]) or []
+            raw_clients = all_clients if all_clients else (h_json(["clients"]) or [])
             if isinstance(raw_clients, list):
-                cur_win = next(
-                    (
-                        c for c in raw_clients
-                        if isinstance(c, Mapping) and str(c.get("address") or "").strip() == clean_addr
-                    ),
-                    None,
-                )
+                all_clients = [c for c in raw_clients if isinstance(c, dict)]
+                if cur_win is None:
+                    cur_win = next(
+                        (
+                            c for c in all_clients
+                            if str(c.get("address") or "").strip() == clean_addr
+                        ),
+                        None,
+                    )
         except Exception:
-            cur_win = None
+            if cur_win is None:
+                cur_win = None
 
     info = classify_window(cur_win, home=home) if cur_win is not None else _result("app")
     if not force_allow_chrome and cur_win is not None:
@@ -1483,13 +2016,39 @@ def close_window(
         except Exception:
             pass
 
-    return {
+    next_focus_addr: Optional[str] = None
+    if restore_focus and all_clients:
+        ws_id = int((cur_win.get("workspace") or {}).get("id") or 0) if isinstance(cur_win, Mapping) else 0
+        mon_id = cur_win.get("monitor") if isinstance(cur_win, Mapping) and isinstance(cur_win.get("monitor"), int) else None
+        nxt = pick_focus_fallback(
+            all_clients,
+            exclude_addr=clean_addr,
+            workspace_id=(ws_id if ws_id > 0 else None),
+            monitor_id=mon_id,
+            home=home,
+        )
+        if nxt and nxt.get("address"):
+            next_focus_addr = str(nxt["address"])
+            focus_cmds = [
+                f"dispatch alterzorder top,address:{next_focus_addr}",
+                f"dispatch focuswindow address:{next_focus_addr}",
+            ]
+            if _hypr_dispatch_fn is not None:
+                _hypr_dispatch_fn("alterzorder", f"top,address:{next_focus_addr}")
+                _hypr_dispatch_fn("focuswindow", f"address:{next_focus_addr}")
+            else:
+                h_batch(focus_cmds)
+
+    res: Dict[str, Any] = {
         "ok": True,
         "address": clean_addr,
         "closed": True,
         "role": info["role"],
         "extension_id": info["extension_id"],
     }
+    if next_focus_addr:
+        res["focus_restored_to"] = next_focus_addr
+    return res
 
 
 def focus_or_raise(
@@ -1498,8 +2057,10 @@ def focus_or_raise(
     move_to_active_ws: bool = False,
     switch_to_window_ws: bool = False,
     retile_if_tile_mode: bool = True,
+    ensure_onscreen: bool = True,
     home: Optional[Path | str] = None,
     clients: Optional[List[Dict[str, Any]]] = None,
+    monitors: Optional[List[Dict[str, Any]]] = None,
     active_ws: Optional[int] = None,
     _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
     _hypr_batch_fn: Optional[Callable[[List[str]], Any]] = None,
@@ -1548,8 +2109,10 @@ def focus_or_raise(
             target_ws=(cur_active_ws if move_to_active_ws else None),
             retile_if_tile_mode=retile_if_tile_mode,
             focus=True,
+            ensure_onscreen=ensure_onscreen,
             home=home,
             clients=all_clients,
+            monitors=monitors,
             active_ws=cur_active_ws,
             _hypr_json_fn=h_json,
             _hypr_batch_fn=h_batch,
@@ -1564,6 +2127,7 @@ def focus_or_raise(
     ws_id = int((cur_win.get("workspace") or {}).get("id") or cur_active_ws)
     target_ws = cur_active_ws
     cmds: List[str] = []
+    clamped_rect: Optional[Tuple[int, int, int, int]] = None
     if move_to_active_ws and ws_id != cur_active_ws:
         cmds.append(f"dispatch movetoworkspacesilent {cur_active_ws},address:{clean_addr}")
         target_ws = cur_active_ws
@@ -1572,6 +2136,21 @@ def focus_or_raise(
         target_ws = ws_id
     elif ws_id > 0:
         target_ws = ws_id
+
+    if ensure_onscreen and cur_win.get("floating") and cur_win.get("at") and cur_win.get("size"):
+        at = cur_win.get("at") or [0, 0]
+        sz = cur_win.get("size") or [0, 0]
+        if len(at) >= 2 and len(sz) >= 2:
+            rect = (int(at[0] or 0), int(at[1] or 0), int(sz[0] or 0), int(sz[1] or 0))
+            if rect[2] > 0 and rect[3] > 0:
+                mons = monitors if monitors is not None else (h_json(["monitors"]) or [])
+                valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
+                if valid_mons and is_rect_offscreen(rect, valid_mons):
+                    wa = work_area(monitors=valid_mons, client=cur_win)
+                    nx, ny, nw, nh = clamp_window_rect(rect, wa, margin=8)
+                    clamped_rect = (nx, ny, nw, nh)
+                    cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{clean_addr}")
+                    cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{clean_addr}")
 
     cmds.append(f"dispatch alterzorder top,address:{clean_addr}")
     cmds.append(f"dispatch focuswindow address:{clean_addr}")
@@ -1589,10 +2168,13 @@ def focus_or_raise(
                 cmds.append(f"dispatch alterzorder top,address:{oaddr}")
 
     h_batch(cmds)
-    return {
+    out: Dict[str, Any] = {
         "ok": True,
         "address": clean_addr,
         "target_ws": target_ws,
         "restored_from_special": False,
         "cmds": cmds,
     }
+    if clamped_rect is not None:
+        out["clamped_rect"] = clamped_rect
+    return out

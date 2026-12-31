@@ -67,18 +67,20 @@ TERMINAL_WINDOW_CLASSES = frozenset(
 
 OBSIDIAN = {
     "deep": "#07080B",
+    "base": "#090B10",
     "surface": "#0C0E13",
-    "elevated": "#11151E",
-    "hover": "#161C28",
-    "border": "#1B2232",
-    "border_focus": "#2A364F",
-    "accent": "#E2E8F0",
+    "elevated": "#141824",
+    "hover": "#181E2C",
+    "border": "#1E2536",
+    "border_focus": "#32415E",
+    "accent": "#38BDF8",
     "accent_alt": "#64748B",
     "good": "#34D399",
-    "warn": "#F59E0B",
-    "fg": "#EDEFF5",
-    "muted": "#7C869B",
-    "dim": "#525C70",
+    "warn": "#F5A642",
+    "danger": "#F87171",
+    "fg": "#F1F5F9",
+    "muted": "#94A3B8",
+    "dim": "#7B8BA1",
 }
 
 PREFIXES = {
@@ -1141,39 +1143,800 @@ def search_files(
     return [t[2] for t in scored[:cap]]
 
 
-def fuzzy_score(term: str, title: str, subtitle: str = "", keywords: str = "") -> int:
-    """Higher is better; 0 means no match."""
+_PRIMARY_TITLE_SPLIT_RE = re.compile(r"\s+[—–-]\s+|\s*\(")
+_WORD_BOUNDARY_SPLIT_RE = re.compile(r"[\s,;:/_—–()-]+")
+_RAW_PORT_PAREN_RE = re.compile(
+    r"\s*\((?:(?:Local|Command|Media|Live)\s+)?(?::\d{3,5}(?:/[^\s,)]+)?(?:\s*/\s*(?::\d{3,5}(?:/[^\s,)]+)?|awnix-[a-z0-9_-]+))*|(?:https?://)?127\.0\.0\.1:\d{3,5}[^\s)]*)\)",
+    re.IGNORECASE,
+)
+_INLINE_PORT_TAG_RE = re.compile(r"\s*\((?::\d{3,5})\s*[—–-]\s*([^)]+)\)")
+_VIA_PORT_RE = re.compile(r"\s+(?:via|on|at)\s+(?:https?://)?(?:127\.0\.0\.1|localhost)?:\d{3,5}(?:/[^\s,)]*)?", re.IGNORECASE)
+_BARE_PORT_RE = re.compile(r"(?:https?://)?(?:127\.0\.0\.1|localhost)?:\d{3,5}(?:/[a-z0-9_#./-]*)?", re.IGNORECASE)
+_KEYWORD_PAREN_RE = re.compile(r"\s*\([a-z0-9_ .-]+(?:,\s*[a-z0-9_ .:/-]+){2,}\)\s*$", re.IGNORECASE)
+_CLI_FLAG_PAREN_RE = re.compile(r"\s*\((?:awnix-[a-z0-9_-]+|awdesk)(?:\s+[a-z0-9_.-]+|\s+--[a-z0-9_-]+)*\)", re.IGNORECASE)
+_SHORTCUT_MOD_TOKENS = ("Super+", "Alt+", "Ctrl+", "Shift+")
+_SHORTCUT_SINGLE_KEYS = frozenset({"Print", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"})
+
+
+def _acronym_initials(text: str) -> str:
+    """Build acronym initials from word starts and CamelCase boundaries (e.g. AitherShell -> as)."""
+    words = [w for w in _WORD_BOUNDARY_SPLIT_RE.split(text) if w]
+    chars: List[str] = []
+    for w in words:
+        chars.append(w[0].lower())
+        for idx in range(1, len(w)):
+            if w[idx].isupper() and w[idx - 1].islower():
+                chars.append(w[idx].lower())
+    return "".join(chars)
+
+
+def fuzzy_score(
+    term: str,
+    title: str,
+    subtitle: str = "",
+    keywords: str = "",
+    *,
+    recent_score: float = 0.0,
+) -> int:
+    """Rank launcher match with strict priority: exact > prefix > recent > fuzzy.
+
+    Higher is better; 0 means no match.
+    """
     q = (term or "").strip().lower()
     if not q:
         return 1
-    t = title.lower()
-    s = subtitle.lower()
-    k = (keywords or "").lower()
+    raw_title = str(title or "")
+    t = raw_title.lower()
+    s = str(subtitle or "").lower()
+    k = str(keywords or "").lower()
     hay = f"{t} {s} {k}".strip()
+    primary = _PRIMARY_TITLE_SPLIT_RE.split(t, maxsplit=1)[0].strip()
+    len_pen = min(len(t), 160)
+
+    base = 0
     if t == q:
-        return 1000
-    if t.startswith(q):
-        return 800 - len(t)
-    idx = t.find(q)
-    if idx >= 0:
-        return 600 - idx * 4 - len(t)
-    if q in hay:
-        return 400 - len(t)
-    # Multi-word token match across title, subtitle & .desktop Keywords/Categories
-    tokens = [tok for tok in re.split(r"[\s,;:/_-]+", q) if tok]
-    if len(tokens) > 1 and all(tok in hay for tok in tokens):
-        title_hits = sum(1 for tok in tokens if tok in t)
-        return max(120, 340 + title_hits * 35 - len(t))
-    # Ordered subsequence match on title
-    ti = 0
-    gaps = 0
-    for ch in q:
-        pos = t.find(ch, ti)
-        if pos < 0:
-            return 0
-        gaps += pos - ti
-        ti = pos + 1
-    return max(10, 250 - gaps * 3 - len(t))
+        base = 10000
+    elif primary and primary == q:
+        base = 9500 - min(len(t), 80)
+    elif t.startswith(q):
+        base = 8000 - len_pen
+    else:
+        # Word-boundary prefix in title (e.g. "sett" -> "Desktop & Appliance Settings")
+        word_pos = -1
+        for m in re.finditer(r"(?:^|[\s,;:/_—–(-])" + re.escape(q), t):
+            word_pos = m.start()
+            break
+        if word_pos >= 0:
+            base = 5200 - min(word_pos * 10, 320) - len_pen
+        else:
+            idx = t.find(q)
+            if idx >= 0:
+                base = 4400 - min(idx * 8, 320) - len_pen
+            else:
+                # CamelCase / word-initial acronym match (e.g. "cc" -> "Control Center", "as" -> "AitherShell")
+                q_compact = re.sub(r"\s+", "", q)
+                if len(q_compact) >= 2 and q_compact.isalnum():
+                    acro = _acronym_initials(raw_title)
+                    if acro.startswith(q_compact):
+                        base = 4150 - len_pen
+                    elif q_compact in acro:
+                        base = 3850 - len_pen
+                if base == 0 and q in hay:
+                    base = 3400 - len_pen
+                if base == 0:
+                    tokens = [tok for tok in re.split(r"[\s,;:/_-]+", q) if tok]
+                    if len(tokens) > 1 and all(tok in hay for tok in tokens):
+                        title_hits = sum(1 for tok in tokens if tok in t)
+                        base = min(3800, max(1600, 2600 + title_hits * 220 - len_pen))
+                if base == 0:
+                    # Ordered subsequence fuzzy match on title with consecutive-streak & boundary bonuses
+                    ti = 0
+                    gaps = 0
+                    streak = 0
+                    bonus = 0
+                    q_seq = q_compact if q_compact else q
+                    matched = True
+                    for ch in q_seq:
+                        pos = t.find(ch, ti)
+                        if pos < 0:
+                            matched = False
+                            break
+                        if pos == ti and ti > 0:
+                            streak += 1
+                            bonus += 18 * min(streak, 4)
+                        else:
+                            streak = 0
+                            gaps += pos - ti
+                        if pos == 0 or t[pos - 1] in " -_/:(—–":
+                            bonus += 24
+                        ti = pos + 1
+                    if matched:
+                        base = max(1000, min(2550, 1750 + bonus - gaps * 12 - len_pen))
+
+    if base <= 0:
+        return 0
+
+    rs = max(0.0, float(recent_score or 0.0))
+    if rs > 0.0:
+        if base >= 9400:
+            return base + min(200, int(rs * 40))
+        if base >= 7600:
+            return min(8400, base + min(260, int(rs * 50)))
+        # Promote any recent fuzzy/word/keyword match strictly above non-recent fuzzy (<=5200)
+        # while staying strictly below title prefix matches (>=7840).
+        recent_bonus = min(900, int(rs * 180))
+        return min(7450, 5800 + recent_bonus + int((base - 1000) * 0.18))
+    return base
+
+
+def _score_rank_tier(score: int) -> int:
+    """Return coarse ranking tier: 4=exact, 3=prefix, 2=recent, 1=fuzzy, 0=none."""
+    if score >= 9400:
+        return 4
+    if score >= 7600:
+        return 3
+    if score >= 5800:
+        return 2
+    if score > 0:
+        return 1
+    return 0
+
+
+def split_shortcut_tokens(shortcut: str) -> List[str]:
+    """Split a shortcut label like 'Super+Shift+S' or 'SUPER + /' into crisp keycap labels."""
+    raw = (shortcut or "").strip()
+    if not raw:
+        return []
+    # Preserve literal '+' key when formatted as 'Super++' or 'Super + +'
+    norm = raw.replace(" + ", "\x00")
+    if "\x00" in norm:
+        parts = [p.strip() for p in norm.split("\x00") if p.strip()]
+    else:
+        parts = []
+        buf = ""
+        i = 0
+        while i < len(raw):
+            ch = raw[i]
+            if ch == "+" and buf:
+                parts.append(buf.strip())
+                buf = ""
+                if i + 1 < len(raw) and raw[i + 1] == "+":
+                    parts.append("+")
+                    i += 2
+                    continue
+            else:
+                buf += ch
+            i += 1
+        if buf.strip():
+            parts.append(buf.strip())
+    pretty_map = {
+        "SUPER": "Super",
+        "SHIFT": "Shift",
+        "CTRL": "Ctrl",
+        "CONTROL": "Ctrl",
+        "ALT": "Alt",
+        "RETURN": "Enter",
+        "ESCAPE": "Esc",
+        "SPACE": "Space",
+        "CAPSLOCK": "Caps",
+        "PRINT": "Print",
+    }
+    return [pretty_map.get(p.upper(), p) for p in parts if p]
+
+
+def _scrub_display_noise(text: str, *, strip_keywords: bool = False) -> str:
+    s = (text or "").strip()
+    if not s:
+        return ""
+    if strip_keywords:
+        s = _KEYWORD_PAREN_RE.sub("", s)
+    s = _INLINE_PORT_TAG_RE.sub(r" — \1", s)
+    s = _RAW_PORT_PAREN_RE.sub("", s)
+    s = _CLI_FLAG_PAREN_RE.sub("", s)
+    s = _VIA_PORT_RE.sub("", s)
+    s = _BARE_PORT_RE.sub("", s)
+    # Clean leftover punctuation / empty parens / dangling separators
+    s = re.sub(r"\(\s*[/,·•—–-]*\s*\)", "", s)
+    s = re.sub(r"\(\s*[/,·•—–-]+\s*", "(", s)
+    s = re.sub(r"\s*[/,·•—–-]+\s*\)", ")", s)
+    s = re.sub(r"\(\s+", "(", s)
+    s = re.sub(r"\s+\)", ")", s)
+    s = re.sub(r"\s+,", ",", s)
+    s = re.sub(r",\s*,+", ",", s)
+    s = re.sub(r"\s+/\s+/\s+", " / ", s)
+    s = re.sub(r"\s{2,}", " ", s)
+    return s.strip(" —–-,")
+
+
+def extract_shortcut_and_clean_copy(title: str, subtitle: str = "") -> Tuple[str, str, str]:
+    """Extract keyboard shortcut badge and clean raw :port/keyword noise for display.
+
+    Returns ``(display_title, display_subtitle, shortcut_str)``.
+    """
+    disp_title = (title or "").strip()
+    disp_sub = (subtitle or "").strip()
+    kbd = ""
+
+    # 1. Leading `[Super + X]` from bindings.toml items
+    if disp_sub.startswith("[") and "]" in disp_sub:
+        end_b = disp_sub.find("]")
+        kbd = disp_sub[1:end_b].replace(" + ", "+").strip()
+        disp_sub = disp_sub[end_b + 1 :].strip()
+        # Strip trailing `#bind_id` tag from user-facing subtitle
+        disp_sub = re.sub(r"^#[a-z0-9_.-]+$", "", disp_sub, flags=re.IGNORECASE).strip()
+    else:
+        # 2. Trailing `(Super+...)` / `(Alt+...)` / `(Print)` from subtitle or title
+        for is_sub, src in ((True, disp_sub), (False, disp_title)):
+            if "(" in src and src.endswith(")"):
+                lp = src.rfind("(")
+                cand = src[lp + 1 : -1].strip()
+                # Handle mixed parentheticals like "(:8362 multi-tab terminal, Super+Enter)"
+                comma_segs = [seg.strip() for seg in cand.split(",") if seg.strip()]
+                kbd_segs: List[str] = []
+                keep_segs: List[str] = []
+                for seg in comma_segs:
+                    parts = [p.strip() for p in seg.split("/") if p.strip()]
+                    if any(
+                        any(m in p for m in _SHORTCUT_MOD_TOKENS) or p in _SHORTCUT_SINGLE_KEYS
+                        for p in parts
+                    ):
+                        kbd_segs.append(parts[0] if parts else seg)
+                    else:
+                        keep_segs.append(seg)
+                if kbd_segs:
+                    kbd = kbd_segs[0]
+                    prefix = src[:lp].rstrip(" —–-").strip()
+                    cleaned = f"{prefix} ({', '.join(keep_segs)})" if keep_segs else prefix
+                    if is_sub:
+                        disp_sub = cleaned
+                    else:
+                        disp_title = cleaned
+                    break
+
+    # 3. Clean raw port numbers, internal CLI flags, and hidden search keyword lists from display copy
+    disp_title = _scrub_display_noise(disp_title, strip_keywords=False)
+    disp_sub = _scrub_display_noise(disp_sub, strip_keywords=True)
+
+    return disp_title, disp_sub, kbd
+
+
+def build_empty_state_actions(term: str) -> List[Dict[str, str]]:
+    """Return helpful keyboard-selectable fallback actions when no catalog item matches."""
+    q = (term or "").strip()
+    if not q:
+        return []
+    return [
+        {
+            "id": "fallback:ask",
+            "title": f"Ask Aither: {q}",
+            "subtitle": "Send this query to your local Aither assistant with active context",
+            "badge": "ASK",
+            "kind": "fallback-ask",
+            "term": q,
+        },
+        {
+            "id": "fallback:files",
+            "title": f"Search files for “{q}”",
+            "subtitle": "Switch to fast home-directory file search (/ prefix)",
+            "badge": "FILE",
+            "kind": "fallback-files",
+            "term": q,
+        },
+        {
+            "id": "fallback:cmd",
+            "title": f"Run “{q}” in AitherShell",
+            "subtitle": "Execute directly as a shell command (> prefix)",
+            "badge": "CMD",
+            "kind": "fallback-cmd",
+            "term": q,
+        },
+    ]
+
+
+def _is_reduce_motion_enabled(home: Optional[Path] = None) -> bool:
+    """Respect desktop.json reduce_motion / reduced_motion preference."""
+    h = home or Path.home()
+    for rel in (".config/awnix/desktop.json", ".config/aither/desktop.json"):
+        p = h / rel
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict) and (d.get("reduce_motion") or d.get("reduced_motion")):
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def build_palette_css(pal: Optional[Dict[str, str]] = None, *, reduce_motion: bool = False) -> str:
+    """Generate canonical Obsidian DarkGlass CSS (radii 6/8/12/16/999px, WCAG AA+ contrast)."""
+    p = pal if pal is not None else read_theme_palette()
+    trans = "none" if reduce_motion else "background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1)"
+    dr = p.get("deep_r", "7")
+    dg = p.get("deep_g", "8")
+    db = p.get("deep_b", "11")
+    ar12 = p.get("accent_rgba_12", "rgba(56, 189, 248, 0.14)")
+    ar22 = p.get("accent_rgba_22", "rgba(56, 189, 248, 0.22)")
+    ar42 = p.get("accent_rgba_42", "rgba(56, 189, 248, 0.45)")
+    return f"""
+    window.awnix-palette-win,
+    window.awnix-palette-win * {{
+        outline: none;
+        outline-width: 0px;
+        box-shadow: none;
+        background-image: none;
+    }}
+    window.awnix-palette-win {{
+        background-color: transparent;
+    }}
+    .obsidian-shell {{
+        background-color: rgba({dr}, {dg}, {db}, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-top: 2px solid {p['accent']};
+        border-radius: 16px;
+        color: {p['fg']};
+        font-family: "Inter", "Noto Sans", sans-serif;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 64px rgba(0, 0, 0, 0.78);
+    }}
+    .obsidian-titlebar {{
+        background-color: rgba(12, 14, 19, 0.94);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        border-top-left-radius: 16px;
+        border-top-right-radius: 16px;
+        padding: 7px 14px;
+        min-height: 40px;
+    }}
+    .obsidian-brand {{
+        color: {p['accent']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        padding: 0 6px 0 2px;
+    }}
+    .obsidian-vsep {{
+        background-color: rgba(255, 255, 255, 0.09);
+        min-width: 1px;
+        margin: 4px 4px;
+    }}
+    button.nav-tab {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 26px;
+        font-size: 11.5px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.nav-tab:hover {{
+        background-color: {p['elevated']};
+        border-color: rgba(255, 255, 255, 0.09);
+        color: {p['fg']};
+    }}
+    button.nav-tab:focus-visible {{
+        border-color: {p['accent']};
+    }}
+    button.nav-tab-active {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 26px;
+        font-size: 11.5px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.obsidian-win-btn {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 0;
+        min-width: 28px;
+        min-height: 26px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.obsidian-win-btn:hover {{
+        background-color: {p['elevated']};
+        border-color: rgba(255, 255, 255, 0.18);
+        color: {p['fg']};
+    }}
+    button.obsidian-win-btn:focus-visible {{
+        border-color: {p['accent']};
+    }}
+    .obsidian-top {{
+        background-color: rgba(9, 11, 16, 0.94);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        padding: 10px 16px;
+    }}
+    .obsidian-subbar {{
+        background-color: rgba(9, 11, 16, 0.90);
+        border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+        padding: 7px 16px;
+    }}
+    .obsidian-chip {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: {p['muted']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        transition: {trans};
+    }}
+    .obsidian-chip-active {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 6px;
+        padding: 3px 8px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.6px;
+        transition: {trans};
+    }}
+    .obsidian-hint {{
+        color: {p['dim']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+    }}
+    button.obsidian-mode-btn {{
+        background-color: rgba(255, 255, 255, 0.05);
+        background-image: none;
+        box-shadow: none;
+        color: {p['fg']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 26px;
+        font-size: 11px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.obsidian-mode-btn:hover {{
+        background-color: rgba(255, 255, 255, 0.10);
+        border-color: rgba(255, 255, 255, 0.18);
+        color: {p['fg']};
+    }}
+    button.obsidian-mode-btn:focus-visible {{
+        border-color: {p['accent']};
+    }}
+    button.obsidian-primary-btn {{
+        background-color: {ar12};
+        background-image: none;
+        box-shadow: none;
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 26px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+        transition: {trans};
+    }}
+    button.obsidian-primary-btn:hover {{
+        background-color: {ar22};
+        border-color: {p['accent']};
+        color: #FFFFFF;
+    }}
+    button.obsidian-primary-btn:focus-visible {{
+        border-color: {p['accent']};
+    }}
+    entry.obsidian-entry,
+    entry.obsidian-entry:focus,
+    entry.obsidian-entry:focus-within,
+    entry.obsidian-entry > text {{
+        background: transparent;
+        background-color: transparent;
+        border: none;
+        outline: none;
+        box-shadow: none;
+        color: {p['fg']};
+        font-family: "Inter", "Noto Sans", sans-serif;
+        font-size: 15px;
+        font-weight: 500;
+        min-height: 30px;
+        padding: 0 4px;
+        caret-color: {p['accent']};
+    }}
+    entry.obsidian-field,
+    entry.obsidian-field:focus,
+    entry.obsidian-field:focus-within {{
+        background-color: {p['surface']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
+        padding: 4px 10px;
+        min-height: 28px;
+        color: {p['fg']};
+        font-size: 12px;
+        caret-color: {p['accent']};
+        transition: {trans};
+    }}
+    entry.obsidian-field:focus,
+    entry.obsidian-field:focus-within {{
+        border-color: {p['accent']};
+    }}
+    scrolledwindow,
+    scrolledwindow > viewport,
+    viewport,
+    list,
+    list.obsidian-list,
+    listbox,
+    textview,
+    textview > text {{
+        background: {p['deep']};
+        background-color: {p['deep']};
+        color: {p['fg']};
+    }}
+    list,
+    list.obsidian-list {{
+        padding: 6px 0 10px 0;
+    }}
+    row.group-head-row {{
+        background-color: transparent;
+        border: none;
+        padding: 8px 16px 4px 16px;
+        margin: 0;
+    }}
+    .group-head {{
+        color: {p['muted']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1.0px;
+    }}
+    .group-count {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: {p['dim']};
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 999px;
+        padding: 1px 7px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+    }}
+    row.palette-row {{
+        background-color: transparent;
+        border: 1px solid transparent;
+        border-left: 3px solid transparent;
+        padding: 7px 12px;
+        margin: 1px 10px;
+        border-radius: 8px;
+        transition: {trans};
+    }}
+    row.palette-row:hover {{
+        background-color: {p['surface']};
+        border-color: rgba(255, 255, 255, 0.09);
+        border-left-color: rgba(255, 255, 255, 0.18);
+    }}
+    row.palette-row:selected,
+    row.palette-row:selected:hover {{
+        background-color: {ar12};
+        border: 1px solid {ar42};
+        border-left: 3px solid {p['accent']};
+    }}
+    .row-badge {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: {p['muted']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 6px;
+        padding: 2px 6px;
+        min-width: 50px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }}
+    .row-badge-rolodex {{
+        background-color: rgba(255, 255, 255, 0.05);
+        color: #CBD5E1;
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 6px;
+        padding: 2px 6px;
+        min-width: 50px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }}
+    row.palette-row:selected .row-badge-rolodex,
+    row.palette-row:selected .row-badge {{
+        background-color: {ar22};
+        color: {p['accent']};
+        border-color: {ar42};
+    }}
+    button.pin-pill-on {{
+        background-color: {p['surface']};
+        color: {p['muted']};
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 6px;
+        padding: 3px 8px;
+        min-height: 24px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    button.pin-pill-off {{
+        background-color: transparent;
+        color: {p['dim']};
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 3px 8px;
+        min-height: 24px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 600;
+    }}
+    button.pin-pill-on:hover,
+    button.pin-pill-off:hover {{
+        background-color: {p['elevated']};
+        border-color: rgba(255, 255, 255, 0.18);
+        color: {p['fg']};
+    }}
+    button.row-open-btn {{
+        background-color: {p['surface']};
+        color: #CBD5E1;
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-radius: 6px;
+        padding: 3px 10px;
+        min-height: 24px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 0.4px;
+    }}
+    row.palette-row:selected button.row-open-btn,
+    button.row-open-btn:hover {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border-color: {ar42};
+    }}
+    .row-title {{
+        color: {p['fg']};
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    .row-sub {{
+        color: {p['muted']};
+        font-size: 11px;
+    }}
+    .row-kbd-cap {{
+        background-color: {p['elevated']};
+        color: #CBD5E1;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-bottom: 2px solid rgba(255, 255, 255, 0.18);
+        border-radius: 6px;
+        padding: 2px 6px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+    }}
+    .row-kbd-sep {{
+        color: {p['dim']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+    }}
+    row.palette-row:selected .row-kbd-cap {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border-color: {ar42};
+        border-bottom-color: {p['accent']};
+    }}
+    .empty-state-card {{
+        background-color: rgba(12, 14, 19, 0.85);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 12px;
+        padding: 12px 16px;
+        margin: 8px 12px 4px 12px;
+    }}
+    .empty-title {{
+        color: {p['fg']};
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    .empty-sub {{
+        color: {p['muted']};
+        font-size: 11.5px;
+    }}
+    .obsidian-output {{
+        background-color: {p['surface']};
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 12px;
+        padding: 10px 14px;
+        margin: 8px 12px;
+        color: {p['fg']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 12px;
+    }}
+    .obsidian-foot {{
+        background-color: {p['base']};
+        padding: 8px 16px;
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+        border-bottom-left-radius: 16px;
+        border-bottom-right-radius: 16px;
+        color: {p['dim']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+    }}
+    button.ring-pill {{
+        background-color: transparent;
+        color: {p['muted']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 6px;
+        padding: 3px 10px;
+        min-height: 24px;
+        font-size: 11px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.ring-pill:hover {{
+        background-color: {p['elevated']};
+        border-color: rgba(255, 255, 255, 0.18);
+        color: {p['fg']};
+    }}
+    button.ring-pill-active {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 6px;
+        padding: 3px 10px;
+        min-height: 24px;
+        font-size: 11px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    scale trough {{
+        background-color: rgba(255, 255, 255, 0.10);
+        background-image: none;
+        border: none;
+        border-radius: 6px;
+        min-height: 4px;
+    }}
+    scale highlight {{
+        background-color: {p['accent']};
+        background-image: none;
+        border: none;
+        border-radius: 6px;
+    }}
+    scale slider {{
+        background-color: #F1F5F9;
+        background-image: none;
+        border: 1px solid {ar42};
+        border-radius: 999px;
+        min-width: 14px;
+        min-height: 14px;
+        box-shadow: none;
+    }}
+    .clip-paned > separator {{
+        background-color: rgba(255, 255, 255, 0.08);
+        min-width: 1px;
+    }}
+    .clip-preview-pane {{
+        padding: 10px 12px;
+        background-color: {p['base']};
+    }}
+    scrollbar {{
+        background-color: transparent;
+        border: none;
+    }}
+    scrollbar slider {{
+        background-color: rgba(255, 255, 255, 0.18);
+        border-radius: 6px;
+        min-width: 5px;
+        min-height: 24px;
+    }}
+    """
 
 
 def cap_groups(groups: Sequence[Dict[str, Any]], cap: int = CAP) -> List[Dict[str, Any]]:
@@ -2145,6 +2908,7 @@ def search_grouped(
     cap: int = CAP,
     file_items: Optional[Sequence[Dict[str, str]]] = None,
     contextual_group: Optional[Dict[str, Any]] = None,
+    recent_scores: Optional[Dict[str, float]] = None,
 ) -> Tuple[str, str, List[Dict[str, Any]]]:
     mode, term = parse_query(query)
     if mode in ("command", "ask", "drive", "spirit", "calc", "emoji"):
@@ -2154,40 +2918,62 @@ def search_grouped(
         if not hits:
             return mode, term, []
         return mode, term, cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=max(cap, 40))
-    h_scores = _habit_scores_map() if not term else {}
-    buckets: Dict[str, List[Tuple[int, int, Dict[str, str]]]] = {}
+    h_scores: Dict[str, float] = (
+        {str(k).lower(): float(v) for k, v in recent_scores.items()}
+        if recent_scores is not None
+        else _habit_scores_map()
+    )
+    buckets: Dict[str, List[Tuple[int, float, int, Dict[str, str]]]] = {}
     order = ("Cluster Ops", "Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
-        score = fuzzy_score(term, item["title"], item.get("subtitle", ""), item.get("keywords", ""))
+        hs = max(
+            h_scores.get(str(item.get("id") or "").lower(), 0.0),
+            h_scores.get(str(item.get("title") or "").lower(), 0.0),
+        )
+        score = fuzzy_score(
+            term,
+            item["title"],
+            item.get("subtitle", ""),
+            item.get("keywords", ""),
+            recent_score=hs if term else 0.0,
+        )
         if score <= 0:
             continue
         grp = item.get("group") or "Actions"
-        buckets.setdefault(grp, []).append((score, idx, item))
+        buckets.setdefault(grp, []).append((score, hs, idx, item))
     ordered_groups = list(order) + [g for g in sorted(buckets) if g not in order and g != "Files"]
+    order_rank = {g: i for i, g in enumerate(ordered_groups)}
     raw_groups: List[Dict[str, Any]] = []
     if not term and isinstance(contextual_group, dict) and contextual_group.get("items"):
         raw_groups.append(contextual_group)
+
+    scored_non_file_groups: List[Tuple[int, int, Dict[str, Any]]] = []
     for grp in ordered_groups:
         rows = buckets.get(grp)
         if not rows:
             continue
         if not term:
             # Blend curated favorites with shared SQLite habit-graph frequency+recency scores
-            def _habit_key(tup: Tuple[int, int, Dict[str, str]]) -> Tuple[int, float, int]:
-                it = tup[2]
-                hs = max(
-                    h_scores.get(str(it.get("id") or "").lower(), 0.0),
-                    h_scores.get(str(it.get("title") or "").lower(), 0.0),
-                )
-                return (0 if it.get("favorite") else 1, -hs, tup[1])
-            rows.sort(key=_habit_key)
+            rows.sort(key=lambda tup: (0 if tup[3].get("favorite") else 1, -tup[1], tup[2]))
+            top_tier = 0
         else:
-            rows.sort(key=lambda tup: (-tup[0], 0 if tup[2].get("favorite") else 1, tup[2]["title"].lower()))
-        raw_groups.append({
-            "id": grp.lower().replace(" ", "-"),
-            "label": grp,
-            "items": [r[2] for r in rows],
-        })
+            rows.sort(key=lambda tup: (-tup[0], -tup[1], 0 if tup[3].get("favorite") else 1, tup[3]["title"].lower()))
+            top_tier = _score_rank_tier(rows[0][0])
+        scored_non_file_groups.append((
+            -top_tier,
+            order_rank.get(grp, 999),
+            {
+                "id": grp.lower().replace(" ", "-"),
+                "label": grp,
+                "items": [r[3] for r in rows],
+            },
+        ))
+
+    if term:
+        scored_non_file_groups.sort(key=lambda g: (g[0], g[1]))
+    for _t, _o, gobj in scored_non_file_groups:
+        raw_groups.append(gobj)
+
     if file_items:
         # Rank Files strictly below Rolodex / Quick Controls / Apps / Keybindings
         raw_groups.append({
@@ -2370,7 +3156,7 @@ def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
     """Return active 4-tier (HomeOS / AitherOS / UprizeOS / FAIRIES) Dark Glass tokens from desktop.json + darkglass-live.json."""
     h = home or Path.home()
     pal = dict(OBSIDIAN)
-    pal["accent"] = "#6EA8FE"
+    pal["accent"] = "#38BDF8"
     pal["kicker_brand"] = "AITHER"
     pal["kicker_glyph"] = "◈"
     try:
@@ -2383,22 +3169,22 @@ def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
                 if sh_low in ("hearth", "homeos", "home", "family", "seed"):
                     pal["accent"] = "#F4A261"
                     pal["accent_alt"] = "#E07A5F"
-                    pal["deep"] = "#040303"
-                    pal["surface"] = "#0D0A08"
+                    pal["deep"] = "#07080B"
+                    pal["surface"] = "#0C0E13"
                     pal["kicker_brand"] = "HOMEOS"
                     pal["kicker_glyph"] = "✿"
                 elif sh_low in ("uprizeos", "uprize", "activity", "enterprise"):
                     pal["accent"] = "#10B981"
                     pal["accent_alt"] = "#F97316"
-                    pal["deep"] = "#080A0C"
-                    pal["surface"] = "#141920"
+                    pal["deep"] = "#07080B"
+                    pal["surface"] = "#0C0E13"
                     pal["kicker_brand"] = "UPRIZEOS"
                     pal["kicker_glyph"] = "▲"
                 elif sh_low in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "server"):
                     pal["accent"] = "#E8B04A"
                     pal["accent_alt"] = "#38BDF8"
-                    pal["deep"] = "#040610"
-                    pal["surface"] = "#0D1228"
+                    pal["deep"] = "#07080B"
+                    pal["surface"] = "#0C0E13"
                     pal["kicker_brand"] = "FAIRIES"
                     pal["kicker_glyph"] = "✦"
     except Exception:
@@ -2427,17 +3213,30 @@ def read_theme_palette(home: Optional[Path] = None) -> Dict[str, str]:
                     pal["kicker_glyph"] = kg
     except Exception:
         pass
+    dh = pal.get("deep", "#07080B").lstrip("#")
+    if len(dh) == 6:
+        try:
+            pal["deep_r"] = str(int(dh[0:2], 16))
+            pal["deep_g"] = str(int(dh[2:4], 16))
+            pal["deep_b"] = str(int(dh[4:6], 16))
+        except ValueError:
+            pal["deep_r"], pal["deep_g"], pal["deep_b"] = "7", "8", "11"
+    else:
+        pal["deep_r"], pal["deep_g"], pal["deep_b"] = "7", "8", "11"
     ah = pal["accent"].lstrip("#")
     if len(ah) == 6:
         try:
             ar, ag, ab = int(ah[0:2], 16), int(ah[2:4], 16), int(ah[4:6], 16)
             pal["accent_rgba_12"] = f"rgba({ar}, {ag}, {ab}, 0.14)"
+            pal["accent_rgba_22"] = f"rgba({ar}, {ag}, {ab}, 0.22)"
             pal["accent_rgba_42"] = f"rgba({ar}, {ag}, {ab}, 0.45)"
         except ValueError:
             pal["accent_rgba_12"] = "rgba(56, 189, 248, 0.14)"
+            pal["accent_rgba_22"] = "rgba(56, 189, 248, 0.22)"
             pal["accent_rgba_42"] = "rgba(56, 189, 248, 0.45)"
     else:
         pal["accent_rgba_12"] = "rgba(56, 189, 248, 0.14)"
+        pal["accent_rgba_22"] = "rgba(56, 189, 248, 0.22)"
         pal["accent_rgba_42"] = "rgba(56, 189, 248, 0.45)"
     return pal
 
@@ -3250,13 +4049,13 @@ def _resolve_focused_gdk_monitor(display: Any, hypr_monitors: Optional[Sequence[
 
 
 def parse_daemon_command(raw: str) -> Tuple[str, Optional[str]]:
-    """Parse Unix socket command: 'toggle [mode]', 'show [mode]', 'hide', 'bench [mode]', or 'ping'."""
+    """Parse Unix socket command: 'toggle [mode]', 'show [mode]', 'query <text>', 'hide', 'bench [mode]', or 'ping'."""
     parts = (raw or "").strip().split(None, 1)
     if not parts:
         return ("toggle", None)
     action = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
-    if action not in ("toggle", "show", "hide", "bench", "ping"):
+    if action not in ("toggle", "show", "query", "hide", "bench", "ping"):
         return ("toggle", None)
     return (action, arg)
 
@@ -3365,7 +4164,12 @@ class PaletteSocketServer:
             pass
 
 
-def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: bool = False) -> int:
+def _run_gtk(
+    start_radial: bool = False,
+    start_mode: str = "search",
+    daemon: bool = False,
+    initial_query: str = "",
+) -> int:
     initial_page = "radial" if start_radial else (start_mode if start_mode in ("search", "radial", "rolodex", "clipboard", "notes", "voice") else "search")
     _ensure_wayland_hypr_env()
     os.environ.setdefault("GDK_DISABLE", "vulkan")
@@ -3410,411 +4214,25 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
     GLib.set_prgname("awnix-palette")
     GLib.set_application_name("Aither Launcher")
     pal = read_theme_palette()
+    reduce_motion = _is_reduce_motion_enabled()
     catalog = build_catalog()
 
-    css = f"""
-    window.awnix-palette-win,
-    window.awnix-palette-win * {{
-        outline: none;
-        outline-width: 0px;
-        box-shadow: none;
-        background-image: none;
-    }}
-    window.awnix-palette-win {{
-        background-color: transparent;
-    }}
-    .obsidian-shell {{
-        background-color: rgba(7, 8, 11, 0.96);
-        border: 1px solid rgba(255, 255, 255, 0.11);
-        border-top: 2px solid {pal['accent']};
-        border-radius: 14px;
-        color: {pal['fg']};
-        font-family: "Inter", "Noto Sans", sans-serif;
-    }}
-    .obsidian-titlebar {{
-        background-color: rgba(12, 14, 19, 0.92);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-        border-top-left-radius: 14px;
-        border-top-right-radius: 14px;
-        padding: 6px 12px;
-        min-height: 38px;
-    }}
-    .obsidian-brand {{
-        color: {pal['accent']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 11px;
-        font-weight: 700;
-        letter-spacing: 1.4px;
-        padding: 0 6px 0 2px;
-    }}
-    .obsidian-vsep {{
-        background-color: {pal['border']};
-        min-width: 1px;
-        margin: 4px 4px;
-    }}
-    button.nav-tab {{
-        background-color: transparent;
-        color: {pal['muted']};
-        border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 4px 10px;
-        min-height: 24px;
-        font-size: 11.5px;
-        font-weight: 600;
-    }}
-    button.nav-tab:hover {{
-        background-color: {pal['elevated']};
-        color: {pal['fg']};
-    }}
-    button.nav-tab-active {{
-        background-color: {pal['accent_rgba_12']};
-        color: {pal['accent']};
-        border: 1px solid {pal['accent_rgba_42']};
-        border-radius: 6px;
-        padding: 4px 10px;
-        min-height: 24px;
-        font-size: 11.5px;
-        font-weight: 600;
-    }}
-    button.obsidian-win-btn {{
-        background-color: transparent;
-        color: {pal['muted']};
-        border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 0;
-        min-width: 26px;
-        min-height: 24px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 12px;
-        font-weight: 600;
-    }}
-    button.obsidian-win-btn:hover {{
-        background-color: {pal['elevated']};
-        border-color: {pal['border_focus']};
-        color: {pal['fg']};
-    }}
-    .obsidian-top {{
-        background-color: rgba(9, 11, 16, 0.92);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-        padding: 10px 16px;
-    }}
-    .obsidian-subbar {{
-        background-color: rgba(8, 10, 15, 0.92);
-        border-bottom: 1px solid rgba(255, 255, 255, 0.09);
-        padding: 7px 16px;
-    }}
-    .obsidian-chip {{
-        background-color: rgba(255, 255, 255, 0.05);
-        color: {pal['muted']};
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 5px;
-        padding: 3px 8px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.6px;
-    }}
-    .obsidian-chip-active {{
-        background-color: rgba(255, 255, 255, 0.12);
-        color: {pal['accent']};
-        border: 1px solid rgba(255, 255, 255, 0.28);
-        border-radius: 5px;
-        padding: 3px 8px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.6px;
-    }}
-    .obsidian-hint {{
-        color: {pal['dim']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-    }}
-    button.obsidian-mode-btn {{
-        background-color: rgba(255, 255, 255, 0.05);
-        background-image: none;
-        box-shadow: none;
-        color: {pal['fg']};
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 6px;
-        padding: 4px 10px;
-        min-height: 24px;
-        font-size: 11px;
-        font-weight: 600;
-    }}
-    button.obsidian-mode-btn:hover {{
-        background-color: rgba(255, 255, 255, 0.10);
-        border-color: rgba(255, 255, 255, 0.22);
-        color: {pal['fg']};
-    }}
-    button.obsidian-primary-btn {{
-        background-color: rgba(255, 255, 255, 0.10);
-        background-image: none;
-        box-shadow: none;
-        color: {pal['accent']};
-        border: 1px solid rgba(255, 255, 255, 0.24);
-        border-radius: 6px;
-        padding: 4px 10px;
-        min-height: 24px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10.5px;
-        font-weight: 700;
-        letter-spacing: 0.4px;
-    }}
-    button.obsidian-primary-btn:hover {{
-        background-color: rgba(255, 255, 255, 0.16);
-        border-color: rgba(255, 255, 255, 0.36);
-        color: #FFFFFF;
-    }}
-    entry.obsidian-entry,
-    entry.obsidian-entry:focus,
-    entry.obsidian-entry:focus-within,
-    entry.obsidian-entry > text {{
-        background: transparent;
-        background-color: transparent;
-        border: none;
-        outline: none;
-        box-shadow: none;
-        color: {pal['fg']};
-        font-family: "Inter", "Noto Sans", sans-serif;
-        font-size: 14.5px;
-        font-weight: 500;
-        min-height: 28px;
-        padding: 0 4px;
-        caret-color: {pal['accent']};
-    }}
-    entry.obsidian-field,
-    entry.obsidian-field:focus,
-    entry.obsidian-field:focus-within {{
-        background-color: {pal['surface']};
-        border: 1px solid {pal['border']};
-        border-radius: 6px;
-        padding: 4px 10px;
-        min-height: 28px;
-        color: {pal['fg']};
-        font-size: 12px;
-        caret-color: {pal['accent']};
-    }}
-    entry.obsidian-field:focus,
-    entry.obsidian-field:focus-within {{
-        border-color: {pal['border_focus']};
-    }}
-    scrolledwindow,
-    scrolledwindow > viewport,
-    viewport,
-    list,
-    list.obsidian-list,
-    listbox,
-    textview,
-    textview > text {{
-        background: {pal['deep']};
-        background-color: {pal['deep']};
-        color: {pal['fg']};
-    }}
-    list,
-    list.obsidian-list {{
-        padding: 4px 0 8px 0;
-    }}
-    .group-head {{
-        color: {pal['dim']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.9px;
-        padding: 10px 16px 4px 16px;
-    }}
-    row.palette-row {{
-        background-color: transparent;
-        border: 1px solid transparent;
-        padding: 7px 12px;
-        margin: 1px 10px;
-        border-radius: 7px;
-    }}
-    row.palette-row:hover {{
-        background-color: {pal['surface']};
-        border-color: {pal['border']};
-    }}
-    row.palette-row:selected,
-    row.palette-row:selected:hover {{
-        background-color: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.24);
-    }}
-    .row-badge {{
-        background-color: rgba(255, 255, 255, 0.04);
-        color: {pal['muted']};
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 4px;
-        padding: 2px 6px;
-        min-width: 48px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 9.5px;
-        font-weight: 700;
-        letter-spacing: 0.5px;
-    }}
-    .row-badge-rolodex {{
-        background-color: rgba(255, 255, 255, 0.04);
-        color: #93A3B8;
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 4px;
-        padding: 2px 6px;
-        min-width: 48px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 9.5px;
-        font-weight: 700;
-        letter-spacing: 0.5px;
-    }}
-    row.palette-row:selected .row-badge-rolodex,
-    row.palette-row:selected .row-badge {{
-        background-color: rgba(255, 255, 255, 0.10);
-        color: {pal['accent']};
-        border-color: rgba(255, 255, 255, 0.26);
-    }}
-    button.pin-pill-on {{
-        background-color: {pal['surface']};
-        color: #94A3B8;
-        border: 1px solid {pal['border']};
-        border-radius: 5px;
-        padding: 3px 8px;
-        min-height: 24px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 9.5px;
-        font-weight: 600;
-    }}
-    button.pin-pill-off {{
-        background-color: transparent;
-        color: {pal['dim']};
-        border: 1px solid transparent;
-        border-radius: 5px;
-        padding: 3px 8px;
-        min-height: 24px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 9.5px;
-        font-weight: 600;
-    }}
-    button.pin-pill-on:hover,
-    button.pin-pill-off:hover {{
-        background-color: {pal['elevated']};
-        border-color: {pal['border_focus']};
-        color: {pal['fg']};
-    }}
-    button.row-open-btn {{
-        background-color: {pal['surface']};
-        color: #CBD5E1;
-        border: 1px solid {pal['border']};
-        border-radius: 5px;
-        padding: 3px 10px;
-        min-height: 24px;
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-        font-weight: 700;
-        letter-spacing: 0.4px;
-    }}
-    row.palette-row:selected button.row-open-btn,
-    button.row-open-btn:hover {{
-        background-color: rgba(255, 255, 255, 0.12);
-        color: {pal['accent']};
-        border-color: rgba(255, 255, 255, 0.28);
-    }}
-    .row-title {{
-        color: {pal['fg']};
-        font-size: 13px;
-        font-weight: 600;
-    }}
-    .row-sub {{
-        color: {pal['muted']};
-        font-size: 11px;
-    }}
-    .row-kbd {{
-        color: {pal['dim']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-        padding-left: 8px;
-    }}
-    .obsidian-output {{
-        background-color: {pal['surface']};
-        border: 1px solid {pal['border']};
-        border-radius: 6px;
-        padding: 10px 12px;
-        margin: 8px 12px;
-        color: {pal['fg']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 12px;
-    }}
-    .obsidian-foot {{
-        background-color: #080A0E;
-        padding: 7px 16px;
-        border-top: 1px solid {pal['border']};
-        border-bottom-left-radius: 12px;
-        border-bottom-right-radius: 12px;
-        color: {pal['dim']};
-        font-family: "JetBrains Mono", monospace;
-        font-size: 10px;
-    }}
-    button.ring-pill {{
-        background-color: transparent;
-        color: {pal['muted']};
-        border: 1px solid {pal['border']};
-        border-radius: 5px;
-        padding: 3px 10px;
-        min-height: 24px;
-        font-size: 11px;
-        font-weight: 600;
-    }}
-    button.ring-pill:hover {{
-        background-color: {pal['elevated']};
-        color: {pal['fg']};
-    }}
-    button.ring-pill-active {{
-        background-color: rgba(255, 255, 255, 0.12);
-        color: {pal['accent']};
-        border: 1px solid rgba(255, 255, 255, 0.28);
-        border-radius: 5px;
-        padding: 3px 10px;
-        min-height: 24px;
-        font-size: 11px;
-        font-weight: 600;
-    }}
-    scale trough {{
-        background-color: rgba(255, 255, 255, 0.10);
-        background-image: none;
-        border: none;
-        border-radius: 4px;
-        min-height: 4px;
-    }}
-    scale highlight {{
-        background-color: {pal['accent']};
-        background-image: none;
-        border: none;
-        border-radius: 4px;
-    }}
-    scale slider {{
-        background-color: #F1F5F9;
-        background-image: none;
-        border: 1px solid rgba(255, 255, 255, 0.25);
-        border-radius: 999px;
-        min-width: 14px;
-        min-height: 14px;
-        box-shadow: none;
-    }}
-    .clip-paned > separator {{
-        background-color: {pal['border']};
-        min-width: 1px;
-    }}
-    .clip-preview-pane {{
-        padding: 10px 12px;
-        background-color: #090B10;
-    }}
-    scrollbar {{
-        background-color: transparent;
-        border: none;
-    }}
-    scrollbar slider {{
-        background-color: {pal['border_focus']};
-        border-radius: 4px;
-        min-width: 5px;
-        min-height: 24px;
-    }}
-    """
+    def _theme_sig() -> Tuple[float, float, float]:
+        h = Path.home()
+        vals: List[float] = []
+        for pth in (
+            h / ".config/awnix/theme/darkglass-live.json",
+            h / ".config/awnix/desktop.json",
+            h / ".config/aither/desktop.json",
+        ):
+            try:
+                vals.append(pth.stat().st_mtime if pth.is_file() else 0.0)
+            except OSError:
+                vals.append(0.0)
+        return (vals[0], vals[1], vals[2])
+
+    last_theme_sig: List[Tuple[float, float, float]] = [_theme_sig()]
+    css = build_palette_css(pal, reduce_motion=reduce_motion)
 
     provider = Gtk.CssProvider()
     provider.load_from_data(css.encode("utf-8"))
@@ -3922,7 +4340,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
 
         stack = Gtk.Stack()
         stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-        stack.set_transition_duration(80)
+        stack.set_transition_duration(0 if reduce_motion else 80)
         stack.set_vexpand(True)
         stack.set_hexpand(True)
 
@@ -3938,7 +4356,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         entry = Gtk.Entry()
         entry.add_css_class("obsidian-entry")
         entry.set_hexpand(True)
-        entry.set_placeholder_text("Search Rolodex, apps, commands, =calc, :emoji, /files…")
+        entry.set_placeholder_text("Search apps, commands, Rolodex, =calc, :emoji, /files, ?ask…")
         prefix_hint_lbl = Gtk.Label(label="> cmd  = calc  : icon  / file  ? ask  @ spirit", xalign=1.0)
         prefix_hint_lbl.add_css_class("obsidian-hint")
         search_row.append(chip)
@@ -3953,21 +4371,45 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     return pg
             return None
 
-        def _extract_shortcut_hint(title: str, sub: str) -> Tuple[str, str]:
-            """Extract trailing `(Super+...)` or leading `[Super + ...]` into a clean right-hand kbd badge."""
-            if sub.startswith("[") and "]" in sub:
-                end_b = sub.find("]")
-                kbd = sub[1:end_b].replace(" + ", "+").strip()
-                rest = sub[end_b + 1 :].strip()
-                return rest, kbd
-            for src in (sub, title):
-                if "(" in src and src.endswith(")"):
-                    lp = src.rfind("(")
-                    cand = src[lp + 1 : -1].strip()
-                    if any(k in cand for k in ("Super+", "Alt+", "Ctrl+", "Shift+")):
-                        cleaned_sub = sub[: sub.rfind("(")].strip() if src == sub else sub
-                        return cleaned_sub, cand
-            return sub, ""
+        def _build_kbd_caps(shortcut: str) -> Optional[Gtk.Box]:
+            toks = split_shortcut_tokens(shortcut)
+            if not toks:
+                return None
+            kbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+            kbox.set_valign(Gtk.Align.CENTER)
+            for ti, tok in enumerate(toks):
+                if ti > 0:
+                    sep = Gtk.Label(label="+")
+                    sep.add_css_class("row-kbd-sep")
+                    kbox.append(sep)
+                cap = Gtk.Label(label=tok)
+                cap.add_css_class("row-kbd-cap")
+                kbox.append(cap)
+            return kbox
+
+        def _scroll_row_into_view(sw: Gtk.ScrolledWindow, lb: Gtk.ListBox, row: Optional[Gtk.ListBoxRow]) -> None:
+            if row is None:
+                return
+            vadj = sw.get_vadjustment()
+            if vadj is None:
+                return
+            try:
+                ok, rect = row.compute_bounds(lb)
+                if not ok:
+                    return
+                y_top = float(rect.origin.y)
+                y_bot = y_top + float(rect.size.height)
+                cur = float(vadj.get_value())
+                page = float(vadj.get_page_size())
+                if page <= 0:
+                    return
+                margin = 10.0
+                if y_top - margin < cur:
+                    vadj.set_value(max(0.0, y_top - margin))
+                elif y_bot + margin > cur + page:
+                    vadj.set_value(max(0.0, y_bot + margin - page))
+            except Exception:
+                pass
 
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_vexpand(True)
@@ -3987,7 +4429,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         card.append(output_lbl)
 
         foot = Gtk.Label(
-            label="↑↓ / Ctrl+N,P navigate  ·  Enter open  ·  Tab wheel  ·  Esc normal (j/k/gg/G) or close"
+            label="↑↓ / Ctrl+N,P navigate  ·  Enter run  ·  Tab wheel  ·  Ctrl+U clear  ·  Esc close"
         )
         foot.add_css_class("obsidian-foot")
         foot.set_xalign(0.0)
@@ -3996,6 +4438,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         expanded: set[str] = set()
         row_actions: List[Dict[str, Any]] = []
         file_search_gen: List[int] = [0]
+        async_op_gen: List[int] = [0]
         file_debounce_id: List[int] = [0]
         file_cancel_ev: List[Optional[threading.Event]] = [None]
         cached_file_hits: Dict[str, List[Dict[str, str]]] = {}
@@ -4012,17 +4455,43 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 file_cancel_ev[0].set()
                 file_cancel_ev[0] = None
 
-        def _render_group(grp: Dict[str, Any], first_selectable: List[Optional[Gtk.ListBoxRow]]) -> None:
+        def _append_empty_banner(title_txt: str, sub_txt: str) -> None:
             hdr = Gtk.ListBoxRow()
             hdr.set_selectable(False)
             hdr.set_activatable(False)
-            hlbl = Gtk.Label(label=f"{grp['label'].upper()}  ·  {grp['total']}", xalign=0.0)
-            hlbl.add_css_class("group-head")
-            hdr.set_child(hlbl)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            box.add_css_class("empty-state-card")
+            tl = Gtk.Label(label=title_txt, xalign=0.0)
+            tl.add_css_class("empty-title")
+            sl = Gtk.Label(label=sub_txt, xalign=0.0)
+            sl.add_css_class("empty-sub")
+            sl.set_wrap(True)
+            box.append(tl)
+            box.append(sl)
+            hdr.set_child(box)
             listbox.append(hdr)
             row_actions.append({"kind": "header"})
 
+        def _render_group(grp: Dict[str, Any], first_selectable: List[Optional[Gtk.ListBoxRow]]) -> None:
+            hdr = Gtk.ListBoxRow()
+            hdr.add_css_class("group-head-row")
+            hdr.set_selectable(False)
+            hdr.set_activatable(False)
+            hrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hlbl = Gtk.Label(label=f"◈  {grp['label'].upper()}", xalign=0.0)
+            hlbl.add_css_class("group-head")
+            hlbl.set_hexpand(True)
             is_exp = grp["id"] in expanded
+            shown_n = grp["total"] if is_exp else len(grp["shown"])
+            cnt_txt = f"{grp['total']}" if shown_n >= grp["total"] else f"{shown_n} / {grp['total']}"
+            clbl = Gtk.Label(label=cnt_txt, xalign=1.0)
+            clbl.add_css_class("group-count")
+            hrow.append(hlbl)
+            hrow.append(clbl)
+            hdr.set_child(hrow)
+            listbox.append(hdr)
+            row_actions.append({"kind": "header"})
+
             items = grp["items"] if is_exp else grp["shown"]
             for item in items:
                 r = Gtk.ListBoxRow()
@@ -4036,16 +4505,24 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 badge_lbl.set_valign(Gtk.Align.CENTER)
                 hbox.append(badge_lbl)
 
+                clean_title, clean_sub, kbd_txt = extract_shortcut_and_clean_copy(
+                    item["title"], item.get("subtitle", "")
+                )
+                raw_sub = item.get("subtitle", "")
+                if raw_sub and raw_sub != clean_sub:
+                    r.set_tooltip_text(raw_sub)
+                elif item.get("cmd"):
+                    r.set_tooltip_text(str(item["cmd"]))
+
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 vbox.set_hexpand(True)
-                t = Gtk.Label(label=item["title"], xalign=0.0)
+                t = Gtk.Label(label=clean_title or item["title"], xalign=0.0)
                 t.add_css_class("row-title")
                 t.set_single_line_mode(True)
                 if Pango is not None:
                     t.set_ellipsize(Pango.EllipsizeMode.END)
                 vbox.append(t)
 
-                clean_sub, kbd_txt = _extract_shortcut_hint(item["title"], item.get("subtitle", ""))
                 if clean_sub:
                     s = Gtk.Label(label=clean_sub, xalign=0.0)
                     s.add_css_class("row-sub")
@@ -4064,23 +4541,30 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     _eid = str(item["ext_id"])
 
                     def _on_verify_ext(_b: Any, eid: str = _eid) -> None:
+                        async_op_gen[0] += 1
+                        my_op = async_op_gen[0]
                         output_lbl.set_text(f"Verifying extension '{eid}'…")
                         output_lbl.set_visible(True)
 
                         def _vworker() -> None:
                             vres = verify_extension_preflight(eid)
-                            GLib.idle_add(lambda: (output_lbl.set_text(str(vres.get("summary") or "")), False)[1])
+
+                            def _apply_v() -> bool:
+                                if async_op_gen[0] == my_op and win.get_visible():
+                                    output_lbl.set_text(str(vres.get("summary") or ""))
+                                    output_lbl.set_visible(True)
+                                return False
+
+                            GLib.idle_add(_apply_v)
 
                         threading.Thread(target=_vworker, daemon=True).start()
 
                     vbtn.connect("clicked", _on_verify_ext)
                     hbox.append(vbtn)
 
-                if kbd_txt:
-                    kl = Gtk.Label(label=kbd_txt, xalign=1.0)
-                    kl.add_css_class("row-kbd")
-                    kl.set_valign(Gtk.Align.CENTER)
-                    hbox.append(kl)
+                kbox = _build_kbd_caps(kbd_txt)
+                if kbox is not None:
+                    hbox.append(kbox)
 
                 r.set_child(hbox)
                 listbox.append(r)
@@ -4091,7 +4575,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             if grp["more"] > 0 and not is_exp:
                 r = Gtk.ListBoxRow()
                 r.add_css_class("palette-row")
-                mlbl = Gtk.Label(label=f"Show {grp['more']} more in {grp['label']}", xalign=0.0)
+                mlbl = Gtk.Label(label=f"Show {grp['more']} more in {grp['label']}…", xalign=0.0)
                 mlbl.add_css_class("row-sub")
                 r.set_child(mlbl)
                 listbox.append(r)
@@ -4127,6 +4611,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                             return False
                         if not hits:
                             return False
+                        if any(a.get("kind", "").startswith("fallback-") for a in row_actions):
+                            populate(skip_bg_files=True)
+                            return False
                         if any(a.get("kind") == "item" and a.get("item", {}).get("group") == "Files" for a in row_actions):
                             return False
                         grp = cap_groups([{"id": "files", "label": "Files", "items": hits}], cap=CAP)[0]
@@ -4150,12 +4637,16 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             nonlocal row_actions
             if not skip_bg_files:
                 _cancel_pending_file_search()
+                async_op_gen[0] += 1
             while True:
                 child = listbox.get_first_child()
                 if child is None:
                     break
                 listbox.remove(child)
             row_actions = []
+            vadj = scrolled.get_vadjustment()
+            if vadj is not None:
+                vadj.set_value(0.0)
             raw_text = entry.get_text()
             search_clean[0] = (not raw_text) and (not expanded)
             mode, term = parse_query(raw_text)
@@ -4166,15 +4657,25 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             if mode in ("command", "ask", "drive", "spirit"):
                 prompt_hint = {
                     "command": f"Run `{term or '...'}` in AitherShell",
-                    "ask": f"Ask local model (with active context): {term or '...'}",
+                    "ask": f"Ask Aither (with active context): {term or '...'}",
                     "drive": f"Act on screen via awdive: {term or '...'}",
                     "spirit": f"Send to Spirit / awsh: {term or '...'}",
                 }[mode]
                 r = Gtk.ListBoxRow()
                 r.add_css_class("palette-row")
+                hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                badge_lbl = Gtk.Label(label=mode.upper()[:6], xalign=0.5)
+                badge_lbl.add_css_class("row-badge-rolodex")
+                badge_lbl.set_valign(Gtk.Align.CENTER)
                 lbl = Gtk.Label(label=prompt_hint, xalign=0.0)
                 lbl.add_css_class("row-title")
-                r.set_child(lbl)
+                lbl.set_hexpand(True)
+                hbox.append(badge_lbl)
+                hbox.append(lbl)
+                kbox = _build_kbd_caps("Enter")
+                if kbox is not None:
+                    hbox.append(kbox)
+                r.set_child(hbox)
                 listbox.append(r)
                 row_actions.append({"kind": "prefix", "mode": mode, "term": term})
                 listbox.select_row(r)
@@ -4204,6 +4705,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 vbox.append(sl)
                 hbox.append(badge_lbl)
                 hbox.append(vbox)
+                if res.get("ok"):
+                    kbox = _build_kbd_caps("Enter")
+                    if kbox is not None:
+                        hbox.append(kbox)
                 r.set_child(hbox)
                 listbox.append(r)
                 row_actions.append({"kind": "calc", "res": res})
@@ -4214,13 +4719,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 hits = search_emoji_picker(term, limit=40)
                 first_sel: List[Optional[Gtk.ListBoxRow]] = [None]
                 if not hits:
-                    r = Gtk.ListBoxRow()
-                    r.set_selectable(False)
-                    lbl = Gtk.Label(label="No matching emoji or Nerd Font glyphs", xalign=0.0)
-                    lbl.add_css_class("row-sub")
-                    r.set_child(lbl)
-                    listbox.append(r)
-                    row_actions.append({"kind": "header"})
+                    _append_empty_banner(
+                        f"No emoji or icons matched “{term}”",
+                        "Try :rocket, :check, :sparkle, :terminal, or :nf-dev-python",
+                    )
                     return
                 for it in hits:
                     r = Gtk.ListBoxRow()
@@ -4250,13 +4752,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
 
             if mode == "files":
                 if not term:
-                    r = Gtk.ListBoxRow()
-                    r.set_selectable(False)
-                    lbl = Gtk.Label(label="Type to search files under ~ via fd/scandir (e.g. / notes, ~ config, file:awnix)", xalign=0.0)
-                    lbl.add_css_class("row-sub")
-                    r.set_child(lbl)
-                    listbox.append(r)
-                    row_actions.append({"kind": "header"})
+                    _append_empty_banner(
+                        "Search files under your home folder",
+                        "Type a filename or folder after / or ~ (for example: / notes, ~/Downloads, file:config)",
+                    )
                     return
                 file_hits = cached_file_hits.get(term)
                 if file_hits is None:
@@ -4264,13 +4763,16 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     _schedule_bg_file_search(term, explicit=True)
                 _, _, groups = search_grouped(raw_text, catalog, file_items=file_hits)
                 if not groups:
-                    r = Gtk.ListBoxRow()
-                    r.set_selectable(False)
-                    lbl = Gtk.Label(label=f"Searching ~ for '{term}'…" if not skip_bg_files else f"No files matched '{term}'", xalign=0.0)
-                    lbl.add_css_class("row-sub")
-                    r.set_child(lbl)
-                    listbox.append(r)
-                    row_actions.append({"kind": "header"})
+                    if not skip_bg_files:
+                        _append_empty_banner(
+                            f"Searching for “{term}”…",
+                            "Scanning local folders (excluding .git and build directories)",
+                        )
+                    else:
+                        _append_empty_banner(
+                            f"No files matched “{term}”",
+                            "Try a shorter keyword or press Ctrl+U to clear your search",
+                        )
                     return
                 first_sel = [None]
                 for grp in groups:
@@ -4285,6 +4787,33 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             first_selectable: List[Optional[Gtk.ListBoxRow]] = [None]
             for grp in groups:
                 _render_group(grp, first_selectable)
+            if not groups and term:
+                _append_empty_banner(
+                    f"No direct matches for “{term}”",
+                    "Pick a fallback action below, or try prefixes: > command · = math · / files · ? Ask Aither",
+                )
+                for fb in build_empty_state_actions(term):
+                    r = Gtk.ListBoxRow()
+                    r.add_css_class("palette-row")
+                    hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                    badge_lbl = Gtk.Label(label=fb["badge"], xalign=0.5)
+                    badge_lbl.add_css_class("row-badge-rolodex")
+                    badge_lbl.set_valign(Gtk.Align.CENTER)
+                    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                    vbox.set_hexpand(True)
+                    tl = Gtk.Label(label=fb["title"], xalign=0.0)
+                    tl.add_css_class("row-title")
+                    sl = Gtk.Label(label=fb["subtitle"], xalign=0.0)
+                    sl.add_css_class("row-sub")
+                    vbox.append(tl)
+                    vbox.append(sl)
+                    hbox.append(badge_lbl)
+                    hbox.append(vbox)
+                    r.set_child(hbox)
+                    listbox.append(r)
+                    row_actions.append({"kind": fb["kind"], "term": fb["term"]})
+                    if first_selectable[0] is None:
+                        first_selectable[0] = r
             if first_selectable[0] is not None:
                 listbox.select_row(first_selectable[0])
             if not skip_bg_files and len(term) >= 3 and cached_hits is None:
@@ -4323,6 +4852,32 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             if act["kind"] == "more":
                 expanded.add(act["group_id"])
                 populate(skip_bg_files=True)
+            elif act["kind"] == "fallback-files":
+                entry.set_text(f"/ {act['term']}")
+                entry.set_position(-1)
+                entry.grab_focus()
+            elif act["kind"] == "fallback-cmd":
+                run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --cmd {shlex.quote(act['term'])}"})
+                _dismiss()
+            elif act["kind"] == "fallback-ask":
+                async_op_gen[0] += 1
+                my_op = async_op_gen[0]
+                q_term = act["term"]
+                output_lbl.set_text("Asking Aither…")
+                output_lbl.set_visible(True)
+
+                def _fb_ask_worker() -> None:
+                    ans = ask_local_model(q_term)
+
+                    def _apply_fb() -> bool:
+                        if async_op_gen[0] == my_op and win.get_visible():
+                            output_lbl.set_text(ans)
+                            output_lbl.set_visible(True)
+                        return False
+
+                    GLib.idle_add(_apply_fb)
+
+                threading.Thread(target=_fb_ask_worker, daemon=True).start()
             elif act["kind"] == "calc":
                 res = act["res"]
                 if res.get("ok"):
@@ -4335,13 +4890,22 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     _dismiss()
             elif act["kind"] == "item":
                 if act["item"].get("kind") == "extension-verify" and act["item"].get("ext_id"):
+                    async_op_gen[0] += 1
+                    my_op = async_op_gen[0]
                     eid = str(act["item"]["ext_id"])
                     output_lbl.set_text(f"Verifying extension '{eid}'…")
                     output_lbl.set_visible(True)
 
                     def _verify_worker() -> None:
                         vres = verify_extension_preflight(eid)
-                        GLib.idle_add(lambda: (output_lbl.set_text(str(vres.get("summary") or "")), False)[1])
+
+                        def _apply_ev() -> bool:
+                            if async_op_gen[0] == my_op and win.get_visible():
+                                output_lbl.set_text(str(vres.get("summary") or ""))
+                                output_lbl.set_visible(True)
+                            return False
+
+                        GLib.idle_add(_apply_ev)
 
                     threading.Thread(target=_verify_worker, daemon=True).start()
                     return
@@ -4362,15 +4926,26 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --awsh --cmd {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "ask":
-                    output_lbl.set_text("Asking local model…")
+                    async_op_gen[0] += 1
+                    my_op = async_op_gen[0]
+                    output_lbl.set_text("Asking Aither…")
                     output_lbl.set_visible(True)
 
                     def worker() -> None:
                         ans = ask_local_model(term)
-                        GLib.idle_add(lambda: (output_lbl.set_text(ans), False)[1])
+
+                        def _apply_ans() -> bool:
+                            if async_op_gen[0] == my_op and win.get_visible():
+                                output_lbl.set_text(ans)
+                                output_lbl.set_visible(True)
+                            return False
+
+                        GLib.idle_add(_apply_ans)
 
                     threading.Thread(target=worker, daemon=True).start()
                 elif mode == "drive":
+                    async_op_gen[0] += 1
+                    my_op = async_op_gen[0]
                     output_lbl.set_text("Dispatching to awdive with redacted context…")
                     output_lbl.set_visible(True)
 
@@ -4381,7 +4956,14 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                             if res.get("ok")
                             else f"awdive unavailable: {res.get('error') or 'offline'}"
                         )
-                        GLib.idle_add(lambda: (output_lbl.set_text(msg), False)[1])
+
+                        def _apply_drv() -> bool:
+                            if async_op_gen[0] == my_op and win.get_visible():
+                                output_lbl.set_text(msg)
+                                output_lbl.set_visible(True)
+                            return False
+
+                        GLib.idle_add(_apply_drv)
 
                     threading.Thread(target=drive_worker, daemon=True).start()
 
@@ -4806,8 +5388,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
         c_img_tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         c_img_markup_btn = Gtk.Button(label="✎ Markup / Annotate")
         c_img_markup_btn.add_css_class("obsidian-mode-btn")
-        c_img_web_btn = Gtk.Button(label="✦ Web Markup (:9446)")
+        c_img_web_btn = Gtk.Button(label="✦ Web Markup")
         c_img_web_btn.add_css_class("obsidian-mode-btn")
+        c_img_web_btn.set_tooltip_text("Open browser image markup studio")
         c_img_status = Gtk.Label(label="", xalign=0.0)
         c_img_status.add_css_class("row-sub")
         c_img_tools.append(c_img_markup_btn)
@@ -5809,18 +6392,24 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 deck_badge.set_valign(Gtk.Align.CENTER)
                 vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
                 vbox.set_hexpand(True)
-                tl = Gtk.Label(label=str(it.get("title") or ""), xalign=0.0)
+                raw_r_title = str(it.get("title") or "")
+                raw_r_sub = str(it.get("subtitle") or it.get("target") or "")
+                disp_r_title, disp_r_sub, _r_kbd = extract_shortcut_and_clean_copy(raw_r_title, raw_r_sub)
+                if raw_r_sub and (raw_r_sub != disp_r_sub or raw_r_title != disp_r_title):
+                    row.set_tooltip_text(raw_r_sub)
+                tl = Gtk.Label(label=disp_r_title or raw_r_title, xalign=0.0)
                 tl.add_css_class("row-title")
                 tl.set_single_line_mode(True)
                 if Pango is not None:
                     tl.set_ellipsize(Pango.EllipsizeMode.END)
-                sl = Gtk.Label(label=str(it.get("subtitle") or it.get("target") or ""), xalign=0.0)
+                sl = Gtk.Label(label=disp_r_sub, xalign=0.0)
                 sl.add_css_class("row-sub")
                 sl.set_single_line_mode(True)
                 if Pango is not None:
                     sl.set_ellipsize(Pango.EllipsizeMode.END)
                 vbox.append(tl)
-                vbox.append(sl)
+                if disp_r_sub:
+                    vbox.append(sl)
 
                 rid = str(it.get("id") or "")
                 is_fav = bool(it.get("favorite"))
@@ -5871,6 +6460,26 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                     first_row = row
             if first_row is not None:
                 r_list.select_row(first_row)
+            else:
+                empty_r = Gtk.ListBoxRow()
+                empty_r.set_selectable(False)
+                empty_r.set_activatable(False)
+                ebox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                ebox.add_css_class("empty-state-card")
+                et = Gtk.Label(
+                    label=f"No Rolodex cards matched “{q}”" if q else f"No cards in {cur_tab} yet",
+                    xalign=0.0,
+                )
+                et.add_css_class("empty-title")
+                es = Gtk.Label(
+                    label="Try switching to All, clearing the filter, or clicking + Add Card.",
+                    xalign=0.0,
+                )
+                es.add_css_class("empty-sub")
+                ebox.append(et)
+                ebox.append(es)
+                empty_r.set_child(ebox)
+                r_list.append(empty_r)
 
         def _launch_selected_rolodex(row: Optional[Gtk.ListBoxRow] = None) -> None:
             sel = row or r_list.get_selected_row()
@@ -6006,7 +6615,33 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             nbtn.connect("clicked", lambda _b, nid=nav_id: switch_page(nid))
 
         key_ctrl = Gtk.EventControllerKey()
+        key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
         vim_state = {"pending_g": False}
+        nav_order = ("search", "rolodex", "clipboard", "notes", "voice", "radial")
+        was_active = [False]
+        blur_timer_id = [0]
+        suppress_blur = [False]
+
+        def _cancel_blur_timer() -> None:
+            if blur_timer_id[0]:
+                try:
+                    GLib.source_remove(blur_timer_id[0])
+                except Exception:
+                    pass
+                blur_timer_id[0] = 0
+
+        def _jump_list(sw: Gtk.ScrolledWindow, lb: Gtk.ListBox, selectable: Sequence[int], cur_i: Optional[int], delta: int) -> None:
+            if not selectable:
+                return
+            if cur_i in selectable:
+                pos = selectable.index(cur_i)
+                tgt = selectable[max(0, min(len(selectable) - 1, pos + delta))]
+            else:
+                tgt = selectable[0] if delta >= 0 else selectable[-1]
+            row = lb.get_row_at_index(tgt)
+            if row is not None:
+                lb.select_row(row)
+                _scroll_row_into_view(sw, lb, row)
 
         def on_key(_c: Any, keyval: int, _keycode: int, state: int) -> bool:
             page = logical_page[0]
@@ -6014,6 +6649,22 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             alt_held = bool(state & Gdk.ModifierType.ALT_MASK)
             shift_held = bool(state & Gdk.ModifierType.SHIFT_MASK)
             kname = Gdk.keyval_name(keyval) or ""
+
+            # Quick tab switching via Alt+1..6 or Ctrl+1..6
+            if (alt_held or ctrl_held) and Gdk.KEY_1 <= keyval <= Gdk.KEY_6:
+                idx_tab = keyval - Gdk.KEY_1
+                if idx_tab < len(nav_order):
+                    vim_state["pending_g"] = False
+                    switch_page(nav_order[idx_tab])
+                    return True
+
+            # Ctrl+Tab / Ctrl+Shift+Tab cycles pages smoothly
+            if ctrl_held and keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+                vim_state["pending_g"] = False
+                cur_p = nav_order.index(page) if page in nav_order else 0
+                step_p = -1 if (shift_held or keyval == Gdk.KEY_ISO_Left_Tab) else 1
+                switch_page(nav_order[(cur_p + step_p) % len(nav_order)])
+                return True
 
             if page in ("rolodex", "clipboard", "notes", "voice") and (
                 (alt_held and keyval == Gdk.KEY_Left)
@@ -6031,22 +6682,38 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 return True
 
             if keyval == Gdk.KEY_Escape:
-                if page == "search" and entry.has_focus() and entry.get_text():
-                    vim_state["pending_g"] = False
-                    listbox.grab_focus()
-                    return True
-                if page == "clipboard" and c_entry.has_focus() and c_entry.get_text():
-                    vim_state["pending_g"] = False
-                    c_list.grab_focus()
+                vim_state["pending_g"] = False
+                if page == "rolodex" and r_composer.get_visible():
+                    r_composer.set_visible(False)
+                    r_entry.grab_focus()
                     return True
                 if page == "notes":
                     save_notes_ui()
                 _dismiss()
                 return True
-            if keyval == Gdk.KEY_Tab and page in ("search", "radial"):
+
+            if keyval == Gdk.KEY_Tab and not ctrl_held and page in ("search", "radial"):
                 vim_state["pending_g"] = False
                 toggle_mode()
                 return True
+
+            if ctrl_held and kname.lower() in ("u", "l"):
+                vim_state["pending_g"] = False
+                if page == "search":
+                    entry.set_text("")
+                    output_lbl.set_text("")
+                    output_lbl.set_visible(False)
+                    entry.grab_focus()
+                    return True
+                if page == "clipboard":
+                    c_entry.set_text("")
+                    c_entry.grab_focus()
+                    return True
+                if page == "rolodex":
+                    r_entry.set_text("")
+                    r_entry.grab_focus()
+                    return True
+
             if page == "radial":
                 if kname in ("1", "2", "3") and int(kname) <= len(RADIAL_RINGS):
                     ring_physics.set_detent(int(kname) - 1)
@@ -6081,6 +6748,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 selectable = list(range(len(clip_rows)))
                 sel = c_list.get_selected_row()
                 cur_i = sel.get_index() if sel is not None else None
+                if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+                    _jump_list(c_scrolled, c_list, selectable, cur_i, 5 if keyval == Gdk.KEY_Page_Down else -5)
+                    return True
                 tgt, next_g, handled = vim_nav_step(
                     kname,
                     ctrl=ctrl_held,
@@ -6096,6 +6766,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         row = c_list.get_row_at_index(tgt)
                         if row is not None:
                             c_list.select_row(row)
+                            _scroll_row_into_view(c_scrolled, c_list, row)
                     return True
                 if not c_entry.has_focus() and kname == "slash":
                     c_entry.grab_focus()
@@ -6108,6 +6779,9 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 selectable = list(range(len(rolodex_visible_rows)))
                 sel = r_list.get_selected_row()
                 cur_i = sel.get_index() if sel is not None else None
+                if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+                    _jump_list(r_scrolled, r_list, selectable, cur_i, 5 if keyval == Gdk.KEY_Page_Down else -5)
+                    return True
                 tgt, next_g, handled = vim_nav_step(
                     kname,
                     ctrl=ctrl_held,
@@ -6123,12 +6797,19 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         row = r_list.get_row_at_index(tgt)
                         if row is not None:
                             r_list.select_row(row)
+                            _scroll_row_into_view(r_scrolled, r_list, row)
                     return True
                 return False
             if page == "search":
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                    activate_row(listbox.get_selected_row())
+                    return True
                 selectable = [i for i, act in enumerate(row_actions) if act.get("kind") != "header"]
                 sel = listbox.get_selected_row()
                 cur_i = sel.get_index() if sel is not None else None
+                if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_Page_Up):
+                    _jump_list(scrolled, listbox, selectable, cur_i, 5 if keyval == Gdk.KEY_Page_Down else -5)
+                    return True
                 tgt, next_g, handled = vim_nav_step(
                     kname,
                     ctrl=ctrl_held,
@@ -6144,20 +6825,61 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         row = listbox.get_row_at_index(tgt)
                         if row is not None:
                             listbox.select_row(row)
+                            _scroll_row_into_view(scrolled, listbox, row)
                     return True
                 if not entry.has_focus() and kname == "slash":
                     entry.grab_focus()
                     return True
             return False
 
+        def _refresh_live_theme() -> None:
+            sig = _theme_sig()
+            if sig == last_theme_sig[0]:
+                return
+            last_theme_sig[0] = sig
+            new_pal = read_theme_palette()
+            new_rm = _is_reduce_motion_enabled()
+            stack.set_transition_duration(0 if new_rm else 80)
+            provider.load_from_data(build_palette_css(new_pal, reduce_motion=new_rm).encode("utf-8"))
+            brand_lbl.set_text(f"{new_pal.get('kicker_glyph', '◈')} {new_pal.get('kicker_brand', 'AITHER')}")
+
+        def _reset_transient_state(*, clear_entries: bool = True) -> None:
+            nonlocal search_clean
+            _cancel_blur_timer()
+            _cancel_pending_file_search()
+            async_op_gen[0] += 1
+            vim_state["pending_g"] = False
+            was_active[0] = False
+            cached_file_hits.clear()
+            if r_composer.get_visible():
+                r_composer.set_visible(False)
+            was_expanded = bool(expanded)
+            expanded.clear()
+            if was_expanded:
+                search_clean[0] = False
+            if output_lbl.get_visible():
+                output_lbl.set_text("")
+                output_lbl.set_visible(False)
+            if clear_entries:
+                if entry.get_text():
+                    entry.set_text("")
+                if c_entry.get_text():
+                    c_entry.set_text("")
+                if r_entry.get_text():
+                    r_entry.set_text("")
+            vadj = scrolled.get_vadjustment()
+            if vadj is not None:
+                vadj.set_value(0.0)
+
         def _hide_window() -> None:
             _stop_clip_watch()
-            _cancel_pending_file_search()
+            _reset_transient_state(clear_entries=True)
             if layer_shell is not None and layer_shell.is_supported():
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             win.set_visible(False)
 
-        def _show_window(mode_arg: Optional[str] = None) -> None:
+        def _show_window(mode_arg: Optional[str] = None, prefill_query: str = "") -> None:
+            _refresh_live_theme()
             target = (
                 mode_arg
                 if mode_arg in ("search", "radial", "rolodex", "clipboard", "notes", "voice")
@@ -6168,19 +6890,10 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 if mon is not None:
                     layer_shell.set_monitor(win, mon)
                 layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
-            was_expanded = bool(expanded)
-            expanded.clear()
-            if was_expanded:
-                search_clean[0] = False
-            if output_lbl.get_visible():
-                output_lbl.set_text("")
-                output_lbl.set_visible(False)
-            if entry.get_text():
-                entry.set_text("")
-            if c_entry.get_text():
-                c_entry.set_text("")
-            if r_entry.get_text():
-                r_entry.set_text("")
+            _reset_transient_state(clear_entries=True)
+            if target == "search" and prefill_query:
+                entry.set_text(prefill_query)
+                entry.set_position(-1)
             switch_page(target)
             win.set_visible(True)
             win.present()
@@ -6193,13 +6906,47 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
             }.get(target)
             if focus_widget is not None:
                 focus_widget.grab_focus()
+                if focus_widget is entry and prefill_query:
+                    entry.set_position(-1)
                 GLib.idle_add(lambda fw=focus_widget: (fw.grab_focus(), False)[1])
 
         def _dismiss() -> None:
+            _cancel_blur_timer()
             if daemon:
                 _hide_window()
             else:
                 win.close()
+
+        def _on_active_changed(_w: Gtk.Window, _pspec: Any) -> None:
+            if win.is_active():
+                was_active[0] = True
+                _cancel_blur_timer()
+                return
+            if (
+                not was_active[0]
+                or not win.get_visible()
+                or suppress_blur[0]
+                or logical_page[0] in ("notes", "voice")
+                or r_composer.get_visible()
+            ):
+                return
+            _cancel_blur_timer()
+
+            def _confirm_blur() -> bool:
+                blur_timer_id[0] = 0
+                if (
+                    win.get_visible()
+                    and not win.is_active()
+                    and not suppress_blur[0]
+                    and logical_page[0] not in ("notes", "voice")
+                    and not r_composer.get_visible()
+                ):
+                    _dismiss()
+                return False
+
+            blur_timer_id[0] = GLib.timeout_add(95, _confirm_blur)
+
+        win.connect("notify::is-active", _on_active_changed)
 
         key_ctrl.connect("key-pressed", on_key)
         win.add_controller(key_ctrl)
@@ -6210,6 +6957,7 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 return True
             _stop_clip_watch()
             _cancel_pending_file_search()
+            _cancel_blur_timer()
             return False
 
         win.connect("close-request", _on_close_request)
@@ -6229,9 +6977,16 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                         if action == "hide":
                             _hide_window()
                         elif action == "bench":
+                            suppress_blur[0] = True
                             _show_window(arg or "search")
-                            GLib.idle_add(lambda: (done.set(), False)[1])
+                            def _end_bench() -> bool:
+                                suppress_blur[0] = False
+                                done.set()
+                                return False
+                            GLib.idle_add(_end_bench)
                             return False
+                        elif action == "query":
+                            _show_window("search", prefill_query=str(arg or ""))
                         elif action == "show":
                             _show_window(arg or "search")
                         else:
@@ -6255,10 +7010,15 @@ def _run_gtk(start_radial: bool = False, start_mode: str = "search", daemon: boo
                 mon = _resolve_focused_gdk_monitor(Gdk.Display.get_default())
                 if mon is not None:
                     layer_shell.set_monitor(win, mon)
+            if initial_page == "search" and initial_query:
+                entry.set_text(initial_query)
+                entry.set_position(-1)
             win.present()
             switch_page(initial_page)
             if initial_page == "search":
                 entry.grab_focus()
+                if initial_query:
+                    entry.set_position(-1)
                 GLib.idle_add(lambda: (entry.grab_focus(), False)[1])
                 GLib.timeout_add(80, lambda: (entry.grab_focus(), False)[1])
 
@@ -6571,13 +7331,32 @@ def self_test() -> int:
     return 0
 
 
-def headless_search(query: str) -> List[Dict[str, str]]:
-    """Return matching launcher items ranked with core Quick Controls & slices first."""
+def headless_search(
+    query: str,
+    *,
+    recent_scores: Optional[Dict[str, float]] = None,
+) -> List[Dict[str, str]]:
+    """Return matching launcher items ranked by exact > prefix > recent > fuzzy."""
     _, term = parse_query(query)
     cat = build_catalog()
+    h_scores: Dict[str, float] = (
+        {str(k).lower(): float(v) for k, v in recent_scores.items()}
+        if recent_scores is not None
+        else _habit_scores_map()
+    )
     scored: List[Tuple[int, int, Dict[str, str]]] = []
     for item in cat:
-        score = fuzzy_score(term, item["title"], item.get("subtitle", ""), item.get("keywords", ""))
+        hs = max(
+            h_scores.get(str(item.get("id") or "").lower(), 0.0),
+            h_scores.get(str(item.get("title") or "").lower(), 0.0),
+        )
+        score = fuzzy_score(
+            term,
+            item["title"],
+            item.get("subtitle", ""),
+            item.get("keywords", ""),
+            recent_score=hs if term else 0.0,
+        )
         if score <= 0:
             continue
         is_core = 0 if item.get("group") == "Quick Controls" else 1
@@ -6592,6 +7371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--toggle", action="store_true", help="toggle pre-warmed palette daemon")
     ap.add_argument("--show", action="store_true", help="show pre-warmed palette daemon")
     ap.add_argument("--hide", action="store_true", help="hide pre-warmed palette daemon")
+    ap.add_argument("--query", default=None, help="open search pre-filled with an initial query")
     ap.add_argument("--bench", action="store_true", help="benchmark CLI -> socket -> frame ACK summon latency")
     ap.add_argument("--radial", action="store_true", help="open directly in radial ring mode")
     ap.add_argument("--rolodex", action="store_true", help="open directly in account-synced Rolodex deck")
@@ -6724,6 +7504,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.hide:
         _send_daemon_command("hide")
         return 0
+    if args.query is not None:
+        q_init = str(args.query).strip()
+        if _send_daemon_command(f"query {q_init}" if q_init else "show search"):
+            return 0
+        return _run_gtk(start_radial=False, start_mode="search", daemon=False, initial_query=q_init)
     explicit_page = args.rolodex or args.voice or args.clipboard or args.notes or args.radial
     sock_cmd = f"show {mode}" if (args.show or explicit_page) else f"toggle {mode}"
     if _send_daemon_command(sock_cmd):

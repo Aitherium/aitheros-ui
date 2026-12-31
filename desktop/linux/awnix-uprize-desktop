@@ -55,6 +55,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 # Preload gtk4-layer-shell BEFORE importing Gtk so Wayland layer-shell hooks attach.
 try:
@@ -5620,6 +5621,200 @@ def is_desktop_occluded(
     return False
 
 
+UPRIZE_WEBKIT_MEMORY_LIMIT_MB = 320
+_OCCLUSION_EVENTS = (
+    "workspace>>",
+    "workspacev2>>",
+    "focusedmon>>",
+    "openwindow>>",
+    "closewindow>>",
+    "movewindow>>",
+    "movewindowv2>>",
+    "fullscreen>>",
+    "activewindow>>",
+    "activewindowv2>>",
+    "changefloatingmode>>",
+    "monitoradded>>",
+    "monitorremoved>>",
+)
+
+
+def should_push_os_state(win_visible: bool, occluded: bool, *, force: bool = False) -> bool:
+    """Return True only when the UprizeOS desktop surface is visible and unoccluded (or forced)."""
+    if force:
+        return True
+    return bool(win_visible) and (not bool(occluded))
+
+
+def resolve_webkit_memory_limit_mb(override: Optional[int] = None) -> int:
+    raw = override
+    if raw is None:
+        env_v = os.environ.get("AWNIX_UPRIZE_WEBKIT_MEM_LIMIT_MB", "").strip()
+        if env_v:
+            try:
+                raw = int(env_v)
+            except ValueError:
+                raw = UPRIZE_WEBKIT_MEMORY_LIMIT_MB
+        else:
+            raw = UPRIZE_WEBKIT_MEMORY_LIMIT_MB
+    return max(192, min(512, int(raw)))
+
+
+def configure_lean_webkit(
+    webkit_mod: Any,
+    *,
+    session: Any = None,
+    web_context: Any = None,
+    settings: Any = None,
+    memory_limit_mb: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Configure lean WebKitGTK 6.0 memory/cache limits for the persistent UprizeOS desktop surface."""
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+    limit_mb = resolve_webkit_memory_limit_mb(memory_limit_mb)
+    info: Dict[str, Any] = {
+        "ok": True,
+        "cache_model": "DOCUMENT_VIEWER",
+        "memory_limit_mb": limit_mb,
+        "memory_pressure_applied": False,
+        "cache_model_applied": False,
+        "malloc_arena_max": os.environ.get("MALLOC_ARENA_MAX", "2"),
+    }
+    if webkit_mod is None:
+        info["ok"] = False
+        return info
+
+    ctx = web_context
+    if ctx is None:
+        try:
+            wc_cls = getattr(webkit_mod, "WebContext", None)
+            if wc_cls is not None and hasattr(wc_cls, "get_default"):
+                ctx = wc_cls.get_default()
+        except Exception:
+            ctx = None
+
+    cache_model_enum = getattr(webkit_mod, "CacheModel", None)
+    doc_viewer = getattr(cache_model_enum, "DOCUMENT_VIEWER", None) if cache_model_enum is not None else None
+    if ctx is not None and doc_viewer is not None and hasattr(ctx, "set_cache_model"):
+        try:
+            ctx.set_cache_model(doc_viewer)
+            info["cache_model_applied"] = True
+        except Exception:
+            pass
+
+    mps_cls = getattr(webkit_mod, "MemoryPressureSettings", None)
+    if mps_cls is not None:
+        try:
+            mps = mps_cls()
+            if hasattr(mps, "set_memory_limit"):
+                mps.set_memory_limit(limit_mb)
+            if hasattr(mps, "set_conservative_threshold"):
+                mps.set_conservative_threshold(0.55)
+            if hasattr(mps, "set_strict_threshold"):
+                mps.set_strict_threshold(0.80)
+            if hasattr(mps, "set_poll_interval"):
+                mps.set_poll_interval(15.0)
+            if hasattr(mps, "set_kill_threshold"):
+                mps.set_kill_threshold(0.0)
+            for target in (session, ctx):
+                if target is not None and hasattr(target, "set_memory_pressure_settings"):
+                    target.set_memory_pressure_settings(mps)
+                    info["memory_pressure_applied"] = True
+        except Exception:
+            pass
+
+    if settings is not None:
+        try:
+            if hasattr(settings, "set_enable_page_cache"):
+                settings.set_enable_page_cache(False)
+            ha_enum = getattr(webkit_mod, "HardwareAccelerationPolicy", None)
+            on_demand = getattr(ha_enum, "ON_DEMAND", None) if ha_enum is not None else None
+            if on_demand is not None and hasattr(settings, "set_hardware_acceleration_policy"):
+                settings.set_hardware_acceleration_policy(on_demand)
+        except Exception:
+            pass
+    return info
+
+
+class _HyprOcclusionWatcher:
+    """Event-driven Hyprland .socket2.sock watcher that marks desktop occlusion dirty on window/workspace changes."""
+
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._dirty = threading.Event()
+        self._dirty.set()
+        self._connected = False
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def mark_dirty(self) -> None:
+        self._dirty.set()
+
+    def consume_dirty(self) -> bool:
+        if self._dirty.is_set():
+            self._dirty.clear()
+            return True
+        return False
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name="uprize-occ-watch")
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _socket2_path(self) -> Optional[Path]:
+        rt = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+        sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+        if not rt or not sig:
+            return None
+        p = Path(rt) / "hypr" / sig / ".socket2.sock"
+        return p if p.exists() else None
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            sp = self._socket2_path()
+            if sp is None:
+                self._connected = False
+                self._stop.wait(10.0)
+                continue
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.connect(str(sp))
+                sock.settimeout(2.0)
+                self._connected = True
+                self._dirty.set()
+                buf = ""
+                while not self._stop.is_set():
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="replace")
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith(_OCCLUSION_EVENTS):
+                            self._dirty.set()
+            except OSError:
+                pass
+            finally:
+                self._connected = False
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            if not self._stop.is_set():
+                self._stop.wait(5.0)
+
+
 class _LoopbackWebSocket:
     """Minimal pure-stdlib RFC 6455 loopback WebSocket client for Chrome DevTools Protocol."""
 
@@ -6916,8 +7111,18 @@ if _GTK_AVAILABLE:
             self.win = win
 
             def _refresh_snapshot() -> bool:
+                win_vis = bool(self.win is not None and self.win.is_visible())
+                if not should_push_os_state(win_vis, self._occluded):
+                    return True
+                if getattr(self, "_snap_inflight", False):
+                    return True
+                self._snap_inflight = True
+
                 def _worker() -> None:
-                    snap = collect_os_snapshot()
+                    try:
+                        snap = collect_os_snapshot()
+                    finally:
+                        self._snap_inflight = False
                     def _apply() -> bool:
                         self.snapshot = snap
                         if self.ws_box is not None:
@@ -7358,17 +7563,30 @@ if _GTK_AVAILABLE:
             backend.start_in_supervisor_thread()
 
             def _sync_state_and_size() -> bool:
+                win_vis = bool(self.win is not None and self.win.is_visible())
+                if not win_vis:
+                    backend.set_occluded(True)
+                    return True
                 ww = pic.get_width() or win.get_width()
                 wh = pic.get_height() or win.get_height()
                 if ww >= 640 and wh >= 400 and (ww != backend.width or wh != backend.height):
                     self._monitor_size = (ww, wh)
                     threading.Thread(target=lambda _w=ww, _h=wh: backend.resize(_w, _h), daemon=True).start()
 
+                if getattr(self, "_sync_inflight", False):
+                    return True
+                self._sync_inflight = True
+
                 def _worker() -> None:
-                    occluded = is_desktop_occluded(monitor_size=self._monitor_size)
-                    backend.set_occluded(occluded)
-                    snap = collect_os_snapshot()
-                    backend.push_os_state(snap)
+                    try:
+                        occluded = is_desktop_occluded(monitor_size=self._monitor_size)
+                        backend.set_occluded(occluded)
+                        if not should_push_os_state(win_vis, occluded):
+                            return
+                        snap = collect_os_snapshot()
+                        backend.push_os_state(snap)
+                    finally:
+                        self._sync_inflight = False
 
                 threading.Thread(target=_worker, daemon=True).start()
                 return True
@@ -7420,6 +7638,14 @@ if _WEBKIT_AVAILABLE:
             self._retry_source_id: int = 0
             self._fail_count: int = 0
             self.ctrl_srv: Optional[_ControlSocketServer] = None
+            self._monitor_size: Tuple[int, int] = _query_primary_monitor_size()
+            self._occluded: bool = False
+            self._last_occ_ts: float = 0.0
+            self._last_vis_hidden: Optional[bool] = None
+            self._last_pushed_json: str = ""
+            self._last_push_ts: float = 0.0
+            self._push_inflight: bool = False
+            self._occ_watcher: Optional[_HyprOcclusionWatcher] = None
 
         def _next_fallback_url(self) -> str:
             candidates: List[str] = []
@@ -7498,6 +7724,10 @@ if _WEBKIT_AVAILABLE:
                 def _do_tier(a: str = arg) -> bool:
                     self._dispatch_tier_js(a)
                     self._dispatch_visibility_js(False)
+                    self._last_vis_hidden = False
+                    self._last_pushed_json = ""
+                    if self._occ_watcher is not None:
+                        self._occ_watcher.mark_dirty()
                     if self.win is not None:
                         self.win.set_visible(True)
                     return False
@@ -7507,6 +7737,7 @@ if _WEBKIT_AVAILABLE:
             elif cmd == "hide":
                 def _do_hide() -> bool:
                     self._dispatch_visibility_js(True)
+                    self._last_vis_hidden = True
                     if self.win is not None:
                         self.win.set_visible(False)
                     return False
@@ -7514,6 +7745,10 @@ if _WEBKIT_AVAILABLE:
             elif cmd == "show":
                 def _do_show() -> bool:
                     self._dispatch_visibility_js(False)
+                    self._last_vis_hidden = False
+                    self._last_pushed_json = ""
+                    if self._occ_watcher is not None:
+                        self._occ_watcher.mark_dirty()
                     if self.win is not None:
                         self.win.set_visible(True)
                     return False
@@ -7596,10 +7831,10 @@ if _WEBKIT_AVAILABLE:
             settings.set_enable_media_stream(True)
             settings.set_enable_media_capabilities(True)
             settings.set_enable_smooth_scrolling(True)
-            settings.set_hardware_acceleration_policy(
-                WebKit.HardwareAccelerationPolicy.ALWAYS
-            )
             settings.set_javascript_can_access_clipboard(True)
+            lean_wk = configure_lean_webkit(WebKit, session=session, settings=settings)
+            self._runtime_info["webkit_memory_limit_mb"] = lean_wk.get("memory_limit_mb")
+            self._runtime_info["webkit_cache_model"] = lean_wk.get("cache_model")
 
             webview = WebKit.WebView(
                 network_session=session,
@@ -7750,15 +7985,54 @@ if _WEBKIT_AVAILABLE:
             self.win = win
             self.webview = webview
 
+            self._occ_watcher = _HyprOcclusionWatcher()
+            self._occ_watcher.start()
+
             def _push_os_state() -> bool:
+                win_vis = bool(self.win is not None and self.win.is_visible())
+                if not win_vis:
+                    if self._last_vis_hidden is not True:
+                        self._last_vis_hidden = True
+                        self._dispatch_visibility_js(True)
+                    return True
+                if self._push_inflight:
+                    return True
+                self._push_inflight = True
+
                 def _worker() -> None:
-                    snap = collect_os_snapshot()
-                    js = f"window.dispatchEvent(new CustomEvent('uprize:os-state', {{ detail: {json.dumps(snap)} }}));"
-                    def _send() -> bool:
-                        if self.webview is not None and is_trusted_bridge_origin(self.webview.get_uri() or ""):
-                            self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
-                        return False
-                    GLib.idle_add(_send)
+                    try:
+                        now_m = time.monotonic()
+                        watcher = self._occ_watcher
+                        occ_ttl = 15.0 if (watcher is not None and watcher.connected) else 6.0
+                        need_occ = (
+                            self._last_occ_ts <= 0.0
+                            or (watcher is not None and watcher.consume_dirty())
+                            or (now_m - self._last_occ_ts) >= occ_ttl
+                        )
+                        if need_occ:
+                            self._occluded = is_desktop_occluded(monitor_size=self._monitor_size)
+                            self._last_occ_ts = now_m
+                        eff_hidden = bool(self._occluded)
+                        if self._last_vis_hidden != eff_hidden:
+                            self._last_vis_hidden = eff_hidden
+                            GLib.idle_add(lambda h=eff_hidden: (self._dispatch_visibility_js(h), False)[1])
+                        if not should_push_os_state(win_vis, self._occluded):
+                            return
+                        snap = collect_os_snapshot()
+                        snap_json = json.dumps(snap, sort_keys=True)
+                        if snap_json == self._last_pushed_json and (now_m - self._last_push_ts) < 15.0:
+                            return
+                        self._last_pushed_json = snap_json
+                        self._last_push_ts = now_m
+                        js = f"window.dispatchEvent(new CustomEvent('uprize:os-state', {{ detail: {snap_json} }}));"
+                        def _send() -> bool:
+                            if self.webview is not None and is_trusted_bridge_origin(self.webview.get_uri() or ""):
+                                self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
+                            return False
+                        GLib.idle_add(_send)
+                    finally:
+                        self._push_inflight = False
+
                 threading.Thread(target=_worker, daemon=True).start()
                 return True
 
@@ -7773,6 +8047,9 @@ if _WEBKIT_AVAILABLE:
                 self.webview.reload_bypass_cache()
 
         def do_shutdown(self) -> None:
+            if self._occ_watcher is not None:
+                self._occ_watcher.stop()
+                self._occ_watcher = None
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
             if self.win is not None:

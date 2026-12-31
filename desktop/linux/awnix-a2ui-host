@@ -29,10 +29,13 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import http.server
 import json
 import os
 import re
+import shutil
 import signal
 import socketserver
 import subprocess
@@ -44,7 +47,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 HOST = os.environ.get("AWNIX_A2UI_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("AWNIX_A2UI_PORT", "9454"))
@@ -210,8 +213,13 @@ def _read_active_brand_skin(home: Optional[Path] = None) -> Dict[str, Any]:
     return {"brand": brand, "accent": accent, "glyph": glyph, "skin": skin, "is_light": is_light}
 
 
+_PEER_MODULE_CACHE: Dict[str, Any] = {}
+
+
 def _load_enterprise_stack_module() -> Any:
-    """Best-effort loader for awnix_enterprise_stack.py (live ZeroAuthy + SalesCompel telemetry)."""
+    """Best-effort cached loader for awnix_enterprise_stack.py (live ZeroAuthy + SalesCompel telemetry)."""
+    if "enterprise_stack" in _PEER_MODULE_CACHE:
+        return _PEER_MODULE_CACHE["enterprise_stack"]
     import importlib.util
 
     candidates = [
@@ -225,7 +233,31 @@ def _load_enterprise_stack_module() -> Any:
                 if spec is not None and spec.loader is not None:
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
+                    _PEER_MODULE_CACHE["enterprise_stack"] = mod
                     return mod
+            except Exception:
+                continue
+    return None
+
+
+def _load_backends_api_module() -> Any:
+    """Best-effort cached loader for awnix_backends_api.py."""
+    if "backends_api" in _PEER_MODULE_CACHE:
+        return _PEER_MODULE_CACHE["backends_api"]
+    import importlib.util
+
+    for cand in (
+        Path(__file__).resolve().parent / "awnix_backends_api.py",
+        Path.home() / ".local" / "bin" / "awnix_backends_api.py",
+    ):
+        if cand.is_file():
+            try:
+                sp = importlib.util.spec_from_file_location("awnix_backends_api_a2ui", str(cand))
+                if sp is not None and sp.loader is not None:
+                    bm = importlib.util.module_from_spec(sp)
+                    sp.loader.exec_module(bm)
+                    _PEER_MODULE_CACHE["backends_api"] = bm
+                    return bm
             except Exception:
                 continue
     return None
@@ -346,20 +378,7 @@ def _enrich_enterprise_preset(app_key: str, preset: Dict[str, Any], *, home: Opt
                 extra_meta["proton_sod_ok"] = sod_ok
 
         elif app_key == "backends":
-            import importlib.util as _ilu_bk
-
-            bk_mod = None
-            for cand in (Path(__file__).resolve().parent / "awnix_backends_api.py", Path.home() / ".local" / "bin" / "awnix_backends_api.py"):
-                if cand.is_file():
-                    try:
-                        sp = _ilu_bk.spec_from_file_location("awnix_backends_api_a2ui", str(cand))
-                        if sp is not None and sp.loader is not None:
-                            bm = _ilu_bk.module_from_spec(sp)
-                            sp.loader.exec_module(bm)
-                            bk_mod = bm
-                            break
-                    except Exception:
-                        continue
+            bk_mod = _load_backends_api_module()
             if bk_mod is not None and hasattr(bk_mod, "list_backends"):
                 bst = bk_mod.list_backends(probe=False, home=home)
                 if isinstance(bst, dict):
@@ -1571,8 +1590,210 @@ def invoke_mcp_tool(
     }
 
 
+LAUNCH_DEBOUNCE_S = float(os.environ.get("AWNIX_A2UI_DEBOUNCE_S", "1.5"))
+A2UI_WINDOW_CLASSES = frozenset({"org.aitheros.a2ui", "awnix-a2ui-host"})
+
+
+def _load_awnix_wm() -> Any:
+    if "awnix_wm" in _PEER_MODULE_CACHE:
+        return _PEER_MODULE_CACHE["awnix_wm"]
+    for cand in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+        s = str(cand)
+        if cand.is_dir() and s not in sys.path:
+            sys.path.insert(0, s)
+    try:
+        import awnix_wm as _wm  # type: ignore
+
+        _PEER_MODULE_CACHE["awnix_wm"] = _wm
+        return _wm
+    except Exception:
+        return None
+
+
 def _can_spawn_gtk_window() -> bool:
+    if os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1" and os.environ.get("AITHER_TEST_ALLOW_LIVE_DISPLAY") != "1":
+        return False
     return bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+
+
+def _singleton_key(app: str = "", prompt: str = "", title: str = "") -> Tuple[str, str]:
+    """Compute canonical deduplication key so integration apps match regardless of default prompt text."""
+    app_norm = str(app or "").strip().lower()
+    if app_norm:
+        return ("app", app_norm)
+    title_norm = " ".join(str(title or "").split()).strip().lower()
+    if title_norm:
+        return ("title", title_norm)
+    prompt_norm = " ".join(str(prompt or "").split()).strip().lower()
+    return ("prompt", prompt_norm)
+
+
+def _find_existing_a2ui_hypr_window(
+    *,
+    app: str = "",
+    title: str = "",
+    pid: Optional[int] = None,
+    clients: Optional[Sequence[Dict[str, Any]]] = None,
+    wm: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """Find a live Hyprland org.aitheros.a2ui window matching pid, app slug, or title."""
+    eff_wm = wm if wm is not None else _load_awnix_wm()
+    if clients is None:
+        if not _can_spawn_gtk_window() or eff_wm is None:
+            return None
+        try:
+            clients = eff_wm.list_clients() or []
+        except Exception:
+            return None
+    app_low = str(app or "").strip().lower()
+    title_low = " ".join(str(title or "").split()).strip().lower()
+    preset_title_low = ""
+    if app_low and app_low in INTEGRATION_PRESETS:
+        preset_title_low = str(INTEGRATION_PRESETS[app_low].get("title") or "").strip().lower()
+    preset_prefix = preset_title_low.split("—", 1)[0].strip() if preset_title_low else ""
+
+    matches: List[Dict[str, Any]] = []
+    for c in clients:
+        if not isinstance(c, dict):
+            continue
+        addr = str(c.get("address") or "").strip()
+        if not addr:
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        init_cls = str(c.get("initialClass") or "").strip().lower()
+        c_pid = c.get("pid")
+        c_title = " ".join(str(c.get("title") or "").split()).strip().lower()
+
+        if isinstance(pid, int) and pid > 1 and c_pid == pid:
+            matches.append(c)
+            continue
+        if cls not in A2UI_WINDOW_CLASSES and init_cls not in A2UI_WINDOW_CLASSES:
+            continue
+        if app_low and (
+            app_low in c_title
+            or (preset_title_low and c_title == preset_title_low)
+            or (preset_prefix and preset_prefix in c_title)
+        ):
+            matches.append(c)
+            continue
+        if title_low and c_title == title_low:
+            matches.append(c)
+
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda c: (
+            0 if c.get("focused") else 1,
+            0 if not (eff_wm.is_special_workspace(c) if eff_wm is not None else str((c.get("workspace") or {}).get("name") or "").startswith("special:")) else 1,
+            int(c.get("focusHistoryID") or 9999),
+        )
+    )
+    return matches[0]
+
+
+def _focus_a2ui_window(
+    client: Dict[str, Any],
+    *,
+    clients: Optional[Sequence[Dict[str, Any]]] = None,
+    active_ws: Optional[int] = None,
+    wm: Any = None,
+    hypr_batch_fn: Optional[Callable[[Sequence[str]], bool]] = None,
+) -> Optional[str]:
+    """Focus/raise an existing A2UI window, restoring it from special:* if docked/minimized."""
+    addr = str(client.get("address") or "").strip()
+    if not addr:
+        return None
+    eff_wm = wm if wm is not None else _load_awnix_wm()
+    ws_id = active_ws
+    if ws_id is None:
+        ws_id = 1
+        if eff_wm is not None and hasattr(eff_wm, "hypr_json"):
+            try:
+                aw = eff_wm.hypr_json(["activeworkspace"]) or {}
+                ws_id = max(1, int(aw.get("id") or 1))
+            except Exception:
+                ws_id = 1
+    in_special = (
+        bool(eff_wm.is_special_workspace(client))
+        if eff_wm is not None and hasattr(eff_wm, "is_special_workspace")
+        else str((client.get("workspace") or {}).get("name") or "").startswith("special:")
+    )
+    if eff_wm is not None:
+        kw: Dict[str, Any] = {"active_ws": ws_id}
+        if clients is not None:
+            kw["clients"] = list(clients)
+        if hypr_batch_fn is not None:
+            kw["_hypr_batch_fn"] = hypr_batch_fn
+        if in_special and hasattr(eff_wm, "restore_window"):
+            eff_wm.restore_window(addr, target_ws=ws_id, retile_if_tile_mode=False, focus=True, **kw)
+            return addr
+        if hasattr(eff_wm, "focus_or_raise"):
+            eff_wm.focus_or_raise(addr, move_to_active_ws=True, **kw)
+            return addr
+    batch = hypr_batch_fn or (eff_wm.hypr_batch if eff_wm is not None else None)
+    if batch is not None:
+        cmds: List[str] = []
+        hit_ws = int((client.get("workspace") or {}).get("id") or 0)
+        if in_special or hit_ws != ws_id:
+            cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+        cmds.append(f"dispatch focuswindow address:{addr}")
+        cmds.append(f"dispatch alterzorder top,address:{addr}")
+        batch(cmds)
+        return addr
+    return None
+
+
+def _debounce_lock_path(key: Tuple[str, str], state_dir: Path) -> Path:
+    digest = hashlib.sha256(f"{key[0]}:{key[1]}".encode("utf-8")).hexdigest()[:16]
+    return state_dir / "debounce" / f"{digest}.lock"
+
+
+def _acquire_a2ui_debounce(
+    key: Tuple[str, str],
+    *,
+    state_dir: Path,
+    window_s: float = LAUNCH_DEBOUNCE_S,
+    now_monotonic: Optional[float] = None,
+) -> bool:
+    """Cross-process atomic flock debounce preventing duplicate A2UI spawns within `window_s`."""
+    if window_s <= 0:
+        return True
+    lock_file = _debounce_lock_path(key, state_dir)
+    try:
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return True
+    now = time.monotonic() if now_monotonic is None else float(now_monotonic)
+    try:
+        with open(lock_file, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                prev_ts = 0.0
+                if raw:
+                    try:
+                        prev_ts = float((json.loads(raw) or {}).get("ts") or 0.0)
+                    except (ValueError, TypeError, AttributeError):
+                        prev_ts = 0.0
+                if prev_ts > 0.0 and 0.0 <= (now - prev_ts) < float(window_s):
+                    return False
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps({"ts": now, "pid": os.getpid(), "key": list(key)}))
+                fh.flush()
+                return True
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return True
+
+
+def _release_a2ui_debounce(key: Tuple[str, str], *, state_dir: Path) -> None:
+    try:
+        _debounce_lock_path(key, state_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class A2UIWindowManager:
@@ -1586,6 +1807,10 @@ class A2UIWindowManager:
         router_url: str = ROUTER_CHAT_URL,
         poster: Optional[Callable[..., Optional[Dict[str, Any]]]] = None,
         window_spawner: Optional[Callable[[Dict[str, Any], Path], Optional[int]]] = None,
+        debounce_s: float = LAUNCH_DEBOUNCE_S,
+        wm: Any = None,
+        hypr_clients_fn: Optional[Callable[[], Sequence[Dict[str, Any]]]] = None,
+        hypr_batch_fn: Optional[Callable[[Sequence[str]], bool]] = None,
     ) -> None:
         self.state_dir = state_dir or RUNTIME_DIR
         self.windows_dir = self.state_dir / "windows"
@@ -1594,9 +1819,85 @@ class A2UIWindowManager:
         self.router_url = router_url
         self.poster = poster
         self.window_spawner = window_spawner
+        self.debounce_s = max(0.0, float(debounce_s))
+        self.wm = wm
+        self.hypr_clients_fn = hypr_clients_fn
+        self.hypr_batch_fn = hypr_batch_fn
         self._lock = threading.Lock()
         self._windows: Dict[str, Dict[str, Any]] = {}
+        self._in_flight: Dict[Tuple[str, str], float] = {}
         self.started_at = time.time()
+        self._prune_stale_specs()
+
+    def _prune_stale_specs(self, max_age_s: float = 86400.0) -> None:
+        """Trim stale dead-PID spec files so $XDG_RUNTIME_DIR/awnix-a2ui/windows never grows unbounded."""
+        cutoff = time.time() - max_age_s
+        try:
+            for p in self.windows_dir.glob("*.json"):
+                try:
+                    st = p.stat()
+                    if st.st_mtime >= cutoff:
+                        continue
+                    data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                    pid = data.get("pid") if isinstance(data, dict) else None
+                    alive = False
+                    if isinstance(pid, int) and pid > 1:
+                        try:
+                            os.kill(pid, 0)
+                            alive = True
+                        except OSError:
+                            alive = False
+                    if not alive:
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    def _live_hypr_clients(self) -> Optional[List[Dict[str, Any]]]:
+        if self.hypr_clients_fn is not None:
+            try:
+                return [c for c in (self.hypr_clients_fn() or []) if isinstance(c, dict)]
+            except Exception:
+                return []
+        if not _can_spawn_gtk_window():
+            return None
+        eff_wm = self.wm if self.wm is not None else _load_awnix_wm()
+        if eff_wm is None:
+            return None
+        try:
+            return list(eff_wm.list_clients() or [])
+        except Exception:
+            return None
+
+    def _find_persisted_live_spec(self, key: Tuple[str, str]) -> Optional[Dict[str, Any]]:
+        """Discover a live A2UI window spawned by another CLI process via windows/*.json."""
+        try:
+            entries = sorted(self.windows_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:40]
+        except OSError:
+            return None
+        for p in entries:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            pid = doc.get("pid")
+            if not (isinstance(pid, int) and pid > 1):
+                continue
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+            doc_key = _singleton_key(
+                app=str(doc.get("app") or ""),
+                prompt=str(doc.get("prompt") or ""),
+                title=str(doc.get("title") or ""),
+            )
+            if doc_key == key:
+                return doc
+        return None
 
     def _spec_path(self, wid: str) -> Path:
         safe = "".join(ch for ch in str(wid) if ch.isalnum() or ch in ("-", "_"))
@@ -1612,6 +1913,7 @@ class A2UIWindowManager:
             env = dict(os.environ)
             env.setdefault("GDK_DISABLE", "vulkan")
             env.setdefault("GSK_RENDERER", "cairo")
+            env.setdefault("MALLOC_ARENA_MAX", "2")
             proc = subprocess.Popen(
                 [sys.executable, script, "--render-window", str(spec_file)],
                 env=env,
@@ -1632,45 +1934,116 @@ class A2UIWindowManager:
         kind: str = "auto",
         app: str = "",
         spawn_os_window: bool = True,
+        new_window: bool = False,
         context: Optional[Dict[str, Any]] = None,
         tier: Optional[str] = None,
     ) -> Dict[str, Any]:
-        # Coalesce duplicate / rapid-fire clicks for the same (app, prompt) so one click
-        # never spawns a storm of identical Dynamic AI Windows while synthesis is running.
-        norm_key = (str(app or "").strip().lower(), " ".join(str(prompt or "").split()).lower())
+        # Coalesce duplicate / rapid-fire clicks for the same app/title/prompt and
+        # focus/raise any existing live window unless `new_window=True` is explicitly requested.
+        norm_key = _singleton_key(app=app, prompt=prompt, title=title)
         now = time.time()
         if not hasattr(self, "_in_flight"):
-            self._in_flight: Dict[Tuple[str, str], float] = {}
-        with self._lock:
-            inflight_ts = self._in_flight.get(norm_key, 0.0)
-            if inflight_ts and (now - inflight_ts) < 30.0:
-                return {
-                    "id": "deduped-in-flight",
-                    "prompt": prompt,
-                    "app": app,
-                    "status": "in_flight",
-                    "deduped": True,
-                }
-            for existing in self._windows.values():
-                ex_key = (
-                    str(existing.get("app") or "").strip().lower(),
-                    " ".join(str(existing.get("prompt") or "").split()).lower(),
-                )
-                if ex_key != norm_key:
-                    continue
-                ex_pid = existing.get("pid")
-                ex_alive = False
-                if isinstance(ex_pid, int) and ex_pid > 1:
-                    try:
-                        os.kill(ex_pid, 0)
-                        ex_alive = True
-                    except OSError:
-                        ex_alive = False
-                if ex_alive or (now - float(existing.get("created_at") or 0.0)) < 30.0:
-                    out = dict(existing)
+            self._in_flight = {}
+
+        if not new_window:
+            # 1. Live Hyprland window check -> focus/raise immediately (<2ms over socket) without spawning a duplicate!
+            if spawn_os_window and (self.hypr_clients_fn is not None or self.window_spawner is None):
+                live_clients = self._live_hypr_clients()
+                if live_clients is not None:
+                    hit = _find_existing_a2ui_hypr_window(
+                        app=app,
+                        title=title,
+                        clients=live_clients,
+                        wm=self.wm,
+                    )
+                    if hit is not None:
+                        focused_addr = _focus_a2ui_window(
+                            hit,
+                            clients=live_clients,
+                            wm=self.wm,
+                            hypr_batch_fn=self.hypr_batch_fn,
+                        )
+                        return {
+                            "id": f"focused-{str(hit.get('address') or 'existing').lstrip('0x')[:8]}",
+                            "title": str(hit.get("title") or title or app or "Dynamic AI Window"),
+                            "app": str(app or "").strip().lower(),
+                            "prompt": prompt,
+                            "pid": hit.get("pid"),
+                            "window_address": focused_addr or str(hit.get("address") or ""),
+                            "status": "focused",
+                            "deduped": True,
+                            "focused": bool(focused_addr),
+                            "native_window": True,
+                        }
+
+            with self._lock:
+                inflight_ts = self._in_flight.get(norm_key, 0.0)
+                if inflight_ts and (now - inflight_ts) < 30.0:
+                    return {
+                        "id": "deduped-in-flight",
+                        "prompt": prompt,
+                        "app": app,
+                        "status": "in_flight",
+                        "deduped": True,
+                    }
+                existing_match: Optional[Dict[str, Any]] = None
+                for existing in self._windows.values():
+                    ex_key = _singleton_key(
+                        app=str(existing.get("app") or ""),
+                        prompt=str(existing.get("prompt") or ""),
+                        title=str(existing.get("title") or ""),
+                    )
+                    if ex_key != norm_key:
+                        continue
+                    ex_pid = existing.get("pid")
+                    ex_alive = False
+                    if isinstance(ex_pid, int) and ex_pid > 1:
+                        try:
+                            os.kill(ex_pid, 0)
+                            ex_alive = True
+                        except OSError:
+                            ex_alive = False
+                    if ex_alive or (now - float(existing.get("created_at") or 0.0)) < 30.0:
+                        existing_match = dict(existing)
+                        break
+                if existing_match is None and spawn_os_window:
+                    persisted = self._find_persisted_live_spec(norm_key)
+                    if persisted is not None:
+                        existing_match = dict(persisted)
+                if existing_match is not None:
+                    out = dict(existing_match)
                     out["deduped"] = True
+                    out["focused"] = False
+                    if spawn_os_window:
+                        live_clients = self._live_hypr_clients()
+                        if live_clients is not None:
+                            hit = _find_existing_a2ui_hypr_window(
+                                app=str(out.get("app") or app),
+                                title=str(out.get("title") or title),
+                                pid=out.get("pid") if isinstance(out.get("pid"), int) else None,
+                                clients=live_clients,
+                                wm=self.wm,
+                            )
+                            if hit is not None:
+                                focused_addr = _focus_a2ui_window(
+                                    hit,
+                                    clients=live_clients,
+                                    wm=self.wm,
+                                    hypr_batch_fn=self.hypr_batch_fn,
+                                )
+                                out["focused"] = bool(focused_addr)
+                                out["window_address"] = focused_addr or str(hit.get("address") or "")
                     return out
-            self._in_flight[norm_key] = now
+                if spawn_os_window and self.debounce_s > 0.0:
+                    if not _acquire_a2ui_debounce(norm_key, state_dir=self.state_dir, window_s=self.debounce_s):
+                        return {
+                            "id": "debounced",
+                            "prompt": prompt,
+                            "app": str(app or "").strip().lower(),
+                            "status": "debounced",
+                            "deduped": True,
+                        }
+                self._in_flight[norm_key] = now
 
         try:
             spec = build_window_spec(
@@ -1695,8 +2068,9 @@ class A2UIWindowManager:
                 self._windows[spec["id"]] = spec
             return dict(spec)
         finally:
-            with self._lock:
-                self._in_flight.pop(norm_key, None)
+            if not new_window:
+                with self._lock:
+                    self._in_flight.pop(norm_key, None)
 
     def project_mcp_ui(
         self,
@@ -1748,6 +2122,14 @@ class A2UIWindowManager:
             self._spec_path(wid).unlink(missing_ok=True)
         except OSError:
             pass
+        _release_a2ui_debounce(
+            _singleton_key(
+                app=str(w.get("app") or ""),
+                prompt=str(w.get("prompt") or ""),
+                title=str(w.get("title") or ""),
+            ),
+            state_dir=self.state_dir,
+        )
         clear_active_window_projection(wid)
         return True
 
@@ -1900,6 +2282,7 @@ def create_http_server(
                 kind = str(body.get("kind") or "auto")
                 app_name = str(body.get("app") or "")
                 spawn_gui = bool(body.get("spawn_os_window", True))
+                new_win = bool(body.get("new_window", False))
                 ctx_obj = body.get("context") if isinstance(body.get("context"), dict) else None
                 req_tier = str(body.get("tier") or "").strip() or None
                 if not prompt.strip() and not app_name.strip():
@@ -1911,6 +2294,7 @@ def create_http_server(
                     kind=kind,
                     app=app_name,
                     spawn_os_window=spawn_gui,
+                    new_window=new_win,
                     context=ctx_obj,
                     tier=req_tier,
                 )
@@ -2403,13 +2787,76 @@ def _build_a2ui_html(spec: Dict[str, Any]) -> str:
 </html>"""
 
 
+A2UI_WEBKIT_MEMORY_LIMIT_MB = int(os.environ.get("AWNIX_A2UI_WEBKIT_MEM_MB", "192"))
+
+
+def _configure_lean_webkit(webkit_mod: Any) -> Tuple[Any, Any, Any]:
+    """Build lean ephemeral NetworkSession + DOCUMENT_VIEWER WebContext + memory-capped Settings."""
+    network_session = None
+    try:
+        if hasattr(webkit_mod, "NetworkSession") and hasattr(webkit_mod.NetworkSession, "new_ephemeral"):
+            network_session = webkit_mod.NetworkSession.new_ephemeral()
+    except Exception:
+        network_session = None
+
+    if network_session is not None and hasattr(webkit_mod, "MemoryPressureSettings"):
+        try:
+            mps = webkit_mod.MemoryPressureSettings.new() if hasattr(webkit_mod.MemoryPressureSettings, "new") else webkit_mod.MemoryPressureSettings()
+            if hasattr(mps, "set_memory_limit"):
+                mps.set_memory_limit(max(64, A2UI_WEBKIT_MEMORY_LIMIT_MB))
+            if hasattr(mps, "set_conservative_threshold"):
+                mps.set_conservative_threshold(0.5)
+            if hasattr(mps, "set_strict_threshold"):
+                mps.set_strict_threshold(0.75)
+            if hasattr(mps, "set_poll_interval"):
+                mps.set_poll_interval(15.0)
+            if hasattr(network_session, "set_memory_pressure_settings"):
+                network_session.set_memory_pressure_settings(mps)
+        except Exception:
+            pass
+
+    web_context = None
+    try:
+        if hasattr(webkit_mod, "WebContext") and hasattr(webkit_mod.WebContext, "get_default"):
+            web_context = webkit_mod.WebContext.get_default()
+            if web_context is not None and hasattr(web_context, "set_cache_model") and hasattr(webkit_mod, "CacheModel"):
+                web_context.set_cache_model(webkit_mod.CacheModel.DOCUMENT_VIEWER)
+    except Exception:
+        web_context = None
+
+    settings = webkit_mod.Settings()
+    settings.set_enable_javascript(True)
+    settings.set_enable_developer_extras(False)
+    for setter, val in (
+        ("set_enable_webgl", False),
+        ("set_enable_webaudio", False),
+        ("set_enable_media_stream", False),
+        ("set_enable_page_cache", False),
+        ("set_enable_smooth_scrolling", True),
+    ):
+        fn = getattr(settings, setter, None)
+        if callable(fn):
+            try:
+                fn(val)
+            except Exception:
+                pass
+    try:
+        settings.set_hardware_acceleration_policy(webkit_mod.HardwareAccelerationPolicy.NEVER)
+    except Exception:
+        pass
+    return network_session, web_context, settings
+
+
 def _render_native_webkit_window(spec_path: Path) -> Optional[int]:
     """Render A2UI spec in a crisp responsive GTK4 + WebKitGTK 6.0 window; returns None if WebKit 6.0 unavailable."""
+    if not _can_spawn_gtk_window():
+        return None
     try:
         # NVIDIA Wayland DMA-BUF/Vulkan compositing produces blank black tiles in WebKitGTK 6.0 subwindows;
         # forcing software compositing renders 2D HTML tables & cards crisply at 0 MiB dGPU VRAM.
         os.environ.setdefault("GDK_DISABLE", "vulkan")
         os.environ.setdefault("GSK_RENDERER", "cairo")
+        os.environ.setdefault("MALLOC_ARENA_MAX", "2")
         os.environ.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
         os.environ.setdefault("WEBKIT_DISABLE_COMPOSITING_MODE", "1")
         import gi
@@ -2452,14 +2899,16 @@ def _render_native_webkit_window(spec_path: Path) -> Optional[int]:
 
         ucm = WebKit.UserContentManager()
         ucm.register_script_message_handler("a2uiAction")
-        settings = WebKit.Settings()
-        settings.set_enable_javascript(True)
-        settings.set_enable_developer_extras(False)
+        net_session, web_ctx, settings = _configure_lean_webkit(WebKit)
+        wv_kwargs: Dict[str, Any] = {"user_content_manager": ucm, "settings": settings}
+        if net_session is not None:
+            wv_kwargs["network_session"] = net_session
+        if web_ctx is not None:
+            wv_kwargs["web_context"] = web_ctx
         try:
-            settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.NEVER)
-        except Exception:
-            pass
-        wv = WebKit.WebView(user_content_manager=ucm, settings=settings)
+            wv = WebKit.WebView(**wv_kwargs)
+        except TypeError:
+            wv = WebKit.WebView(user_content_manager=ucm, settings=settings)
         rgba = Gdk.RGBA()
         rgba.parse("#f4f6f9" if spec.get("is_light") else "#0b0e14")
         wv.set_background_color(rgba)
@@ -2560,12 +3009,15 @@ def _render_native_webkit_window(spec_path: Path) -> Optional[int]:
 
 def _render_native_gtk_window(spec_path: Path) -> int:
     """Render an A2UI window spec as a rich native GTK4 + WebKitGTK 6.0 app (falling back to responsive GTK4)."""
+    if not _can_spawn_gtk_window():
+        return 1
     wk_rc = _render_native_webkit_window(spec_path)
     if wk_rc is not None:
         return wk_rc
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -3141,9 +3593,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_sp.add_argument("--title", default="")
     p_sp.add_argument("--kind", default="auto")
     p_sp.add_argument("--no-gui", action="store_true")
+    p_sp.add_argument("--new-window", action="store_true", help="Open a new window instead of focusing an existing match")
     p_la = sub.add_parser("launch", help="Spawn a native UprizeOS integration window")
     p_la.add_argument("--app", required=True)
     p_la.add_argument("--no-gui", action="store_true")
+    p_la.add_argument("--new-window", action="store_true", help="Open a new window instead of focusing an existing match")
     sub.add_parser("prompt", help="Open native quick-prompt launcher")
     sub.add_parser("list", help="List tracked windows")
     sub.add_parser("status", help="Query daemon health")
@@ -3165,7 +3619,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
         try:
-            srv.serve_forever(poll_interval=0.25)
+            srv.serve_forever(poll_interval=1.0)
         finally:
             srv.server_close()
         return 0
@@ -3193,20 +3647,42 @@ def main(argv: Optional[List[str]] = None) -> int:
             "title": args.title,
             "kind": args.kind,
             "spawn_os_window": not args.no_gui,
+            "new_window": bool(args.new_window),
         }
         res = _daemon_request("POST", "/spawn", payload, port=args.port)
         if res is None:
             mgr = A2UIWindowManager()
-            res = {"ok": True, "window": mgr.spawn(prompt_text, title=args.title, kind=args.kind, spawn_os_window=not args.no_gui)}
+            res = {
+                "ok": True,
+                "window": mgr.spawn(
+                    prompt_text,
+                    title=args.title,
+                    kind=args.kind,
+                    spawn_os_window=not args.no_gui,
+                    new_window=bool(args.new_window),
+                ),
+            }
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
     if args.cmd == "launch":
-        payload = {"app": args.app, "spawn_os_window": not args.no_gui}
+        payload = {
+            "app": args.app,
+            "spawn_os_window": not args.no_gui,
+            "new_window": bool(args.new_window),
+        }
         res = _daemon_request("POST", "/spawn", payload, port=args.port)
         if res is None:
             mgr = A2UIWindowManager()
-            res = {"ok": True, "window": mgr.spawn("", app=args.app, spawn_os_window=not args.no_gui)}
+            res = {
+                "ok": True,
+                "window": mgr.spawn(
+                    "",
+                    app=args.app,
+                    spawn_os_window=not args.no_gui,
+                    new_window=bool(args.new_window),
+                ),
+            }
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 

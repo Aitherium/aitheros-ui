@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   activated,
   clampAxis,
+  dampPoint,
+  dampValue,
   dragTarget,
   worldPerPixel,
   type DragFrame,
@@ -78,5 +80,37 @@ describe('avatar drag math', () => {
     expect(clampAxis(2, 2)).toBe(2);
     expect(clampAxis(2.0001, 2)).toBe(2);
     expect(clampAxis(-3, 2)).toBe(-2);
+    expect(clampAxis(Number.NaN, 2)).toBe(0);
+  });
+
+  it('guards degenerate or non-finite inputs without producing NaN', () => {
+    expect(worldPerPixel(0, 20, 900)).toBe(0);
+    expect(worldPerPixel(5, 0, 900)).toBe(0);
+    expect(worldPerPixel(5, 20, 0)).toBe(0);
+    expect(worldPerPixel(Number.NaN, 20, 900)).toBe(0);
+    expect(activated(Number.NaN)).toBe(false);
+    expect(dragTarget(frame(0.01, { x: 0.5, z: -0.5 }), Number.NaN, 120)).toEqual({ x: 0.5, z: -0.5 });
+  });
+
+  it('dampValue and dampPoint glide smoothly toward target and settle cleanly', () => {
+    let cur = { x: 0, z: 0 };
+    const goal = { x: 1.2, z: -0.8 };
+    let settled = false;
+    for (let i = 0; i < 60; i += 1) {
+      const next = dampPoint(cur, goal, 1 / 60, 28, 0.0005);
+      expect(next.x).toBeGreaterThanOrEqual(cur.x);
+      expect(next.x).toBeLessThanOrEqual(goal.x);
+      expect(next.z).toBeLessThanOrEqual(cur.z);
+      expect(next.z).toBeGreaterThanOrEqual(goal.z);
+      cur = { x: next.x, z: next.z };
+      if (next.settled) {
+        settled = true;
+        break;
+      }
+    }
+    expect(settled).toBe(true);
+    expect(cur).toEqual(goal);
+    expect(dampValue(1, 2, 0)).toBe(1);
+    expect(dampValue(1, Number.NaN, 0.016)).toBe(1);
   });
 });

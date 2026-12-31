@@ -204,6 +204,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "super_3f_down_close_confirm_window_s": SWIPE_CLOSE_CONFIRM_WINDOW_S,
     "super_3f_down_close_min_gap_s": SWIPE_CLOSE_CONFIRM_MIN_GAP_S,
     "rune_double_tap_enabled": False,    # Disabled by default to prevent false Rune arming on Super+<key>
+    "scrub_step_px": 38.0,               # Desktop scrubber step stride during 3F Hold + L/R
+    "layer_scrub_step_px": 36.0,         # Window layer stack step stride during 3F Hold + U/D
+    "carry_4f_engage_px": 48.0,          # Horizontal travel before latching continuous 4F app carry
+    "carry_4f_step_px": 85.0,            # Additional travel per desktop jump during continuous 4F carry
+    "reduced_motion": None,              # None = auto-detect from env/desktop.json; True/False overrides
     "osd_enabled": True,
 }
 
@@ -913,6 +918,40 @@ def _monitor_logical_rect(mon: dict[str, Any] | None) -> tuple[int, int, int, in
     return (int(mon.get("x") or 0), int(mon.get("y") or 0), mw, mh, [int(x) for x in res])
 
 
+def _is_reduced_motion(
+    cfg: dict[str, Any] | None = None,
+    *,
+    home: Path | str | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Return True when reduced motion is enabled via gestures.json, env, or desktop accessibility config."""
+    c = cfg if cfg is not None else load_config()
+    explicit = c.get("reduced_motion")
+    if isinstance(explicit, bool):
+        return explicit
+    e = env if env is not None else os.environ
+    for key in ("AWNIX_REDUCED_MOTION", "PREFERS_REDUCED_MOTION"):
+        raw = str(e.get(key) or "").strip().lower()
+        if raw in ("1", "true", "yes", "on", "reduce"):
+            return True
+        if raw in ("0", "false", "no", "off", "no-preference"):
+            return False
+    base = Path(home) if home is not None else Path.home()
+    for rel in ("desktop.json", "accessibility.json"):
+        p = base / ".config" / "awnix" / rel
+        try:
+            if p.is_file():
+                doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(doc, dict) and (
+                    bool(doc.get("reduced_motion") or doc.get("reduce_motion"))
+                    or doc.get("animations") is False
+                ):
+                    return True
+        except Exception:
+            continue
+    return False
+
+
 def _work_area() -> tuple[int, int, int, int]:
     mons = _hypr_json(["monitors"]) or []
     mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
@@ -924,6 +963,15 @@ def _work_area() -> tuple[int, int, int, int]:
     bot_r = res[3] if len(res) > 3 else 56
     ry1 = max(bot_r + 12, 68) if bot_r >= 48 else max(8, bot_r + 8)
     return (mx + rx0, my + ry0, max(480, mw - rx0 - rx1), max(320, mh - ry0 - ry1))
+
+
+def _work_area_for_window(win: dict[str, Any] | None) -> tuple[int, int, int, int]:
+    """Resolve usable work area on `win`'s actual monitor when multi-monitor is active, else `_work_area()`."""
+    if isinstance(win, dict) and _awnix_wm is not None and hasattr(_awnix_wm, "work_area"):
+        mons = _hypr_json(["monitors"]) or []
+        if isinstance(mons, list) and len(mons) >= 2:
+            return tuple(_awnix_wm.work_area(monitors=mons, client=win))
+    return _work_area()
 
 
 def _cursor_pos() -> tuple[int, int]:
@@ -974,7 +1022,7 @@ def _is_cursor_on_bottom_hotbar(cy: int) -> bool:
 def _window_under_cursor(clients: list[Any], ws_id: int) -> dict[str, Any] | None:
     """Return the topmost visible real user window on ws_id directly under the mouse cursor (essential for follow_mouse=2)."""
     cx, cy = _cursor_pos()
-    if cx <= 0 and cy <= 0:
+    if cx == 0 and cy == 0:
         return None
     hits: list[dict[str, Any]] = []
     for c in clients:
@@ -1118,7 +1166,7 @@ def _toggle_sticky_pip() -> None:
         hypr_dispatch("pin", f"address:{addr}")
         _osd("◫ Unpinned PIP")
         return
-    wx, wy, ww, wh = _work_area()
+    wx, wy, ww, wh = _work_area_for_window(aw)
     cmds: list[str] = []
     if _is_win_fullscreen(aw):
         cmds.append(f"dispatch focuswindow address:{addr}")
@@ -1196,6 +1244,64 @@ def _classify_swipe_dir(dx: float, dy: float, *, allow_diagonals: bool = False) 
     if abs(dx) >= abs(dy):
         return "R" if dx >= 0 else "L"
     return "D" if dy >= 0 else "U"
+
+
+def is_ambiguous_short_diagonal(
+    dx: float,
+    dy: float,
+    *,
+    min_clear_dist: float = 52.0,
+    axis_ratio: float = 1.20,
+) -> bool:
+    """Return True when a short swipe is near-45° ambiguous jitter that should not fire randomly."""
+    dist = math.hypot(float(dx), float(dy))
+    if dist >= float(min_clear_dist):
+        return False
+    ax = abs(float(dx))
+    ay = abs(float(dy))
+    if ax <= 1e-6 or ay <= 1e-6:
+        return False
+    hi = max(ax, ay)
+    lo = min(ax, ay)
+    return (hi / lo) < float(axis_ratio)
+
+
+class GestureStepAccumulator:
+    """Spike-clamped continuous gesture step accumulator (prevents palm-spike multi-jumps)."""
+
+    def __init__(
+        self,
+        step_px: float = 38.0,
+        *,
+        max_frame_delta: float = 72.0,
+        max_steps_per_frame: int = 1,
+    ) -> None:
+        self.step_px = max(8.0, float(step_px))
+        self.max_frame_delta = max(self.step_px, float(max_frame_delta))
+        self.max_steps_per_frame = max(1, int(max_steps_per_frame))
+        self.accum = 0.0
+
+    def reset(self, step_px: float | None = None) -> None:
+        if step_px is not None:
+            self.step_px = max(8.0, float(step_px))
+            self.max_frame_delta = max(self.step_px * 1.5, 72.0)
+        self.accum = 0.0
+
+    def feed(self, delta: float) -> list[int]:
+        clamped = max(-self.max_frame_delta, min(self.max_frame_delta, float(delta)))
+        self.accum += clamped
+        steps: list[int] = []
+        while abs(self.accum) >= self.step_px and len(steps) < self.max_steps_per_frame:
+            step = 1 if self.accum > 0 else -1
+            self.accum -= step * self.step_px
+            steps.append(step)
+        # Keep residual bounded below one step so a clamped spike never stores hidden extra jumps
+        limit = self.step_px * 0.85
+        if self.accum > limit:
+            self.accum = limit
+        elif self.accum < -limit:
+            self.accum = -limit
+        return steps
 
 
 def _snap_active_half(side: str) -> None:
@@ -1617,7 +1723,7 @@ class PinchResizer:
         self.orig_floating = bool(win.get("floating"))
         self.now_floating = self.orig_floating
         self.was_fullscreen = _is_win_fullscreen(win)
-        self.work = _work_area()
+        self.work = _work_area_for_window(win)
         self.last_w = self.orig_w
         self.last_h = self.orig_h
 
@@ -1680,6 +1786,9 @@ class PinchResizer:
             new_h = max(280, min(wh, int(round(self.orig_h * eff_scale))))
             new_x = max(wx + 4, min(wx + ww - new_w - 4, self.orig_cx - new_w // 2))
             new_y = max(wy + 2, min(wy + wh - new_h - 2, self.orig_cy - new_h // 2))
+
+        if self.resized and not cmds and abs(new_w - self.last_w) < 3 and abs(new_h - self.last_h) < 3:
+            return
 
         cmds.append(f"dispatch resizewindowpixel exact {new_w} {new_h},address:{self.addr}")
         cmds.append(f"dispatch movewindowpixel exact {new_x} {new_y},address:{self.addr}")
@@ -1872,7 +1981,7 @@ class SwipeDownMinimizer:
         self.cur_rect = self.orig_rect
         self.cur_alpha = 1.0
         self.was_floating = bool(win.get("floating"))
-        self.work = _work_area()
+        self.work = _work_area_for_window(win)
         self.engaged = True
 
         # Float smoothly in-place (two-phase for Hyprland 0.45+ so frame 0 never jumps to default float size)
@@ -1937,24 +2046,28 @@ class SwipeDownMinimizer:
         sx, sy, sw, sh = cur_rect
         ox, oy, ow, oh = orig_rect
         sa = cur_alpha
-        steps = 8
-        for i in range(1, steps + 1):
-            t = i / steps
-            e = 1.0 - (1.0 - t) ** 3
-            cx = int(round(sx + (ox - sx) * e))
-            cy = int(round(sy + (oy - sy) * e))
-            cw = int(round(sw + (ow - sw) * e))
-            ch = int(round(sh + (oh - sh) * e))
-            ca = sa + (1.0 - sa) * e
-            _touch_layout_self()
-            _hypr_batch([
-                f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
-                f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
-                f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
-            ])
-            time.sleep(0.016)
+        if not _is_reduced_motion():
+            steps = 8
+            for i in range(1, steps + 1):
+                t = i / steps
+                e = 1.0 - (1.0 - t) ** 3
+                cx = int(round(sx + (ox - sx) * e))
+                cy = int(round(sy + (oy - sy) * e))
+                cw = int(round(sw + (ow - sw) * e))
+                ch = int(round(sh + (oh - sh) * e))
+                ca = sa + (1.0 - sa) * e
+                _touch_layout_self()
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
+                    f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
+                    f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
+                ])
+                time.sleep(0.016)
         final_cmds = [f"dispatch setprop address:{addr} alpha 1.00 lock"]
-        if not was_floating:
+        if was_floating:
+            final_cmds.append(f"dispatch resizewindowpixel exact {ow} {oh},address:{addr}")
+            final_cmds.append(f"dispatch movewindowpixel exact {ox} {oy},address:{addr}")
+        else:
             final_cmds.append(f"dispatch settiled address:{addr}")
         final_cmds.append(f"dispatch focuswindow address:{addr}")
         _touch_layout_self()
@@ -1977,27 +2090,28 @@ class SwipeDownMinimizer:
         sx, sy, sw, sh = cur_rect
         ox, oy, ow, oh = orig_rect
         wx, wy, ww, wh = work
-        tw = max(240, int(round(orig_rect[2] * 0.34)))
-        th = max(140, int(round(orig_rect[3] * 0.34)))
-        tx = wx + max(4, (ww - tw) // 2)
-        ty = wy + wh - 24
-        sa = cur_alpha
-        steps = 7
-        for i in range(1, steps + 1):
-            t = i / steps
-            e = t * t
-            cx = int(round(sx + (tx - sx) * e))
-            cy = int(round(sy + (ty - sy) * e))
-            cw = int(round(sw + (tw - sw) * e))
-            ch = int(round(sh + (th - sh) * e))
-            ca = max(0.20, sa + (0.22 - sa) * e)
-            _touch_layout_self()
-            _hypr_batch([
-                f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
-                f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
-                f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
-            ])
-            time.sleep(0.015)
+        if not _is_reduced_motion():
+            tw = max(240, int(round(orig_rect[2] * 0.34)))
+            th = max(140, int(round(orig_rect[3] * 0.34)))
+            tx = wx + max(4, (ww - tw) // 2)
+            ty = wy + wh - 24
+            sa = cur_alpha
+            steps = 7
+            for i in range(1, steps + 1):
+                t = i / steps
+                e = t * t
+                cx = int(round(sx + (tx - sx) * e))
+                cy = int(round(sy + (ty - sy) * e))
+                cw = int(round(sw + (tw - sw) * e))
+                ch = int(round(sh + (th - sh) * e))
+                ca = max(0.20, sa + (0.22 - sa) * e)
+                _touch_layout_self()
+                _hypr_batch([
+                    f"dispatch resizewindowpixel exact {cw} {ch},address:{addr}",
+                    f"dispatch movewindowpixel exact {cx} {cy},address:{addr}",
+                    f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
+                ])
+                time.sleep(0.015)
 
         if _load_layout_mode() == "cascade":
             # Restore original full size + opacity BEFORE Stage Manager captures thumbnail & parks window!
@@ -2489,7 +2603,7 @@ class SwipeDownCloser:
         self.title = _short_win_title(win)
         self.cur_alpha = 1.0
         self.was_floating = bool(win.get("floating"))
-        self.work = _work_area()
+        self.work = _work_area_for_window(win)
         armed_now = _CLOSE_CONFIRM_GATE.is_armed(self.addr)
         engage_msg = (
             f"✕ Pull down to confirm close: {self.title}"
@@ -2632,7 +2746,7 @@ class SwipeDownCloser:
         if not addr:
             return
         target_a = float(final_alpha)
-        if not fullscreen_only:
+        if not fullscreen_only and not _is_reduced_motion():
             sx, sy, sw, sh = cur_rect
             ox, oy, ow, oh = orig_rect
             sa = cur_alpha
@@ -2721,7 +2835,7 @@ class SwipeDownCloser:
         addr = str(target.get("address") or "")
         if not addr:
             return
-        if not fullscreen_only:
+        if not fullscreen_only and not _is_reduced_motion():
             sx, sy, sw, sh = cur_rect
             tw = max(220, int(round(orig_rect[2] * 0.56)))
             th = max(140, int(round(orig_rect[3] * 0.56)))
@@ -2744,7 +2858,7 @@ class SwipeDownCloser:
                     f"dispatch setprop address:{addr} alpha {ca:.2f} lock",
                 ])
                 time.sleep(0.012)
-        else:
+        elif fullscreen_only and not _is_reduced_motion():
             _touch_layout_self()
             _hypr_batch([f"dispatch setprop address:{addr} alpha 0.18 lock"])
 
@@ -3191,7 +3305,7 @@ class TwoFingerHoldDragger:
         self.was_floating = bool(win.get("floating"))
         self.now_floating = self.was_floating
         self.was_fullscreen = _is_win_fullscreen(win)
-        self.work = _work_area()
+        self.work = _work_area_for_window(win)
         self.drag_anchor_mx = mx
         self.drag_anchor_my = my
         self.latched = True
@@ -3970,6 +4084,8 @@ def trigger_swipe(
     if super_held and fingers == 3 and dy > 0 and dy >= abs(dx) * 0.80:
         d = "D"
     else:
+        if not allow_diag and not super_held and is_ambiguous_short_diagonal(dx, dy):
+            return
         d = _classify_swipe_dir(dx, dy, allow_diagonals=allow_diag)
         if len(d) == 2 and dist < 56.0:
             d = ("R" if dx > 0 else "L") if abs(dx) >= abs(dy) else ("D" if dy > 0 else "U")
@@ -4907,11 +5023,12 @@ def main() -> int:
     swipe_ws_begin = 0
     swipe_super_held = False
     scrub_active = False
-    scrub_accum = 0.0
+    scrub_acc = GestureStepAccumulator(step_px=38.0)
     layer_scrub_active = False
-    layer_scrub_accum = 0.0
+    layer_scrub_acc = GestureStepAccumulator(step_px=36.0)
     carry_4f_active = False
-    carry_4f_accum = 0.0
+    carry_4f_acc = GestureStepAccumulator(step_px=85.0, max_frame_delta=120.0)
+    swipe_4f_axis = ""
     hold_3f_ts = 0.0
     hold_3f_end_ts = 0.0
     hold_3f_dur = 0.0
@@ -4967,11 +5084,13 @@ def main() -> int:
                 swipe_minimizer.reset()
                 swipe_closer.reset()
             scrub_active = False
-            scrub_accum = 0.0
+            cfg_b = load_config()
+            scrub_acc.reset(float(cfg_b.get("scrub_step_px", 38.0)))
             layer_scrub_active = False
-            layer_scrub_accum = 0.0
+            layer_scrub_acc.reset(float(cfg_b.get("layer_scrub_step_px", 36.0)))
             carry_4f_active = False
-            carry_4f_accum = 0.0
+            carry_4f_acc.reset(float(cfg_b.get("carry_4f_step_px", 85.0)))
+            swipe_4f_axis = ""
             continue
 
         m = SWIPE_UPDATE_RE.search(line)
@@ -5010,7 +5129,7 @@ def main() -> int:
                     _CLOSE_CONFIRM_GATE.disarm("other-gesture")
                     swipe_minimizer.reset()
                     scrub_active = True
-                    scrub_accum = 0.0
+                    scrub_acc.reset(float(load_config().get("scrub_step_px", 38.0)))
                     _enqueue(lambda: _scrubber_ipc({"cmd": "open"}, auto_start=True))
                 elif (
                     not scrub_active
@@ -5023,39 +5142,36 @@ def main() -> int:
                     _CLOSE_CONFIRM_GATE.disarm("other-gesture")
                     swipe_minimizer.reset()
                     layer_scrub_active = True
-                    layer_scrub_accum = 0.0
+                    layer_scrub_acc.reset(float(load_config().get("layer_scrub_step_px", 36.0)))
                     first_dir = 1 if dy < 0 else -1
                     _enqueue(lambda d=first_dir: cycle_window_layer(d))
                 elif scrub_active:
-                    scrub_accum += step_dx
-                    while abs(scrub_accum) >= 38.0:
-                        delta = 1 if scrub_accum > 0 else -1
-                        scrub_accum -= delta * 38.0
+                    for delta in scrub_acc.feed(step_dx):
                         _enqueue(lambda d=delta: _scrubber_ipc({"cmd": "scrub", "delta": d}))
                 elif layer_scrub_active:
-                    layer_scrub_accum += step_dy
-                    while abs(layer_scrub_accum) >= 36.0:
-                        # Sliding UP (negative dy) brings next layer forward (+1); DOWN sends current behind (-1)
-                        step_dir = 1 if layer_scrub_accum < 0 else -1
-                        layer_scrub_accum += step_dir * 36.0
-                        _enqueue(lambda d=step_dir: cycle_window_layer(d))
+                    for step in layer_scrub_acc.feed(-step_dy):
+                        # Sliding UP (negative dy -> positive -step_dy) brings next layer forward (+1); DOWN sends behind (-1)
+                        _enqueue(lambda d=step: cycle_window_layer(d))
                 elif not dwell_ok and not _is_mt_pinch_suppressed() and not _is_2f_drag_active():
                     swipe_minimizer.update(dx, dy, step_dy)
             elif fingers >= 4 and not swipe_super_held:
-                # Continuous 4-finger horizontal drag: carry active/hovered app fluidly across desktops (1 <-> 2 <-> 3 <-> 4)
-                mode_4f = str(load_config().get("swipe_4f_lr_mode") or "carry").strip().lower()
-                if mode_4f != "layers" and not _is_mt_pinch_suppressed():
-                    if not carry_4f_active and abs(dx) >= 48.0 and abs(dx) > abs(dy) * 1.35:
+                # Continuous 4-finger horizontal drag with vertical axis lock so 4F Up/Down Stage swipes never hijack into carry
+                cfg_4f = load_config()
+                mode_4f = str(cfg_4f.get("swipe_4f_lr_mode") or "carry").strip().lower()
+                if not swipe_4f_axis and not carry_4f_active:
+                    if abs(dy) >= 28.0 and abs(dy) > abs(dx) * 1.35:
+                        swipe_4f_axis = "vertical"
+                if mode_4f != "layers" and swipe_4f_axis != "vertical" and not _is_mt_pinch_suppressed():
+                    engage_px = float(cfg_4f.get("carry_4f_engage_px", 48.0))
+                    if not carry_4f_active and abs(dx) >= engage_px and abs(dx) > abs(dy) * 1.35:
                         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
+                        swipe_4f_axis = "horizontal"
                         carry_4f_active = True
                         step_d = 1 if dx > 0 else -1
-                        carry_4f_accum = 0.0
+                        carry_4f_acc.reset(float(cfg_4f.get("carry_4f_step_px", 85.0)))
                         _enqueue(lambda d=step_d: _carry_target_window_workspace(d, source="4F-drag"))
                     elif carry_4f_active:
-                        carry_4f_accum += step_dx
-                        while abs(carry_4f_accum) >= 85.0:
-                            step_d = 1 if carry_4f_accum > 0 else -1
-                            carry_4f_accum -= step_d * 85.0
+                        for step_d in carry_4f_acc.feed(step_dx):
                             _enqueue(lambda d=step_d: _carry_target_window_workspace(d, source="4F-drag"))
             continue
 
@@ -5081,21 +5197,22 @@ def main() -> int:
                 cmd = "cancel" if cancelled else "commit"
                 _enqueue(lambda c=cmd: _scrubber_ipc({"cmd": c}))
                 scrub_active = False
-                scrub_accum = 0.0
+                scrub_acc.reset()
                 hold_3f_ts = 0.0
                 hold_3f_end_ts = 0.0
                 hold_3f_dur = 0.0
                 last_fire = now
             elif layer_scrub_active:
                 layer_scrub_active = False
-                layer_scrub_accum = 0.0
+                layer_scrub_acc.reset()
                 hold_3f_ts = 0.0
                 hold_3f_end_ts = 0.0
                 hold_3f_dur = 0.0
                 last_fire = now
             elif carry_4f_active:
                 carry_4f_active = False
-                carry_4f_accum = 0.0
+                carry_4f_acc.reset()
+                swipe_4f_axis = ""
                 last_fire = now
             elif not cancelled and fingers >= 3 and (now - last_fire) > 0.22:
                 swipe_minimizer.reset()
@@ -5116,6 +5233,7 @@ def main() -> int:
             dx = dy = 0.0
             swipe_ws_begin = 0
             swipe_super_held = False
+            swipe_4f_axis = ""
             hold_3f_ts = 0.0
             hold_3f_end_ts = 0.0
             hold_3f_dur = 0.0

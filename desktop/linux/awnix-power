@@ -58,6 +58,30 @@ VALID_POWER_LONG_ACTIONS = ("auto", "hibernate", "suspend", "poweroff")
 VALID_LID_ACTIONS = ("screen-off", "lock", "ignore", "suspend", "suspend-then-hibernate", "hibernate")
 VALID_CRITICAL_ACTIONS = ("auto", "hibernate", "suspend")
 
+POWER_BUTTON_LABELS: Dict[str, str] = {
+    "menu": "Open Power Menu",
+    "sleep": "Sleep & Lock",
+    "suspend": "Suspend Immediately",
+    "hibernate": "Hibernate to Disk",
+    "suspend-then-hibernate": "Sleep, Then Hibernate",
+    "lock": "Lock Screen",
+    "poweroff": "Power Off",
+}
+POWER_LONG_LABELS: Dict[str, str] = {
+    "auto": "Automatic (Hibernate if ready, else Sleep)",
+    "hibernate": "Hibernate to Disk",
+    "suspend": "Sleep",
+    "poweroff": "Power Off",
+}
+LID_ACTION_LABELS: Dict[str, str] = {
+    "screen-off": "Turn Off Display (Stay Awake)",
+    "lock": "Lock Screen & Turn Off Display",
+    "ignore": "Do Nothing",
+    "suspend": "Sleep",
+    "suspend-then-hibernate": "Sleep, Then Hibernate",
+    "hibernate": "Hibernate to Disk",
+}
+
 TIMER_CHOICES: List[Tuple[str, int]] = [
     ("Never", 0),
     ("1 min", 60),
@@ -1405,14 +1429,14 @@ def _run_critical_battery_banner() -> int:
             + b"""
             .crit-banner {
                 background-color: rgba(7, 8, 11, 0.96);
-                border: 1px solid rgba(255, 59, 92, 0.45);
-                border-top: 2px solid #FF3B5C;
-                border-radius: 14px;
+                border: 1px solid rgba(248, 113, 113, 0.45);
+                border-top: 2px solid #F87171;
+                border-radius: 12px;
                 padding: 16px 20px;
-                box-shadow: 0 22px 56px rgba(0, 0, 0, 0.80);
+                box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 22px 56px rgba(0, 0, 0, 0.80);
             }
             .crit-title {
-                color: #FF5C77;
+                color: #F87171;
                 font-size: 16px;
                 font-weight: 800;
             }
@@ -1791,32 +1815,63 @@ def _resolve_power_darkglass() -> Dict[str, Any]:
     }
 
 
+def should_backdrop_dismiss(
+    x: float,
+    y: float,
+    card_bounds: Optional[Tuple[float, float, float, float]],
+) -> bool:
+    """Return True iff a backdrop click at (x, y) lies outside the Power Menu card."""
+    if card_bounds is None:
+        return False
+    cx, cy, cw, ch = card_bounds
+    if cw <= 0 or ch <= 0:
+        return False
+    return not (cx <= x <= cx + cw and cy <= y <= cy + ch)
+
+
 def build_obsidian_css(th: Optional[Dict[str, Any]] = None) -> bytes:
     t = th or _resolve_power_darkglass()
     return f"""
 window, .background {{
     background-color: transparent;
 }}
+.power-backdrop {{
+    background-color: rgba(7, 8, 11, 0.62);
+}}
+button {{
+    background-image: none;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button:focus-visible,
+switch:focus-visible,
+spinbutton:focus-visible,
+dropdown:focus-visible {{
+    outline: 2px solid {t['accent']};
+    outline-offset: 2px;
+}}
 .power-card {{
     background-color: rgba({t['dr']}, {t['dg']}, {t['db']}, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-top: 2px solid {t['accent']};
-    border-radius: 14px;
+    border-radius: 16px;
     padding: 18px 20px 15px 20px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
-    font-family: "Inter", "Noto Sans", sans-serif;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 64px rgba(0, 0, 0, 0.82);
+    font-family: "Inter", system-ui, sans-serif;
 }}
 .settings-root {{
     background-color: {t['bg_deep']};
     border-top: 2px solid {t['accent']};
-    color: #E2E8F0;
-    font-family: "Inter", "Noto Sans", sans-serif;
+    color: #F1F5F9;
+    font-family: "Inter", system-ui, sans-serif;
 }}
 .section-card {{
     background-color: {t['bg_surface']};
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
     padding: 15px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }}
 .pwr-divider {{
     min-height: 1px;
@@ -1825,30 +1880,30 @@ window, .background {{
 }}
 .kicker-lbl {{
     color: {t['accent']};
-    font-family: "JetBrains Mono", "Fira Code", monospace;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 9.5px;
     font-weight: 700;
     letter-spacing: 1.5px;
 }}
 .title-lbl {{
-    color: #F8FAFC;
+    color: #F1F5F9;
     font-size: 16px;
     font-weight: 700;
 }}
 .sub-lbl {{
     color: #94A3B8;
-    font-size: 11px;
+    font-size: 11.5px;
 }}
 .pwr-footer {{
-    color: #64748B;
-    font-family: "JetBrains Mono", monospace;
+    color: #7B8BA1;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 9.5px;
 }}
 button.pwr-close {{
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
     color: #94A3B8;
     font-size: 15px;
     min-width: 28px;
@@ -1862,65 +1917,67 @@ button.pwr-close:hover {{
 }}
 .tele-pill {{
     background-color: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 999px;
     padding: 3px 10px;
     color: #CBD5E1;
-    font-family: "JetBrains Mono", monospace;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 9.5px;
     font-weight: 600;
 }}
 .tele-pill-ok {{
     background-color: rgba(52, 211, 153, 0.12);
-    border: 1px solid rgba(52, 211, 153, 0.40);
+    border: 1px solid rgba(52, 211, 153, 0.42);
     border-radius: 999px;
     padding: 3px 10px;
     color: #34D399;
-    font-family: "JetBrains Mono", monospace;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 9.5px;
     font-weight: 700;
 }}
 .tele-pill-warn {{
-    background-color: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.42);
+    background-color: rgba(245, 166, 66, 0.13);
+    border: 1px solid rgba(245, 166, 66, 0.44);
     border-radius: 999px;
     padding: 3px 10px;
-    color: #FBBF24;
-    font-family: "JetBrains Mono", monospace;
+    color: #F5A642;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 9.5px;
     font-weight: 700;
 }}
 .badge-ready {{
     color: #34D399;
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
 }}
 .badge-warn {{
-    color: #FBBF24;
-    font-size: 11px;
+    color: #F5A642;
+    font-size: 11.5px;
     font-weight: 600;
 }}
 button.pwr-tile {{
     background-color: {t['bg_surface']};
     background-image: none;
     color: #F1F5F9;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
     padding: 12px 13px;
     font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }}
 button.pwr-tile:hover {{
-    background-color: rgba(255, 255, 255, 0.05);
-    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.50);
+    background-color: #141824;
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.52);
 }}
 button.pwr-tile-hero {{
-    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.13);
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.14);
     background-image: none;
-    color: #F8FAFC;
+    color: #F1F5F9;
     border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
-    border-radius: 10px;
+    border-radius: 12px;
     padding: 12px 13px;
     font-weight: 700;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }}
 button.pwr-tile-hero:hover {{
     background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.22);
@@ -1931,15 +1988,16 @@ button.pwr-tile-awake {{
     background-image: none;
     color: #D1FAE5;
     border: 1px solid rgba(52, 211, 153, 0.55);
-    border-radius: 10px;
+    border-radius: 12px;
     padding: 12px 13px;
     font-weight: 700;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }}
 button.pwr-tile-awake:hover {{
     background-color: rgba(52, 211, 153, 0.24);
 }}
 .tile-title {{
-    color: #F8FAFC;
+    color: #F1F5F9;
     font-size: 13px;
     font-weight: 700;
 }}
@@ -1950,22 +2008,23 @@ button.pwr-tile-awake:hover {{
 button.pwr-btn {{
     background-color: {t['bg_surface']};
     background-image: none;
-    color: #E2E8F0;
+    color: #CBD5E1;
     border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 8px;
     padding: 8px 12px;
     font-weight: 600;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }}
 button.pwr-btn:hover {{
-    background-color: rgba(255, 255, 255, 0.06);
-    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.48);
+    background-color: #141824;
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.50);
     color: #FFFFFF;
 }}
 button.pwr-danger {{
-    background-color: rgba(248, 113, 113, 0.10);
+    background-color: rgba(248, 113, 113, 0.12);
     background-image: none;
     color: #FCA5A5;
-    border: 1px solid rgba(248, 113, 113, 0.36);
+    border: 1px solid rgba(248, 113, 113, 0.40);
     border-radius: 8px;
     padding: 8px 12px;
     font-weight: 600;
@@ -1973,20 +2032,39 @@ button.pwr-danger {{
 button.pwr-danger:hover {{
     background-color: rgba(248, 113, 113, 0.22);
     border-color: rgba(248, 113, 113, 0.72);
+    color: #FFFFFF;
 }}
 button.pwr-accent {{
-    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.15);
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.16);
     background-image: none;
     color: {t['accent']};
-    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.50);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.52);
     border-radius: 8px;
     padding: 8px 13px;
     font-weight: 700;
 }}
 button.pwr-accent:hover {{
-    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.25);
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.26);
     border-color: {t['accent']};
     color: #FFFFFF;
+}}
+switch {{
+    background-color: rgba(255, 255, 255, 0.10);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    min-width: 40px;
+    min-height: 22px;
+}}
+switch:checked {{
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.32);
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.68);
+}}
+switch slider {{
+    background-color: #F1F5F9;
+    border-radius: 999px;
+    min-width: 16px;
+    min-height: 16px;
 }}
 """.encode("utf-8")
 
@@ -2055,11 +2133,27 @@ def _run_power_menu() -> int:
             layer_shell.init_for_window(win)
             layer_shell.set_namespace(win, "awnix-power")
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
+            for edge in (
+                layer_shell.Edge.TOP,
+                layer_shell.Edge.BOTTOM,
+                layer_shell.Edge.LEFT,
+                layer_shell.Edge.RIGHT,
+            ):
+                layer_shell.set_anchor(win, edge, True)
             layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
+
+        backdrop = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        backdrop.add_css_class("power-backdrop")
+        backdrop.set_hexpand(True)
+        backdrop.set_vexpand(True)
 
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=11)
         card.add_css_class("power-card")
         card.set_size_request(460, -1)
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.CENTER)
+        card.set_hexpand(True)
+        card.set_vexpand(True)
 
         # Header + Aitherium Engineering Telemetry Strip
         hdr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -2084,11 +2178,11 @@ def _run_power_menu() -> int:
         hdr.append(hdr_top)
 
         tele = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        mode_str = "AC MAINS" if batt["on_ac"] else "BATTERY"
+        mode_str = "AC POWER" if batt["on_ac"] else "BATTERY"
         pct_str = f" {batt['percent']}%" if batt["percent"] is not None else ""
         p_pwr = Gtk.Label(label=f"● {mode_str}{pct_str}")
         p_pwr.add_css_class("tele-pill")
-        p_hib = Gtk.Label(label="HIBERNATE: ARMED" if hib["ready"] else "HIBERNATE: NO SWAP")
+        p_hib = Gtk.Label(label="HIBERNATE: READY" if hib["ready"] else "HIBERNATE: SETUP NEEDED")
         p_hib.add_css_class("tele-pill-ok" if hib["ready"] else "tele-pill-warn")
         p_awk = Gtk.Label(label="STAY AWAKE: ON" if awake_on[0] else "STAY AWAKE: OFF")
         p_awk.add_css_class("tele-pill-ok" if awake_on[0] else "tele-pill")
@@ -2103,12 +2197,18 @@ def _run_power_menu() -> int:
 
         sleep_act = "suspend-then-hibernate" if hib["ready"] else "sleep"
         poweroff_armed = [False]
+        reboot_armed = [False]
 
         def _spawn_action(act: str, btn_ref: Any = None, lbl_ref: Any = None) -> None:
             if act == "poweroff" and not poweroff_armed[0]:
                 poweroff_armed[0] = True
                 if lbl_ref is not None:
                     lbl_ref.set_text("⏻  Confirm Power Off")
+                return
+            if act == "reboot" and not reboot_armed[0]:
+                reboot_armed[0] = True
+                if lbl_ref is not None:
+                    lbl_ref.set_text("↺  Confirm Restart")
                 return
             if act == "stay-awake-toggle":
                 res = set_stay_awake("toggle")
@@ -2169,7 +2269,7 @@ def _run_power_menu() -> int:
         grid.set_column_homogeneous(True)
         first_btn = _make_tile(
             "Sleep for Travel",
-            "Snapshot + lock + suspend now",
+            "Save workspace, lock, and suspend now",
             "pwr-tile-hero",
             sleep_act,
         )
@@ -2181,13 +2281,13 @@ def _run_power_menu() -> int:
         )
         hib_btn = _make_tile(
             "Hibernate",
-            "Save RAM to disk swap" if hib["ready"] else "Arm disk swapfile (1-click)",
+            "Save open apps to disk and power down" if hib["ready"] else "Enable disk hibernate (1-click setup)",
             "pwr-tile",
             "hibernate" if hib["ready"] else "settings-hibernate",
         )
         lock_btn = _make_tile(
             "Lock Screen",
-            "Immediate swaylock",
+            "Lock your session immediately",
             "pwr-tile",
             "lock",
         )
@@ -2213,10 +2313,12 @@ def _run_power_menu() -> int:
 
         # Footer Danger Strip
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        rb = Gtk.Button(label="↺ Restart")
+        rb = Gtk.Button()
         rb.add_css_class("pwr-btn")
         rb.set_hexpand(True)
-        rb.connect("clicked", lambda *_: _spawn_action("reboot"))
+        rb_lbl = Gtk.Label(label="↺ Restart")
+        rb.set_child(rb_lbl)
+        rb.connect("clicked", lambda *_: _spawn_action("reboot", rb, rb_lbl))
         pb = Gtk.Button()
         pb.add_css_class("pwr-danger")
         pb.set_hexpand(True)
@@ -2231,11 +2333,11 @@ def _run_power_menu() -> int:
         div_bot.add_css_class("pwr-divider")
         card.append(div_bot)
         meta_ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        mfl = Gtk.Label(label="Enter Sleep · Esc Close")
+        mfl = Gtk.Label(label="Enter selects · Esc or click outside closes")
         mfl.add_css_class("pwr-footer")
         mfl.set_xalign(0.0)
         mfl.set_hexpand(True)
-        mfr = Gtk.Label(label="DARK GLASS")
+        mfr = Gtk.Label(label="OBSIDIAN DARKGLASS")
         mfr.add_css_class("pwr-footer")
         mfr.set_xalign(1.0)
         meta_ftr.append(mfl)
@@ -2247,14 +2349,32 @@ def _run_power_menu() -> int:
             if keyval == Gdk.KEY_Escape:
                 win.close()
                 return True
-            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and first_btn is not None:
-                _spawn_action(sleep_act)
-                return True
+            if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+                focused = win.get_focus()
+                if isinstance(focused, Gtk.Button):
+                    return False
+                if first_btn is not None:
+                    _spawn_action(sleep_act)
+                    return True
             return False
         keys.connect("key-pressed", _on_key)
         win.add_controller(keys)
 
-        win.set_child(card)
+        click = Gtk.GestureClick.new()
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        def _on_backdrop_click(_g, _n_press, x, y):
+            ok, rect = card.compute_bounds(backdrop)
+            bounds = (
+                (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height)
+                if ok else None
+            )
+            if should_backdrop_dismiss(x, y, bounds):
+                win.close()
+        click.connect("pressed", _on_backdrop_click)
+        backdrop.add_controller(click)
+
+        backdrop.append(card)
+        win.set_child(backdrop)
         win.present()
         if first_btn is not None:
             first_btn.grab_focus()
@@ -2337,25 +2457,29 @@ def _run_power_settings(initial_tab: str = "") -> int:
         awake_sw = Gtk.Switch()
         awake_sw.set_active(bool(cfg.get("stay_awake", False)))
         awake_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        al = Gtk.Label(label="Stay Awake (keep AitherOS & workstation awake via systemd-inhibit)")
+        al = Gtk.Label(label="Stay Awake — prevent automatic sleep while this workstation runs")
         al.set_xalign(0.0)
         al.set_hexpand(True)
         awake_row.append(al)
         awake_row.append(awake_sw)
         t1.append(awake_row)
 
-        pb_dd = _make_dropdown(list(VALID_POWER_BUTTON_ACTIONS), VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
-        pbl_dd = _make_dropdown(list(VALID_POWER_LONG_ACTIONS), VALID_POWER_LONG_ACTIONS.index(cfg.get("power_button_long", "auto")))
+        pb_labels = [POWER_BUTTON_LABELS.get(k, k) for k in VALID_POWER_BUTTON_ACTIONS]
+        pbl_labels = [POWER_LONG_LABELS.get(k, k) for k in VALID_POWER_LONG_ACTIONS]
+        lid_labels = [LID_ACTION_LABELS.get(k, k) for k in VALID_LID_ACTIONS]
+
+        pb_dd = _make_dropdown(pb_labels, VALID_POWER_BUTTON_ACTIONS.index(cfg["power_button"]))
+        pbl_dd = _make_dropdown(pbl_labels, VALID_POWER_LONG_ACTIONS.index(cfg.get("power_button_long", "auto")))
         lb_idx = VALID_LID_ACTIONS.index(cfg["lid_battery"]) if cfg.get("lid_battery") in VALID_LID_ACTIONS else 0
         la_idx = VALID_LID_ACTIONS.index(cfg["lid_ac"]) if cfg.get("lid_ac") in VALID_LID_ACTIONS else 0
-        lb_dd = _make_dropdown(list(VALID_LID_ACTIONS), lb_idx)
-        la_dd = _make_dropdown(list(VALID_LID_ACTIONS), la_idx)
+        lb_dd = _make_dropdown(lid_labels, lb_idx)
+        la_dd = _make_dropdown(lid_labels, la_idx)
 
         for lbl_txt, widget in (
             ("Power Button Short Press", pb_dd),
-            ("Power Button Long Press (auto = hibernate else suspend)", pbl_dd),
-            ("Laptop Lid Close (Battery)", lb_dd),
-            ("Laptop Lid Close (AC Power)", la_dd),
+            ("Power Button Long Press", pbl_dd),
+            ("Laptop Lid Close (On Battery)", lb_dd),
+            ("Laptop Lid Close (Plugged In)", la_dd),
         ):
             row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
             l = Gtk.Label(label=lbl_txt)
@@ -2366,10 +2490,11 @@ def _run_power_settings(initial_tab: str = "") -> int:
             t1.append(row)
 
         note1 = Gtk.Label(
-            label="Default 'screen-off' blanks the display on lid close without sleeping. Uses safe SIGHUP reload on systemd-logind."
+            label="By default, closing the lid turns off the display while keeping background tasks awake. Changes apply live without interrupting your session."
         )
         note1.add_css_class("sub-lbl")
         note1.set_xalign(0.0)
+        note1.set_wrap(True)
         t1.append(note1)
         stack.add_titled(t1, "buttons", "Buttons & Lid")
 
@@ -2388,8 +2513,8 @@ def _run_power_settings(initial_tab: str = "") -> int:
 
         timer_rows = [
             ("Dim Screen", "dim_s"),
-            ("Lockscreen (swaylock)", "lock_s"),
-            ("Screen Off (DPMS)", "dpms_s"),
+            ("Lock Screen", "lock_s"),
+            ("Turn Off Display", "dpms_s"),
             ("Auto-Sleep", "sleep_s"),
             ("Hibernate Delay", "hibernate_delay_s"),
         ]
@@ -2444,31 +2569,32 @@ def _run_power_settings(initial_tab: str = "") -> int:
         # --- Tab 3: Hibernate ---
         t3 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         t3.add_css_class("section-card")
-        h_badge = Gtk.Label(label=f"Hibernate Status: {hib['badge']}")
+        h_badge = Gtk.Label(label=f"Hibernate Status: {'Ready' if hib['ready'] else 'Setup Needed'}")
         h_badge.add_css_class("badge-ready" if hib["ready"] else "badge-warn")
         h_badge.set_xalign(0.0)
         h_det = Gtk.Label(
             label=(
-                f"Disk swaps: {', '.join(hib['disk_swaps']) or 'none (zram only)'}\n"
-                f"Kernel resume=: {hib['resume'] or 'missing'}  "
-                f"resume_offset=: {hib['resume_offset'] or 'missing'}"
+                f"Disk swap storage: {', '.join(hib['disk_swaps']) or 'None configured yet (compressed memory only)'}\n"
+                f"Boot resume target: {'Configured' if hib['resume'] else 'Not configured yet'}"
+                + (" · Offset ready" if hib["resume_offset"] else "")
             )
         )
         h_det.add_css_class("sub-lbl")
         h_det.set_xalign(0.0)
+        h_det.set_wrap(True)
         h_out = Gtk.Label(label="")
         h_out.add_css_class("sub-lbl")
         h_out.set_xalign(0.0)
         h_out.set_wrap(True)
 
         h_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        dry_btn = Gtk.Button(label="Preview Arm Plan (Dry-Run)")
+        dry_btn = Gtk.Button(label="Preview Setup Steps")
         dry_btn.add_css_class("pwr-btn")
-        arm_btn = Gtk.Button(label="1-Click Arm Disk Hibernate")
+        arm_btn = Gtk.Button(label="Enable Disk Hibernate")
         arm_btn.add_css_class("pwr-accent")
 
         def _run_arm(dry: bool) -> None:
-            status_lbl.set_text("Running hibernate check…" if dry else "Arming swapfile + kargs…")
+            status_lbl.set_text("Checking hibernate setup…" if dry else "Enabling disk hibernate…")
             def _worker():
                 res = arm_hibernate(dry_run=dry)
                 msg = res.get("note") or res.get("error") or json.dumps(res)
@@ -2497,8 +2623,8 @@ def _run_power_settings(initial_tab: str = "") -> int:
         wol_f_sw.set_active(bool(cfg.get("wol_wifi", False)))
 
         for txt, sw in (
-            ("Wired Ethernet Wake-on-LAN (ethtool magic + 50-awnix-wol.link)", wol_w_sw),
-            ("Wi-Fi WoWLAN Magic-Packet (iw phy0 wowlan)", wol_f_sw),
+            ("Wired Ethernet Wake-on-LAN (allow remote magic-packet wake)", wol_w_sw),
+            ("Wi-Fi Wake-on-Wireless LAN (wake over wireless magic packet)", wol_f_sw),
         ):
             r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
             l = Gtk.Label(label=txt)
@@ -2511,13 +2637,13 @@ def _run_power_settings(initial_tab: str = "") -> int:
         nic_lines = [
             f"• {n['name']} ({n['type']}, {n['state']})  MAC {n['mac']}  WoL: {n['wol']}"
             for n in nics
-        ] or ["No physical NICs detected."]
+        ] or ["No physical network adapters detected."]
         nic_lbl = Gtk.Label(label="\n".join(nic_lines))
         nic_lbl.add_css_class("sub-lbl")
         nic_lbl.set_xalign(0.0)
         t4.append(nic_lbl)
 
-        fw_title = Gtk.Label(label="Fleet Wake (UDP Port 9 Magic Packet)")
+        fw_title = Gtk.Label(label="Wake Fleet Devices Over Local Network")
         fw_title.set_xalign(0.0)
         t4.append(fw_title)
 
@@ -2531,7 +2657,7 @@ def _run_power_settings(initial_tab: str = "") -> int:
             def _wake_host(_b, h=host):
                 res = send_magic_packet(h["mac"], [h.get("broadcast", "192.168.1.255")])
                 status_lbl.set_text(
-                    f"✓ Magic packet -> {h['name']} ({', '.join(res['sent_to'])})"
+                    f"✓ Wake signal sent to {h['name']}"
                     if res["ok"] else f"! Wake failed: {res['errors']}"
                 )
             wbtn.connect("clicked", _wake_host)
@@ -2634,18 +2760,42 @@ def _run_power_settings(initial_tab: str = "") -> int:
         _refresh_snaps()
         stack.add_titled(t5, "snapshots", "Live Snapshots")
 
-        # --- Footer Save & Apply ---
+        # --- Footer Reset, Save & Apply ---
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        reset_btn = Gtk.Button(label="Reset Defaults")
+        reset_btn.add_css_class("pwr-btn")
+        reset_btn.set_tooltip_text("Restore recommended power defaults (click Save & Apply to commit)")
         save_btn = Gtk.Button(label="Save & Apply Live")
         save_btn.add_css_class("pwr-accent")
         close_btn = Gtk.Button(label="Close")
         close_btn.add_css_class("pwr-btn")
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
+        ftr.append(reset_btn)
         ftr.append(spacer)
         ftr.append(close_btn)
         ftr.append(save_btn)
         root.append(ftr)
+
+        def _on_reset_defaults(*_):
+            d = copy.deepcopy(DEFAULT_CONFIG)
+            awake_sw.set_active(bool(d["stay_awake"]))
+            pb_dd.set_selected(VALID_POWER_BUTTON_ACTIONS.index(d["power_button"]))
+            pbl_dd.set_selected(VALID_POWER_LONG_ACTIONS.index(d["power_button_long"]))
+            lb_dd.set_selected(VALID_LID_ACTIONS.index(d["lid_battery"]))
+            la_dd.set_selected(VALID_LID_ACTIONS.index(d["lid_ac"]))
+            for group in ("ac_timers", "battery_timers"):
+                for tk, dd in timer_widgets[group].items():
+                    dd.set_selected(_timer_idx(d[group][tk]))
+            for key_b, sp in bg_spins.items():
+                sp.set_value(int(d["battery_guard"][key_b]))
+            voice_sw.set_active(bool(d["battery_guard"]["voice_warnings"]))
+            sn_int_spin.set_value(int(d["snapshot"]["autosave_interval_s"]))
+            sn_boot_sw.set_active(bool(d["snapshot"]["auto_restore_on_boot"]))
+            sn_max_spin.set_value(int(d["snapshot"]["max_snapshots"]))
+            wol_w_sw.set_active(bool(d["wol_wired"]))
+            wol_f_sw.set_active(bool(d["wol_wifi"]))
+            status_lbl.set_text("Defaults loaded — click Save & Apply")
 
         def _on_save(*_):
             cfg["stay_awake"] = bool(awake_sw.get_active())
@@ -2674,8 +2824,18 @@ def _run_power_settings(initial_tab: str = "") -> int:
                 GLib.idle_add(lambda: (status_lbl.set_text(msg), False)[1])
             threading.Thread(target=_apply_worker, daemon=True).start()
 
+        reset_btn.connect("clicked", _on_reset_defaults)
         save_btn.connect("clicked", _on_save)
         close_btn.connect("clicked", lambda *_: win.close())
+
+        settings_keys = Gtk.EventControllerKey.new()
+        def _on_settings_key(_c, keyval, _kc, _mod):
+            if keyval == Gdk.KEY_Escape:
+                win.close()
+                return True
+            return False
+        settings_keys.connect("key-pressed", _on_settings_key)
+        win.add_controller(settings_keys)
 
         if initial_tab in ("buttons", "timers", "hibernate", "wol", "snapshots"):
             stack.set_visible_child_name(initial_tab)

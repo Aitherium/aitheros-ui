@@ -88,6 +88,76 @@ def _normalize_dir(raw: Any, fallback: Path) -> str:
         return str(fallback)
 
 
+def _atomic_write_json(path: Path, payload: Dict[str, Any], *, mode: int = 0o600) -> None:
+    """Atomically write JSON with PID-unique temp file and owner-only permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _normalize_capture_settings(cfg: Dict[str, Any], *, home: Path, schema_version: int) -> Dict[str, Any]:
+    out = dict(cfg)
+    out["schema"] = max(SCHEMA_VERSION, int(schema_version))
+    out["screenshots_dir"] = _normalize_dir(out.get("screenshots_dir"), home / "Pictures" / "Screenshots")
+    out["recordings_dir"] = _normalize_dir(out.get("recordings_dir"), home / "Videos" / "Recordings")
+    sm = str(out.get("save_mode") or "auto").strip().lower()
+    out["save_mode"] = sm if sm in VALID_SAVE_MODES else "auto"
+    q = str(out.get("quality") or "high").strip().lower()
+    out["quality"] = q if q in VALID_QUALITIES else "high"
+    m = str(out.get("mode") or "mp4").strip().lower()
+    out["mode"] = m if m in VALID_FORMATS else "mp4"
+    t = str(out.get("target") or "region").strip().lower()
+    out["target"] = t if t in VALID_TARGETS else "region"
+    try:
+        cd = int(out.get("countdown_s") or 0)
+    except (TypeError, ValueError):
+        cd = 0
+    out["countdown_s"] = cd if cd in (0, 3, 5) else 0
+    try:
+        fps = int(out.get("fps") or 60)
+    except (TypeError, ValueError):
+        fps = 60
+    out["fps"] = fps if fps in (30, 60, 120) else 60
+    try:
+        rsec = int(out.get("replay_seconds") if out.get("replay_seconds") is not None else 30)
+    except (TypeError, ValueError):
+        rsec = 30
+    out["replay_seconds"] = max(5, min(300, rsec))
+    out["open_studio_after_capture"] = bool(out.get("open_studio_after_capture", False))
+    out["copy_to_clipboard"] = bool(out.get("copy_to_clipboard", True))
+    out["audio"] = bool(out.get("audio", True))
+    out["mic"] = bool(out.get("mic", False))
+    out["cursor"] = bool(out.get("cursor", True))
+    out["auto_open"] = bool(out.get("auto_open", False))
+    out["auto_pin_desktop_canvas"] = bool(out.get("auto_pin_desktop_canvas", False))
+    out["auto_pin_desk_board"] = bool(out.get("auto_pin_desk_board", False))
+    prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(out.get("filename_prefix") or "awnix")).strip("-") or "awnix"
+    out["filename_prefix"] = prefix[:32]
+    recent = out.get("recent_dirs")
+    if isinstance(recent, list):
+        dedup: List[str] = []
+        for item in recent:
+            ds = str(item or "").strip()
+            if ds and ds not in dedup:
+                dedup.append(ds)
+        out["recent_dirs"] = dedup[:8]
+    else:
+        out["recent_dirs"] = []
+    return out
+
+
 def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     cfg = default_capture_settings(home=h)
@@ -105,6 +175,7 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
 
     sp = settings_path(home=h)
     migrated_v2 = False
+    effective_schema = SCHEMA_VERSION
     if sp.is_file():
         try:
             raw = json.loads(sp.read_text(encoding="utf-8", errors="ignore"))
@@ -123,59 +194,18 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
                         cfg["save_mode"] = "auto"
                         cfg["open_studio_after_capture"] = False
                         cfg["auto_open"] = False
-                    cfg["schema"] = SCHEMA_VERSION
+                    effective_schema = SCHEMA_VERSION
                     migrated_v2 = True
+                elif raw_schema > SCHEMA_VERSION:
+                    # Preserve newer schema version cleanly without downgrading forward fields
+                    effective_schema = raw_schema
         except Exception:
             pass
 
-    cfg["schema"] = SCHEMA_VERSION
-
-    cfg["screenshots_dir"] = _normalize_dir(cfg.get("screenshots_dir"), h / "Pictures" / "Screenshots")
-    cfg["recordings_dir"] = _normalize_dir(cfg.get("recordings_dir"), h / "Videos" / "Recordings")
-    sm = str(cfg.get("save_mode") or "auto").strip().lower()
-    cfg["save_mode"] = sm if sm in VALID_SAVE_MODES else "auto"
-    q = str(cfg.get("quality") or "high").strip().lower()
-    cfg["quality"] = q if q in VALID_QUALITIES else "high"
-    m = str(cfg.get("mode") or "mp4").strip().lower()
-    cfg["mode"] = m if m in VALID_FORMATS else "mp4"
-    t = str(cfg.get("target") or "region").strip().lower()
-    cfg["target"] = t if t in VALID_TARGETS else "region"
-    try:
-        cd = int(cfg.get("countdown_s") or 0)
-    except (TypeError, ValueError):
-        cd = 0
-    cfg["countdown_s"] = cd if cd in (0, 3, 5) else 0
-    try:
-        fps = int(cfg.get("fps") or 60)
-    except (TypeError, ValueError):
-        fps = 60
-    cfg["fps"] = fps if fps in (30, 60, 120) else 60
-    cfg["open_studio_after_capture"] = bool(cfg.get("open_studio_after_capture", False))
-    cfg["copy_to_clipboard"] = bool(cfg.get("copy_to_clipboard", True))
-    cfg["audio"] = bool(cfg.get("audio", True))
-    cfg["mic"] = bool(cfg.get("mic", False))
-    cfg["cursor"] = bool(cfg.get("cursor", True))
-    cfg["auto_open"] = bool(cfg.get("auto_open", False))
-    cfg["auto_pin_desktop_canvas"] = bool(cfg.get("auto_pin_desktop_canvas", False))
-    cfg["auto_pin_desk_board"] = bool(cfg.get("auto_pin_desk_board", False))
-    prefix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cfg.get("filename_prefix") or "awnix")).strip("-") or "awnix"
-    cfg["filename_prefix"] = prefix[:32]
-    recent = cfg.get("recent_dirs")
-    if isinstance(recent, list):
-        dedup: List[str] = []
-        for item in recent:
-            ds = str(item or "").strip()
-            if ds and ds not in dedup:
-                dedup.append(ds)
-        cfg["recent_dirs"] = dedup[:8]
-    else:
-        cfg["recent_dirs"] = []
+    cfg = _normalize_capture_settings(cfg, home=h, schema_version=effective_schema)
     if migrated_v2:
         try:
-            sp.parent.mkdir(parents=True, exist_ok=True)
-            tmp = sp.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-            os.replace(tmp, sp)
+            _atomic_write_json(sp, cfg)
         except OSError:
             pass
     return cfg
@@ -184,25 +214,19 @@ def load_capture_settings(home: Optional[Path] = None) -> Dict[str, Any]:
 def save_capture_settings(updates: Dict[str, Any], *, home: Optional[Path] = None) -> Dict[str, Any]:
     h = home or Path.home()
     cur = load_capture_settings(home=h)
+    keep_schema = max(SCHEMA_VERSION, int(cur.get("schema") or SCHEMA_VERSION))
+    known_keys = set(default_capture_settings(home=h).keys())
     if isinstance(updates, dict):
         for k, v in updates.items():
-            if k in cur and k != "schema":
+            if k in known_keys and k != "schema":
                 cur[k] = v
-    cur["schema"] = SCHEMA_VERSION
-    # Re-normalize
+    normalized = _normalize_capture_settings(cur, home=h, schema_version=keep_schema)
     sp = settings_path(home=h)
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = sp.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sp)
-    normalized = load_capture_settings(home=h)
-    tmp.write_text(json.dumps(normalized, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sp)
+    _atomic_write_json(sp, normalized)
 
     # Mirror recorder fields into legacy record.json so all existing callers stay synced
     rec_p = legacy_record_prefs_path(home=h)
     try:
-        rec_p.parent.mkdir(parents=True, exist_ok=True)
         rec_payload = {
             "target": normalized["target"],
             "mode": normalized["mode"],
@@ -213,7 +237,7 @@ def save_capture_settings(updates: Dict[str, Any], *, home: Optional[Path] = Non
             "auto_open": normalized["open_studio_after_capture"],
             "replay_seconds": normalized["replay_seconds"],
         }
-        rec_p.write_text(json.dumps(rec_payload, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(rec_p, rec_payload)
     except OSError:
         pass
     return normalized
@@ -403,9 +427,7 @@ def pin_to_desktop_canvas(
     }
     pins.append(pin_obj)
     state["pins"] = pins
-    tmp = state_p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, state_p)
+    _atomic_write_json(state_p, state)
 
     started = False
     if ensure_running:
@@ -544,9 +566,7 @@ def pin_to_aither_board(
     board_doc["open"] = True
     board_doc["visible"] = True
 
-    tmp = board_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(board_doc, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, board_file)
+    _atomic_write_json(board_file, board_doc)
     return {
         "ok": True,
         "board_file": str(board_file),

@@ -237,3 +237,39 @@ test("the panel preload and HTML expose the Agents tab and render it as text", (
   assert.doesNotMatch(html, /innerHTML\s*=/);
   assert.match(html, /api\.answerCard\(card\.id, option\.key\)/, "answers with the card's own key");
 });
+
+test("sessions expose statusRing, rank busy/running/thinking as working, and provide quick actions & invalidate()", async () => {
+  const s = ap.shapeSessions({
+    ok: true,
+    sessions: [
+      { id: "idle1", status: "idle", last_activity_at: 90 },
+      { id: "think1", status: "thinking", last_activity_at: 50 },
+      { id: "busy1", status: "busy", last_activity_at: 80 },
+      { id: "wait1", status: "waiting-input", last_activity_at: 10 },
+    ],
+  });
+  assert.deepEqual(s.rows.map((r) => r.id), ["wait1", "busy1", "think1", "idle1"]);
+  assert.deepEqual(s.rows.map((r) => r.statusRing), ["waiting", "working", "working", "idle"]);
+  assert.equal(ap.sessionRingTone("running"), "working");
+  assert.equal(ap.sessionRingTone("blocked?"), "waiting");
+
+  const actions = ap.sessionQuickActions({ id: "busy1", title: "Build worker" }, { muted: true, summoned: true });
+  assert.deepEqual(actions.map((a) => a.id), ["focus", "summon", "mute", "dismiss"]);
+  assert.equal(actions[1].label, "On stage");
+  assert.equal(actions[2].label, "Unmute");
+
+  let reads = 0;
+  const src = ap.createAgentsSource({
+    listSessions: async () => { reads += 1; return SESSIONS; },
+    getCards: () => [],
+    getRoom: () => [],
+    now: () => 1000,
+    ttlMs: 60_000,
+  });
+  await src.view();
+  await src.view();
+  assert.equal(reads, 1);
+  src.invalidate();
+  await src.view();
+  assert.equal(reads, 2, "invalidate() forces fresh read on explicit owner refresh");
+});

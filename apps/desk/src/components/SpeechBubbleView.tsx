@@ -1,5 +1,14 @@
 import { useEffect, useRef } from 'react';
-import { BUBBLE_FADE_MS, captionLines, clampIntoViewport, stackOffset, type SpeechBubble } from '../speech-bubble';
+import {
+  BUBBLE_FADE_MS,
+  captionLines,
+  clampIntoViewport,
+  isCompactBubble,
+  roundNudge,
+  shouldUpdateNudge,
+  stackOffset,
+  type SpeechBubble,
+} from '../speech-bubble';
 
 /** Every live bubble's NATURAL box getter, in arrival order, so a newer one can stack over an older one
  *  instead of covering it (owner 2026-11-16: bubbles stack and fade without covering each other). */
@@ -42,9 +51,17 @@ export function SpeechBubbleView({ bubble }: { bubble: SpeechBubble }) {
       measured = true;
       keepClear = window.getComputedStyle(box).getPropertyValue('--bubble-keep-clear').trim() === '1';
       const style = window.getComputedStyle(text);
-      lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 12) * 1.35;
+      lineHeight = parseFloat(style.lineHeight) || (parseFloat(style.fontSize) || 12) * 1.42;
       chrome = Math.max(0, box.offsetHeight - text.offsetHeight);
+      if (!keepClear && lines !== 0) {
+        lines = 0;
+        text.style.removeProperty('-webkit-line-clamp');
+      }
     };
+    const onResize = () => {
+      measured = false;
+    };
+    window.addEventListener('resize', onResize);
     const me = { id: (nextId += 1), natural: () => null as { left: number; top: number; right: number; bottom: number } | null };
     me.natural = () => {
       const box = boxRef.current;
@@ -78,11 +95,11 @@ export function SpeechBubbleView({ bubble }: { bubble: SpeechBubble }) {
           }
         }
         const next = clampIntoViewport(lifted, { width: window.innerWidth, height: window.innerHeight });
-        const wantDy = lift + next.dy;
-        if (next.dx !== dx || wantDy !== dy) {
-          dx = next.dx;
-          dy = wantDy;
-          nudge.style.transform = `translate(${dx}px, ${dy}px)`;
+        const want = roundNudge({ dx: next.dx, dy: lift + next.dy });
+        if (shouldUpdateNudge({ dx, dy }, want)) {
+          dx = want.dx;
+          dy = want.dy;
+          nudge.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
         }
       }
       frame = window.requestAnimationFrame(tick);
@@ -90,16 +107,25 @@ export function SpeechBubbleView({ bubble }: { bubble: SpeechBubble }) {
     frame = window.requestAnimationFrame(tick);
     return () => {
       window.cancelAnimationFrame(frame);
+      window.removeEventListener('resize', onResize);
       const i = live.indexOf(me);
       if (i >= 0) live.splice(i, 1);
     };
   }, []);
 
+  const compact = !bubble.muted && isCompactBubble(bubble.text);
+  const cls = [
+    'speech-bubble',
+    bubble.muted ? 'speech-bubble--muted' : '',
+    compact ? 'speech-bubble--compact' : '',
+    bubble.dismissing ? 'speech-bubble--dismissing' : '',
+  ].filter(Boolean).join(' ');
+
   return (
-    <div ref={nudgeRef} className="speech-bubble-nudge">
+    <div ref={nudgeRef} className="speech-bubble-nudge" data-click-through="true">
       <div
         ref={boxRef}
-        className={bubble.muted ? 'speech-bubble speech-bubble--muted' : 'speech-bubble'}
+        className={cls}
         role="status"
         aria-live="polite"
         style={{ ['--bubble-life' as string]: `${Math.max(0, (bubble.lifeMs ?? 0) - BUBBLE_FADE_MS)}ms` }}

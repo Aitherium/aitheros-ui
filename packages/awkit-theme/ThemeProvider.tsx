@@ -96,12 +96,15 @@ export interface DarkGlassPreset {
 export const DARKGLASS_STORAGE_KEY = 'awkit-darkglass-override'
 
 export const DARKGLASS_PRESETS: readonly DarkGlassPreset[] = [
-  { id: 'aither-cyan', name: 'Aither Cyan', palette: { bg_deep: '#06070a', bg_base: '#090b10', bg_surface: '#0e1118', bg_elevated: '#141925', accent_primary: '#00E5FF', accent_secondary: '#8B5CF6' } },
-  { id: 'cosmic-violet', name: 'Cosmic Violet', palette: { bg_deep: '#07060d', bg_base: '#0b0914', bg_surface: '#110e1e', bg_elevated: '#18142b', accent_primary: '#A855F7', accent_secondary: '#38BDF8' } },
-  { id: 'emerald-matrix', name: 'Emerald Matrix', palette: { bg_deep: '#050a07', bg_base: '#08100b', bg_surface: '#0d1711', bg_elevated: '#132219', accent_primary: '#22C55E', accent_secondary: '#00E5FF' } },
-  { id: 'solar-amber', name: 'Solar Amber', palette: { bg_deep: '#0b0805', bg_base: '#110c08', bg_surface: '#19120d', bg_elevated: '#241a13', accent_primary: '#F59E0B', accent_secondary: '#FB7185' } },
-  { id: 'crimson-forge', name: 'Crimson Forge', palette: { bg_deep: '#0b0507', bg_base: '#12080b', bg_surface: '#1a0d12', bg_elevated: '#26141b', accent_primary: '#F43F5E', accent_secondary: '#FB923C' } },
-  { id: 'obsidian-gold', name: 'Obsidian Gold', palette: { bg_deep: '#080705', bg_base: '#0e0c08', bg_surface: '#15120d', bg_elevated: '#1f1a13', accent_primary: '#FACC15', accent_secondary: '#38BDF8' } },
+  { id: 'aither-cyan', name: 'Aitherium Obsidian', palette: { bg_deep: '#07080b', bg_base: '#090b10', bg_surface: '#0c0e13', bg_elevated: '#141824', accent_primary: '#38bdf8', accent_secondary: '#8b5cf6' } },
+  { id: 'hearth-warm', name: 'HomeOS Hearth', palette: { bg_deep: '#07080b', bg_base: '#090b10', bg_surface: '#0c0e13', bg_elevated: '#141824', accent_primary: '#f5a642', accent_secondary: '#e07a5f' } },
+  { id: 'uprize-emerald', name: 'UprizeOS Spatial', palette: { bg_deep: '#07080b', bg_base: '#090b10', bg_surface: '#0c0e13', bg_elevated: '#141824', accent_primary: '#34d399', accent_secondary: '#38bdf8' } },
+  { id: 'fairies-gold', name: 'Fairies Luminous', palette: { bg_deep: '#07080b', bg_base: '#090b10', bg_surface: '#0c0e13', bg_elevated: '#141824', accent_primary: '#e8b04a', accent_secondary: '#38bdf8' } },
+  { id: 'cosmic-violet', name: 'Cosmic Violet', palette: { bg_deep: '#07060d', bg_base: '#0b0914', bg_surface: '#110e1e', bg_elevated: '#18142b', accent_primary: '#a855f7', accent_secondary: '#38bdf8' } },
+  { id: 'emerald-matrix', name: 'Emerald Matrix', palette: { bg_deep: '#050a07', bg_base: '#08100b', bg_surface: '#0d1711', bg_elevated: '#132219', accent_primary: '#34d399', accent_secondary: '#38bdf8' } },
+  { id: 'solar-amber', name: 'Solar Amber', palette: { bg_deep: '#0b0805', bg_base: '#110c08', bg_surface: '#19120d', bg_elevated: '#241a13', accent_primary: '#f5a642', accent_secondary: '#fb7185' } },
+  { id: 'crimson-forge', name: 'Crimson Forge', palette: { bg_deep: '#0b0507', bg_base: '#12080b', bg_surface: '#1a0d12', bg_elevated: '#26141b', accent_primary: '#f87171', accent_secondary: '#fb923c' } },
+  { id: 'obsidian-gold', name: 'Obsidian Gold', palette: { bg_deep: '#07080b', bg_base: '#090b10', bg_surface: '#0c0e13', bg_elevated: '#141824', accent_primary: '#f4b740', accent_secondary: '#38bdf8' } },
 ] as const
 
 export function loadSavedDarkGlassPalette(): ThemePalette | null {
@@ -136,6 +139,8 @@ export interface ThemeContextValue {
   setTheme: (next: Theme | null) => void
   /** Override individual DarkGlass palette colors live and persist to localStorage. */
   setPaletteColors: (partial: ThemePalette) => void
+  /** Safely reset user DarkGlass palette overrides back to canonical defaults. */
+  resetPaletteColors: () => void
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
@@ -145,11 +150,30 @@ const ThemeContext = createContext<ThemeContextValue>({
   refresh: async () => {},
   setTheme: () => {},
   setPaletteColors: () => {},
+  resetPaletteColors: () => {},
 })
 
 // snake_case -> kebab-case CSS variable name
 function toCssVar(key: string): string {
   return '--' + key.replace(/_/g, '-')
+}
+
+/** Remove previously applied inline CSS palette overrides on :root so canonical CSS defaults take effect. */
+export function clearThemeOverrides(palette?: ThemePalette | null): void {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  const keys = new Set<string>([
+    'bg_deep', 'bg_base', 'bg_surface', 'bg_elevated', 'text_primary', 'text_secondary',
+    'text_muted', 'glass_border', 'accent_primary', 'accent_secondary', 'accent_success',
+    'accent_warn', 'accent_danger', 'radius', 'radius_lg',
+  ])
+  if (palette) {
+    for (const k of Object.keys(palette)) keys.add(k)
+  }
+  for (const key of keys) {
+    root.style.removeProperty(toCssVar(key))
+  }
+  root.removeAttribute('data-theme-id')
 }
 
 /** Write a theme's palette + typography to :root as CSS variables. */
@@ -287,9 +311,19 @@ export function ThemeProvider({
     })
   }, [])
 
+  const resetPaletteColors = useCallback(() => {
+    const saved = loadSavedDarkGlassPalette()
+    saveDarkGlassPalette(null)
+    clearThemeOverrides(saved)
+    const fallback = DARKGLASS_PRESETS[0]
+    const next: Theme = { id: fallback.id, mode: 'dark', palette: { ...fallback.palette } }
+    setThemeState(next)
+    applyTheme(next)
+  }, [])
+
   const value = useMemo<ThemeContextValue>(
-    () => ({ theme, brand, loading, refresh, setTheme, setPaletteColors }),
-    [theme, brand, loading, refresh, setTheme, setPaletteColors],
+    () => ({ theme, brand, loading, refresh, setTheme, setPaletteColors, resetPaletteColors }),
+    [theme, brand, loading, refresh, setTheme, setPaletteColors, resetPaletteColors],
   )
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>

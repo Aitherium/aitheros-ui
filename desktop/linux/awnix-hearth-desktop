@@ -55,6 +55,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 # Preload gtk4-layer-shell BEFORE importing gi so Wayland layer-shell hooks attach.
 for _lib in (
@@ -99,13 +100,16 @@ WIN_CLASS_HINTS: Tuple[str, ...] = (
 )
 WIN_TITLE_HINTS: Tuple[str, ...] = ("Aither Hearth", "FAIRIES")
 
+# Canonical Obsidian DarkGlass fallback controls (#07080b/#0c0e13/#141824; upgraded from R2 calm-obsidian #16181c/#1f2228)
 _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
-    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
+    "border-left:1px solid rgba(255,255,255,.09);flex-shrink:0}"
     ".win-controls .win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-controls .win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-controls .win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    "background:transparent;color:#94a3b8;border:none;border-radius:6px;font-size:12px;cursor:pointer;padding:0;"
+    "transition:background 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1)}"
+    ".win-controls .win-btn:hover{background:#141824;color:#f1f5f9}"
+    ".win-controls .win-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:1px}"
+    ".win-controls .win-btn.win-close:hover{background:#f87171;color:#07080b}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -163,9 +167,11 @@ def _inject_win_controls(html_doc: str) -> str:
         extra_css = (
             css
             + "\n.hearth-win-controls{position:fixed;top:38px;right:14px;z-index:90;"
-            "background:var(--surface,#16181c);border:1px solid var(--line,rgba(255,255,255,.08));"
-            "border-radius:8px;padding:2px 4px;opacity:.35;transition:opacity .15s ease}"
-            ".hearth-win-controls:hover{opacity:1}"
+            "background:var(--surface,#0c0e13);border:1px solid var(--line,rgba(255,255,255,.09));"
+            "border-radius:8px;padding:2px 4px;opacity:.42;"
+            "box-shadow:inset 0 1px 0 rgba(255,255,255,.08);"
+            "transition:opacity 140ms cubic-bezier(0.22,1,0.36,1)}"
+            ".hearth-win-controls:hover,.hearth-win-controls:focus-within{opacity:1}"
             '[data-hearth-native="1"] .hearth-win-controls{display:none!important}\n'
         )
         if "</head>" in out:
@@ -5935,7 +5941,12 @@ class HearthLocalWebServer:
             srv = _ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._srv = srv
         self.port = int(srv.server_address[1])
-        self._thread = threading.Thread(target=srv.serve_forever, name="hearth-http", daemon=True)
+        self._thread = threading.Thread(
+            target=srv.serve_forever,
+            kwargs={"poll_interval": 1.0},
+            name="hearth-http",
+            daemon=True,
+        )
         self._thread.start()
         return self.base_url
 
@@ -5949,35 +5960,324 @@ class HearthLocalWebServer:
             self._srv = None
 
 
-# --- GTK4 LayerShell Helper & Cairo Fallback ---
+# --- GTK4 LayerShell Helper, Event-Driven Occlusion Cache & Lean WebKitGTK ---
 
-def _is_desktop_occluded() -> bool:
-    """Return True when the active Hyprland workspace has a tiled or fullscreen window covering BOTTOM."""
-    if _awnix_wm is None:
+HEARTH_WEBKIT_MEMORY_LIMIT_MB = max(
+    128,
+    min(1024, int(os.environ.get("AWNIX_HEARTH_WEBKIT_MEM_MB", "320"))),
+)
+
+_OCCLUSION_EVENTS = frozenset({
+    "workspace",
+    "workspacev2",
+    "focusedmon",
+    "openwindow",
+    "closewindow",
+    "movewindow",
+    "movewindowv2",
+    "fullscreen",
+    "changefloatingmode",
+    "activespecial",
+    "minimized",
+    "pin",
+})
+
+_OCCLUSION_CACHE_LOCK = threading.Lock()
+_OCCLUSION_CACHE: Dict[str, Any] = {"value": False, "ts": 0.0, "valid": False}
+
+
+def _stat_theme_sig(home: Optional[Path] = None) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Cheap stat-only signature for desktop.json & darkglass-live.json (zero JSON parse when unchanged)."""
+    h = home or Path.home()
+    out: List[Tuple[int, int]] = []
+    for p in (
+        h / ".config" / "awnix" / "desktop.json",
+        h / ".config" / "awnix" / "theme" / "darkglass-live.json",
+    ):
+        try:
+            st = p.stat()
+            out.append((int(st.st_mtime_ns), int(st.st_size)))
+        except OSError:
+            out.append((0, 0))
+    return (out[0], out[1])
+
+
+def _is_window_active(win: Any, warm_hidden: bool = False) -> bool:
+    """Return True only when the desktop host window is active and visible (not warm-hidden)."""
+    if warm_hidden or win is None:
         return False
-    try:
-        ws = _awnix_wm.hypr_json(["activeworkspace"])
-        if not isinstance(ws, dict):
-            return False
-        if ws.get("hasfullscreen"):
+    vis_fn = getattr(win, "is_visible", None)
+    if callable(vis_fn):
+        try:
+            return bool(vis_fn())
+        except Exception:
             return True
-        if int(ws.get("windows") or 0) <= 0:
-            return False
-        ws_id = int(ws.get("id") or 0)
-        for cl in (_awnix_wm.list_clients() or []):
-            if not isinstance(cl, dict) or not cl.get("mapped"):
-                continue
-            c_ws = int((cl.get("workspace") or {}).get("id") or 0)
-            if c_ws != ws_id:
-                continue
-            if not cl.get("floating"):
-                return True
-            sz = cl.get("size") or [0, 0]
-            if len(sz) >= 2 and int(sz[0] or 0) * int(sz[1] or 0) >= 1400000:
-                return True
-        return False
+    return True
+
+
+def _configure_hearth_webkit(
+    webkit_mod: Any,
+    data_dir: Path,
+    cache_dir: Path,
+    *,
+    memory_limit_mb: Optional[int] = None,
+) -> Tuple[Any, Any, Any]:
+    """Build memory-capped NetworkSession + DOCUMENT_VIEWER WebContext + lean Settings."""
+    limit_mb = max(128, int(memory_limit_mb if memory_limit_mb is not None else HEARTH_WEBKIT_MEMORY_LIMIT_MB))
+    session = webkit_mod.NetworkSession.new(str(data_dir), str(cache_dir))
+
+    if session is not None and hasattr(webkit_mod, "MemoryPressureSettings"):
+        try:
+            mps_cls = webkit_mod.MemoryPressureSettings
+            mps = mps_cls.new() if hasattr(mps_cls, "new") else mps_cls()
+            if hasattr(mps, "set_memory_limit"):
+                mps.set_memory_limit(limit_mb)
+            if hasattr(mps, "set_conservative_threshold"):
+                mps.set_conservative_threshold(0.55)
+            if hasattr(mps, "set_strict_threshold"):
+                mps.set_strict_threshold(0.80)
+            if hasattr(mps, "set_poll_interval"):
+                mps.set_poll_interval(15.0)
+            if hasattr(session, "set_memory_pressure_settings"):
+                session.set_memory_pressure_settings(mps)
+        except Exception:
+            pass
+
+    web_context = None
+    try:
+        if hasattr(webkit_mod, "WebContext") and hasattr(webkit_mod.WebContext, "get_default"):
+            web_context = webkit_mod.WebContext.get_default()
+            if (
+                web_context is not None
+                and hasattr(web_context, "set_cache_model")
+                and hasattr(webkit_mod, "CacheModel")
+            ):
+                web_context.set_cache_model(webkit_mod.CacheModel.DOCUMENT_VIEWER)
     except Exception:
-        return False
+        web_context = None
+
+    settings = webkit_mod.Settings()
+    settings.set_enable_javascript(True)
+    settings.set_enable_webgl(True)
+    settings.set_enable_smooth_scrolling(True)
+    settings.set_javascript_can_access_clipboard(True)
+    for setter, val in (
+        ("set_enable_page_cache", False),
+        ("set_enable_developer_extras", os.environ.get("AWNIX_HEARTH_DEVTOOLS") == "1"),
+    ):
+        fn = getattr(settings, setter, None)
+        if callable(fn):
+            try:
+                fn(val)
+            except Exception:
+                pass
+    hw_mode = str(os.environ.get("AWNIX_HEARTH_HW_ACCEL") or "on_demand").strip().lower()
+    if hasattr(webkit_mod, "HardwareAccelerationPolicy") and hasattr(settings, "set_hardware_acceleration_policy"):
+        pol_cls = webkit_mod.HardwareAccelerationPolicy
+        pol = getattr(pol_cls, "ON_DEMAND", getattr(pol_cls, "ALWAYS", None))
+        if hw_mode == "always":
+            pol = getattr(pol_cls, "ALWAYS", pol)
+        elif hw_mode == "never":
+            pol = getattr(pol_cls, "NEVER", pol)
+        if pol is not None:
+            try:
+                settings.set_hardware_acceleration_policy(pol)
+            except Exception:
+                pass
+    return session, web_context, settings
+
+
+def _invalidate_occlusion_cache() -> None:
+    with _OCCLUSION_CACHE_LOCK:
+        _OCCLUSION_CACHE["valid"] = False
+        _OCCLUSION_CACHE["ts"] = 0.0
+
+
+def _is_desktop_occluded(*, use_cache: bool = True, max_age_s: float = 2.0) -> bool:
+    """Return True when the active Hyprland workspace has a tiled or fullscreen window covering BOTTOM."""
+    now = time.monotonic()
+    if use_cache:
+        with _OCCLUSION_CACHE_LOCK:
+            if _OCCLUSION_CACHE["valid"] and (now - float(_OCCLUSION_CACHE["ts"])) < max_age_s:
+                return bool(_OCCLUSION_CACHE["value"])
+
+    result = False
+    if _awnix_wm is not None:
+        try:
+            ws = _awnix_wm.hypr_json(["activeworkspace"])
+            if isinstance(ws, dict):
+                if ws.get("hasfullscreen"):
+                    result = True
+                elif int(ws.get("windows") or 0) > 0:
+                    ws_id = int(ws.get("id") or 0)
+                    for cl in (_awnix_wm.list_clients() or []):
+                        if not isinstance(cl, dict) or not cl.get("mapped"):
+                            continue
+                        c_ws = int((cl.get("workspace") or {}).get("id") or 0)
+                        if c_ws != ws_id:
+                            continue
+                        if not cl.get("floating"):
+                            result = True
+                            break
+                        sz = cl.get("size") or [0, 0]
+                        if len(sz) >= 2 and int(sz[0] or 0) * int(sz[1] or 0) >= 1400000:
+                            result = True
+                            break
+        except Exception:
+            result = False
+
+    with _OCCLUSION_CACHE_LOCK:
+        _OCCLUSION_CACHE["value"] = result
+        _OCCLUSION_CACHE["ts"] = time.monotonic()
+        _OCCLUSION_CACHE["valid"] = True
+    return result
+
+
+def _hypr_socket2_path() -> Optional[Path]:
+    """Resolve Hyprland event stream (.socket2.sock) via awnix_wm without spawning subprocesses."""
+    if _awnix_wm is None:
+        return None
+    try:
+        sig = _awnix_wm.hypr_signature()
+        if not sig:
+            return None
+        sock2 = _awnix_wm.runtime_dir() / "hypr" / sig / ".socket2.sock"
+        return sock2 if sock2.exists() else None
+    except Exception:
+        return None
+
+
+class _HyprOcclusionWatcher:
+    """Zero-polling Hyprland socket2 event watcher for desktop occlusion transitions."""
+
+    def __init__(
+        self,
+        on_occlusion: Callable[[bool], None],
+        *,
+        is_active_fn: Optional[Callable[[], bool]] = None,
+        socket2_path_fn: Optional[Callable[[], Optional[Path]]] = None,
+        debounce_s: float = 0.12,
+    ) -> None:
+        self._on_occlusion = on_occlusion
+        self._is_active_fn = is_active_fn or (lambda: True)
+        self._socket2_path_fn = socket2_path_fn or _hypr_socket2_path
+        self._debounce_s = max(0.02, float(debounce_s))
+        self._stop = threading.Event()
+        self._connected = False
+        self._sock: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+        self._last_occ: Optional[bool] = None
+        self._probe_lock = threading.Lock()
+        self._probing = False
+
+    @property
+    def is_connected(self) -> bool:
+        return self._connected
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="hearth-hypr-socket2", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._connected = False
+        sock = self._sock
+        self._sock = None
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def trigger_probe(self, *, force: bool = False) -> None:
+        if self._stop.is_set() or not self._is_active_fn():
+            return
+        with self._probe_lock:
+            if self._probing:
+                return
+            self._probing = True
+
+        def _worker() -> None:
+            try:
+                if force:
+                    _invalidate_occlusion_cache()
+                occ = _is_desktop_occluded(use_cache=not force)
+                if occ != self._last_occ:
+                    self._last_occ = occ
+                    try:
+                        self._on_occlusion(occ)
+                    except Exception:
+                        pass
+            finally:
+                with self._probe_lock:
+                    self._probing = False
+
+        threading.Thread(target=_worker, name="hearth-occ-probe", daemon=True).start()
+
+    def _run(self) -> None:
+        backoff = 1.0
+        while not self._stop.is_set():
+            sock2 = self._socket2_path_fn()
+            if sock2 is None:
+                self._connected = False
+                self._stop.wait(min(15.0, backoff))
+                backoff = min(15.0, backoff * 1.8)
+                continue
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(30.0)
+                sock.connect(str(sock2))
+                self._sock = sock
+                self._connected = True
+                backoff = 1.0
+                self.trigger_probe(force=True)
+                buf = ""
+                last_dispatch = 0.0
+                while not self._stop.is_set():
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk.decode("utf-8", errors="ignore")
+                    if "\n" not in buf:
+                        continue
+                    lines = buf.split("\n")
+                    buf = lines.pop()
+                    relevant = False
+                    for ln in lines:
+                        ev = ln.split(">>", 1)[0].strip()
+                        if ev in _OCCLUSION_EVENTS:
+                            relevant = True
+                            break
+                    if relevant and self._is_active_fn():
+                        now = time.monotonic()
+                        if (now - last_dispatch) >= self._debounce_s:
+                            last_dispatch = now
+                            self.trigger_probe(force=True)
+            except OSError:
+                pass
+            finally:
+                self._connected = False
+                if self._sock is sock:
+                    self._sock = None
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+            if not self._stop.is_set():
+                self._stop.wait(min(10.0, backoff))
+                backoff = min(10.0, backoff * 1.8)
 
 
 def _init_layershell_bottom(win: Any, top_margin: int, bottom_margin: int) -> None:
@@ -6117,9 +6417,11 @@ if _WEBKIT_AVAILABLE:
             self.args = args
             self._local_url = local_url
             self._need_cairo_fallback = False
+            self._warm_hidden = False
             self.win: Optional[Gtk.ApplicationWindow] = None
             self.webview: Optional[WebKit.WebView] = None
             self.ctrl_srv: Optional[_ControlSocketServer] = None
+            self._occ_watcher: Optional[_HyprOcclusionWatcher] = None
 
         def _dispatch_js_cmd(self, cmd: str, arg: str = "", extra: Optional[Dict[str, Any]] = None) -> None:
             if self.webview is None:
@@ -6192,6 +6494,8 @@ if _WEBKIT_AVAILABLE:
                         self._dispatch_js_cmd("visibility", "", {"occluded": False})
                     if self.win is not None:
                         self.win.set_visible(True)
+                    if self._occ_watcher is not None:
+                        self._occ_watcher.trigger_probe(force=True)
                     return False
                 GLib.idle_add(_do_show)
             elif cmd == "appearance":
@@ -6256,7 +6560,7 @@ if _WEBKIT_AVAILABLE:
                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
             )
 
-            session = WebKit.NetworkSession.new(str(DATA_DIR), str(CACHE_DIR))
+            session, _web_context, settings = _configure_hearth_webkit(WebKit, DATA_DIR, CACHE_DIR)
             ucm = WebKit.UserContentManager()
             script = WebKit.UserScript(
                 NATIVE_BRIDGE_INJECT_JS,
@@ -6284,13 +6588,6 @@ if _WEBKIT_AVAILABLE:
                     _spawn_detached(argv)
 
             ucm.connect("script-message-received::hearthOS", _on_script_msg)
-
-            settings = WebKit.Settings()
-            settings.set_enable_javascript(True)
-            settings.set_enable_webgl(True)
-            settings.set_enable_smooth_scrolling(True)
-            settings.set_javascript_can_access_clipboard(True)
-            settings.set_hardware_acceleration_policy(WebKit.HardwareAccelerationPolicy.ALWAYS)
 
             webview = WebKit.WebView(
                 network_session=session,
@@ -6400,15 +6697,25 @@ if _WEBKIT_AVAILABLE:
             self.win = win
             self.webview = webview
 
-            last_profile_sig: List[Any] = [None]
+            last_stat_sig: List[Any] = [_stat_theme_sig()]
+            last_profile_sig: List[Any] = [(init_prof["stage"], init_prof["bottom_pad"], init_prof["mtime"])]
             occluded_state: List[Optional[bool]] = [None]
+            telemetry_in_flight: List[bool] = [False]
+            fallback_tick: List[int] = [0]
 
-            def _watch_shell_theme() -> bool:
+            def _is_active() -> bool:
+                return _is_window_active(self.win, self._warm_hidden)
+
+            def _watch_shell_theme(*, force_check: bool = False) -> bool:
+                if not force_check and (not _is_active() or occluded_state[0] is True):
+                    return True
+                cur_stat = _stat_theme_sig()
+                if not force_check and cur_stat == last_stat_sig[0]:
+                    return True
+                last_stat_sig[0] = cur_stat
                 prof = load_active_shell_profile()
                 sig = (prof["stage"], prof["bottom_pad"], prof["mtime"])
-                if last_profile_sig[0] is None:
-                    last_profile_sig[0] = sig
-                elif sig != last_profile_sig[0]:
+                if sig != last_profile_sig[0]:
                     last_profile_sig[0] = sig
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
                         rgba_bg = Gdk.RGBA()
@@ -6417,17 +6724,33 @@ if _WEBKIT_AVAILABLE:
                         self._dispatch_js_cmd("shell", prof["stage"], {"shell_profile": prof})
                 return True
 
-            def _watch_occlusion() -> bool:
-                def _worker() -> None:
-                    occ = _is_desktop_occluded()
-                    if occ != occluded_state[0]:
-                        occluded_state[0] = occ
-                        def _apply() -> bool:
-                            if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
-                                self._dispatch_js_cmd("visibility", "", {"occluded": occ})
-                            return False
-                        GLib.idle_add(_apply)
-                threading.Thread(target=_worker, daemon=True).start()
+            def _apply_occlusion(occ: bool) -> None:
+                prev = occluded_state[0]
+                if occ == prev:
+                    return
+                occluded_state[0] = occ
+                def _apply() -> bool:
+                    if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                        self._dispatch_js_cmd("visibility", "", {"occluded": occ})
+                    if prev is True and occ is False:
+                        _watch_shell_theme(force_check=True)
+                    return False
+                GLib.idle_add(_apply)
+
+            occ_watcher = _HyprOcclusionWatcher(
+                _apply_occlusion,
+                is_active_fn=_is_active,
+            )
+            self._occ_watcher = occ_watcher
+
+            def _watch_occlusion_fallback() -> bool:
+                if not _is_active():
+                    return True
+                fallback_tick[0] += 1
+                # When Hyprland socket2 event stream is connected, only run a 30s safety reconcile.
+                if occ_watcher.is_connected and (fallback_tick[0] % 6) != 0:
+                    return True
+                occ_watcher.trigger_probe(force=not occ_watcher.is_connected)
                 return True
 
             def _on_load_changed(_wv: Any, load_event: Any) -> None:
@@ -6435,30 +6758,35 @@ if _WEBKIT_AVAILABLE:
                     if occluded_state[0] is not None:
                         self._dispatch_js_cmd("visibility", "", {"occluded": bool(occluded_state[0])})
                     else:
-                        _watch_occlusion()
+                        occ_watcher.trigger_probe(force=True)
 
             webview.connect("load-changed", _on_load_changed)
 
             def _push_telemetry() -> bool:
-                if occluded_state[0] is True:
+                if not _is_active() or occluded_state[0] is True or telemetry_in_flight[0]:
                     return True
+                telemetry_in_flight[0] = True
                 def _worker() -> None:
-                    snap = collect_hearth_snapshot()
-                    prof = load_active_shell_profile()
-                    def _apply() -> bool:
-                        if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
-                            self._dispatch_js_cmd("telemetry", "", {"telemetry": snap, "shell_profile": prof})
-                        return False
-                    GLib.idle_add(_apply)
-                threading.Thread(target=_worker, daemon=True).start()
+                    try:
+                        snap = collect_hearth_snapshot()
+                        prof = load_active_shell_profile()
+                        def _apply() -> bool:
+                            if _is_active() and self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
+                                self._dispatch_js_cmd("telemetry", "", {"telemetry": snap, "shell_profile": prof})
+                            return False
+                        GLib.idle_add(_apply)
+                    finally:
+                        telemetry_in_flight[0] = False
+                threading.Thread(target=_worker, name="hearth-telemetry", daemon=True).start()
                 return True
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
-            _watch_occlusion()
-            GLib.timeout_add(1500, _watch_shell_theme)
-            GLib.timeout_add(2000, _watch_occlusion)
-            GLib.timeout_add(8000, _push_telemetry)
+            occ_watcher.start()
+            occ_watcher.trigger_probe(force=True)
+            GLib.timeout_add(3000, _watch_shell_theme)
+            GLib.timeout_add(5000, _watch_occlusion_fallback)
+            GLib.timeout_add(12000, _push_telemetry)
             webview.load_uri(self._local_url)
             win.present()
 
@@ -6467,6 +6795,9 @@ if _WEBKIT_AVAILABLE:
                 self.webview.reload_bypass_cache()
 
         def do_shutdown(self) -> None:
+            if self._occ_watcher is not None:
+                self._occ_watcher.stop()
+                self._occ_watcher = None
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
             Gtk.Application.do_shutdown(self)
@@ -6501,6 +6832,7 @@ if _GTK_AVAILABLE:
             self.center_host: Optional[Gtk.Box] = None
             self.devices_box: Optional[Gtk.Box] = None
             self.ctrl_srv: Optional[_ControlSocketServer] = None
+            self._occ_watcher: Optional[_HyprOcclusionWatcher] = None
 
         def _handle_ctrl(self, raw: str) -> None:
             parts = raw.strip().split(None, 1)
@@ -7535,55 +7867,84 @@ if _GTK_AVAILABLE:
 
             self._rebuild_dynamic_views()
 
-            def _watch_occlusion() -> bool:
-                def _worker() -> None:
-                    occ = _is_desktop_occluded()
-                    if occ != self._is_occluded:
-                        self._is_occluded = occ
-                        if not occ and self.canvas is not None:
-                            GLib.idle_add(lambda: (self.canvas.queue_draw() if self.canvas else None, False)[1])
-                threading.Thread(target=_worker, daemon=True).start()
+            fb_stat_sig: List[Any] = [_stat_theme_sig()]
+            fb_telemetry_in_flight: List[bool] = [False]
+            fb_occ_ticks: List[int] = [0]
+
+            def _fb_is_active() -> bool:
+                return _is_window_active(self.win, False)
+
+            def _on_fb_occlusion(occ: bool) -> None:
+                if occ != self._is_occluded:
+                    self._is_occluded = occ
+                    if not occ and self.canvas is not None:
+                        GLib.idle_add(lambda: (self.canvas.queue_draw() if self.canvas else None, False)[1])
+
+            occ_watcher = _HyprOcclusionWatcher(
+                _on_fb_occlusion,
+                is_active_fn=_fb_is_active,
+            )
+            self._occ_watcher = occ_watcher
+
+            def _watch_occlusion_fallback() -> bool:
+                if not _fb_is_active():
+                    return True
+                fb_occ_ticks[0] += 1
+                if occ_watcher.is_connected and (fb_occ_ticks[0] % 6) != 0:
+                    return True
+                occ_watcher.trigger_probe(force=not occ_watcher.is_connected)
                 return True
 
             def _refresh_snapshot() -> bool:
-                if self._is_occluded:
+                if not _fb_is_active() or self._is_occluded or fb_telemetry_in_flight[0]:
                     return True
+                fb_telemetry_in_flight[0] = True
                 def _worker() -> None:
-                    snap = collect_hearth_snapshot()
-                    def _apply() -> bool:
-                        self.snapshot = snap
-                        self._rebuild_devices()
-                        if self.state.get("scene") == "mesh":
-                            self._rebuild_center()
-                        return False
-                    GLib.idle_add(_apply)
-                threading.Thread(target=_worker, daemon=True).start()
+                    try:
+                        snap = collect_hearth_snapshot()
+                        def _apply() -> bool:
+                            self.snapshot = snap
+                            self._rebuild_devices()
+                            if self.state.get("scene") == "mesh":
+                                self._rebuild_center()
+                            return False
+                        GLib.idle_add(_apply)
+                    finally:
+                        fb_telemetry_in_flight[0] = False
+                threading.Thread(target=_worker, name="hearth-fb-snap", daemon=True).start()
                 return True
 
             def _anim_tick() -> bool:
-                if self._is_occluded:
+                if not _fb_is_active() or self._is_occluded:
                     return True
                 self.phase += 0.065
                 self._profile_tick += 1
-                if self._profile_tick % 10 == 0:
-                    prof = load_active_shell_profile()
-                    if prof.get("stage") != (self._active_profile or {}).get("stage") or prof.get("bottom_pad") != (self._active_profile or {}).get("bottom_pad"):
-                        self._active_profile = prof
-                        self._bg_cache_surface = None
-                        bot.set_margin_bottom(int(prof.get("bottom_pad") or 0))
+                if self._profile_tick % 20 == 0:
+                    cur_stat = _stat_theme_sig()
+                    if cur_stat != fb_stat_sig[0]:
+                        fb_stat_sig[0] = cur_stat
+                        prof = load_active_shell_profile()
+                        if prof.get("stage") != (self._active_profile or {}).get("stage") or prof.get("bottom_pad") != (self._active_profile or {}).get("bottom_pad"):
+                            self._active_profile = prof
+                            self._bg_cache_surface = None
+                            bot.set_margin_bottom(int(prof.get("bottom_pad") or 0))
                 if self.canvas is not None:
                     self.canvas.queue_draw()
                 return True
 
             self.ctrl_srv = _ControlSocketServer(self._handle_ctrl)
             self.ctrl_srv.start()
-            _watch_occlusion()
-            GLib.timeout_add(2000, _watch_occlusion)
-            GLib.timeout_add(8000, _refresh_snapshot)
+            occ_watcher.start()
+            occ_watcher.trigger_probe(force=True)
+            GLib.timeout_add(5000, _watch_occlusion_fallback)
+            GLib.timeout_add(12000, _refresh_snapshot)
             GLib.timeout_add(95, _anim_tick)
             win.present()
 
         def do_shutdown(self) -> None:
+            if self._occ_watcher is not None:
+                self._occ_watcher.stop()
+                self._occ_watcher = None
             if self.ctrl_srv is not None:
                 self.ctrl_srv.stop()
             Gtk.Application.do_shutdown(self)

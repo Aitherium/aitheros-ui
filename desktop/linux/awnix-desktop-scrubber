@@ -106,22 +106,32 @@ def _is_ignored_client(c: Dict[str, Any]) -> bool:
 SPECIAL_STAGE_NAMES = {"special:hotbar", "special:minimized", "special:stage"}
 
 APP_ICONS: Dict[str, str] = {
-    "chromium": "◈",
-    "chrome": "◈",
-    "firefox": "◎",
-    "brave": "◈",
+    # Specific AitherOS & local --app surfaces first so `chrome-127.0.0.1__<app>-Default` gets its real icon
+    "aitherone": "❖",
+    "hearth": "⌂",
+    "fairies": "✧",
+    "uprize": "◈",
+    "darkmatter": "◇",
+    "strata": "▤",
+    "iris": "◐",
+    "eusyra": "✦",
+    "aithershell": "▸",
+    "awsh": "▸",
+    "awcode": "⌘",
+    "antigravity": "✦",
     "foot": "▸",
     "kitty": "▸",
+    "ghostty": "▸",
     "alacritty": "▸",
     "wezterm": "▸",
     "code": "⌘",
     "cursor": "⌘",
-    "awcode": "⌘",
-    "antigravity": "✦",
+    "zed": "⌘",
+    "obsidian": "◇",
+    "blender": "△",
     "thunar": "▤",
     "nautilus": "▤",
     "dolphin": "▤",
-    "strata": "▤",
     "discord": "◉",
     "spotify": "♪",
     "vlc": "▶",
@@ -129,7 +139,59 @@ APP_ICONS: Dict[str, str] = {
     "gimp": "✎",
     "swappy": "✎",
     "obs": "●",
+    # Generic web browsers last so local Chromium --app surfaces never fall back to generic browser icon
+    "chromium": "◈",
+    "chrome": "◈",
+    "firefox": "◎",
+    "brave": "◈",
+    "zen": "◎",
 }
+
+
+def is_reduced_motion(
+    *,
+    home: Optional[Path | str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Return True when reduced-motion accessibility mode is enabled."""
+    e = env if env is not None else os.environ
+    for key in ("AWNIX_REDUCED_MOTION", "PREFERS_REDUCED_MOTION"):
+        raw = str(e.get(key) or "").strip().lower()
+        if raw in ("1", "true", "yes", "on", "reduce"):
+            return True
+        if raw in ("0", "false", "no", "off", "no-preference"):
+            return False
+    base = Path(home) if home is not None else Path.home()
+    for rel in ("desktop.json", "accessibility.json"):
+        p = base / ".config" / "awnix" / rel
+        try:
+            if p.is_file():
+                doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(doc, dict) and (
+                    bool(doc.get("reduced_motion") or doc.get("reduce_motion"))
+                    or doc.get("animations") is False
+                ):
+                    return True
+        except Exception:
+            continue
+    return False
+
+
+def compute_scroll_target(
+    idx: int,
+    total: int,
+    page_size: float,
+    upper: float,
+    *,
+    card_stride: float = 246.0,
+) -> float:
+    """Compute centered horizontal scroll offset clamped to `[0, max(0, upper - page_size)]`."""
+    if total <= 0 or upper <= page_size:
+        return 0.0
+    clamped_idx = max(0, min(total - 1, int(idx)))
+    raw = clamped_idx * float(card_stride) - (float(page_size) - float(card_stride)) * 0.5
+    max_val = max(0.0, float(upper) - float(page_size))
+    return max(0.0, min(max_val, raw))
 
 
 def _hypr_signature() -> str:
@@ -549,92 +611,104 @@ def _run_daemon() -> int:
 
     CSS = b"""
     window, .background {
-      background-color: rgba(4, 6, 10, 0.42);
-      color: #E2E8F0;
-      font-family: "Inter", "JetBrains Mono", sans-serif;
+      background-color: rgba(7, 8, 11, 0.56);
+      color: #F1F5F9;
+      font-family: "Inter", system-ui, sans-serif;
     }
     .scrubber-shell {
-      background-color: rgba(7, 8, 11, 0.94);
-      border: 1px solid rgba(255, 255, 255, 0.13);
-      border-radius: 14px;
-      padding: 14px 16px;
+      background-color: rgba(12, 14, 19, 0.96);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 16px;
+      padding: 16px 18px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.64), inset 0 1px 0 rgba(255, 255, 255, 0.08);
     }
     .scrubber-hdr {
-      color: #E2E8F0;
-      font-family: "JetBrains Mono", monospace;
+      color: #F1F5F9;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
       font-size: 11px;
       font-weight: 700;
       letter-spacing: 0.10em;
     }
     .scrubber-meta {
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
+      color: #94A3B8;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
     }
     .scrubber-pill {
-      background-color: #0C0E13;
+      background-color: #090B10;
       background-image: none;
       box-shadow: none;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 7px;
-      padding: 3px 9px;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 8px;
+      padding: 4px 11px;
+      min-height: 28px;
       color: #CBD5E1;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
       font-weight: 600;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
     .scrubber-pill:hover {
-      background-color: #141923;
+      background-color: #141824;
       background-image: none;
-      border-color: rgba(255, 255, 255, 0.28);
-      color: #FFFFFF;
+      border-color: rgba(255, 255, 255, 0.22);
+      color: #F1F5F9;
+    }
+    .scrubber-pill:focus-visible {
+      outline: 2px solid #38BDF8;
+      outline-offset: 2px;
     }
     .scrubber-pill.stage-on {
-      background-color: rgba(56, 189, 248, 0.10);
+      background-color: rgba(56, 189, 248, 0.14);
       background-image: none;
-      border-color: rgba(56, 189, 248, 0.55);
+      border-color: rgba(56, 189, 248, 0.52);
       color: #38BDF8;
     }
     .scrubber-search {
-      background-color: #0C0E13;
+      background-color: #090B10;
       background-image: none;
       box-shadow: none;
-      border: 1px solid rgba(255, 255, 255, 0.11);
-      border-radius: 7px;
-      padding: 4px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-radius: 8px;
+      padding: 5px 11px;
+      min-height: 28px;
       color: #F1F5F9;
-      font-family: "Inter", sans-serif;
+      font-family: "Inter", system-ui, sans-serif;
       font-size: 12px;
-      min-width: 220px;
+      min-width: 224px;
+      transition: border-color 140ms ease, background-color 140ms ease;
     }
     .scrubber-search:focus {
-      border-color: rgba(56, 189, 248, 0.55);
+      background-color: #0C0E13;
+      border-color: rgba(56, 189, 248, 0.65);
     }
     .desk-card {
-      background-color: #0C0E13;
-      border: 1px solid rgba(255, 255, 255, 0.10);
-      border-radius: 10px;
-      padding: 10px 11px;
-      min-width: 224px;
-      min-height: 146px;
+      background-color: #090B10;
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 12px;
+      padding: 11px 12px;
+      min-width: 234px;
+      min-height: 152px;
+      transition: background-color 140ms ease, border-color 140ms ease;
     }
     .desk-card:hover {
-      border-color: rgba(255, 255, 255, 0.26);
-      background-color: #10141E;
+      border-color: rgba(255, 255, 255, 0.20);
+      background-color: #141824;
     }
     .desk-card.selected {
-      background-color: #101722;
+      background-color: #111827;
       border: 1px solid #38BDF8;
+      box-shadow: inset 0 1px 0 rgba(56, 189, 248, 0.18);
     }
     .desk-card.stage-card {
-      border-color: rgba(244, 114, 182, 0.30);
+      border-color: rgba(245, 166, 66, 0.34);
     }
     .desk-card.stage-card.selected {
-      border-color: #F472B6;
+      border-color: #F5A642;
     }
     .desk-title {
-      color: #E2E8F0;
-      font-family: "JetBrains Mono", monospace;
+      color: #F1F5F9;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
       font-size: 10.5px;
       font-weight: 700;
       letter-spacing: 0.06em;
@@ -648,56 +722,87 @@ def _run_daemon() -> int:
       border: 1px solid rgba(255, 255, 255, 0.09);
       border-radius: 999px;
       padding: 1px 7px;
-      font-family: "JetBrains Mono", monospace;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
       font-size: 9.5px;
+      font-weight: 600;
+    }
+    .desk-badge.current {
+      color: #34D399;
+      border-color: rgba(52, 211, 153, 0.38);
+      background-color: rgba(52, 211, 153, 0.10);
     }
     .desk-badge.staged {
       color: #38BDF8;
-      border-color: rgba(56, 189, 248, 0.30);
+      border-color: rgba(56, 189, 248, 0.34);
+      background-color: rgba(56, 189, 248, 0.08);
+    }
+    .desk-badge.minimized {
+      color: #F5A642;
+      border-color: rgba(245, 166, 66, 0.36);
+      background-color: rgba(245, 166, 66, 0.10);
     }
     .win-row {
-      background-color: rgba(255, 255, 255, 0.025);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 6px;
-      padding: 2px 4px;
+      background-color: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 8px;
+      padding: 2px 5px;
+      transition: background-color 140ms ease, border-color 140ms ease;
     }
     .win-row:hover {
-      background-color: rgba(56, 189, 248, 0.09);
-      border-color: rgba(56, 189, 248, 0.32);
+      background-color: rgba(56, 189, 248, 0.11);
+      border-color: rgba(56, 189, 248, 0.34);
     }
     .win-btn {
       background: transparent;
       background-image: none;
       box-shadow: none;
       border: none;
-      padding: 2px 4px;
+      padding: 3px 5px;
       color: #CBD5E1;
-      font-size: 11px;
+      font-size: 11.5px;
     }
     .win-btn:hover {
-      color: #FFFFFF;
+      color: #F1F5F9;
+    }
+    .win-btn:focus-visible {
+      outline: 2px solid #38BDF8;
+      outline-offset: 1px;
+      border-radius: 6px;
     }
     .win-close {
       background: transparent;
       background-image: none;
       box-shadow: none;
-      border: none;
-      border-radius: 4px;
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
-      padding: 1px 5px;
-      min-width: 18px;
-      min-height: 18px;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: #7B8BA1;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
+      padding: 2px 6px;
+      min-width: 24px;
+      min-height: 24px;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
     }
     .win-close:hover {
-      background-color: rgba(244, 114, 182, 0.18);
-      color: #F472B6;
+      background-color: rgba(248, 113, 113, 0.18);
+      border-color: rgba(248, 113, 113, 0.42);
+      color: #F87171;
+    }
+    .win-close:focus-visible {
+      outline: 2px solid #F87171;
+      outline-offset: 1px;
     }
     .empty-lbl {
-      color: #64748B;
-      font-family: "JetBrains Mono", monospace;
-      font-size: 10px;
+      color: #7B8BA1;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
+    }
+    .reduced-motion .scrubber-pill,
+    .reduced-motion .scrubber-search,
+    .reduced-motion .desk-card,
+    .reduced-motion .win-row,
+    .reduced-motion .win-close {
+      transition: none;
     }
     """
 
@@ -787,7 +892,7 @@ def _run_daemon() -> int:
         shell.append(scroller)
 
         foot_lbl = Gtk.Label(
-            label="3F Slide / ←→ Scrub  ·  Enter Jump  ·  S Toggle Stage  ·  / Filter  ·  Esc Close",
+            label="3F Slide / ←→ / 1–9 Scrub  ·  Enter Jump  ·  S Stage  ·  N New  ·  / Filter  ·  Esc Close",
             xalign=0.0,
         )
         foot_lbl.add_css_class("scrubber-meta")
@@ -804,9 +909,20 @@ def _run_daemon() -> int:
             "sel": 0,
             "visible": False,
             "max_ws": 1,
+            "scroll_src": 0,
         }
 
+        def _cancel_scroll_anim() -> None:
+            sid = int(state.get("scroll_src") or 0)
+            if sid:
+                try:
+                    GLib.source_remove(sid)
+                except Exception:
+                    pass
+                state["scroll_src"] = 0
+
         def _hide() -> None:
+            _cancel_scroll_anim()
             state["visible"] = False
             search_entry.set_text("")
             if layer_shell is not None and layer_shell.is_supported():
@@ -818,14 +934,21 @@ def _run_daemon() -> int:
 
         def _fit_shell_width() -> None:
             mons = hypr_json(["monitors"]) or []
-            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
-            if not mon:
-                return
-            sc = float(mon.get("scale") or 1.0) or 1.0
-            mw = int(round(int(mon.get("width") or 1920) / sc))
-            target_w = max(760, min(1380, int(mw * 0.82)))
-            shell.set_size_request(target_w, 232)
-            scroller.set_size_request(target_w - 32, 168)
+            if _awnix_wm is not None and hasattr(_awnix_wm, "work_area") and isinstance(mons, list) and mons:
+                _wx, _wy, ww, _wh = _awnix_wm.work_area(monitors=mons)
+                mw = max(320, int(ww))
+            else:
+                mon = next((m for m in mons if isinstance(m, dict) and m.get("focused")), mons[0] if mons else None)
+                if not isinstance(mon, dict):
+                    return
+                sc = float(mon.get("scale") or 1.0) or 1.0
+                transform = int(mon.get("transform") or 0)
+                raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
+                mw = max(320, int(round(int(raw_w or 1920) / sc)))
+            max_fit = max(360, mw - 36)
+            target_w = min(max_fit, max(min(760, max_fit), min(1380, int(mw * 0.84))))
+            shell.set_size_request(target_w, 246)
+            scroller.set_size_request(max(320, target_w - 36), 178)
 
         def _scroll_to_selected() -> None:
             idx = state["sel"]
@@ -835,9 +958,58 @@ def _run_daemon() -> int:
             adj = scroller.get_hadjustment()
             if adj is None:
                 return
-            card_stride = 234.0
-            target = max(0.0, idx * card_stride - (adj.get_page_size() - card_stride) / 2.0)
-            adj.set_value(min(target, max(0.0, adj.get_upper() - adj.get_page_size())))
+            card_stride = 246.0
+            try:
+                w0 = widgets[0].get_allocated_width()
+                if w0 and w0 > 120:
+                    card_stride = float(w0) + 10.0
+            except Exception:
+                pass
+            target = compute_scroll_target(
+                idx,
+                len(widgets),
+                adj.get_page_size(),
+                adj.get_upper(),
+                card_stride=card_stride,
+            )
+            _cancel_scroll_anim()
+            start_v = float(adj.get_value())
+            if is_reduced_motion() or abs(target - start_v) < 2.0:
+                adj.set_value(target)
+                return
+            t0 = time.monotonic()
+            dur_s = 0.16
+
+            def _step_scroll() -> bool:
+                u = min(1.0, (time.monotonic() - t0) / dur_s)
+                eased = 1.0 - (1.0 - u) ** 3
+                adj.set_value(start_v + (target - start_v) * eased)
+                if u >= 1.0:
+                    state["scroll_src"] = 0
+                    return False
+                return True
+
+            state["scroll_src"] = GLib.timeout_add(16, _step_scroll)
+
+        # Horizontal mouse-wheel & 2F scroll support across desktop cards
+        wheel_ctl = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.HORIZONTAL
+        )
+
+        def _on_wheel(_ctl: Any, dx_s: float, dy_s: float) -> bool:
+            adj = scroller.get_hadjustment()
+            if adj is None:
+                return False
+            delta = dx_s if abs(dx_s) >= abs(dy_s) else dy_s
+            if abs(delta) < 1e-4:
+                return False
+            _cancel_scroll_anim()
+            max_v = max(0.0, adj.get_upper() - adj.get_page_size())
+            adj.set_value(max(0.0, min(max_v, adj.get_value() + delta * 96.0)))
+            return True
+
+        wheel_ctl.connect("scroll", _on_wheel)
+        scroller.add_controller(wheel_ctl)
 
         def _update_highlight() -> None:
             for i, w in enumerate(state["widgets"]):
@@ -1021,6 +1193,11 @@ def _run_daemon() -> int:
                 tl.add_css_class("desk-title")
                 tl.set_hexpand(True)
                 top.append(tl)
+                if card.get("active") and card["kind"] == "workspace":
+                    cb = Gtk.Label(label="HERE")
+                    cb.add_css_class("desk-badge")
+                    cb.add_css_class("current")
+                    top.append(cb)
                 if card.get("staged_count") and card["kind"] == "workspace":
                     sb = Gtk.Label(label=f"{card['staged_count']} staged")
                     sb.add_css_class("desk-badge")
@@ -1029,7 +1206,7 @@ def _run_daemon() -> int:
                 if card.get("minimized_count") and card["kind"] == "workspace":
                     mb = Gtk.Label(label=f"{card['minimized_count']} min")
                     mb.add_css_class("desk-badge")
-                    mb.add_css_class("staged")
+                    mb.add_css_class("minimized")
                     top.append(mb)
                 cnt = Gtk.Label(label=f"{card['count']}" if card["count"] else "Empty")
                 cnt.add_css_class("desk-badge")
@@ -1095,6 +1272,10 @@ def _run_daemon() -> int:
             _update_highlight()
 
         def _show() -> None:
+            if is_reduced_motion():
+                shell.add_css_class("reduced-motion")
+            else:
+                shell.remove_css_class("reduced-motion")
             _fit_shell_width()
             _rebuild_cards()
             state["visible"] = True
@@ -1155,9 +1336,17 @@ def _run_daemon() -> int:
 
         keys = Gtk.EventControllerKey.new()
 
-        def _on_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+        def _on_key(_c: Any, keyval: int, _kc: int, mod: Any) -> bool:
             if keyval == Gdk.KEY_Escape:
+                if search_entry.has_focus() and search_entry.get_text():
+                    search_entry.set_text("")
+                    win.set_focus(None)
+                    return True
                 _hide()
+                return True
+            ctrl_held = bool(mod & Gdk.ModifierType.CONTROL_MASK) if mod is not None else False
+            if ctrl_held and keyval in (Gdk.KEY_f, Gdk.KEY_F):
+                search_entry.grab_focus()
                 return True
             if search_entry.has_focus():
                 if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter) and state["cards"]:
@@ -1178,6 +1367,20 @@ def _run_daemon() -> int:
                 return False
             if keyval == Gdk.KEY_slash:
                 search_entry.grab_focus()
+                return True
+            if Gdk.KEY_1 <= keyval <= Gdk.KEY_9 and state["cards"]:
+                target_num = (keyval - Gdk.KEY_1) + 1
+                match = next((c for c in state["cards"] if c["kind"] == "workspace" and c["id"] == target_num), None)
+                if match is not None:
+                    _jump_to_card(match)
+                    return True
+            if keyval == Gdk.KEY_Home and state["cards"]:
+                state["sel"] = 0
+                _update_highlight()
+                return True
+            if keyval == Gdk.KEY_End and state["cards"]:
+                state["sel"] = len(state["cards"]) - 1
+                _update_highlight()
                 return True
             if keyval in (Gdk.KEY_s, Gdk.KEY_S):
                 _toggle_stage()

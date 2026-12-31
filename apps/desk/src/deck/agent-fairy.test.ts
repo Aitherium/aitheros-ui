@@ -1,11 +1,22 @@
 import { describe, expect, it } from 'vitest';
-import { colorForName, crewFairy, fairyFor, normalizeAgent, rgba } from './agent-fairy';
+import {
+  colorForName,
+  crewFairy,
+  fairyFor,
+  fairyQuickActions,
+  normalizeAgent,
+  rgba,
+  STATUS_RINGS,
+  statusRingFor,
+} from './agent-fairy';
 import palette from '../../electron/agent-fairies.json';
 
 interface DeskFairy {
   fairyFor: (n: string) => Record<string, unknown>;
   crewFairy: (n: string) => Record<string, unknown>;
   normalizeAgent: (n: string) => string;
+  statusRingFor: (s: string) => Record<string, unknown>;
+  fairyQuickActions: (c: Record<string, unknown>, opts?: Record<string, unknown>) => unknown[];
 }
 // The desk fairy's own reader: the deck mark must agree with it name for name.
 async function deskFairy(): Promise<DeskFairy> {
@@ -42,5 +53,17 @@ describe('agent-fairy (deck)', () => {
 
   it('rgba converts a hex colour', () => {
     expect(rgba('#38bdf8', 0.5)).toBe('rgba(56,189,248,0.5)');
+  });
+
+  it('statusRingFor and fairyQuickActions agree with electron/agent-fairy.cjs', async () => {
+    const desk = await deskFairy();
+    for (const s of ['waiting', 'speaking', 'working', 'idle', 'unknown']) {
+      expect(statusRingFor(s)).toEqual(desk.statusRingFor(s));
+    }
+    expect(STATUS_RINGS.waiting.color).toBe('#f5a642');
+    expect(STATUS_RINGS.working.color).toBe('#38bdf8');
+    const companion = { agent: 'lyra', label: 'Lyra', state: 'working' };
+    expect(fairyQuickActions(companion, { muted: true, summoned: true }))
+      .toEqual(desk.fairyQuickActions(companion, { muted: true, summoned: true }));
   });
 });

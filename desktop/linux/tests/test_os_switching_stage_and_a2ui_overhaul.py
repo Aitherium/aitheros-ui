@@ -987,7 +987,7 @@ def test_aitheros_tier2_floating_windows_bridge_and_6layer_mcp_parity() -> None:
         "awskills (112)",
         "aw* Bricks (102)",
         "formatToolReachPct",
-        "awnix0 Local Catalog",
+        "Local awnix Catalog",
     ):
         assert mcp_marker in hjs, f"Missing 6-layer MCP marker {mcp_marker!r} in hearth.js"
 

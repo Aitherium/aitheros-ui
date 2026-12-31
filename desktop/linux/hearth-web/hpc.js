@@ -199,68 +199,105 @@ function updateEstimator() {
   );
 }
 
-async function hydrateReceipts() {
+function renderTableSkeleton(tbody, cols, rows = 3) {
+  if (!tbody) return;
+  const cells = Array.from({ length: cols }, (_, i) => `<td><span class="hpc-skel-bar" style="width:${i === 0 ? 72 : (i % 2 === 0 ? 58 : 84)}%"></span></td>`).join("");
+  tbody.innerHTML = Array.from({ length: rows }, () => `<tr aria-busy="true">${cells}</tr>`).join("");
+}
+
+function renderTableOffline(tbody, cols, msg, retryTarget) {
+  if (!tbody) return;
+  tbody.innerHTML = `<tr><td colspan="${cols}"><div class="hpc-offline-row"><span class="muted">${esc(msg)}</span><button type="button" class="hpc-retry-btn" data-hpc-retry="${esc(retryTarget)}">Retry</button></div></td></tr>`;
+  const btn = tbody.querySelector("[data-hpc-retry]");
+  if (btn) btn.addEventListener("click", () => hydrateReceipts(retryTarget));
+}
+
+async function hydrateReceipts(target = "all") {
   const silBody = document.getElementById("silicon-tbody");
   const molBody = document.getElementById("molora-tbody");
 
-  try {
-    const res = await fetch("/api/cluster", { headers: { accept: "application/json" } });
-    if (res.ok && silBody) {
-      const data = await res.json();
-      const rows = Array.isArray(data.silicon_receipts) ? data.silicon_receipts : [];
-      silBody.innerHTML = rows
-        .map(
-          (r) => `
-          <tr>
-            <td><strong>${esc(r.label)}</strong></td>
-            <td><code>${esc(r.memory_gib)} GiB</code></td>
-            <td>${esc(r.interconnect)}</td>
-            <td><code>${esc(r.model)}</code></td>
-            <td><strong class="blue">${esc(r.batch1_range)}</strong></td>
-            <td class="muted">${esc(r.notes)}</td>
-          </tr>`
-        )
-        .join("");
+  if (target === "all" || target === "cluster") {
+    renderTableSkeleton(silBody, 6, 3);
+    try {
+      const res = await fetch("/api/cluster", { headers: { accept: "application/json" } });
+      if (res.ok && silBody) {
+        const data = await res.json();
+        const rows = Array.isArray(data.silicon_receipts) ? data.silicon_receipts : [];
+        silBody.innerHTML = rows
+          .map(
+            (r) => `
+            <tr>
+              <td><strong>${esc(r.label)}</strong></td>
+              <td><code>${esc(r.memory_gib)} GiB</code></td>
+              <td>${esc(r.interconnect)}</td>
+              <td><code>${esc(r.model)}</code></td>
+              <td><strong class="blue">${esc(r.batch1_range)}</strong></td>
+              <td class="muted">${esc(r.notes)}</td>
+            </tr>`
+          )
+          .join("");
+      } else {
+        renderTableOffline(silBody, 6, "Cluster telemetry is temporarily offline. Retry when the local daemon is reachable.", "cluster");
+      }
+    } catch {
+      renderTableOffline(silBody, 6, "Cluster telemetry is temporarily offline. Retry when the local daemon is reachable.", "cluster");
     }
-  } catch {
-    if (silBody) silBody.innerHTML = `<tr><td colspan="6" class="muted">Offline fallback: inspect GET /api/cluster when connected.</td></tr>`;
   }
 
-  try {
-    const res = await fetch("/api/certifications", { headers: { accept: "application/json" } });
-    if (res.ok && molBody) {
-      const data = await res.json();
-      const carts = Array.isArray(data.cartridges) ? data.cartridges : [];
-      molBody.innerHTML = carts
-        .map((c) => {
-          const score =
-            c.before_pct != null && c.after_pct != null
-              ? `${c.before_pct}% → <strong>${c.after_pct}%</strong> (${c.delta_pp >= 0 ? "+" : ""}${c.delta_pp} pp)`
-              : (c.status === "PROMOTED"
-                ? "Sealed · Promoted"
-                : (c.status === "SEALED_RECEIPT" ? "Sealed Receipt" : "Forged · Eval Queued"));
-          const speed = c.batch1_tps != null ? `${c.batch1_tps} tok/s · ${c.ttft_ms} ms` : "—";
-          const pillCls = c.status === "PROMOTED" ? "status-pill" : "status-pill warn";
-          return `
-            <tr>
-              <td><code>${esc(c.credential)}</code></td>
-              <td><strong>${esc(c.title)}</strong><br><span class="muted">${esc(c.alias)}</span></td>
-              <td><code>${Number(c.bytes).toLocaleString()} B</code> (${esc(c.mib)} MiB)</td>
-              <td>${score}</td>
-              <td>${esc(c.sanity_before_pct)}% → ${esc(c.sanity_after_pct)}% (0/${esc(c.overlap_items)} overlap)</td>
-              <td><code>${esc(speed)}</code></td>
-              <td><span class="${pillCls}">${esc(c.status)}</span></td>
-            </tr>`;
-        })
-        .join("");
+  if (target === "all" || target === "certifications") {
+    renderTableSkeleton(molBody, 7, 3);
+    try {
+      const res = await fetch("/api/certifications", { headers: { accept: "application/json" } });
+      if (res.ok && molBody) {
+        const data = await res.json();
+        const carts = Array.isArray(data.cartridges) ? data.cartridges : [];
+        molBody.innerHTML = carts
+          .map((c) => {
+            const score =
+              c.before_pct != null && c.after_pct != null
+                ? `${c.before_pct}% → <strong>${c.after_pct}%</strong> (${c.delta_pp >= 0 ? "+" : ""}${c.delta_pp} pp)`
+                : (c.status === "PROMOTED"
+                  ? "Sealed · Promoted"
+                  : (c.status === "SEALED_RECEIPT" ? "Sealed Receipt" : "Forged · Eval Queued"));
+            const speed = c.batch1_tps != null ? `${c.batch1_tps} tok/s · ${c.ttft_ms} ms` : "—";
+            const pillCls = c.status === "PROMOTED" ? "status-pill" : "status-pill warn";
+            return `
+              <tr>
+                <td><code>${esc(c.credential)}</code></td>
+                <td><strong>${esc(c.title)}</strong><br><span class="muted">${esc(c.alias)}</span></td>
+                <td><code>${Number(c.bytes).toLocaleString()} B</code> (${esc(c.mib)} MiB)</td>
+                <td>${score}</td>
+                <td>${esc(c.sanity_before_pct)}% → ${esc(c.sanity_after_pct)}% (0/${esc(c.overlap_items)} overlap)</td>
+                <td><code>${esc(speed)}</code></td>
+                <td><span class="${pillCls}">${esc(c.status)}</span></td>
+              </tr>`;
+          })
+          .join("");
+      } else {
+        renderTableOffline(molBody, 7, "Certification receipts are temporarily offline. Retry once connected.", "certifications");
+      }
+    } catch {
+      renderTableOffline(molBody, 7, "Certification receipts are temporarily offline. Retry once connected.", "certifications");
     }
-  } catch {
-    if (molBody) molBody.innerHTML = `<tr><td colspan="7" class="muted">Offline fallback: inspect GET /api/certifications when connected.</td></tr>`;
   }
 }
 
-document.querySelectorAll("[data-topo]").forEach((btn) => {
+const topoButtons = Array.from(document.querySelectorAll("[data-topo]"));
+topoButtons.forEach((btn, idx) => {
   btn.addEventListener("click", () => selectTopology(btn.dataset.topo || "supernode"));
+  btn.addEventListener("keydown", (e) => {
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % topoButtons.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + topoButtons.length) % topoButtons.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = topoButtons.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const targetBtn = topoButtons[nextIdx];
+      selectTopology(targetBtn.dataset.topo || "supernode");
+      targetBtn.focus();
+    }
+  });
 });
 
 document.querySelectorAll("[data-profile]").forEach((btn) => {

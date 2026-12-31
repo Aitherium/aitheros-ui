@@ -21,6 +21,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -134,6 +135,13 @@ MESH_POSTURE_LABELS = {
     "creator": "Creator",
     "quiet": "Quiet",
 }
+MESH_POSTURE_DESCRIPTIONS = {
+    "fleet-multi": "Balanced fleet & local routing",
+    "creator": "Media & creative GPU priority",
+    "quiet": "Low power & whisper-quiet fans",
+    "heavy-moe": "Maximum compute throughput",
+}
+MESH_POSTURE_CYCLE = ("fleet-multi", "creator", "quiet", "heavy-moe")
 WEAR_PALETTES = {
     "aither": {
         "id": "aither",
@@ -2350,6 +2358,319 @@ def write_fairy_alerts_cfg(
     return {"ok": True, "muted": not bool(enabled), **doc}
 
 
+# ---------------------------------------------------------------------------
+# Quick-Control Backends: Calm Mode, Do Not Disturb, GPU Posture, Sliders
+# ---------------------------------------------------------------------------
+
+
+def read_calm_mode_state(
+    rt_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Read Calm Mode state from runtime state or user config with graceful fallback."""
+    rt = rt_dir or _rt_dir()
+    base = home or Path.home()
+    available = _bin_available("awnix-calm")
+    st = _read_json_dict(rt / "awnix-calm.json")
+    cfg = _read_json_dict(base / ".config" / "awnix" / "calm.json")
+    if "enabled" in st:
+        enabled = bool(st.get("enabled"))
+    elif "enabled" in cfg:
+        enabled = bool(cfg.get("enabled"))
+    else:
+        enabled = True
+    calmed = int(st.get("calmed_count") or st.get("demoted_count") or 0)
+    pressure = bool(st.get("pressure", False))
+    return {
+        "available": available,
+        "enabled": enabled,
+        "pressure": pressure,
+        "calmed_count": calmed,
+        "label": "Active" if enabled else "Paused",
+    }
+
+
+def toggle_calm_mode(
+    enable: Optional[bool] = None,
+    *,
+    rt_dir: Optional[Path] = None,
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Toggle or set Calm Mode via `awnix-calm` with graceful config fallback when absent."""
+    cur = read_calm_mode_state(rt_dir=rt_dir, home=home)
+    want = (not cur["enabled"]) if enable is None else bool(enable)
+    cmd_arg = "enable" if want else "disable"
+    calm_bin = _resolve_bin("awnix-calm")
+    has_bin = (runner is not _run_cmd) or Path(calm_bin).is_file() or bool(shutil.which(calm_bin))
+    if has_bin:
+        rc, out = runner([calm_bin, cmd_arg], 2.5)
+        if rc == 0:
+            try:
+                parsed = json.loads(out or "{}")
+                if isinstance(parsed, dict) and "enabled" in parsed:
+                    want = bool(parsed["enabled"])
+            except Exception:
+                pass
+            if runner is _run_cmd:
+                _launch_detached(["pkill", "-RTMIN+12", "waybar"])
+            return {
+                "ok": True,
+                "enabled": want,
+                "available": True,
+                "detail": "Calm Mode active — prioritizing your foreground app." if want else "Calm Mode paused.",
+            }
+        if rc != 127:
+            err_line = (out or "Calm Mode helper returned an error").strip().splitlines()[-1][:100]
+            return {"ok": False, "enabled": cur["enabled"], "available": True, "detail": err_line}
+
+    # Graceful fallback: persist preference so daemon picks it up when installed
+    base = home or Path.home()
+    cfg_p = base / ".config" / "awnix" / "calm.json"
+    cfg = _read_json_dict(cfg_p)
+    cfg["enabled"] = want
+    try:
+        _atomic_write_json(cfg_p, cfg)
+        return {
+            "ok": True,
+            "enabled": want,
+            "available": False,
+            "fallback": True,
+            "detail": (
+                "Calm Mode preference saved (active when background helper runs)."
+                if want
+                else "Calm Mode paused (preference saved)."
+            ),
+        }
+    except OSError as exc:
+        return {"ok": False, "enabled": cur["enabled"], "available": False, "detail": f"Could not save Calm Mode: {exc}"}
+
+
+def read_dnd_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read unified Do Not Disturb state (silences spoken alerts and desktop banners)."""
+    fa = read_fairy_alerts_cfg(home=home)
+    dnd_on = not bool(fa.get("enabled", True))
+    return {
+        "dnd": dnd_on,
+        "enabled": dnd_on,
+        "until": fa.get("until"),
+        "label": "Silenced" if dnd_on else "Off",
+    }
+
+
+def toggle_dnd_mode(
+    enable: Optional[bool] = None,
+    *,
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+    notify_daemon: bool = True,
+) -> Dict[str, Any]:
+    """Toggle Do Not Disturb across spoken alerts (`fairy-alerts.json`) and `makoctl`."""
+    cur = read_dnd_state(home=home)
+    want_dnd = (not cur["dnd"]) if enable is None else bool(enable)
+    write_fairy_alerts_cfg(not want_dnd, home=home, notify_daemon=notify_daemon)
+    mako_synced = False
+    if (runner is not _run_cmd) or shutil.which("makoctl"):
+        rc, _ = runner(["makoctl", "mode", "-a" if want_dnd else "-r", "do-not-disturb"], 1.5)
+        mako_synced = rc == 0
+    if runner is _run_cmd and home is None:
+        _launch_detached(["pkill", "-RTMIN+10", "waybar"])
+    return {
+        "ok": True,
+        "dnd": want_dnd,
+        "mako_synced": mako_synced,
+        "detail": "Do Not Disturb ON — alerts and banners silenced." if want_dnd else "Do Not Disturb OFF — alerts active.",
+    }
+
+
+def cycle_gpu_posture(
+    *,
+    home: Optional[Path] = None,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Cycle Power & GPU posture cleanly across Fleet Multi -> Creator -> Quiet -> Heavy MoE."""
+    cur = read_mesh_target(home=home)
+    cur_p = str(cur.get("posture") or "fleet-multi").strip().lower()
+    idx = MESH_POSTURE_CYCLE.index(cur_p) if cur_p in MESH_POSTURE_CYCLE else 0
+    nxt = MESH_POSTURE_CYCLE[(idx + 1) % len(MESH_POSTURE_CYCLE)]
+    res = write_mesh_target(posture=nxt, home=home)
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "posture": cur_p,
+            "label": MESH_POSTURE_LABELS.get(cur_p, cur_p),
+            "detail": str(res.get("detail") or res.get("error") or "GPU posture unavailable"),
+        }
+    posture_bin = _resolve_bin("awnix-posture")
+    if (runner is not _run_cmd) or Path(posture_bin).is_file() or bool(shutil.which(posture_bin)):
+        runner([posture_bin, "set", nxt], 2.5)
+    lbl = MESH_POSTURE_LABELS.get(nxt, nxt)
+    desc = MESH_POSTURE_DESCRIPTIONS.get(nxt, "")
+    return {
+        "ok": True,
+        "posture": nxt,
+        "label": lbl,
+        "detail": f"GPU Posture: {lbl}" + (f" — {desc}" if desc else ""),
+    }
+
+
+def detect_control_backends(
+    *,
+    backlight_dir: Path = Path("/sys/class/backlight"),
+) -> Dict[str, bool]:
+    """Detect available system control backends so UI tiles & sliders degrade gracefully."""
+    has_backlight = False
+    if backlight_dir.is_dir():
+        try:
+            for entry in backlight_dir.iterdir():
+                if entry.name == "asus_screenpad":
+                    continue
+                if (entry / "brightness").exists() and (entry / "max_brightness").exists():
+                    has_backlight = True
+                    break
+        except OSError:
+            has_backlight = False
+    return {
+        "wifi": bool(shutil.which("nmcli")),
+        "bluetooth": bool(shutil.which("bluetoothctl")),
+        "audio": bool(shutil.which("wpctl") or shutil.which("pactl")),
+        "brightness": bool(shutil.which("brightnessctl") and has_backlight),
+        "calm": _bin_available("awnix-calm"),
+        "dnd": True,
+        "mako": bool(shutil.which("makoctl")),
+        "display": bool(shutil.which("hyprctl")),
+        "power": _bin_available("awnix-power"),
+    }
+
+
+def apply_audio_volume(
+    target: str,
+    pct: int,
+    *,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Set PipeWire/PulseAudio volume with graceful wpctl -> pactl fallback."""
+    clamped = max(0, min(150, int(pct)))
+    has_wpctl = (runner is not _run_cmd) or bool(shutil.which("wpctl"))
+    if has_wpctl:
+        rc, out = runner(["wpctl", "set-volume", target, f"{clamped}%"], 1.5)
+        if rc == 0:
+            return {"ok": True, "value": clamped, "backend": "wpctl", "detail": f"Volume set to {clamped}%."}
+    if shutil.which("pactl") or runner is not _run_cmd:
+        if target == "@DEFAULT_AUDIO_SINK@":
+            rc, out = runner(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{clamped}%"], 1.5)
+            if rc == 0:
+                return {"ok": True, "value": clamped, "backend": "pactl", "detail": f"Volume set to {clamped}%."}
+        elif target == "@DEFAULT_AUDIO_SOURCE@":
+            rc, out = runner(["pactl", "set-source-volume", "@DEFAULT_SOURCE@", f"{clamped}%"], 1.5)
+            if rc == 0:
+                return {"ok": True, "value": clamped, "backend": "pactl", "detail": f"Mic level set to {clamped}%."}
+    return {"ok": False, "value": clamped, "backend": "none", "detail": "Audio mixer backend unavailable on this device."}
+
+
+def toggle_audio_mute(
+    target: str = "@DEFAULT_AUDIO_SINK@",
+    *,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Toggle audio sink or microphone mute with wpctl -> pactl graceful fallback."""
+    if (runner is not _run_cmd) or shutil.which("wpctl"):
+        rc, out = runner(["wpctl", "set-mute", target, "toggle"], 1.5)
+        if rc == 0:
+            if runner is _run_cmd:
+                _launch_detached(["pkill", "-RTMIN+10", "waybar"])
+            return {"ok": True, "backend": "wpctl", "detail": "Audio mute toggled."}
+    if shutil.which("pactl") or runner is not _run_cmd:
+        pa_cmd = (
+            ["pactl", "set-source-mute", "@DEFAULT_SOURCE@", "toggle"]
+            if target == "@DEFAULT_AUDIO_SOURCE@"
+            else ["pactl", "set-sink-mute", "@DEFAULT_SINK@", "toggle"]
+        )
+        rc, _ = runner(pa_cmd, 1.5)
+        if rc == 0:
+            if runner is _run_cmd:
+                _launch_detached(["pkill", "-RTMIN+10", "waybar"])
+            return {"ok": True, "backend": "pactl", "detail": "Audio mute toggled."}
+    return {"ok": False, "backend": "none", "detail": "Audio mixer backend unavailable on this device."}
+
+
+def apply_display_brightness(
+    pct: int,
+    *,
+    runner: Callable[[List[str], float], Tuple[int, str]] = _run_cmd,
+) -> Dict[str, Any]:
+    """Set display backlight brightness via brightnessctl with graceful unavailable reporting."""
+    clamped = max(5, min(100, int(pct)))
+    if (runner is not _run_cmd) or shutil.which("brightnessctl"):
+        rc, out = runner(["brightnessctl", "set", f"{clamped}%"], 1.5)
+        if rc == 0:
+            return {"ok": True, "value": clamped, "backend": "brightnessctl", "detail": f"Brightness set to {clamped}%."}
+        if rc != 127:
+            return {"ok": False, "value": clamped, "backend": "brightnessctl", "detail": (out or "Display brightness unavailable").strip().splitlines()[-1][:100]}
+    return {"ok": False, "value": clamped, "backend": "none", "detail": "Display brightness control unavailable on this monitor."}
+
+
+class CoalescedActionDispatcher:
+    """Coalesce high-frequency slider drag events so numeric UI stays 60fps with zero subprocess storms."""
+
+    def __init__(self, interval_s: float = 0.035) -> None:
+        self._interval_s = max(0.005, float(interval_s))
+        self._lock = threading.Lock()
+        self._timers: Dict[str, threading.Timer] = {}
+        self._pending: Dict[str, Tuple[Callable[[Any], Any], Any]] = {}
+        self._closed = False
+
+    def submit(self, key: str, fn: Callable[[Any], Any], value: Any) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._pending[key] = (fn, value)
+            if key in self._timers:
+                return
+            t = threading.Timer(self._interval_s, self._flush, args=(key,))
+            t.daemon = True
+            self._timers[key] = t
+            t.start()
+
+    def _flush(self, key: str) -> None:
+        with self._lock:
+            self._timers.pop(key, None)
+            item = self._pending.pop(key, None)
+        if item is not None:
+            fn, value = item
+            try:
+                fn(value)
+            except Exception:
+                pass
+
+    def flush_now(self, key: Optional[str] = None) -> None:
+        keys: List[str] = []
+        with self._lock:
+            keys = [key] if key is not None else list(self._pending.keys())
+            for k in keys:
+                t = self._timers.pop(k, None)
+                if t is not None:
+                    t.cancel()
+        for k in keys:
+            with self._lock:
+                item = self._pending.pop(k, None)
+            if item is not None:
+                fn, value = item
+                try:
+                    fn(value)
+                except Exception:
+                    pass
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            timers = list(self._timers.values())
+            self._timers.clear()
+            self._pending.clear()
+        for t in timers:
+            t.cancel()
+
+
 def resolve_wear_palette(style_id: str, *, home: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Resolve a built-in or custom-tenant wear palette without raising KeyError."""
     sid = str(style_id or "aither").strip().lower()
@@ -3130,6 +3451,9 @@ def collect_live_telemetry() -> Dict[str, Any]:
         "mdm": mdm,
         "quota": collect_quota_telemetry(),
         "stack": {"open_decisions": stack_open_decisions},
+        "calm": read_calm_mode_state(),
+        "dnd": read_dnd_state(),
+        "backends": detect_control_backends(),
     }
 
 
@@ -3178,27 +3502,75 @@ def _default_telemetry() -> Dict[str, Any]:
             "active_backend": "awzeal-local",
         },
         "stack": {"open_decisions": 0},
+        "calm": read_calm_mode_state(),
+        "dnd": read_dnd_state(),
+        "backends": {
+            "wifi": True,
+            "bluetooth": True,
+            "audio": True,
+            "brightness": True,
+            "calm": True,
+            "dnd": True,
+            "mako": False,
+            "display": True,
+            "power": True,
+        },
     }
 
 
 class TelemetryCache:
-    """Async background telemetry cache — zero synchronous subprocesses on summon."""
+    """Async background telemetry cache — zero synchronous subprocesses on summon,
+    and near-zero idle CPU when Control Center is hidden."""
 
     def __init__(
         self,
         interval_s: float = 5.0,
         probe: Callable[[], Dict[str, Any]] = collect_live_telemetry,
         on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+        *,
+        hidden_interval_s: float = 60.0,
+        initially_visible: bool = True,
+        is_visible_fn: Optional[Callable[[], bool]] = None,
+        pause_when_hidden: bool = True,
+        warmup_on_start: bool = True,
     ) -> None:
         self._interval_s = max(0.2, float(interval_s))
+        self._hidden_interval_s = max(self._interval_s, float(hidden_interval_s))
         self._probe = probe
         self._on_update = on_update
+        self._is_visible_fn = is_visible_fn
+        self._pause_when_hidden = bool(pause_when_hidden)
+        self._warmup_on_start = bool(warmup_on_start)
         self._lock = threading.Lock()
+        self._visible: bool = bool(initially_visible)
+        self._force_refresh: bool = False
         self._data: Dict[str, Any] = _default_telemetry()
         self._version: int = 0
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def is_visible(self) -> bool:
+        with self._lock:
+            vis = self._visible
+        if self._is_visible_fn is not None:
+            try:
+                return bool(self._is_visible_fn())
+            except Exception:
+                return vis
+        return vis
+
+    def set_visible(self, visible: bool, *, refresh: bool = True) -> None:
+        want = bool(visible)
+        should_wake = False
+        with self._lock:
+            prev = self._visible
+            self._visible = want
+            if want and (refresh or not prev):
+                self._force_refresh = True
+                should_wake = True
+        if should_wake:
+            self._wake.set()
 
     def get(self) -> Dict[str, Any]:
         with self._lock:
@@ -3242,16 +3614,38 @@ class TelemetryCache:
         return out
 
     def refresh_async(self) -> None:
+        with self._lock:
+            self._force_refresh = True
         self._wake.set()
 
     def _loop(self) -> None:
+        first_run = True
         while not self._stop.is_set():
-            try:
-                self.refresh_once()
-            except Exception:
-                pass
-            self._wake.wait(self._interval_s)
             self._wake.clear()
+            with self._lock:
+                forced = self._force_refresh
+                self._force_refresh = False
+            visible = self.is_visible()
+            should_probe = (
+                visible
+                or forced
+                or (first_run and self._warmup_on_start)
+                or (not self._pause_when_hidden)
+            )
+            first_run = False
+            if should_probe:
+                try:
+                    self.refresh_once()
+                except Exception:
+                    pass
+            if self._stop.is_set():
+                break
+            with self._lock:
+                pending_force = self._force_refresh
+            if pending_force:
+                continue
+            wait_s = self._interval_s if self.is_visible() else self._hidden_interval_s
+            self._wake.wait(wait_s)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -3266,6 +3660,56 @@ class TelemetryCache:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=0.5)
         self._thread = None
+
+
+class SupportCountdownController:
+    """Run the 1s Live Support countdown timer ONLY while Control Center is visible,
+    on the Wi-Fi/Support tab, and a Live Support session is actually active."""
+
+    def __init__(
+        self,
+        add_timer: Callable[[int, Callable[[], bool]], int],
+        remove_timer: Callable[[int], Any],
+        tick_fn: Callable[[], bool],
+        interval_s: int = 1,
+    ) -> None:
+        self._add_timer = add_timer
+        self._remove_timer = remove_timer
+        self._tick_fn = tick_fn
+        self._interval_s = max(1, int(interval_s))
+        self._timer_id: Optional[int] = None
+
+    @property
+    def is_running(self) -> bool:
+        return self._timer_id is not None
+
+    def sync(self, *, visible: bool, active_tab: str, support_active: bool) -> bool:
+        want = bool(visible and active_tab == "wifi" and support_active)
+        if want:
+            if self._timer_id is None:
+                self._timer_id = int(self._add_timer(self._interval_s, self._on_tick))
+            return True
+        self.stop()
+        return False
+
+    def _on_tick(self) -> bool:
+        keep = False
+        try:
+            keep = bool(self._tick_fn())
+        except Exception:
+            keep = False
+        if not keep:
+            self._timer_id = None
+        return keep
+
+    def stop(self) -> None:
+        tid = self._timer_id
+        self._timer_id = None
+        if tid is not None:
+            try:
+                self._remove_timer(tid)
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -3355,6 +3799,8 @@ class ControlCenterSocketServer:
         self.sock_path = sock_path or _socket_path()
         self._os_engine = os_engine
         self._sock: Optional[socket.socket] = None
+        self._wake_r: Optional[int] = None
+        self._wake_w: Optional[int] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -3383,8 +3829,11 @@ class ControlCenterSocketServer:
         except OSError:
             pass
         srv.listen(16)
-        srv.settimeout(0.25)
+        srv.setblocking(False)
         self._sock = srv
+        self._wake_r, self._wake_w = os.pipe()
+        os.set_blocking(self._wake_r, False)
+        os.set_blocking(self._wake_w, False)
         self._stop.clear()
         self._thread = threading.Thread(target=self._serve, name="awnix-cc-sock", daemon=True)
         self._thread.start()
@@ -3410,17 +3859,27 @@ class ControlCenterSocketServer:
         return {"ok": False, "error": f"unknown_json_cmd:{cmd_name}"}
 
     def _serve(self) -> None:
-        assert self._sock is not None
+        srv = self._sock
+        wake_r = self._wake_r
+        assert srv is not None
         while not self._stop.is_set():
             try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
+                watch = [srv] if wake_r is None else [srv, wake_r]
+                ready, _, _ = select.select(watch, [], [])
+            except (OSError, ValueError):
+                break
+            if self._stop.is_set() or (wake_r is not None and wake_r in ready):
+                break
+            if srv not in ready:
+                continue
+            try:
+                conn, _ = srv.accept()
+            except BlockingIOError:
                 continue
             except OSError:
                 break
             raw = ""
             try:
-                conn.settimeout(1.0)
                 conn.settimeout(1.0)
                 raw = conn.recv(8192).decode("utf-8", errors="ignore")
                 if raw.lstrip().startswith("{"):
@@ -3469,15 +3928,29 @@ class ControlCenterSocketServer:
 
     def stop(self) -> None:
         self._stop.set()
+        wake_w = self._wake_w
+        if wake_w is not None:
+            try:
+                os.write(wake_w, b"x")
+            except OSError:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+        self._thread = None
         if self._sock is not None:
             try:
                 self._sock.close()
             except OSError:
                 pass
             self._sock = None
-        if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=0.5)
-        self._thread = None
+        for fd_attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, fd_attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, fd_attr, None)
         try:
             if self.sock_path.exists():
                 self.sock_path.unlink()
@@ -3995,19 +4468,19 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
         if not re.fullmatch(r"#[0-9a-fA-F]{6}", c_accent):
             c_accent = "#38BDF8"
         defaults = {
-            "bg_deep": str(custom_cfg.get("bg_deep") or "#0D1117"),
-            "bg_base": str(custom_cfg.get("bg_base") or "#0F1520"),
-            "bg_surface": str(custom_cfg.get("bg_surface") or "#111827"),
-            "bg_elevated": str(custom_cfg.get("bg_elevated") or "#1A2336"),
-            "fg": "#F8FAFC",
+            "bg_deep": str(custom_cfg.get("bg_deep") or "#07080B"),
+            "bg_base": str(custom_cfg.get("bg_base") or "#090B10"),
+            "bg_surface": str(custom_cfg.get("bg_surface") or "#0C0E13"),
+            "bg_elevated": str(custom_cfg.get("bg_elevated") or "#141824"),
+            "fg": "#F1F5F9",
             "fg_dim": "#CBD5E1",
-            "muted": "#64748B",
+            "muted": "#7B8BA1",
             "accent": c_accent,
-            "accent_alt": str(custom_cfg.get("accent_alt") or "#3B82F6"),
+            "accent_alt": str(custom_cfg.get("accent_alt") or "#38BDF8"),
             "good": "#34D399",
-            "warn": "#F59E0B",
+            "warn": "#F5A642",
             "urgent": "#F87171",
-            "radius": 14,
+            "radius": 16,
         }
     else:
         brand_name = raw_brand if (raw_brand and raw_brand.lower() not in ("aither", "aitheros", "aitherium")) else "AitherOS"
@@ -4019,13 +4492,13 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
             "bg_elevated": "#141824",
             "fg": "#F1F5F9",
             "fg_dim": "#CBD5E1",
-            "muted": "#64748B",
+            "muted": "#7B8BA1",
             "accent": "#38BDF8",
             "accent_alt": "#8B5CF6",
             "good": "#34D399",
-            "warn": "#F59E0B",
+            "warn": "#F5A642",
             "urgent": "#F87171",
-            "radius": 14,
+            "radius": 16,
         }
 
     merged = dict(defaults)
@@ -4044,10 +4517,12 @@ def resolve_theme_and_brand(home: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def build_css(theme: Dict[str, Any]) -> bytes:
-    """Build Aitherium Engineering Dark Glass GTK4 stylesheet (hyprland-share-picker parity)."""
+    """Build canonical Aitherium Obsidian DarkGlass GTK4 stylesheet (6/8/12/16px radii, AA+ ink, visible focus rings)."""
     fg = theme["fg"]
     fg_dim = theme["fg_dim"]
-    muted = theme["muted"]
+    raw_muted = str(theme.get("muted") or "#7B8BA1").strip()
+    # Elevate faint legacy muted tones to WCAG AA+ (#7B8BA1 >= 4.9:1 on #141824)
+    muted = "#7B8BA1" if raw_muted.lower() in ("#64748b", "#565f89", "#6c7086", "#6e6a86") else raw_muted
     accent = theme["accent"]
     good = theme["good"]
     warn = theme["warn"]
@@ -4058,7 +4533,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     er, eg, eb = _hex_to_rgb(theme["bg_elevated"], (20, 24, 36))
     ar, ag, ab = _hex_to_rgb(accent, (56, 189, 248))
     gr, gg, gb = _hex_to_rgb(good, (52, 211, 153))
-    wr, wg, wb = _hex_to_rgb(warn, (245, 158, 11))
+    wr, wg, wb = _hex_to_rgb(warn, (245, 166, 66))
     ur, ug, ub = _hex_to_rgb(urgent, (248, 113, 113))
 
     return f"""
@@ -4066,62 +4541,178 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         background: transparent;
         background-color: transparent;
     }}
-    window * {{
-        outline: none;
-        outline-width: 0px;
-        box-shadow: none;
-    }}
     button {{
         background-image: none;
         box-shadow: none;
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    button:focus-visible,
+    scale:focus-visible,
+    switch:focus-visible,
+    .cc-tile:focus-visible,
+    .cc-tab:focus-visible,
+    .cc-pill:focus-visible,
+    .cc-row:focus-visible,
+    .cc-close-btn:focus-visible {{
+        outline: 2px solid rgba({ar}, {ag}, {ab}, 0.90);
+        outline-offset: 2px;
     }}
     .cc-card {{
-        background-color: rgba({dr}, {dg}, {db}, 0.92);
-        border: 1px solid rgba(255, 255, 255, 0.11);
+        background-color: rgba({dr}, {dg}, {db}, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-top: 2px solid rgba({ar}, {ag}, {ab}, 0.78);
-        border-radius: 14px;
+        border-radius: 16px;
         padding: 16px 18px 14px 18px;
         color: {fg};
-        font-family: "Inter", "Noto Sans", sans-serif;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 60px rgba(0, 0, 0, 0.72);
+        font-family: "Inter", system-ui, sans-serif;
     }}
     .cc-kicker {{
         color: {accent};
-        font-family: "JetBrains Mono", "Fira Code", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
         font-weight: 700;
         letter-spacing: 1.4px;
     }}
     .cc-hdr {{
-        color: #F8FAFC;
-        font-family: "Inter", "Noto Sans", sans-serif;
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
         font-weight: 700;
         font-size: 15px;
     }}
     .cc-sub {{
         color: {muted};
-        font-size: 10px;
-        font-family: "JetBrains Mono", monospace;
+        font-size: 10.5px;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
     }}
     .cc-sec {{
-        color: {muted};
+        color: #94A3B8;
         font-size: 9.5px;
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-weight: 700;
         letter-spacing: 1.2px;
         padding: 4px 2px 1px 2px;
     }}
     .cc-divider {{
-        background-color: rgba(255, 255, 255, 0.08);
+        background-color: rgba(255, 255, 255, 0.07);
         min-height: 1px;
         margin: 2px 0;
     }}
+    .cc-quick-grid {{
+        margin: 2px 0 0 0;
+    }}
+    button.cc-tile {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 8px 10px;
+        color: {fg};
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }}
+    button.cc-tile:hover {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba(255, 255, 255, 0.18);
+    }}
+    button.cc-tile.active {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border-color: rgba({ar}, {ag}, {ab}, 0.48);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    }}
+    button.cc-tile.active:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.22);
+        border-color: {accent};
+    }}
+    button.cc-tile.warn {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.14);
+        border-color: rgba({wr}, {wg}, {wb}, 0.48);
+    }}
+    button.cc-tile.ok {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.13);
+        border-color: rgba({gr}, {gg}, {gb}, 0.44);
+    }}
+    button.cc-tile:disabled {{
+        opacity: 0.48;
+        border-color: rgba(255, 255, 255, 0.06);
+    }}
+    .cc-tile-title {{
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 11.5px;
+        font-weight: 700;
+    }}
+    .cc-tile-sub {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+    }}
+    button.cc-tile.active .cc-tile-sub {{
+        color: {accent};
+    }}
+    button.cc-tile.ok .cc-tile-sub {{
+        color: {good};
+    }}
+    button.cc-tile.warn .cc-tile-sub {{
+        color: {warn};
+    }}
+    .cc-slider-card {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 8px 11px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }}
+    .cc-slider-lbl {{
+        color: #CBD5E1;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+        min-width: 72px;
+    }}
+    .cc-slider-val {{
+        color: #F1F5F9;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 10.5px;
+        font-weight: 700;
+        min-width: 40px;
+    }}
+    .cc-slider-val.muted {{
+        color: {muted};
+    }}
+    .cc-toast {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.12);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.40);
+        border-radius: 8px;
+        padding: 6px 10px;
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    .cc-toast.good {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.12);
+        border-color: rgba({gr}, {gg}, {gb}, 0.42);
+        color: {good};
+    }}
+    .cc-toast.warn {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.14);
+        border-color: rgba({wr}, {wg}, {wb}, 0.44);
+        color: {warn};
+    }}
+    .cc-toast.err {{
+        background-color: rgba({ur}, {ug}, {ub}, 0.14);
+        border-color: rgba({ur}, {ug}, {ub}, 0.46);
+        color: {urgent};
+    }}
     .cc-status-pill {{
-        background-color: rgba({gr}, {gg}, {gb}, 0.10);
-        border: 1px solid rgba({gr}, {gg}, {gb}, 0.34);
+        background-color: rgba({gr}, {gg}, {gb}, 0.12);
+        border: 1px solid rgba({gr}, {gg}, {gb}, 0.36);
         border-radius: 999px;
         padding: 3px 9px;
         color: {good};
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
         font-weight: 700;
         letter-spacing: 0.6px;
@@ -4141,7 +4732,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         border: 1px solid rgba(255, 255, 255, 0.10);
         border-radius: 8px;
         color: {fg_dim};
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 11px;
         font-weight: 700;
         min-width: 28px;
@@ -4149,14 +4740,14 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         padding: 0 7px;
     }}
     .cc-close-btn:hover {{
-        background-color: rgba({ur}, {ug}, {ub}, 0.14);
-        border-color: rgba({ur}, {ug}, {ub}, 0.50);
+        background-color: rgba({ur}, {ug}, {ub}, 0.16);
+        border-color: rgba({ur}, {ug}, {ub}, 0.54);
         color: #FFFFFF;
     }}
     .cc-tab-bar {{
         background-color: rgba({sr}, {sg}, {sb}, 0.94);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 10px;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
         padding: 4px;
     }}
     .cc-tab {{
@@ -4165,28 +4756,28 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         box-shadow: none;
         color: #94A3B8;
         border: 1px solid transparent;
-        border-radius: 7px;
+        border-radius: 8px;
         padding: 6px 8px;
         min-height: 28px;
-        font-family: "Inter", "Noto Sans", sans-serif;
+        font-family: "Inter", system-ui, sans-serif;
         font-weight: 600;
         font-size: 11.5px;
     }}
     .cc-tab:hover {{
-        background-color: rgba(255, 255, 255, 0.05);
+        background-color: rgba(255, 255, 255, 0.06);
         color: #F1F5F9;
     }}
     .cc-tab.active {{
-        background-color: rgba({ar}, {ag}, {ab}, 0.13);
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
         color: {accent};
-        border-color: rgba({ar}, {ag}, {ab}, 0.44);
+        border-color: rgba({ar}, {ag}, {ab}, 0.46);
     }}
     .cc-tab-count {{
         background-color: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.09);
         border-radius: 999px;
         padding: 0px 5px;
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9px;
         color: #94A3B8;
     }}
@@ -4198,28 +4789,30 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     .cc-active-card {{
         background-color: rgba({sr}, {sg}, {sb}, 0.94);
         border: 1px solid rgba(255, 255, 255, 0.09);
-        border-left: 2px solid rgba({gr}, {gg}, {gb}, 0.72);
-        border-radius: 10px;
+        border-left: 2px solid rgba({gr}, {gg}, {gb}, 0.78);
+        border-radius: 12px;
         padding: 10px 12px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
     }}
     .cc-active-card.offline {{
-        border-left-color: rgba({wr}, {wg}, {wb}, 0.65);
+        border-left-color: rgba({wr}, {wg}, {wb}, 0.68);
     }}
     .cc-search-row {{
         background-color: rgba({sr}, {sg}, {sb}, 0.96);
-        border: 1px solid rgba(255, 255, 255, 0.11);
-        border-radius: 9px;
+        border: 1px solid rgba(255, 255, 255, 0.10);
+        border-radius: 8px;
         padding: 3px 10px;
     }}
     .cc-search-row:focus-within {{
-        border-color: rgba({ar}, {ag}, {ab}, 0.56);
+        border-color: rgba({ar}, {ag}, {ab}, 0.65);
+        box-shadow: 0 0 0 2px rgba({ar}, {ag}, {ab}, 0.26);
     }}
     entry.cc-search-entry {{
         background: transparent;
         background-color: transparent;
         border: none;
-        color: #F8FAFC;
-        font-family: "JetBrains Mono", monospace;
+        color: #F1F5F9;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 11px;
         caret-color: {accent};
         min-height: 26px;
@@ -4227,49 +4820,49 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     .cc-row {{
         background-color: rgba({sr}, {sg}, {sb}, 0.94);
         background-image: none;
-        box-shadow: none;
-        color: #E2E8F0;
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 9px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+        color: #F1F5F9;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
         padding: 8px 11px;
-        font-family: "Inter", "Noto Sans", sans-serif;
+        font-family: "Inter", system-ui, sans-serif;
     }}
     .cc-row:hover, .cc-row:focus {{
         background-color: rgba({er}, {eg}, {eb}, 0.96);
         border-color: rgba({ar}, {ag}, {ab}, 0.52);
     }}
     .cc-row.active {{
-        border-color: rgba({gr}, {gg}, {gb}, 0.40);
-        background-color: rgba({gr}, {gg}, {gb}, 0.07);
+        border-color: rgba({gr}, {gg}, {gb}, 0.42);
+        background-color: rgba({gr}, {gg}, {gb}, 0.08);
     }}
     .cc-net-bars {{
         background-color: rgba(255, 255, 255, 0.04);
         border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 7px;
+        border-radius: 6px;
         color: {accent};
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 10px;
         font-weight: 700;
         min-width: 38px;
         min-height: 28px;
         padding: 0 5px;
     }}
-    .cc-net-bars.good {{ color: {good}; border-color: rgba({gr}, {gg}, {gb}, 0.30); }}
-    .cc-net-bars.warn {{ color: {warn}; border-color: rgba({wr}, {wg}, {wb}, 0.30); }}
+    .cc-net-bars.good {{ color: {good}; border-color: rgba({gr}, {gg}, {gb}, 0.34); }}
+    .cc-net-bars.warn {{ color: {warn}; border-color: rgba({wr}, {wg}, {wb}, 0.34); }}
     .cc-net-title {{
         color: #F1F5F9;
-        font-family: "Inter", "Noto Sans", sans-serif;
+        font-family: "Inter", system-ui, sans-serif;
         font-size: 12px;
         font-weight: 600;
     }}
     .cc-net-meta {{
-        color: {muted};
-        font-family: "JetBrains Mono", monospace;
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
     }}
     .cc-row-title {{
         color: {fg};
-        font-family: "Inter", "Noto Sans", sans-serif;
+        font-family: "Inter", system-ui, sans-serif;
         font-size: 12px;
         font-weight: 600;
     }}
@@ -4279,7 +4872,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         border-radius: 6px;
         padding: 1px 6px;
         color: {accent};
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9px;
         font-weight: 700;
     }}
@@ -4289,7 +4882,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         border-radius: 6px;
         padding: 2px 8px;
         color: #94A3B8;
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
         font-weight: 600;
     }}
@@ -4305,8 +4898,8 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     }}
     .cc-join-drawer {{
         background-color: rgba({er}, {eg}, {eb}, 0.96);
-        border: 1px solid rgba({ar}, {ag}, {ab}, 0.40);
-        border-radius: 10px;
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.42);
+        border-radius: 12px;
         padding: 10px 12px;
     }}
     .cc-status-banner {{
@@ -4315,7 +4908,7 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         border-radius: 8px;
         padding: 7px 10px;
         color: {accent};
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 10px;
     }}
     .cc-status-banner.good {{
@@ -4331,20 +4924,23 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     .cc-pill {{
         background-color: rgba(255, 255, 255, 0.04);
         background-image: none;
-        box-shadow: none;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
         color: {fg_dim};
-        border: 1px solid rgba(255, 255, 255, 0.10);
-        border-radius: 7px;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
         padding: 5px 10px;
         min-height: 26px;
-        font-family: "Inter", "Noto Sans", sans-serif;
+        font-family: "Inter", system-ui, sans-serif;
         font-size: 11px;
         font-weight: 600;
     }}
     .cc-pill:hover {{
         background-color: rgba(255, 255, 255, 0.09);
-        border-color: rgba(255, 255, 255, 0.20);
+        border-color: rgba(255, 255, 255, 0.18);
         color: #FFFFFF;
+    }}
+    .cc-pill:disabled {{
+        opacity: 0.46;
     }}
     .cc-pill.accent {{
         background-color: rgba({ar}, {ag}, {ab}, 0.15);
@@ -4374,32 +4970,33 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         background-color: rgba({dr}, {dg}, {db}, 0.94);
         background-image: none;
         box-shadow: none;
-        color: #F8FAFC;
-        border: 1px solid rgba(255, 255, 255, 0.13);
+        color: #F1F5F9;
+        border: 1px solid rgba(255, 255, 255, 0.12);
         border-radius: 8px;
         padding: 5px 10px;
         min-height: 30px;
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 11.5px;
         caret-color: {accent};
     }}
     .cc-entry:focus-within {{
-        border-color: rgba({ar}, {ag}, {ab}, 0.58);
+        border-color: rgba({ar}, {ag}, {ab}, 0.65);
+        box-shadow: 0 0 0 2px rgba({ar}, {ag}, {ab}, 0.26);
     }}
     .cc-footer-hint {{
         color: #7B8BA1;
-        font-family: "JetBrains Mono", monospace;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
         font-size: 9.5px;
     }}
     scale {{
-        padding: 6px 8px;
+        padding: 6px 6px;
     }}
     scale trough {{
-        background-color: rgba(255, 255, 255, 0.10);
+        background-color: rgba(255, 255, 255, 0.11);
         background-image: none;
         border: none;
-        border-radius: 4px;
-        min-height: 4px;
+        border-radius: 999px;
+        min-height: 6px;
         margin: 0;
         padding: 0;
     }}
@@ -4407,53 +5004,62 @@ def build_css(theme: Dict[str, Any]) -> bytes:
         background-color: {accent};
         background-image: none;
         border: none;
-        border-radius: 4px;
-        min-height: 4px;
+        border-radius: 999px;
+        min-height: 6px;
         margin: 0;
         padding: 0;
     }}
     scale slider {{
-        background-color: #F8FAFC;
+        background-color: #F1F5F9;
         background-image: none;
-        border: 1px solid rgba({ar}, {ag}, {ab}, 0.55);
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.65);
         border-radius: 999px;
-        min-width: 14px;
-        min-height: 14px;
+        min-width: 15px;
+        min-height: 15px;
         margin: -5px 0;
         padding: 0;
-        box-shadow: none;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    scale slider:hover {{
+        background-color: #FFFFFF;
+        border-color: {accent};
     }}
     switch {{
         background-color: rgba(255, 255, 255, 0.10);
         background-image: none;
         border: 1px solid rgba(255, 255, 255, 0.14);
         border-radius: 999px;
-        min-width: 36px;
-        min-height: 18px;
+        min-width: 38px;
+        min-height: 20px;
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                    border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
     }}
     switch:checked {{
         background-color: rgba({ar}, {ag}, {ab}, 0.30);
         border-color: rgba({ar}, {ag}, {ab}, 0.65);
     }}
     switch slider {{
-        background-color: #F8FAFC;
+        background-color: #F1F5F9;
         background-image: none;
         border-radius: 999px;
-        min-width: 12px;
-        min-height: 12px;
+        min-width: 14px;
+        min-height: 14px;
     }}
     scrollbar {{
         background-color: transparent;
         border: none;
     }}
     scrollbar slider {{
-        background-color: rgba(255, 255, 255, 0.18);
-        border-radius: 4px;
-        min-width: 5px;
+        background-color: rgba(148, 163, 184, 0.28);
+        border-radius: 6px;
+        min-width: 6px;
         min-height: 24px;
+        transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
     }}
     scrollbar slider:hover {{
-        background-color: rgba({ar}, {ag}, {ab}, 0.45);
+        background-color: rgba({ar}, {ag}, {ab}, 0.50);
     }}
     """.encode("utf-8")
 
@@ -4718,6 +5324,10 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         "bt_scanning": False,
         "stack_summary": None,
         "stack_loading": False,
+        "quick_toast_timer": 0,
+        "syncing_sliders": False,
+        "slider_dispatch": CoalescedActionDispatcher(interval_s=0.035),
+        "support_timer": None,
     }
 
     def _on_activate(a: Gtk.Application) -> None:
@@ -4729,7 +5339,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         win = Gtk.ApplicationWindow(application=a)
         win.set_title(f"{brand_name} Control Center")
         win.set_decorated(False)
-        win.set_default_size(456, 600)
+        win.set_default_size(468, 620)
         state["win"] = win
 
         if LayerShell is not None and LayerShell.is_supported():
@@ -4750,14 +5360,14 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         backdrop.set_hexpand(True)
         backdrop.set_vexpand(True)
 
-        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9)
         card.add_css_class("cc-card")
         card.set_halign(Gtk.Align.END)
         card.set_valign(Gtk.Align.START)
         card.set_hexpand(False)
         card.set_margin_top(6)
         card.set_margin_end(14)
-        card.set_size_request(456, -1)
+        card.set_size_request(468, -1)
 
         def _sync_keyboard_mode() -> None:
             if LayerShell is None or not LayerShell.is_supported():
@@ -4808,6 +5418,384 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         hdr.append(hdr_right)
         card.append(hdr)
 
+        # ── 1-Click Quick Tiles Deck & Live Sliders (instant visual confirmation) ─
+        toast_lbl = Gtk.Label(label="")
+        toast_lbl.add_css_class("cc-toast")
+        toast_lbl.set_xalign(0.0)
+        toast_lbl.set_wrap(True)
+        toast_lbl.set_max_width_chars(48)
+        toast_lbl.set_visible(False)
+
+        def _flash_toast(text: str, kind: str = "good", ttl_ms: int = 2600) -> None:
+            if state.get("quick_toast_timer"):
+                try:
+                    GLib.source_remove(state["quick_toast_timer"])
+                except Exception:
+                    pass
+                state["quick_toast_timer"] = 0
+            for cls in ("good", "warn", "err"):
+                toast_lbl.remove_css_class(cls)
+            if kind in ("good", "warn", "err"):
+                toast_lbl.add_css_class(kind)
+            toast_lbl.set_text(text)
+            toast_lbl.set_visible(True)
+
+            def _clear_toast() -> bool:
+                state["quick_toast_timer"] = 0
+                toast_lbl.set_visible(False)
+                return False
+
+            state["quick_toast_timer"] = GLib.timeout_add(ttl_ms, _clear_toast)
+
+        quick_grid = Gtk.Grid(column_spacing=6, row_spacing=6)
+        quick_grid.add_css_class("cc-quick-grid")
+        quick_grid.set_column_homogeneous(True)
+        quick_tiles: Dict[str, Tuple[Gtk.Button, Gtk.Label]] = {}
+        quick_handlers: Dict[str, Any] = {}
+
+        def _make_quick_tile(key: str, title: str, tip: str, col: int, row: int) -> None:
+            btn = Gtk.Button()
+            btn.add_css_class("cc-tile")
+            btn.set_tooltip_text(tip)
+            btn.connect("clicked", lambda b, _k=key: quick_handlers[_k](b) if _k in quick_handlers else None)
+            vb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            t_lbl = Gtk.Label(label=title)
+            t_lbl.add_css_class("cc-tile-title")
+            t_lbl.set_xalign(0.0)
+            s_lbl = Gtk.Label(label="Ready")
+            s_lbl.add_css_class("cc-tile-sub")
+            s_lbl.set_xalign(0.0)
+            s_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            s_lbl.set_max_width_chars(16)
+            vb.append(t_lbl)
+            vb.append(s_lbl)
+            btn.set_child(vb)
+            quick_grid.attach(btn, col, row, 1, 1)
+            quick_tiles[key] = (btn, s_lbl)
+
+        _make_quick_tile("wifi", "Wi-Fi", "Toggle Wi-Fi radio on or off", 0, 0)
+        _make_quick_tile("bluetooth", "Bluetooth", "Toggle Bluetooth radio on or off", 1, 0)
+        _make_quick_tile("audio", "Sound", "Mute or unmute master audio output", 2, 0)
+        _make_quick_tile("calm", "Calm Mode", "Prioritize your active app over background tasks", 0, 1)
+        _make_quick_tile("dnd", "Do Not Disturb", "Silence spoken alerts and notification banners", 1, 1)
+        _make_quick_tile("posture", "GPU Posture", "Cycle local performance & power posture", 2, 1)
+        card.append(quick_grid)
+
+        # Compact Live Sliders Card (Volume + Brightness with instant numeric readout)
+        q_slider_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        q_slider_card.add_css_class("cc-slider-card")
+
+        q_vol_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        q_vol_lbl = Gtk.Label(label="Volume")
+        q_vol_lbl.add_css_class("cc-slider-lbl")
+        q_vol_lbl.set_xalign(0.0)
+        q_vol_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 1)
+        q_vol_scale.set_draw_value(False)
+        q_vol_scale.set_hexpand(True)
+        q_vol_val = Gtk.Label(label="50%")
+        q_vol_val.add_css_class("cc-slider-val")
+        q_vol_val.set_xalign(1.0)
+        q_vol_row.append(q_vol_lbl)
+        q_vol_row.append(q_vol_scale)
+        q_vol_row.append(q_vol_val)
+
+        q_bri_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        q_bri_lbl = Gtk.Label(label="Brightness")
+        q_bri_lbl.add_css_class("cc-slider-lbl")
+        q_bri_lbl.set_xalign(0.0)
+        q_bri_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+        q_bri_scale.set_draw_value(False)
+        q_bri_scale.set_hexpand(True)
+        q_bri_val = Gtk.Label(label="80%")
+        q_bri_val.add_css_class("cc-slider-val")
+        q_bri_val.set_xalign(1.0)
+        q_bri_row.append(q_bri_lbl)
+        q_bri_row.append(q_bri_scale)
+        q_bri_row.append(q_bri_val)
+
+        q_slider_card.append(q_vol_row)
+        q_slider_card.append(q_bri_row)
+        card.append(q_slider_card)
+        card.append(toast_lbl)
+
+        slider_dispatch: CoalescedActionDispatcher = state["slider_dispatch"]
+
+        def _on_q_vol_changed(sc: Gtk.Scale) -> None:
+            if state["syncing_sliders"]:
+                return
+            val = int(round(sc.get_value()))
+            q_vol_val.set_text(f"{val}%")
+            tab_counts["audio"].set_text(f"{val}%")
+            quick_tiles["audio"][1].set_text(f"{val}%")
+            slider_dispatch.submit(
+                "master_vol",
+                lambda v: apply_audio_volume("@DEFAULT_AUDIO_SINK@", int(v)),
+                val,
+            )
+
+        def _on_q_bri_changed(sc: Gtk.Scale) -> None:
+            if state["syncing_sliders"]:
+                return
+            val = int(round(sc.get_value()))
+            q_bri_val.set_text(f"{val}%")
+            tab_counts["display"].set_text(f"{val}%")
+            slider_dispatch.submit(
+                "display_bri",
+                lambda v: apply_display_brightness(int(v)),
+                val,
+            )
+
+        q_vol_scale.connect("value-changed", _on_q_vol_changed)
+        q_bri_scale.connect("value-changed", _on_q_bri_changed)
+
+        def _set_tile_style(btn: Gtk.Button, style: str) -> None:
+            for c in ("active", "ok", "warn"):
+                btn.remove_css_class(c)
+            if style in ("active", "ok", "warn"):
+                btn.add_css_class(style)
+
+        def _sync_quick_deck(
+            snap_now: Dict[str, Any],
+            mt_now: Dict[str, Any],
+            fa_now: Dict[str, Any],
+            child_res: bool,
+        ) -> None:
+            be = snap_now.get("backends") or {}
+            w_s = snap_now.get("wifi") or {}
+            bt_s = snap_now.get("bluetooth") or {}
+            au_s = snap_now.get("audio") or {}
+            dp_s = snap_now.get("display") or {}
+            calm_s = snap_now.get("calm") or read_calm_mode_state()
+            dnd_on = not bool(fa_now.get("enabled", True))
+            act_w = next((n for n in (w_s.get("networks") or []) if n.get("in_use")), None)
+
+            # 1. Wi-Fi tile
+            wb, wl = quick_tiles["wifi"]
+            wifi_avail = bool(be.get("wifi", True))
+            wb.set_sensitive(wifi_avail)
+            if not wifi_avail:
+                _set_tile_style(wb, "")
+                wl.set_text("Unavailable")
+                wb.set_tooltip_text("Wi-Fi manager unavailable on this device")
+            elif w_s.get("enabled"):
+                _set_tile_style(wb, "active")
+                wl.set_text(str(act_w["ssid"])[:14] if act_w else "On · Ready")
+                wb.set_tooltip_text("Click to turn Wi-Fi off")
+            else:
+                _set_tile_style(wb, "")
+                wl.set_text("Off")
+                wb.set_tooltip_text("Click to turn Wi-Fi on")
+
+            # 2. Bluetooth tile
+            bb, bl = quick_tiles["bluetooth"]
+            bt_avail = bool(be.get("bluetooth", True))
+            bb.set_sensitive(bt_avail)
+            bt_conn = sum(1 for d in (bt_s.get("devices") or []) if d.get("connected"))
+            if not bt_avail:
+                _set_tile_style(bb, "")
+                bl.set_text("Unavailable")
+                bb.set_tooltip_text("Bluetooth controller unavailable on this device")
+            elif bt_s.get("enabled"):
+                _set_tile_style(bb, "active")
+                bl.set_text(f"{bt_conn} connected" if bt_conn else "On · Ready")
+                bb.set_tooltip_text("Click to turn Bluetooth off")
+            else:
+                _set_tile_style(bb, "")
+                bl.set_text("Off")
+                bb.set_tooltip_text("Click to turn Bluetooth on")
+
+            # 3. Audio tile + quick volume slider
+            ab, al = quick_tiles["audio"]
+            au_avail = bool(be.get("audio", True))
+            ab.set_sensitive(au_avail)
+            q_vol_scale.set_sensitive(au_avail)
+            if not au_avail:
+                _set_tile_style(ab, "")
+                al.set_text("Unavailable")
+                q_vol_val.set_text("N/A")
+                q_vol_val.add_css_class("muted")
+                q_vol_scale.set_tooltip_text("Audio mixer backend unavailable on this device")
+            else:
+                q_vol_val.remove_css_class("muted")
+                muted = bool(au_s.get("sink_muted"))
+                vol = int(au_s.get("sink_vol", 50))
+                _set_tile_style(ab, "warn" if muted else "active")
+                al.set_text("Muted" if muted else f"{vol}%")
+                ab.set_tooltip_text("Click to unmute audio" if muted else "Click to mute audio")
+                state["syncing_sliders"] = True
+                try:
+                    if abs(q_vol_scale.get_value() - vol) >= 1.0:
+                        q_vol_scale.set_value(vol)
+                    q_vol_val.set_text("Muted" if muted else f"{vol}%")
+                finally:
+                    state["syncing_sliders"] = False
+
+            # 4. Calm Mode tile
+            cb, cl = quick_tiles["calm"]
+            calm_on = bool(calm_s.get("enabled", True))
+            cb.set_sensitive(True)
+            _set_tile_style(cb, "warn" if calm_s.get("pressure") else ("ok" if calm_on else ""))
+            cl.set_text("Calming" if calm_s.get("pressure") else ("Active" if calm_on else "Paused"))
+            cb.set_tooltip_text("Prioritize foreground app smoothness over background load")
+
+            # 5. Do Not Disturb tile
+            db, dl = quick_tiles["dnd"]
+            db.set_sensitive(True)
+            _set_tile_style(db, "warn" if dnd_on else "")
+            dl.set_text("On · Quiet" if dnd_on else "Off")
+            db.set_tooltip_text("Silence spoken Aither alerts & banners without muting calls")
+
+            # 6. GPU / Power Posture tile
+            pb, pl = quick_tiles["posture"]
+            pb.set_sensitive(not child_res)
+            cur_p = str(mt_now.get("posture") or "fleet-multi")
+            p_lbl = MESH_POSTURE_LABELS.get(cur_p, cur_p)
+            p_desc = MESH_POSTURE_DESCRIPTIONS.get(cur_p, "")
+            _set_tile_style(pb, "active" if not child_res else "")
+            pl.set_text("Locked" if child_res else p_lbl)
+            pb.set_tooltip_text(
+                "Managed by Family Safe policy"
+                if child_res
+                else f"{p_lbl}: {p_desc} — click to switch posture"
+            )
+
+            # Brightness quick slider
+            bri_avail = bool(be.get("brightness", True))
+            q_bri_scale.set_sensitive(bri_avail)
+            if not bri_avail:
+                q_bri_val.set_text("N/A")
+                q_bri_val.add_css_class("muted")
+                q_bri_scale.set_tooltip_text("Built-in backlight not detected (external monitor)")
+            else:
+                q_bri_val.remove_css_class("muted")
+                bri = int(dp_s.get("brightness", 80))
+                state["syncing_sliders"] = True
+                try:
+                    if abs(q_bri_scale.get_value() - bri) >= 1.0:
+                        q_bri_scale.set_value(bri)
+                    q_bri_val.set_text(f"{bri}%")
+                finally:
+                    state["syncing_sliders"] = False
+
+        def _on_quick_wifi(_b: Any) -> None:
+            snap_c = cache.get()
+            want = not bool((snap_c.get("wifi") or {}).get("enabled", True))
+            _set_tile_style(quick_tiles["wifi"][0], "active" if want else "")
+            quick_tiles["wifi"][1].set_text("Turning on…" if want else "Turning off…")
+            _flash_toast("Turning Wi-Fi ON…" if want else "Turning Wi-Fi OFF…", "good")
+
+            def _bg() -> None:
+                res = toggle_wifi_radio(want)
+                _launch_detached(["pkill", "-RTMIN+14", "waybar"])
+                if want:
+                    time.sleep(0.7)
+                cache.refresh_wifi_only(rescan=want)
+                GLib.idle_add(
+                    lambda: (
+                        _flash_toast(
+                            f"✓ {res.get('detail')}" if res.get("ok") else f"⚠ {res.get('detail')}",
+                            "good" if res.get("ok") else "err",
+                        ),
+                        _render_tab(),
+                        False,
+                    )[2]
+                )
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _on_quick_bt(_b: Any) -> None:
+            snap_c = cache.get()
+            want = not bool((snap_c.get("bluetooth") or {}).get("enabled", False))
+            _set_tile_style(quick_tiles["bluetooth"][0], "active" if want else "")
+            quick_tiles["bluetooth"][1].set_text("Turning on…" if want else "Turning off…")
+            _flash_toast("Turning Bluetooth ON…" if want else "Turning Bluetooth OFF…", "good")
+
+            def _bg() -> None:
+                res = toggle_bluetooth_radio(want)
+                time.sleep(0.3)
+                cache.refresh_async()
+                GLib.idle_add(
+                    lambda: (
+                        _flash_toast(
+                            f"✓ {res.get('detail')}" if res.get("ok") else f"⚠ {res.get('detail')}",
+                            "good" if res.get("ok") else "err",
+                        ),
+                        _render_tab(),
+                        False,
+                    )[2]
+                )
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _on_quick_audio(_b: Any) -> None:
+            snap_c = cache.get()
+            au_c = snap_c.get("audio") or {}
+            next_muted = not bool(au_c.get("sink_muted"))
+            _set_tile_style(quick_tiles["audio"][0], "warn" if next_muted else "active")
+            quick_tiles["audio"][1].set_text("Muted" if next_muted else f"{au_c.get('sink_vol', 50)}%")
+            _flash_toast("✓ Output Muted" if next_muted else "✓ Output Unmuted", "warn" if next_muted else "good")
+
+            def _bg() -> None:
+                res = toggle_audio_mute("@DEFAULT_AUDIO_SINK@")
+                cache.refresh_async()
+                if not res.get("ok"):
+                    GLib.idle_add(lambda: (_flash_toast(f"⚠ {res.get('detail')}", "err"), False)[1])
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _on_quick_calm(_b: Any) -> None:
+            snap_c = cache.get()
+            calm_c = snap_c.get("calm") or read_calm_mode_state()
+            want = not bool(calm_c.get("enabled", True))
+            _set_tile_style(quick_tiles["calm"][0], "ok" if want else "")
+            quick_tiles["calm"][1].set_text("Active" if want else "Paused")
+            _flash_toast("✓ Calm Mode active" if want else "Calm Mode paused", "good" if want else "warn")
+
+            def _bg() -> None:
+                res = toggle_calm_mode(want)
+                cache.refresh_async()
+                GLib.idle_add(
+                    lambda: (
+                        _flash_toast(
+                            f"✓ {res.get('detail')}" if res.get("ok") else f"⚠ {res.get('detail')}",
+                            "good" if res.get("ok") else "err",
+                        ),
+                        _render_tab(),
+                        False,
+                    )[2]
+                )
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _on_quick_dnd(_b: Any) -> None:
+            cur_dnd = read_dnd_state().get("dnd", False)
+            want_dnd = not cur_dnd
+            _set_tile_style(quick_tiles["dnd"][0], "warn" if want_dnd else "")
+            quick_tiles["dnd"][1].set_text("On · Quiet" if want_dnd else "Off")
+            res = toggle_dnd_mode(want_dnd)
+            _flash_toast(f"✓ {res.get('detail')}", "warn" if want_dnd else "good")
+            cache.refresh_async()
+            _render_tab()
+
+        def _on_quick_posture(_b: Any) -> None:
+            res = cycle_gpu_posture()
+            if res.get("ok"):
+                quick_tiles["posture"][1].set_text(str(res.get("label") or ""))
+                _flash_toast(f"✓ {res.get('detail')}", "good")
+            else:
+                _flash_toast(f"⚠ {res.get('detail')}", "warn")
+            cache.refresh_async()
+            _render_tab()
+
+        quick_handlers.update({
+            "wifi": _on_quick_wifi,
+            "bluetooth": _on_quick_bt,
+            "audio": _on_quick_audio,
+            "calm": _on_quick_calm,
+            "dnd": _on_quick_dnd,
+            "posture": _on_quick_posture,
+        })
+
         # ── Recessed Segmented Tab Bar (4 Android MDM domains) ──────────────
         tab_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         tab_bar.add_css_class("cc-tab-bar")
@@ -4835,8 +5823,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 "bluetooth": "Fairies · Alerts, Voice Loop & Bluetooth (2)",
                 "audio": "Local AI · Worker Lending, KVHolder & Audio (3)",
                 "display": "System · Hearth Consent, Wear Palette & Display (4)",
-                "gaming": "Gaming · SteamOS Game Mode, RTX 5070 & Proton (5)",
-                "aither": "Aither Stack · awdesk, awavatar, Decisions, Routines, Browser, Rails, OS Extensions & awsettings (6)",
+                "gaming": "Gaming · SteamOS Game Mode, GPU Handoff & Proton (5)",
+                "aither": "Aither Stack · Apps, Decisions, Routines, Browser, Rails & Extensions (6)",
             }
         )
 
@@ -4845,16 +5833,20 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         scroll.set_propagate_natural_height(True)
         scroll.set_propagate_natural_width(False)
-        scroll.set_min_content_width(420)
-        scroll.set_max_content_width(420)
-        scroll.set_min_content_height(320)
-        scroll.set_max_content_height(580)
+        scroll.set_min_content_width(432)
+        scroll.set_max_content_width(432)
+        scroll.set_min_content_height(240)
+        scroll.set_max_content_height(420)
         body_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         scroll.set_child(body_box)
 
         def _hide_window() -> None:
             state["pw_ssid"] = None
             state["hidden_open"] = False
+            if state.get("cache") is not None:
+                state["cache"].set_visible(False, refresh=False)
+            if state.get("support_timer") is not None:
+                state["support_timer"].stop()
             dismiss_control_center_window(win, a, daemon, LayerShell)
 
         def _clear_box(box: Gtk.Box) -> None:
@@ -4949,6 +5941,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             dp_snap = snap["display"]
             active_wifi = next((n for n in (w_snap.get("networks") or []) if n.get("in_use")), None)
             ts_snap = w_snap.get("tailscale") or {}
+            _sync_quick_deck(snap, mt, fa, child_restricted)
 
             # Update tab counters & top-right live status badge
             tab_counts["wifi"].set_text(str(len(w_snap.get("networks") or [])))
@@ -4989,10 +5982,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     f"HomeOS · Local AI ($0) · {'Family Safe' if child_restricted else 'Home Mode'}"
                 )
             else:
+                target_lbl = MESH_TARGET_LABELS.get(mt.get("target", "auto"), "Auto")
+                posture_lbl = MESH_POSTURE_LABELS.get(mt.get("posture", "fleet-multi"), "Fleet Multi")
                 mdm_strip.set_text(
-                    f"MDM · Mesh: {mt.get('target', 'auto')} ({mt.get('posture', 'fleet-multi')}) · "
-                    f"Worker: {'On (' + str(wl.get('parallel', 1)) + ')' if wl.get('worker_on') else 'Off'}"
-                    f"{' · CHILD LITE' if child_restricted else ''}"
+                    f"Mesh: {target_lbl} ({posture_lbl}) · "
+                    f"Worker: {'On (' + str(wl.get('parallel', 1)) + 'x)' if wl.get('worker_on') else 'Off'}"
+                    f"{' · Family Safe' if child_restricted else ''}"
                 )
 
             if cur == "wifi":
@@ -5535,7 +6530,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 rd_support_btn.add_css_class("cc-pill")
                 if not sup_state.get("active"):
                     rd_support_btn.add_css_class("accent")
-                rd_support_btn.set_tooltip_text("Request 15-Min Live Support Assist (awnix-remote assist-request --ttl 15m)")
+                rd_support_btn.set_tooltip_text("Start a 15-minute view-only Live Support session and copy the invite link")
 
                 def _on_request_support(_b: Any) -> None:
                     state["wifi_status"] = "Starting 15-Min Live Support Assist…"
@@ -5611,7 +6606,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     end_sup_btn.add_css_class("cc-pill")
                     end_sup_btn.add_css_class("danger")
                     end_sup_btn.set_valign(Gtk.Align.CENTER)
-                    end_sup_btn.set_tooltip_text("End active Live Support Assist session (awnix-remote assist-end)")
+                    end_sup_btn.set_tooltip_text("End active Live Support session immediately")
 
                     def _on_end_support(_b: Any) -> None:
                         state["wifi_status"] = "Ending Live Support session…"
@@ -5734,7 +6729,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             _REMOTE_DESKTOP_CACHE["ts"] = 0.0
                             cache.refresh_once()
                             msg = (
-                                ("Sunshine host stopped" if _was_up else "Sunshine NVENC host live (:47989)")
+                                ("Sunshine host stopped" if _was_up else "Sunshine streaming host is live")
                                 if rc_u == 0
                                 else (out_u.strip().splitlines()[-1][:100] if out_u.strip() else "Sunshine toggle failed")
                             )
@@ -5770,7 +6765,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 if self_sun_inst:
                     tool_defs.append((
                         "Sunshine Web UI",
-                        "Open Sunshine Host Console (:47990)",
+                        "Open Sunshine Host Console",
                         [_resolve_bin("awnix-remote"), "connect", "--webui"],
                     ))
                 if rd_apps.get("record", True):
@@ -6113,7 +7108,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         if cur_rpc == r_id:
                             rb.add_css_class("accent")
                         rb.set_sensitive(not child_restricted)
-                        rb.set_tooltip_text("Manage awnix-rpc.service (:50054) automatically by mesh + VRAM headroom")
+                        rb.set_tooltip_text("Automatically share GPU compute when peers are online and memory is free")
                         rb.connect("clicked", lambda _b, _m=r_id: _apply_mc({"rpc_pool_mode": _m}))
                         mc_r2.append(rb)
                     body_box.append(mc_r2)
@@ -6128,13 +7123,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         if cur_sb == s_id:
                             sb_b.add_css_class("accent")
                         sb_b.set_sensitive(not child_restricted)
-                        sb_b.set_tooltip_text("Auto fails over when primaries drop & sheds after grace; Lock pins standby ON (Mail :8205 untouched)")
+                        sb_b.set_tooltip_text("Automatically step in when primary peers drop, then stand down after grace period")
                         sb_b.connect("clicked", lambda _b, _m=s_id: _apply_mc({"standby_failover_mode": _m}))
                         mc_r3.append(sb_b)
                     body_box.append(mc_r3)
 
                     last_ts = mc_st.get("last_reconcile_at")
-                    last_note = f"Last reconcile: {int(max(0, time.time() - float(last_ts)))}s ago" if last_ts else "Policy: ~/.aither/mesh-controller.json"
+                    last_note = f"Last check: {int(max(0, time.time() - float(last_ts)))}s ago" if last_ts else "Auto-recovery ready"
                     mc_sub = Gtk.Label(label=f"Grace: {mc_pol.get('standby_return_grace_s', 90)}s · VRAM<{mc_pol.get('rpc_max_vram_pct', 60)}% · {last_note}")
                     mc_sub.add_css_class("cc-sub")
                     mc_sub.set_xalign(0.0)
@@ -6281,7 +7276,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             ql_uri.set_selectable(True)
                             qr_box.append(ql_uri)
                     else:
-                        ql_err = Gtk.Label(label=str(qr_data.get("error") or "Fetching live pair QR from awdesk (:47931)…"))
+                        ql_err = Gtk.Label(label=str(qr_data.get("error") or "Generating Phone Link pairing QR code…"))
                         ql_err.add_css_class("cc-sub")
                         ql_err.set_xalign(0.0)
                         qr_box.append(ql_err)
@@ -6678,35 +7673,92 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 body_box.append(q_lbl)
 
                 _section_lbl("MASTER OUTPUT & MICROPHONE")
+                be_now = snap.get("backends") or {}
+                au_avail = bool(be_now.get("audio", True))
                 orow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                omute = Gtk.Button(label="MUTED" if au["sink_muted"] else "OUT")
+                omute = Gtk.Button(label="Muted" if au["sink_muted"] else "Output")
                 omute.add_css_class("cc-pill")
-                olbl = Gtk.Label(label=f"{au['sink_vol']}%")
-                olbl.add_css_class("cc-sub")
+                if not au["sink_muted"] and au_avail:
+                    omute.add_css_class("accent")
+                omute.set_sensitive(au_avail)
+                olbl = Gtk.Label(label=("N/A" if not au_avail else ("Muted" if au["sink_muted"] else f"{au['sink_vol']}%")))
+                olbl.add_css_class("cc-slider-val")
+                olbl.set_xalign(1.0)
                 osc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 120, 1)
                 osc.set_value(au["sink_vol"])
                 osc.set_draw_value(False)
                 osc.set_hexpand(True)
-                osc.connect("value-changed", lambda sc: (olbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{int(sc.get_value())}%"])))
-                omute.connect("clicked", lambda *_: (_launch_detached(["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle && pkill -RTMIN+10 waybar || true"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                osc.set_sensitive(au_avail)
+                if not au_avail:
+                    osc.set_tooltip_text("Audio mixer backend unavailable on this device")
+                osc.connect(
+                    "value-changed",
+                    lambda sc: (
+                        olbl.set_text(f"{int(round(sc.get_value()))}%"),
+                        tab_counts["audio"].set_text(f"{int(round(sc.get_value()))}%"),
+                        slider_dispatch.submit(
+                            "tab_sink_vol",
+                            lambda v: apply_audio_volume("@DEFAULT_AUDIO_SINK@", int(v)),
+                            int(round(sc.get_value())),
+                        ),
+                    ),
+                )
+                omute.connect(
+                    "clicked",
+                    lambda *_: (
+                        threading.Thread(
+                            target=lambda: (
+                                toggle_audio_mute("@DEFAULT_AUDIO_SINK@"),
+                                cache.refresh_async(),
+                            ),
+                            daemon=True,
+                        ).start(),
+                        _flash_toast("✓ Output Muted" if not au["sink_muted"] else "✓ Output Unmuted", "warn" if not au["sink_muted"] else "good"),
+                    ),
+                )
                 orow.append(omute)
                 orow.append(osc)
                 orow.append(olbl)
                 body_box.append(orow)
 
                 mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                mmute = Gtk.Button(label="MIC OFF" if au["mic_muted"] else "MIC ON")
+                mmute = Gtk.Button(label="Mic Off" if au["mic_muted"] else "Mic On")
                 mmute.add_css_class("cc-pill")
-                if not au["mic_muted"]:
+                if not au["mic_muted"] and au_avail:
                     mmute.add_css_class("accent")
-                mlbl = Gtk.Label(label=f"{au['mic_vol']}%")
-                mlbl.add_css_class("cc-sub")
+                mmute.set_sensitive(au_avail)
+                mlbl = Gtk.Label(label=("N/A" if not au_avail else ("Muted" if au["mic_muted"] else f"{au['mic_vol']}%")))
+                mlbl.add_css_class("cc-slider-val")
+                mlbl.set_xalign(1.0)
                 msc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
                 msc.set_value(min(100, au["mic_vol"]))
                 msc.set_draw_value(False)
                 msc.set_hexpand(True)
-                msc.connect("value-changed", lambda sc: (mlbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", "@DEFAULT_AUDIO_SOURCE@", f"{int(sc.get_value())}%"])))
-                mmute.connect("clicked", lambda *_: (_launch_detached(["sh", "-c", "wpctl set-mute @DEFAULT_AUDIO_SOURCE@ toggle && pkill -RTMIN+10 waybar || true"]), GLib.timeout_add(250, lambda: (cache.refresh_async(), False)[1])))
+                msc.set_sensitive(au_avail)
+                msc.connect(
+                    "value-changed",
+                    lambda sc: (
+                        mlbl.set_text(f"{int(round(sc.get_value()))}%"),
+                        slider_dispatch.submit(
+                            "tab_mic_vol",
+                            lambda v: apply_audio_volume("@DEFAULT_AUDIO_SOURCE@", int(v)),
+                            int(round(sc.get_value())),
+                        ),
+                    ),
+                )
+                mmute.connect(
+                    "clicked",
+                    lambda *_: (
+                        threading.Thread(
+                            target=lambda: (
+                                toggle_audio_mute("@DEFAULT_AUDIO_SOURCE@"),
+                                cache.refresh_async(),
+                            ),
+                            daemon=True,
+                        ).start(),
+                        _flash_toast("✓ Microphone Muted" if not au["mic_muted"] else "✓ Microphone Active", "warn" if not au["mic_muted"] else "good"),
+                    ),
+                )
                 mrow.append(mmute)
                 mrow.append(msc)
                 mrow.append(mlbl)
@@ -6780,7 +7832,17 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                         ssc.set_value(st["volume"])
                         ssc.set_draw_value(False)
                         ssc.set_hexpand(True)
-                        ssc.connect("value-changed", lambda sc, _id=st["id"], _vl=svl: (_vl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["wpctl", "set-volume", _id, f"{int(sc.get_value())}%"])))
+                        ssc.connect(
+                            "value-changed",
+                            lambda sc, _id=st["id"], _vl=svl: (
+                                _vl.set_text(f"{int(round(sc.get_value()))}%"),
+                                slider_dispatch.submit(
+                                    f"stream_{_id}",
+                                    lambda v, _nid=_id: apply_audio_volume(_nid, int(v)),
+                                    int(round(sc.get_value())),
+                                ),
+                            ),
+                        )
                         sr.append(sl)
                         sr.append(ssc)
                         sr.append(svl)
@@ -6790,14 +7852,31 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 dp = snap["display"]
                 hw = snap["hardware"]
                 _section_lbl("BRIGHTNESS & NIGHT LIGHT")
+                be_dp = snap.get("backends") or {}
+                bri_avail = bool(be_dp.get("brightness", True))
                 brow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                blbl = Gtk.Label(label=f"{dp['brightness']}%")
-                blbl.add_css_class("cc-sub")
+                blbl = Gtk.Label(label=f"{dp['brightness']}%" if bri_avail else "N/A")
+                blbl.add_css_class("cc-slider-val")
+                blbl.set_xalign(1.0)
                 bsc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
                 bsc.set_value(dp["brightness"])
                 bsc.set_draw_value(False)
                 bsc.set_hexpand(True)
-                bsc.connect("value-changed", lambda sc: (blbl.set_text(f"{int(sc.get_value())}%"), _launch_detached(["brightnessctl", "set", f"{int(sc.get_value())}%"])))
+                bsc.set_sensitive(bri_avail)
+                if not bri_avail:
+                    bsc.set_tooltip_text("Built-in display backlight not detected on this monitor")
+                bsc.connect(
+                    "value-changed",
+                    lambda sc: (
+                        blbl.set_text(f"{int(round(sc.get_value()))}%"),
+                        tab_counts["display"].set_text(f"{int(round(sc.get_value()))}%"),
+                        slider_dispatch.submit(
+                            "tab_display_bri",
+                            lambda v: apply_display_brightness(int(v)),
+                            int(round(sc.get_value())),
+                        ),
+                    ),
+                )
                 nl_btn = Gtk.Button(label=f"Night Light: {'ON' if dp['nightlight'] else 'OFF'}")
                 nl_btn.add_css_class("cc-pill")
                 if dp["nightlight"]:
@@ -6812,6 +7891,9 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                             nl_btn.add_css_class("accent")
                         else:
                             nl_btn.remove_css_class("accent")
+                        _flash_toast("✓ Night Light enabled" if _next else "✓ Night Light off", "good")
+                    else:
+                        _flash_toast("⚠ Night Light unavailable on this display", "warn")
                     GLib.timeout_add(300, lambda: (cache.refresh_async(), False)[1])
 
                 nl_btn.connect("clicked", _on_toggle_nl)
@@ -6941,7 +8023,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                 tz_filter_ent.connect("changed", _on_tz_filter_changed)
                 tz_filter_ent.connect("activate", _on_tz_filter_changed)
-                tz_apply_btn = Gtk.Button(label="Set TZ")
+                tz_apply_btn = Gtk.Button(label="Apply")
                 tz_apply_btn.add_css_class("cc-pill")
                 tz_apply_btn.add_css_class("accent")
                 tz_apply_btn.set_sensitive(not bool(state.get("tz_busy")))
@@ -7125,7 +8207,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 d_step = int(dive_st.get("step") or 0)
                 d_goal = str(dive_st.get("goal") or "").strip()
                 d_status_map = {
-                    "ready": f"● Drive Ready (:{dive_st.get('port', 9452)}) · Works across Hearth, AitherOS, UprizeOS & Zen",
+                    "ready": "● Drive Ready · Works across HomeOS, AitherOS, UprizeOS & Zen",
                     "driving": f"◎ Driving screen{f' · step {d_step}' if d_step else ''}{f' · {d_goal[:40]}' if d_goal else ''}",
                     "guiding": f"◎ Guiding on-screen{f' · step {d_step}' if d_step else ''}{f' · {d_goal[:40]}' if d_goal else ''}",
                     "listening": "🎙 Listening for voice command (full-duplex barge-in)",
@@ -7319,7 +8401,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     ("Arm Hibernate", _term_cmd("Arm Hibernate", [_resolve_bin("awnix-power"), "arm-hibernate"]), True, "Prepare encrypted hibernate resume"),
                     ("Enroll FP", _term_cmd("Fingerprint Enroll", ["fprintd-enroll"]), fp_enroll_ok, "Enroll a fingerprint sensor finger" if fp_enroll_ok else "No fingerprint reader detected on this device"),
                     ("Theme Studio", [_resolve_bin("awnix-theme-studio")], True, "Customize DarkGlass colors & themes"),
-                    ("Install Dev Tools", _term_cmd("Install Dev Tools", [_resolve_bin("awnix-install"), *DEV_TOOLS]), True, "Install btop, lazygit, lazydocker, mise"),
+                    ("Install Dev Tools", _term_cmd("Install Dev Tools", [_resolve_bin("awnix-install"), *DEV_TOOLS]), True, "Install terminal monitor, Git, Docker, and runtime tools"),
                 ]
                 for i, (lbl, cmd, enabled_act, tip_act) in enumerate(actions):
                     qb = Gtk.Button(label=lbl)
@@ -7360,7 +8442,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 gm_launch_btn.add_css_class("accent")
                 gm_launch_btn.set_sensitive(gm_avail)
                 if not gm_avail:
-                    gm_launch_btn.set_tooltip_text("Install awnix-gamemode / gamescope to launch SteamOS Game Mode")
+                    gm_launch_btn.set_tooltip_text("Game Mode is not installed on this device yet")
                 gm_launch_btn.connect("clicked", lambda *_: (_launch_detached([_resolve_bin("awnix-gamemode")]), _hide_window()))
                 body_box.append(gm_launch_btn)
 
@@ -7492,16 +8574,16 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     br_grid.attach(bb, bi % 2, bi // 2, 1, 1)
                 body_box.append(br_grid)
 
-                _section_lbl(f"AWSETTINGS ({len(set_info.get('items') or [])} KEYS) & ROUTINES ({rt_info.get('count', 0)})")
+                _section_lbl(f"SETTINGS SYNC ({len(set_info.get('items') or [])}) & ROUTINES ({rt_info.get('count', 0)})")
                 set_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-                s_sync = Gtk.Button(label="Sync awsettings")
+                s_sync = Gtk.Button(label="Sync Settings")
                 s_sync.add_css_class("cc-pill")
                 s_sync.set_hexpand(True)
                 s_sync.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awdesk"), "settings", "sync"]))
-                s_wakes = Gtk.Button(label="Inspect awrise Wakes")
+                s_wakes = Gtk.Button(label="Scheduled Routines")
                 s_wakes.add_css_class("cc-pill")
                 s_wakes.set_hexpand(True)
-                s_wakes.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awdesk"), "terminal", "--title", "awRise Wakes", "--cmd", "awrise list"]))
+                s_wakes.connect("clicked", lambda *_: _launch_detached([_resolve_bin("awdesk"), "terminal", "--title", "Scheduled Routines", "--cmd", "awrise list"]))
                 set_row.append(s_sync)
                 set_row.append(s_wakes)
                 body_box.append(set_row)
@@ -7559,7 +8641,7 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                     body_box.append(ext_st_lbl)
 
                 if not os_exts:
-                    empty_ext = Gtk.Label(label="No OS extensions registered yet (use `awnix-ext init` or `awnix-ext-mcp`).")
+                    empty_ext = Gtk.Label(label="No extensions installed yet. Add extensions from the Aither catalog.")
                     empty_ext.set_xalign(0.0)
                     empty_ext.set_wrap(True)
                     empty_ext.add_css_class("cc-sub")
@@ -7649,6 +8731,13 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
                         ecard.append(eacts)
                         body_box.append(ecard)
+
+            if state.get("support_timer") is not None:
+                state["support_timer"].sync(
+                    visible=bool(win.get_visible()),
+                    active_tab=str(state.get("active_tab") or ""),
+                    support_active=bool(state.get("support_active_rendered")),
+                )
 
             if vadj is not None and prev_scroll_y > 0:
                 GLib.idle_add(lambda _v=prev_scroll_y: (vadj.set_value(_v), False)[1])
@@ -7765,26 +8854,56 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
 
             GLib.idle_add(_maybe_render)
 
-        cache = TelemetryCache(interval_s=5.0, on_update=_on_cache_update)
+        cache = TelemetryCache(
+            interval_s=5.0,
+            hidden_interval_s=60.0,
+            initially_visible=not daemon,
+            pause_when_hidden=True,
+            on_update=_on_cache_update,
+        )
         state["cache"] = cache
         cache.start()
 
         def _tick_support_countdown() -> bool:
             if not win.get_visible() or state.get("active_tab") != "wifi":
-                return True
+                return False
             sup_now = read_live_support_state()
             was_rendered = bool(state.get("support_active_rendered"))
-            if bool(sup_now.get("active")) != was_rendered:
+            if not sup_now.get("active"):
+                if was_rendered:
+                    _render_tab()
+                return False
+            if not was_rendered:
                 _render_tab()
                 return True
             lbl = state.get("support_title_lbl")
-            if sup_now.get("active") and lbl is not None:
+            if lbl is not None:
                 sup_brand = str(sup_now.get("brand") or theme.get("brand_name") or "AitherOS")
                 sup_timer = f"{sup_now['countdown']} left" if sup_now.get("remaining_seconds") is not None else "active"
                 lbl.set_text(f"◈ {sup_brand} Live Support · {sup_timer} · {sup_now['mode_label']}")
             return True
 
-        GLib.timeout_add_seconds(1, _tick_support_countdown)
+        support_timer = SupportCountdownController(
+            GLib.timeout_add_seconds,
+            GLib.source_remove,
+            _tick_support_countdown,
+            interval_s=1,
+        )
+        state["support_timer"] = support_timer
+
+        def _on_visible_notify(w: Gtk.Window, _pspec: Any) -> None:
+            vis = bool(w.get_visible())
+            cache.set_visible(vis, refresh=False)
+            if vis:
+                support_timer.sync(
+                    visible=True,
+                    active_tab=str(state.get("active_tab") or ""),
+                    support_active=bool(state.get("support_active_rendered")),
+                )
+            else:
+                support_timer.stop()
+
+        win.connect("notify::visible", _on_visible_notify)
 
         def _show_tab(tab: str) -> None:
             if tab in VALID_TABS:
@@ -7798,7 +8917,12 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
                 _render_tab()
             win.set_visible(True)
             win.present()
-            GLib.idle_add(lambda: (cache.refresh_async(), False)[1])
+            cache.set_visible(True, refresh=True)
+            support_timer.sync(
+                visible=True,
+                active_tab=str(state.get("active_tab") or ""),
+                support_active=bool(state.get("support_active_rendered")),
+            )
             if state["active_tab"] == "wifi" and (time.monotonic() - float(state["last_auto_rescan"])) > 12.0:
                 GLib.timeout_add(180, lambda: (_trigger_wifi_rescan(silent=True), False)[1])
 
@@ -7810,6 +8934,8 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
             win.connect("close-request", _on_close_req)
             _render_tab()
             win.set_visible(False)
+            cache.set_visible(False, refresh=False)
+            support_timer.stop()
 
             def _handle_cmd(action: str, tab: str, ack: Optional[threading.Event]) -> None:
                 def _apply() -> bool:
@@ -7840,6 +8966,10 @@ def run_control_center(daemon: bool = False, initial_tab: str = "wifi") -> int:
     try:
         app.run([])
     finally:
+        if state.get("support_timer") is not None:
+            state["support_timer"].stop()
+        if state.get("slider_dispatch") is not None:
+            state["slider_dispatch"].close()
         if state["cache"] is not None:
             state["cache"].stop()
         if state["sock_srv"] is not None:

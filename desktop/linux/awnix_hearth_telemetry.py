@@ -25,6 +25,7 @@ import platform
 import re
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -37,10 +38,28 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 DEFAULT_CACHE_TTL_S = 3.0
+DEFAULT_STALE_TTL_S = 15.0
+TAILSCALE_CACHE_TTL_S = 5.0
+PEER_COOLDOWN_S = 15.0
 HTTP_PROBE_TIMEOUT_S = 0.075
 TCP_PROBE_TIMEOUT_S = 0.035
 PEER_LATENCY_TIMEOUT_S = 0.035
 TAILSCALE_CMD_TIMEOUT_S = 0.25
+
+DRIVE_STATE_LABELS: Dict[str, str] = {
+    "ready": "Ready",
+    "driving": "Driving",
+    "guiding": "Guiding",
+    "listening": "Listening",
+    "paused": "Paused",
+    "offline": "Offline",
+}
+
+CLOUD_STATUS_LABELS: Dict[str, str] = {
+    "live": "Live",
+    "disabled_local_only": "Local-Only Mode ($0)",
+    "offline": "Offline — Local $0 Active",
+}
 
 VALID_DEVICE_KINDS = ("pc", "laptop", "desktop", "dgx", "phone", "tablet")
 VALID_MESH_ROLES = ("compute", "storage", "models", "peer")
@@ -109,14 +128,29 @@ _SKIP_SCAN_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 
 _CACHE_LOCK = threading.RLock()
 _SNAPSHOT_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_SWR_INFLIGHT: set[Tuple[str, str]] = set()
+_TAILSCALE_CACHE: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
+_PEER_LATENCY_COOLDOWN: Dict[str, float] = {}
 _USAGE_LEDGER_LOCK = threading.RLock()
 VALID_ROUTING_MODES = ("local_only", "local_first", "hybrid_fusion", "cloud_primary")
 
 
 def clear_telemetry_cache() -> None:
-    """Clear the in-process TTL cache (primarily for tests or forced refresh)."""
+    """Clear the in-process TTL cache, Tailscale cache, and peer cooldowns."""
+    global _TAILSCALE_CACHE
     with _CACHE_LOCK:
         _SNAPSHOT_CACHE.clear()
+        _SWR_INFLIGHT.clear()
+        _TAILSCALE_CACHE = (0.0, None)
+        _PEER_LATENCY_COOLDOWN.clear()
+
+
+def _service_status_label(up: bool, healthy: bool) -> str:
+    if up and healthy:
+        return "Healthy"
+    if up:
+        return "Degraded"
+    return "Offline"
 
 
 def _slugify(text: str, fallback: str = "node") -> str:
@@ -169,7 +203,7 @@ def _http_get_json(
             conn.request("GET", path, headers=headers or {})
             resp = conn.getresponse()
             status = int(resp.status)
-            raw = resp.read().decode("utf-8", errors="ignore")
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if not raw.strip():
                 return True, status, None, dt_ms
@@ -187,10 +221,18 @@ def _http_get_json(
                     pass
 
     req = urllib.request.Request(url, headers=headers or {})
+    ctx = None
+    if parsed_url.scheme == "https" and parsed_url.hostname and (
+        parsed_url.hostname in ("127.0.0.1", "localhost", "::1")
+        or parsed_url.hostname.startswith("100.64.")
+    ):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
-            raw = resp.read().decode("utf-8", errors="ignore")
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if not raw.strip():
                 return True, status, None, dt_ms
@@ -201,7 +243,7 @@ def _http_get_json(
     except urllib.error.HTTPError as exc:
         dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         try:
-            body = exc.read().decode("utf-8", errors="ignore")
+            body = exc.read(65536).decode("utf-8", errors="ignore")
             parsed = json.loads(body) if body.strip().startswith("{") else body[:200]
         except Exception:
             parsed = None
@@ -221,9 +263,19 @@ def _read_local_daemon_token(home: Path) -> str:
     return ""
 
 
-def _read_tailscale_status() -> Dict[str, Any]:
+def _read_tailscale_status(*, force: bool = False) -> Dict[str, Any]:
+    global _TAILSCALE_CACHE
+    now = time.monotonic()
+    if not force:
+        with _CACHE_LOCK:
+            ts_time, ts_doc = _TAILSCALE_CACHE
+            if ts_doc is not None and (now - ts_time) < TAILSCALE_CACHE_TTL_S:
+                return copy.deepcopy(ts_doc)
     if not shutil.which("tailscale"):
-        return {"_available": False, "BackendState": "Unavailable"}
+        res = {"_available": False, "BackendState": "Unavailable"}
+        with _CACHE_LOCK:
+            _TAILSCALE_CACHE = (now, res)
+        return copy.deepcopy(res)
     try:
         proc = subprocess.run(
             ["tailscale", "status", "--json"],
@@ -235,10 +287,15 @@ def _read_tailscale_status() -> Dict[str, Any]:
             data = json.loads(proc.stdout)
             if isinstance(data, dict):
                 data["_available"] = True
-                return data
+                with _CACHE_LOCK:
+                    _TAILSCALE_CACHE = (now, data)
+                return copy.deepcopy(data)
     except Exception:
         pass
-    return {"_available": False, "BackendState": "Unavailable"}
+    res = {"_available": False, "BackendState": "Unavailable"}
+    with _CACHE_LOCK:
+        _TAILSCALE_CACHE = (now, res)
+    return copy.deepcopy(res)
 
 
 def _classify_device_kind(name: str, os_name: str = "") -> str:
@@ -501,7 +558,7 @@ def _parse_router(
         if models_raw:
             detail = f"{svc_name} · {len(models_raw)} models"
         elif isinstance(data_h, dict) and data_h.get("inference_ready") is False:
-            detail = f"{svc_name} · standby"
+            detail = f"{svc_name} · idle — no model loaded"
         else:
             detail = svc_name
     return {
@@ -511,6 +568,7 @@ def _parse_router(
             "url": "http://127.0.0.1:8150",
             "up": up,
             "healthy": healthy,
+            "status_label": _service_status_label(up, healthy),
             "latency_ms": ms_h if ms_h is not None else ms_m,
             "detail": detail,
         },
@@ -539,6 +597,7 @@ def _probe_gateway() -> Dict[str, Any]:
         "url": "http://127.0.0.1:8182",
         "up": up,
         "healthy": healthy,
+        "status_label": _service_status_label(up, healthy),
         "latency_ms": ms,
         "detail": detail,
     }
@@ -562,6 +621,7 @@ def _probe_a2ui() -> Dict[str, Any]:
         "url": "http://127.0.0.1:9454",
         "up": up,
         "healthy": healthy,
+        "status_label": _service_status_label(up, healthy),
         "latency_ms": ms,
         "detail": detail,
     }
@@ -615,6 +675,7 @@ def _parse_awsh(
             "url": "http://127.0.0.1:10001",
             "up": up,
             "healthy": healthy,
+            "status_label": _service_status_label(up, healthy),
             "latency_ms": ms,
             "detail": detail,
         },
@@ -663,6 +724,7 @@ def _parse_awdesk(
             "url": "http://127.0.0.1:47931",
             "up": up,
             "healthy": healthy,
+            "status_label": _service_status_label(up, healthy),
             "latency_ms": ms_h if ms_h is not None else ms_d,
             "detail": detail,
         },
@@ -774,6 +836,7 @@ def _parse_awzeal(
             "url": f"http://127.0.0.1:{active_port}",
             "up": up,
             "healthy": healthy,
+            "status_label": _service_status_label(up, healthy),
             "latency_ms": ms,
             "detail": detail,
         },
@@ -802,6 +865,7 @@ def _parse_awdive(
         drive: Dict[str, Any] = {
             "up": False,
             "state": "offline",
+            "status_label": DRIVE_STATE_LABELS["offline"],
             "mode": "drive",
             "step": 0,
             "goal": "",
@@ -820,6 +884,7 @@ def _parse_awdive(
                 "url": "http://127.0.0.1:9452",
                 "up": False,
                 "healthy": False,
+                "status_label": _service_status_label(False, False),
                 "latency_ms": None,
                 "detail": "offline",
             },
@@ -865,6 +930,7 @@ def _parse_awdive(
     drive = {
         "up": True,
         "state": state,
+        "status_label": DRIVE_STATE_LABELS.get(state, state.title()),
         "mode": mode,
         "step": step,
         "goal": goal,
@@ -883,6 +949,7 @@ def _parse_awdive(
             "url": "http://127.0.0.1:9452",
             "up": True,
             "healthy": healthy,
+            "status_label": _service_status_label(True, healthy),
             "latency_ms": ms_h if ms_h is not None else ms_s,
             "detail": detail,
         },
@@ -984,15 +1051,44 @@ def _build_models_inventory(
     return models, primary_active_model, active_tier or "", router_ids
 
 
-def _probe_peer_latency(ip: str) -> Optional[float]:
-    """Quick best-effort TCP connect timing for an already-online Tailnet peer."""
+def _probe_peer_latency(ip: str, *, force: bool = False) -> Optional[float]:
+    """Quick best-effort concurrent TCP connect timing for an online Tailnet peer.
+
+    Probes the 4 standard fleet ports in parallel and remembers unreachable IPs
+    for PEER_COOLDOWN_S so dead peers never stall HUD refreshes.
+    """
     if not ip:
         return None
-    for port in (8001, 22, 8310, 8197):
-        ok, ms = _probe_tcp(ip, port, timeout=PEER_LATENCY_TIMEOUT_S)
-        if ok:
-            return ms
-    return None
+    now = time.monotonic()
+    if not force:
+        with _CACHE_LOCK:
+            cooldown_until = _PEER_LATENCY_COOLDOWN.get(ip, 0.0)
+            if cooldown_until > now:
+                return None
+
+    ports = (8001, 22, 8310, 8197)
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(ports))
+    futs = [ex.submit(_probe_tcp, ip, port, timeout=PEER_LATENCY_TIMEOUT_S) for port in ports]
+    best_ms: Optional[float] = None
+    try:
+        done, _ = concurrent.futures.wait(futs, timeout=PEER_LATENCY_TIMEOUT_S * 2.5)
+        for fut in done:
+            try:
+                ok, ms = fut.result()
+                if ok and ms is not None:
+                    if best_ms is None or ms < best_ms:
+                        best_ms = ms
+            except Exception:
+                continue
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    with _CACHE_LOCK:
+        if best_ms is not None:
+            _PEER_LATENCY_COOLDOWN.pop(ip, None)
+        else:
+            _PEER_LATENCY_COOLDOWN[ip] = time.monotonic() + PEER_COOLDOWN_S
+    return best_ms
 
 
 def _build_devices_and_mesh(
@@ -1001,6 +1097,8 @@ def _build_devices_and_mesh(
     self_tailnet_hint: str,
     self_aliases: set[str],
     services: Dict[str, Dict[str, Any]],
+    *,
+    force: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     hostname = socket.gethostname() or "localhost"
     local_ip = _get_local_ip()
@@ -1100,19 +1198,31 @@ def _build_devices_and_mesh(
     # Measure real latency in parallel ONLY for peers already confirmed online
     online_peer_objs = [p for p in peers if p["online"] and p["ip"]]
     if online_peer_objs:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(online_peer_objs))) as ex:
-            fut_map = {ex.submit(_probe_peer_latency, p["ip"]): p for p in online_peer_objs}
-            for fut, pobj in fut_map.items():
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(online_peer_objs)))
+        fut_map = {ex.submit(_probe_peer_latency, p["ip"], force=force): p for p in online_peer_objs}
+        try:
+            done, _ = concurrent.futures.wait(fut_map.keys(), timeout=max(0.12, PEER_LATENCY_TIMEOUT_S * 3.5))
+            for fut in done:
+                pobj = fut_map[fut]
                 try:
-                    pobj["latency_ms"] = fut.result(timeout=PEER_LATENCY_TIMEOUT_S * 4)
+                    pobj["latency_ms"] = fut.result()
                 except Exception:
                     pobj["latency_ms"] = None
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     peers.sort(key=lambda d: (0 if d["online"] else 1, d["name"].lower()))
     devices = [self_device, *peers]
 
     online_peers_count = sum(1 for p in peers if p["online"])
     connected = bool(backend_state == "Running" and (bool(ts_self_ip) or online_peers_count > 0))
+    if connected and online_peers_count > 0:
+        peer_word = "peer" if online_peers_count == 1 else "peers"
+        mesh_status_label = f"Connected · {online_peers_count} {peer_word} online"
+    elif connected:
+        mesh_status_label = "Connected · Local node only"
+    else:
+        mesh_status_label = "Local Only (Mesh Offline)"
 
     # Mesh root nodes: 3 local anchor capabilities + remote fleet peers
     mesh_nodes: List[Dict[str, Any]] = [
@@ -1150,6 +1260,7 @@ def _build_devices_and_mesh(
     mesh = {
         "connected": connected,
         "backend_state": backend_state,
+        "status_label": mesh_status_label,
         "tailnet": tailnet,
         "online_peers": online_peers_count,
         "total_peers": len(peers),
@@ -1439,7 +1550,8 @@ def collect_hearth_quota(
 
     if fusion_res is None or spend_res is None or quota_res is None:
         q_suffix = f"?tenant_id={urllib.parse.quote(clean_tenant)}" if clean_tenant else ""
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        ex = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+        try:
             fut_f = (
                 ex.submit(_http_get_json, f"{router_base}/v1/fusion/usage", timeout=probe_timeout)
                 if (fusion_res is None and allow_router_http)
@@ -1455,12 +1567,17 @@ def collect_hearth_quota(
                 if (quota_res is None and allow_quota_http)
                 else None
             )
+            active_futs = [f for f in (fut_f, fut_s, fut_q) if f is not None]
+            if active_futs:
+                concurrent.futures.wait(active_futs, timeout=max(0.15, probe_timeout * 2.5))
             if fusion_res is None:
-                fusion_res = fut_f.result() if fut_f is not None else (False, 0, None, None)
+                fusion_res = fut_f.result() if (fut_f is not None and fut_f.done()) else (False, 0, None, None)
             if spend_res is None:
-                spend_res = fut_s.result() if fut_s is not None else (False, 0, None, None)
+                spend_res = fut_s.result() if (fut_s is not None and fut_s.done()) else (False, 0, None, None)
             if quota_res is None:
-                quota_res = fut_q.result() if fut_q is not None else (False, 0, None, None)
+                quota_res = fut_q.result() if (fut_q is not None and fut_q.done()) else (False, 0, None, None)
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
 
     f_up, f_code, f_data, _ = fusion_res
     s_up, s_code, s_data, _ = spend_res
@@ -1613,6 +1730,7 @@ def collect_hearth_quota(
             "billing": "Metered Cloud / BYOK",
             "available": cloud_available,
             "status": cloud_status,
+            "status_label": CLOUD_STATUS_LABELS.get(cloud_status, cloud_status.replace("_", " ").title()),
             "window_hours": clamped_hours,
             "spend_usd": cloud_spend_usd,
             "limit_usd": cloud_limit_usd,
@@ -1625,42 +1743,28 @@ def collect_hearth_quota(
         "tenant_quota": {
             "available": quota_ok,
             "status": "live" if quota_ok else "offline",
+            "status_label": "Live" if quota_ok else "Offline",
             "tenant_id": str(q_data.get("tenant_id") or clean_tenant or "default") if quota_ok else (clean_tenant or "default"),
             "resources": norm_resources,
         },
     }
 
 
-def collect_hearth_telemetry(
-    models_dir: Optional[Union[str, Path]] = None,
+_POSTURE_LABELS: Dict[str, str] = {
+    "local_only": "Local-Only ($0)",
+    "local_first": "Local-First ($0)",
+    "hybrid_fusion": "Hybrid Fusion",
+    "cloud_primary": "Cloud Primary",
+}
+
+
+def _collect_hearth_telemetry_live(
+    resolved_mdir: Optional[Path],
+    resolved_home: Path,
+    cache_key: Tuple[str, str],
     *,
     force: bool = False,
-    ttl: float = DEFAULT_CACHE_TTL_S,
-    home: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Collect live AitherMesh, model tier, service health, and Hearth telemetry.
-
-    Args:
-        models_dir: Optional directory to scan for local `.gguf` weights (isolated
-            when explicitly provided; otherwise scans standard Aither/awnix model paths).
-        force: Bypass the TTL cache and probe live immediately.
-        ttl: Cache lifetime in seconds (default 3.0s).
-        home: Optional user home override (defaults to `Path.home()`).
-
-    Returns:
-        A deep-copied snapshot dict safe for mutation by callers.
-    """
-    resolved_home = Path(home).expanduser() if home is not None else Path.home()
-    resolved_mdir = Path(models_dir).expanduser() if models_dir is not None else None
-    cache_key = (str(resolved_mdir) if resolved_mdir is not None else "", str(resolved_home))
-
-    now = time.monotonic()
-    if not force and ttl > 0:
-        with _CACHE_LOCK:
-            cached = _SNAPSHOT_CACHE.get(cache_key)
-            if cached is not None and (now - cached[0]) < ttl:
-                return copy.deepcopy(cached[1])
-
     t0 = time.perf_counter()
     token = _read_local_daemon_token(resolved_home)
     scan_dirs = [resolved_mdir] if resolved_mdir is not None else _default_model_dirs(resolved_home)
@@ -1673,8 +1777,17 @@ def collect_hearth_telemetry(
     allow_router_http = not offline_flag or (bool(env_router) and _is_loopback_url(env_router))
     allow_quota_http = not offline_flag or (bool(env_quota) and _is_loopback_url(env_quota))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=18) as ex:
-        fut_ts = ex.submit(_read_tailscale_status)
+    def _safe_fut(fut: Optional[concurrent.futures.Future[Any]], default: Any) -> Any:
+        if fut is None or not fut.done():
+            return default
+        try:
+            return fut.result()
+        except Exception:
+            return default
+
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=18)
+    try:
+        fut_ts = ex.submit(_read_tailscale_status, force=force)
         fut_rmodels = ex.submit(_http_get_json, f"{router_base}/v1/models") if allow_router_http else None
         fut_rhealth = ex.submit(_http_get_json, f"{router_base}/health") if allow_router_http else None
         fut_gw = ex.submit(_probe_gateway)
@@ -1701,22 +1814,72 @@ def collect_hearth_telemetry(
         fut_cloud_s = ex.submit(_http_get_json, f"{router_base}/cloud/spend?hours=24") if allow_router_http else None
         fut_quota_u = ex.submit(_http_get_json, f"{quota_base}/quota/usage") if allow_quota_http else None
 
-        ts_data = fut_ts.result()
+        all_futs = [
+            f
+            for f in (
+                fut_ts, fut_rmodels, fut_rhealth, fut_gw, fut_a2ui,
+                fut_awsh_h, fut_awsh_a, fut_awdesk_h, fut_awdesk_d,
+                fut_awzeal_10k, fut_awzeal_8124, fut_awdive_h, fut_awdive_s,
+                fut_gguf, fut_fleet, fut_fusion_u, fut_cloud_s, fut_quota_u,
+            )
+            if f is not None
+        ]
+        concurrent.futures.wait(all_futs, timeout=max(0.4, TAILSCALE_CMD_TIMEOUT_S * 2.0))
+
+        ts_data = _safe_fut(fut_ts, {"BackendState": "Unavailable", "Self": {}, "Peer": {}, "Health": []})
         router_info = _parse_router(
-            fut_rmodels.result() if fut_rmodels else (False, 0, None, None),
-            fut_rhealth.result() if fut_rhealth else (False, 0, None, None),
+            _safe_fut(fut_rmodels, (False, 0, None, None)),
+            _safe_fut(fut_rhealth, (False, 0, None, None)),
         )
-        gw_svc = fut_gw.result()
-        a2ui_svc = fut_a2ui.result()
-        awsh_info = _parse_awsh(fut_awsh_h.result(), fut_awsh_a.result() if fut_awsh_a else None)
-        awdesk_info = _parse_awdesk(fut_awdesk_h.result(), fut_awdesk_d.result())
-        awzeal_info = _parse_awzeal(fut_awzeal_10k.result(), fut_awzeal_8124.result())
-        awdive_info = _parse_awdive(fut_awdive_h.result(), fut_awdive_s.result())
-        local_ggufs = fut_gguf.result()
-        known_peers = fut_fleet.result()
-        fusion_res = fut_fusion_u.result() if fut_fusion_u else (False, 0, None, None)
-        spend_res = fut_cloud_s.result() if fut_cloud_s else (False, 0, None, None)
-        quota_res = fut_quota_u.result() if fut_quota_u else (False, 0, None, None)
+        gw_svc = _safe_fut(
+            fut_gw,
+            {
+                "name": "AitherMCPGateway",
+                "port": 8182,
+                "url": "http://127.0.0.1:8182",
+                "up": False,
+                "healthy": False,
+                "status_label": "Offline",
+                "latency_ms": None,
+                "detail": "offline",
+            },
+        )
+        a2ui_svc = _safe_fut(
+            fut_a2ui,
+            {
+                "name": "awnix-a2ui-host",
+                "port": 9454,
+                "url": "http://127.0.0.1:9454",
+                "up": False,
+                "healthy": False,
+                "status_label": "Offline",
+                "latency_ms": None,
+                "detail": "offline",
+            },
+        )
+        awsh_info = _parse_awsh(
+            _safe_fut(fut_awsh_h, (False, 0, None, None)),
+            _safe_fut(fut_awsh_a, None) if fut_awsh_a else None,
+        )
+        awdesk_info = _parse_awdesk(
+            _safe_fut(fut_awdesk_h, (False, 0, None, None)),
+            _safe_fut(fut_awdesk_d, (False, 0, None, None)),
+        )
+        awzeal_info = _parse_awzeal(
+            _safe_fut(fut_awzeal_10k, (False, 0, None, None)),
+            _safe_fut(fut_awzeal_8124, (False, 0, None, None)),
+        )
+        awdive_info = _parse_awdive(
+            _safe_fut(fut_awdive_h, (False, 0, None, None)),
+            _safe_fut(fut_awdive_s, (False, 0, None, None)),
+        )
+        local_ggufs = _safe_fut(fut_gguf, [])
+        known_peers = _safe_fut(fut_fleet, [])
+        fusion_res = _safe_fut(fut_fusion_u, (False, 0, None, None))
+        spend_res = _safe_fut(fut_cloud_s, (False, 0, None, None))
+        quota_res = _safe_fut(fut_quota_u, (False, 0, None, None))
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     services: Dict[str, Dict[str, Any]] = {
         "router": router_info["service"],
@@ -1735,6 +1898,7 @@ def collect_hearth_telemetry(
         self_tailnet_hint=self_tailnet_hint,
         self_aliases=self_aliases,
         services=services,
+        force=force,
     )
 
     models, active_model, active_tier, router_model_ids = _build_models_inventory(
@@ -1756,19 +1920,32 @@ def collect_hearth_telemetry(
         prefetched_quota=quota_res,
     )
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    services_up = sum(1 for s in services.values() if s["up"])
+    services_total = len(services)
+    if services_up == services_total:
+        status_label = "All Systems Operational"
+    elif services_up > 0:
+        status_label = f"Local Stack Partial ({services_up}/{services_total} live)"
+    else:
+        status_label = "Local Services Offline"
+    routing_mode = str(quota_doc.get("routing_mode") or "local_first")
+    posture_label = _POSTURE_LABELS.get(routing_mode, routing_mode.replace("_", " ").title())
 
     snapshot: Dict[str, Any] = {
         "host": socket.gethostname() or "localhost",
         "ts": round(time.time(), 2),
         "elapsed_ms": elapsed_ms,
+        "stale": False,
+        "status_label": status_label,
+        "posture_label": posture_label,
         "devices": devices,
         "models": models,
         "active_model": active_model,
         "active_tier": active_tier,
         "router_models": router_model_ids,
         "services": services,
-        "services_up": sum(1 for s in services.values() if s["up"]),
-        "services_total": len(services),
+        "services_up": services_up,
+        "services_total": services_total,
         "drive": awdive_info["drive"],
         "mesh": mesh,
         "decisions_open": int(awdesk_info["decisions_open"]),
@@ -1780,6 +1957,75 @@ def collect_hearth_telemetry(
     with _CACHE_LOCK:
         _SNAPSHOT_CACHE[cache_key] = (time.monotonic(), snapshot)
 
+    return snapshot
+
+
+def _spawn_swr_refresh(
+    resolved_mdir: Optional[Path],
+    resolved_home: Path,
+    cache_key: Tuple[str, str],
+) -> None:
+    with _CACHE_LOCK:
+        if cache_key in _SWR_INFLIGHT:
+            return
+        _SWR_INFLIGHT.add(cache_key)
+
+    def _run() -> None:
+        try:
+            _collect_hearth_telemetry_live(resolved_mdir, resolved_home, cache_key, force=False)
+        except Exception:
+            pass
+        finally:
+            with _CACHE_LOCK:
+                _SWR_INFLIGHT.discard(cache_key)
+
+    threading.Thread(target=_run, name="awnix-hearth-telemetry-swr", daemon=True).start()
+
+
+def collect_hearth_telemetry(
+    models_dir: Optional[Union[str, Path]] = None,
+    *,
+    force: bool = False,
+    ttl: float = DEFAULT_CACHE_TTL_S,
+    stale_ttl: float = DEFAULT_STALE_TTL_S,
+    allow_stale: bool = False,
+    home: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Collect live AitherMesh, model tier, service health, and Hearth telemetry.
+
+    Args:
+        models_dir: Optional directory to scan for local `.gguf` weights (isolated
+            when explicitly provided; otherwise scans standard Aither/awnix model paths).
+        force: Bypass the TTL cache and probe live immediately.
+        ttl: Cache lifetime in seconds (default 3.0s).
+        stale_ttl: Max age in seconds for stale-while-revalidate serving when
+            `allow_stale=True` (default 15.0s).
+        allow_stale: When True, serves a recently-expired cached snapshot immediately
+            (`stale=True`) while refreshing asynchronously in a background daemon thread.
+        home: Optional user home override (defaults to `Path.home()`).
+
+    Returns:
+        A deep-copied snapshot dict safe for mutation by callers.
+    """
+    resolved_home = Path(home).expanduser() if home is not None else Path.home()
+    resolved_mdir = Path(models_dir).expanduser() if models_dir is not None else None
+    cache_key = (str(resolved_mdir) if resolved_mdir is not None else "", str(resolved_home))
+
+    now = time.monotonic()
+    if not force and ttl > 0:
+        with _CACHE_LOCK:
+            cached = _SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                age = now - cached[0]
+                if age < ttl:
+                    return copy.deepcopy(cached[1])
+                if allow_stale and stale_ttl > ttl and age < stale_ttl:
+                    stale_copy = copy.deepcopy(cached[1])
+                    stale_copy["stale"] = True
+                    _spawn_swr_refresh(resolved_mdir, resolved_home, cache_key)
+                    return stale_copy
+
+    snapshot = _collect_hearth_telemetry_live(resolved_mdir, resolved_home, cache_key, force=force)
     return copy.deepcopy(snapshot)
 
 
@@ -1787,15 +2033,19 @@ def get_overlay_telemetry_summary(
     *,
     force: bool = False,
     ttl: float = DEFAULT_CACHE_TTL_S,
+    allow_stale: bool = False,
     home: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Compact telemetry summary tailored for the top-center Living Overlay HUD."""
-    snap = collect_hearth_telemetry(force=force, ttl=ttl, home=home)
+    snap = collect_hearth_telemetry(force=force, ttl=ttl, allow_stale=allow_stale, home=home)
     active_tier_obj = next((m for m in snap["models"] if m["id"] == snap["active_tier"]), None)
     quota = snap.get("quota") if isinstance(snap.get("quota"), dict) else {}
     q_local = quota.get("local") if isinstance(quota.get("local"), dict) else {}
     q_cloud = quota.get("cloud") if isinstance(quota.get("cloud"), dict) else {}
     return {
+        "status_label": snap.get("status_label", "Local Services Offline"),
+        "posture_label": snap.get("posture_label", "Local-First ($0)"),
+        "stale": bool(snap.get("stale", False)),
         "active_agents": snap["active_agents"],
         "agent_summary": snap["agent_summary"],
         "active_model": snap["active_model"],
@@ -1809,6 +2059,7 @@ def get_overlay_telemetry_summary(
         "decisions_open": snap["decisions_open"],
         "mesh_connected": bool(snap["mesh"]["connected"]),
         "mesh_state": snap["mesh"]["backend_state"],
+        "mesh_status_label": snap["mesh"].get("status_label", "Local Only (Mesh Offline)"),
         "online_peers": int(snap["mesh"]["online_peers"]),
         "total_peers": int(snap["mesh"]["total_peers"]),
         "services_up": snap["services_up"],
@@ -1819,6 +2070,7 @@ def get_overlay_telemetry_summary(
         "local_tokens": int(q_local.get("tokens_total", 0)),
         "cloud_spend_usd": q_cloud.get("spend_usd"),
         "cloud_quota_status": q_cloud.get("status", "offline"),
+        "cloud_status_label": q_cloud.get("status_label", "Offline — Local $0 Active"),
         "quota": quota,
         "ts": snap["ts"],
     }

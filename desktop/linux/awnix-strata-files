@@ -3,6 +3,12 @@
 # Focuses/summons an existing AitherStrata window if open (unless a specific path or --new is passed).
 set -euo pipefail
 
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    echo "Usage: awnix-strata-files [--new] [path]"
+    echo "Launch or recall the AitherStrata File Manager window."
+    exit 0
+fi
+
 # Lightweight fail-safe launch attribution log (last 200 entries) so unexpected
 # popups immediately identify their exact caller process chain.
 if command -v python3 >/dev/null 2>&1; then
@@ -170,4 +176,9 @@ if [ "${1:-}" != "--new" ] && [ -x "$HOME/.local/bin/awnix-open-app" ]; then
     exec "$HOME/.local/bin/awnix-open-app" "$URL" "strata"
 fi
 
-exec chromium-browser --disable-pinch --window-size=1280,840 --app="$URL"
+for _br in chromium-browser chromium google-chrome; do
+    if command -v "$_br" >/dev/null 2>&1; then
+        exec "$_br" --disable-pinch --window-size=1280,840 --app="$URL"
+    fi
+done
+exec xdg-open "$URL"

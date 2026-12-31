@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -448,11 +449,23 @@ def smart_human_fallback(dispatcher: str, arg: str) -> str:
         if "awnix-read-aloud" in low:
             return "Toggle Read Aloud"
         if "awnix-power" in low:
-            mode = cleaned.split()[-1] if cleaned.split() else "menu"
-            return f"Power ({mode})"
+            mode = cleaned.split()[-1].lower() if cleaned.split() else "menu"
+            power_map = {
+                "menu": "Open Power Menu",
+                "settings": "Power & Sleep Settings",
+                "sleep": "Sleep / Suspend",
+                "hibernate": "Hibernate to Disk",
+                "lock": "Lock Screen",
+            }
+            return power_map.get(mode, f"Power ({mode})")
         if "awnix-magnify" in low:
-            mode = cleaned.split()[-1] if cleaned.split() else "toggle"
-            return f"Screen Magnifier ({mode})"
+            mode = cleaned.split()[-1].lower() if cleaned.split() else "toggle"
+            mag_map = {
+                "toggle": "Toggle Screen Magnifier",
+                "in": "Zoom In Magnifier",
+                "out": "Zoom Out Magnifier",
+            }
+            return mag_map.get(mode, f"Screen Magnifier ({mode})")
         if "awnix-mmo-hotbar" in low:
             tail = " ".join(cleaned.split()[1:])
             return f"MMO Hotbar ({tail or 'action'})"
@@ -707,17 +720,24 @@ def fuzzy_score(query: str, item: Dict[str, Any]) -> int:
     plane = str(item.get("plane") or "").lower()
     arg = str(item.get("arg") or "").lower()
     hay = f"{desc} {combo} {plane} {arg}"
+    len_pen = min(len(desc), 120)
 
     if desc == q or combo == q:
         return 1000
     if desc.startswith(q) or combo.startswith(q):
-        return 850 - len(desc)
+        return 880 - len_pen
+    if re.search(r"(?:^|[\s/+_-])" + re.escape(q), desc):
+        return 760 - len_pen
     if q in desc:
-        return 700 - desc.find(q) * 3
+        return 700 - min(desc.find(q) * 3, 180)
     if q in combo:
-        return 620 - combo.find(q) * 3
+        return 640 - min(combo.find(q) * 3, 160)
     if q in hay:
-        return 450
+        return 480 - len_pen
+    tokens = [tok for tok in re.split(r"[\s,+/_-]+", q) if tok]
+    if len(tokens) > 1 and all(tok in hay for tok in tokens):
+        desc_hits = sum(1 for tok in tokens if tok in desc or tok in combo)
+        return min(580, 340 + desc_hits * 55)
     # Ordered subsequence in desc
     pos = 0
     gaps = 0
@@ -727,7 +747,102 @@ def fuzzy_score(query: str, item: Dict[str, Any]) -> int:
             return 0
         gaps += idx - pos
         pos = idx + 1
-    return max(10, 250 - gaps * 3)
+    return max(10, 260 - gaps * 3)
+
+
+def split_combo_keycaps(entry: Dict[str, Any]) -> Tuple[str, List[str]]:
+    """Split a resolved binding entry into (submap_label, ordered_keycap_tokens)."""
+    submap = str(entry.get("submap") or "").strip()
+    mod_pretty = {"SUPER": "Super", "SHIFT": "Shift", "CTRL": "Ctrl", "ALT": "Alt"}
+    mods_raw = entry.get("mods") or []
+    caps: List[str] = [mod_pretty.get(str(m).upper(), str(m)) for m in mods_raw if str(m).strip()]
+    raw_key = str(entry.get("key") or "").strip()
+    if raw_key:
+        k_low = raw_key.lower()
+        disp = KEY_DISPLAY_ALIASES.get(k_low)
+        if disp is None:
+            disp = raw_key.upper() if len(raw_key) == 1 and raw_key.isalpha() else raw_key
+        caps.append(disp)
+    elif not caps:
+        combo = str(entry.get("combo") or "").strip()
+        if combo.startswith("[") and "]" in combo:
+            end_b = combo.find("]")
+            submap = submap or combo[1:end_b].strip()
+            combo = combo[end_b + 1 :].strip()
+        caps = [mod_pretty.get(tok.strip().upper(), tok.strip()) for tok in combo.split(" + ") if tok.strip()]
+    return submap, caps
+
+
+def group_bindings_by_plane(items: Sequence[Dict[str, Any]]) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """Group bindings in canonical PLANES order, skipping empty planes."""
+    buckets: Dict[str, List[Dict[str, Any]]] = {}
+    for it in items:
+        p = str(it.get("plane") or "Window & Workspaces")
+        buckets.setdefault(p, []).append(it)
+    out: List[Tuple[str, List[Dict[str, Any]]]] = []
+    for p in PLANES:
+        rows = buckets.pop(p, None)
+        if rows:
+            out.append((p, rows))
+    for p in sorted(buckets):
+        if buckets[p]:
+            out.append((p, buckets[p]))
+    return out
+
+
+def _keyhud_pid_path() -> Path:
+    rt = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(rt) / "awnix-keyhud.pid"
+
+
+def toggle_existing_keyhud(
+    pid_path: Optional[Path] = None,
+    *,
+    kill_fn: Any = os.kill,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """If an existing awnix-keyhud GUI is running, signal it closed and return True."""
+    p = pid_path or _keyhud_pid_path()
+    if not p.is_file():
+        return False
+    try:
+        old_pid = int(p.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        p.unlink(missing_ok=True)
+        return False
+    if old_pid <= 0 or old_pid == os.getpid():
+        p.unlink(missing_ok=True)
+        return False
+    cmd_file = proc_root / str(old_pid) / "cmdline"
+    try:
+        cmdline = cmd_file.read_bytes().decode("utf-8", errors="ignore")
+    except OSError:
+        p.unlink(missing_ok=True)
+        return False
+    if "awnix-keyhud" not in cmdline:
+        p.unlink(missing_ok=True)
+        return False
+    try:
+        kill_fn(old_pid, signal.SIGTERM)
+    except OSError:
+        p.unlink(missing_ok=True)
+        return False
+    p.unlink(missing_ok=True)
+    return True
+
+
+def _is_reduce_motion_enabled(home: Optional[Path] = None) -> bool:
+    h = home or Path.home()
+    for rel in (".config/awnix/desktop.json", ".config/aither/desktop.json"):
+        p = h / rel
+        if p.is_file():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(d, dict) and (d.get("reduce_motion") or d.get("reduced_motion")):
+                    return True
+            except Exception:
+                pass
+    return False
 
 
 def filter_bindings(
@@ -842,13 +957,14 @@ def execute_binding(entry: Dict[str, Any]) -> bool:
     return res.returncode == 0
 
 
-def _resolve_keyhud_darkglass() -> Dict[str, Any]:
+def _resolve_keyhud_darkglass(home: Optional[Path] = None) -> Dict[str, Any]:
+    h_dir = home or Path.home()
     acc = "#38BDF8"
     kicker_brand = "AITHERIUM"
     bg_deep = "#07080B"
     bg_surface = "#0C0E13"
     try:
-        for p in (Path.home() / ".aither/workspace.json", Path.home() / ".aither/desk-tenant.json"):
+        for p in (h_dir / ".aither/workspace.json", h_dir / ".aither/desk-tenant.json"):
             if p.is_file():
                 d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(d, dict):
@@ -861,7 +977,7 @@ def _resolve_keyhud_darkglass() -> Dict[str, Any]:
     except Exception:
         pass
     try:
-        dg_p = Path.home() / ".config/awnix/theme/darkglass-live.json"
+        dg_p = h_dir / ".config/awnix/theme/darkglass-live.json"
         if dg_p.is_file():
             dg = json.loads(dg_p.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(dg, dict):
@@ -890,8 +1006,9 @@ def _resolve_keyhud_darkglass() -> Dict[str, Any]:
     }
 
 
-def build_keyhud_css(th: Optional[Dict[str, Any]] = None) -> bytes:
+def build_keyhud_css(th: Optional[Dict[str, Any]] = None, *, reduce_motion: bool = False) -> bytes:
     t = th or _resolve_keyhud_darkglass()
+    trans = "none" if reduce_motion else "background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1)"
     return f"""
 window.awnix-keyhud,
 window.awnix-keyhud * {{
@@ -905,13 +1022,13 @@ window.awnix-keyhud {{
 }}
 .kh-shell {{
     background-color: rgba({t['dr']}, {t['dg']}, {t['db']}, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-top: 2px solid {t['accent']};
-    border-radius: 14px;
-    padding: 16px 18px 14px 18px;
+    border-radius: 16px;
+    padding: 14px 16px 12px 16px;
     color: #F1F5F9;
     font-family: "Inter", "Noto Sans", sans-serif;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.82);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 64px rgba(0, 0, 0, 0.80);
 }}
 .kh-kicker {{
     font-family: "JetBrains Mono", monospace;
@@ -922,13 +1039,13 @@ window.awnix-keyhud {{
 }}
 .kh-title {{
     font-family: "Inter", "Noto Sans", sans-serif;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 700;
-    color: #F8FAFC;
+    color: #F1F5F9;
 }}
 .kh-divider {{
     min-height: 1px;
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.07);
     margin: 2px 0;
 }}
 .kh-count {{
@@ -944,38 +1061,43 @@ window.awnix-keyhud {{
 button.kh-close {{
     background-color: rgba(255, 255, 255, 0.04);
     background-image: none;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
     color: #94A3B8;
-    font-size: 15px;
+    font-size: 14px;
     min-width: 28px;
     min-height: 26px;
     padding: 0 6px;
+    transition: {trans};
 }}
 button.kh-close:hover {{
     background-color: rgba(248, 113, 113, 0.16);
     border-color: rgba(248, 113, 113, 0.55);
     color: #FCA5A5;
 }}
+button.kh-close:focus-visible {{
+    border-color: {t['accent']};
+}}
 entry.kh-search,
 searchentry.kh-search {{
     background-color: {t['bg_surface']};
-    color: #F8FAFC;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #F1F5F9;
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 8px;
-    padding: 7px 12px;
+    padding: 6px 12px;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
     caret-color: {t['accent']};
+    transition: {trans};
 }}
 entry.kh-search:focus-within,
 searchentry.kh-search:focus-within {{
     border-color: {t['accent']};
 }}
 .kh-tabs-seg {{
-    background-color: rgba(0, 0, 0, 0.35);
+    background-color: rgba(9, 11, 16, 0.85);
     border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 9px;
+    border-radius: 12px;
     padding: 3px;
 }}
 button.kh-tab {{
@@ -984,40 +1106,108 @@ button.kh-tab {{
     box-shadow: none;
     color: #94A3B8;
     border: 1px solid transparent;
-    border-radius: 6px;
+    border-radius: 8px;
     padding: 4px 10px;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 11px;
     font-weight: 600;
+    transition: {trans};
 }}
 button.kh-tab:hover {{
     background-color: rgba(255, 255, 255, 0.05);
     color: #F1F5F9;
 }}
+button.kh-tab:focus-visible {{
+    border-color: {t['accent']};
+}}
 button.kh-tab-active {{
-    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.15);
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.14);
     background-image: none;
     box-shadow: none;
     color: {t['accent']};
-    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.52);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.48);
 }}
 list.kh-list {{
     background-color: transparent;
 }}
+row.kh-group-row {{
+    background-color: transparent;
+    border: none;
+    padding: 8px 6px 4px 6px;
+    margin: 0;
+}}
+.kh-group-label {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.0px;
+    color: #94A3B8;
+}}
+.kh-group-count {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #7B8BA1;
+    background-color: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    padding: 1px 7px;
+}}
 row.kh-row {{
     background-color: rgba(12, 14, 19, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.06);
+    border-left: 3px solid transparent;
     border-radius: 8px;
-    margin-bottom: 4px;
-    padding: 7px 12px;
+    margin-bottom: 3px;
+    padding: 6px 10px;
+    transition: {trans};
 }}
 row.kh-row:hover {{
-    background-color: rgba(255, 255, 255, 0.04);
-    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.35);
+    background-color: rgba(20, 24, 36, 0.92);
+    border-color: rgba(255, 255, 255, 0.14);
+    border-left-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.45);
 }}
 row.kh-row:selected {{
     background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.12);
-    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
+    border-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.48);
+    border-left: 3px solid {t['accent']};
+}}
+.kh-cap-mod {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: #CBD5E1;
+    background-color: #141824;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-bottom: 2px solid rgba(255, 255, 255, 0.20);
+    border-radius: 6px;
+    padding: 2px 7px;
+}}
+.kh-cap-key {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: {t['accent']};
+    background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.12);
+    border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.38);
+    border-bottom: 2px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.58);
+    border-radius: 6px;
+    padding: 2px 7px;
+}}
+.kh-cap-plus {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    color: #7B8BA1;
+}}
+.kh-submap-tag {{
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #F5A642;
+    background-color: rgba(245, 166, 66, 0.12);
+    border: 1px solid rgba(245, 166, 66, 0.36);
+    border-radius: 6px;
+    padding: 2px 6px;
 }}
 .kh-combo {{
     font-family: "JetBrains Mono", monospace;
@@ -1027,27 +1217,45 @@ row.kh-row:selected {{
     background-color: rgba({t['r']}, {t['g']}, {t['b']}, 0.10);
     border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.32);
     border-radius: 6px;
-    padding: 3px 8px;
+    padding: 2px 7px;
 }}
 .kh-desc {{
     font-family: "Inter", "Noto Sans", sans-serif;
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 600;
     color: #F1F5F9;
 }}
 .kh-plane {{
     font-family: "JetBrains Mono", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
     color: #94A3B8;
     background-color: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 5px;
+    border-radius: 6px;
     padding: 2px 7px;
+}}
+.kh-empty {{
+    background-color: rgba(12, 14, 19, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 14px 16px;
+    margin: 8px 4px;
+}}
+.kh-empty-title {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 13px;
+    font-weight: 600;
+    color: #F1F5F9;
+}}
+.kh-empty-sub {{
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11.5px;
+    color: #94A3B8;
 }}
 .kh-footer {{
     font-family: "JetBrains Mono", monospace;
     font-size: 10px;
-    color: #64748B;
+    color: #7B8BA1;
 }}
 scale {{
     padding: 6px 8px;
@@ -1056,7 +1264,7 @@ scale trough {{
     background-color: rgba(255, 255, 255, 0.10);
     background-image: none;
     border: none;
-    border-radius: 4px;
+    border-radius: 6px;
     min-height: 4px;
     margin: 0;
     padding: 0;
@@ -1065,13 +1273,13 @@ scale highlight {{
     background-color: {t['accent']};
     background-image: none;
     border: none;
-    border-radius: 4px;
+    border-radius: 6px;
     min-height: 4px;
     margin: 0;
     padding: 0;
 }}
 scale slider {{
-    background-color: #F8FAFC;
+    background-color: #F1F5F9;
     background-image: none;
     border: 1px solid rgba({t['r']}, {t['g']}, {t['b']}, 0.55);
     border-radius: 999px;
@@ -1087,7 +1295,7 @@ scrollbar {{
 }}
 scrollbar slider {{
     background-color: rgba(255, 255, 255, 0.18);
-    border-radius: 4px;
+    border-radius: 6px;
     min-width: 5px;
     min-height: 24px;
 }}
@@ -1098,6 +1306,16 @@ OBSIDIAN_CSS = build_keyhud_css()
 
 
 def _run_gui(initial_plane: str = "ALL") -> int:
+    # Single-instance instant toggle: pressing Super+K / Super+/ twice closes cleanly
+    if toggle_existing_keyhud():
+        return 0
+    pid_file = _keyhud_pid_path()
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    except OSError:
+        pass
+
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "cairo")
     try:
@@ -1124,15 +1342,19 @@ def _run_gui(initial_plane: str = "ALL") -> int:
     state: Dict[str, Any] = {
         "plane": initial_plane if initial_plane in ("ALL", *PLANES) else "ALL",
         "filtered": list(items),
+        "row_entries": [],
         "tab_buttons": {},
+        "was_active": False,
+        "blur_timer_id": 0,
     }
 
     app = Gtk.Application(application_id="com.aitherium.awnix.keyhud", flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     def on_activate(a: Gtk.Application) -> None:
         dg_kh = _resolve_keyhud_darkglass()
+        rm = _is_reduce_motion_enabled()
         prov = Gtk.CssProvider()
-        prov.load_from_data(build_keyhud_css(dg_kh))
+        prov.load_from_data(build_keyhud_css(dg_kh, reduce_motion=rm))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -1140,7 +1362,7 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         brand_disp = "UprizeOS" if dg_kh["kicker_brand"] == "UPRIZEOS" else (dg_kh["kicker_brand"].title() if dg_kh["kicker_brand"] not in ("", "AITHERIUM", "AITHEROS") else "AitherOS")
         win = Gtk.ApplicationWindow(application=a, title=f"{brand_disp} Keybind HUD")
         win.add_css_class("awnix-keyhud")
-        win.set_default_size(900, 640)
+        win.set_default_size(820, 540)
         win.set_resizable(False)
         win.set_decorated(False)
 
@@ -1150,25 +1372,26 @@ def _run_gui(initial_plane: str = "ALL") -> int:
             layer_shell.set_layer(win, layer_shell.Layer.OVERLAY)
             layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.EXCLUSIVE)
 
-        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         root.add_css_class("kh-shell")
         win.set_child(root)
 
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        hdr_l = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         hdr_l.set_hexpand(True)
         k_lbl = Gtk.Label(label=f"◈ {dg_kh['kicker_brand']} // KEYBINDINGS", xalign=0.0)
         k_lbl.add_css_class("kh-kicker")
-        title_lbl = Gtk.Label(label=f"{brand_disp} Live Keybind HUD", xalign=0.0)
+        title_lbl = Gtk.Label(label=f"{brand_disp} Keybind HUD", xalign=0.0)
         title_lbl.add_css_class("kh-title")
         hdr_l.append(k_lbl)
         hdr_l.append(title_lbl)
         hdr_r = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        hdr_r.set_valign(Gtk.Align.START)
+        hdr_r.set_valign(Gtk.Align.CENTER)
         count_lbl = Gtk.Label(label=f"● {len(items)} active")
         count_lbl.add_css_class("kh-count")
         x_btn = Gtk.Button(label="×")
         x_btn.add_css_class("kh-close")
+        x_btn.set_focusable(False)
         x_btn.set_tooltip_text("Close (Esc)")
         x_btn.connect("clicked", lambda *_: win.close())
         hdr_r.append(count_lbl)
@@ -1183,7 +1406,7 @@ def _run_gui(initial_plane: str = "ALL") -> int:
 
         search = Gtk.SearchEntry()
         search.add_css_class("kh-search")
-        search.set_placeholder_text("Fuzzy filter shortcuts, actions, or planes (Enter to execute, Esc to close)...")
+        search.set_placeholder_text("Filter shortcuts, keys, or planes (Enter to run · Esc to close)…")
         root.append(search)
 
         tabs_flow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -1207,7 +1430,7 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         root.append(div_bot)
         ftr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         footer = Gtk.Label(
-            label="↑/↓ Navigate · Enter Execute · Tab Plane · Esc Close",
+            label="↑↓ Navigate · Enter Run · Tab / Shift+Tab Plane · Ctrl+U Clear · Esc / Super+K Close",
             xalign=0.0,
         )
         footer.add_css_class("kh-footer")
@@ -1218,6 +1441,48 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         ftr_row.append(ftr_r)
         root.append(ftr_row)
 
+        def _scroll_row_into_view(row: Optional[Gtk.ListBoxRow]) -> None:
+            if row is None:
+                return
+            vadj = scroller.get_vadjustment()
+            if vadj is None:
+                return
+            try:
+                ok, rect = row.compute_bounds(listbox)
+                if not ok:
+                    return
+                y_top = float(rect.origin.y)
+                y_bot = y_top + float(rect.size.height)
+                cur = float(vadj.get_value())
+                page = float(vadj.get_page_size())
+                if page <= 0:
+                    return
+                if y_top - 8.0 < cur:
+                    vadj.set_value(max(0.0, y_top - 8.0))
+                elif y_bot + 8.0 > cur + page:
+                    vadj.set_value(max(0.0, y_bot + 8.0 - page))
+            except Exception:
+                pass
+
+        def _build_keycap_widget(entry: Dict[str, Any]) -> Gtk.Box:
+            submap_lbl, caps = split_combo_keycaps(entry)
+            kbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            kbox.set_size_request(210, -1)
+            kbox.set_valign(Gtk.Align.CENTER)
+            if submap_lbl:
+                sm = Gtk.Label(label=submap_lbl)
+                sm.add_css_class("kh-submap-tag")
+                kbox.append(sm)
+            for ci, tok in enumerate(caps):
+                if ci > 0:
+                    pl = Gtk.Label(label="+")
+                    pl.add_css_class("kh-cap-plus")
+                    kbox.append(pl)
+                cap = Gtk.Label(label=tok)
+                cap.add_css_class("kh-cap-key" if ci == len(caps) - 1 else "kh-cap-mod")
+                kbox.append(cap)
+            return kbox
+
         def _refresh_tabs() -> None:
             for p_name, btn in state["tab_buttons"].items():
                 if p_name == state["plane"]:
@@ -1225,45 +1490,107 @@ def _run_gui(initial_plane: str = "ALL") -> int:
                 else:
                     btn.remove_css_class("kh-tab-active")
 
+        def _append_binding_row(it: Dict[str, Any], *, show_plane_badge: bool) -> Gtk.ListBoxRow:
+            row = Gtk.ListBoxRow()
+            row.add_css_class("kh-row")
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.append(_build_keycap_widget(it))
+
+            desc_lbl = Gtk.Label(label=it["desc"], xalign=0.0)
+            desc_lbl.add_css_class("kh-desc")
+            desc_lbl.set_hexpand(True)
+            desc_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+            box.append(desc_lbl)
+
+            if show_plane_badge:
+                plane_lbl = Gtk.Label(label=it["plane"])
+                plane_lbl.add_css_class("kh-plane")
+                box.append(plane_lbl)
+
+            if it.get("arg"):
+                row.set_tooltip_text(f"{it['combo']}  →  {it['dispatcher']} {it['arg']}")
+            row.set_child(box)
+            listbox.append(row)
+            state["row_entries"].append(it)
+            return row
+
         def _rebuild_list() -> None:
             child = listbox.get_first_child()
             while child is not None:
                 nxt = child.get_next_sibling()
                 listbox.remove(child)
                 child = nxt
+            state["row_entries"] = []
+            vadj = scroller.get_vadjustment()
+            if vadj is not None:
+                vadj.set_value(0.0)
+            q_txt = search.get_text().strip()
             plane_filter = None if state["plane"] == "ALL" else state["plane"]
-            vis = filter_bindings(items, plane=plane_filter, query=search.get_text())
+            vis = filter_bindings(items, plane=plane_filter, query=q_txt)
             state["filtered"] = vis
             count_lbl.set_label(f"{len(vis)} / {len(items)}")
-            for it in vis[:200]:
-                row = Gtk.ListBoxRow()
-                row.add_css_class("kh-row")
-                box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-                combo_lbl = Gtk.Label(label=it["combo"], xalign=0.0)
-                combo_lbl.add_css_class("kh-combo")
-                combo_lbl.set_size_request(190, -1)
 
-                desc_lbl = Gtk.Label(label=it["desc"], xalign=0.0)
-                desc_lbl.add_css_class("kh-desc")
-                desc_lbl.set_hexpand(True)
-                desc_lbl.set_ellipsize(3)  # Pango.EllipsizeMode.END
+            first_row: Optional[Gtk.ListBoxRow] = None
+            if not vis:
+                erow = Gtk.ListBoxRow()
+                erow.set_selectable(False)
+                erow.set_activatable(False)
+                ebox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                ebox.add_css_class("kh-empty")
+                et = Gtk.Label(
+                    label=f"No shortcuts matched “{q_txt}”" if q_txt else f"No shortcuts in {state['plane']}",
+                    xalign=0.0,
+                )
+                et.add_css_class("kh-empty-title")
+                es = Gtk.Label(
+                    label="Try another keyword, press Tab to switch planes, or Ctrl+U to clear.",
+                    xalign=0.0,
+                )
+                es.add_css_class("kh-empty-sub")
+                ebox.append(et)
+                ebox.append(es)
+                erow.set_child(ebox)
+                listbox.append(erow)
+                state["row_entries"].append(None)
+                return
 
-                plane_lbl = Gtk.Label(label=it["plane"])
-                plane_lbl.add_css_class("kh-plane")
+            capped = vis[:220]
+            if state["plane"] == "ALL" and not q_txt:
+                for p_name, p_items in group_bindings_by_plane(capped):
+                    hrow = Gtk.ListBoxRow()
+                    hrow.add_css_class("kh-group-row")
+                    hrow.set_selectable(False)
+                    hrow.set_activatable(False)
+                    hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    hl = Gtk.Label(label=f"◈  {p_name.upper()}", xalign=0.0)
+                    hl.add_css_class("kh-group-label")
+                    hl.set_hexpand(True)
+                    hc = Gtk.Label(label=str(len(p_items)))
+                    hc.add_css_class("kh-group-count")
+                    hbox.append(hl)
+                    hbox.append(hc)
+                    hrow.set_child(hbox)
+                    listbox.append(hrow)
+                    state["row_entries"].append(None)
+                    for it in p_items:
+                        r = _append_binding_row(it, show_plane_badge=False)
+                        if first_row is None:
+                            first_row = r
+            else:
+                show_badge = state["plane"] == "ALL"
+                for it in capped:
+                    r = _append_binding_row(it, show_plane_badge=show_badge)
+                    if first_row is None:
+                        first_row = r
 
-                box.append(combo_lbl)
-                box.append(desc_lbl)
-                box.append(plane_lbl)
-                row.set_child(box)
-                listbox.append(row)
-            first = listbox.get_row_at_index(0)
-            if first is not None:
-                listbox.select_row(first)
+            if first_row is not None:
+                listbox.select_row(first_row)
 
         for plane_name in ("ALL", *PLANES):
             btn = Gtk.Button(label=plane_name)
             btn.add_css_class("kh-tab")
-            btn.connect("clicked", lambda _b, p=plane_name: (state.__setitem__("plane", p), _refresh_tabs(), _rebuild_list()))
+            btn.set_focusable(False)
+            btn.connect("clicked", lambda _b, p=plane_name: (state.__setitem__("plane", p), _refresh_tabs(), _rebuild_list(), search.grab_focus()))
             state["tab_buttons"][plane_name] = btn
             tabs_flow.append(btn)
 
@@ -1272,24 +1599,56 @@ def _run_gui(initial_plane: str = "ALL") -> int:
             if row is None:
                 return
             idx = row.get_index()
-            vis = state["filtered"]
-            if 0 <= idx < len(vis):
-                entry = vis[idx]
+            entries = state["row_entries"]
+            if 0 <= idx < len(entries) and entries[idx] is not None:
+                entry = entries[idx]
                 win.close()
                 execute_binding(entry)
 
         def _move_sel(delta: int) -> None:
-            vis = state["filtered"]
-            if not vis:
+            entries = state["row_entries"]
+            selectable = [i for i, e in enumerate(entries) if e is not None]
+            if not selectable:
                 return
             row = listbox.get_selected_row()
-            cur = row.get_index() if row is not None else 0
-            nxt = max(0, min(len(vis) - 1, cur + delta))
+            cur = row.get_index() if row is not None else -1
+            if cur in selectable:
+                pos = selectable.index(cur)
+                nxt = selectable[max(0, min(len(selectable) - 1, pos + delta))]
+            else:
+                nxt = selectable[0] if delta >= 0 else selectable[-1]
             target = listbox.get_row_at_index(nxt)
             if target is not None:
                 listbox.select_row(target)
-                target.grab_focus() if not search.has_focus() else None
+                _scroll_row_into_view(target)
 
+        def _cancel_blur_timer() -> None:
+            btid = state.get("blur_timer_id", 0)
+            if btid:
+                try:
+                    GLib.source_remove(btid)
+                except Exception:
+                    pass
+                state["blur_timer_id"] = 0
+
+        def _on_active_changed(_w: Gtk.Window, _pspec: Any) -> None:
+            if win.is_active():
+                state["was_active"] = True
+                _cancel_blur_timer()
+                return
+            if not state["was_active"] or not win.get_visible():
+                return
+            _cancel_blur_timer()
+
+            def _confirm_blur() -> bool:
+                state["blur_timer_id"] = 0
+                if win.get_visible() and not win.is_active():
+                    win.close()
+                return False
+
+            state["blur_timer_id"] = GLib.timeout_add(85, _confirm_blur)
+
+        win.connect("notify::is-active", _on_active_changed)
         listbox.connect("row-activated", lambda _lb, _r: _exec_selected())
         search.connect("search-changed", lambda _e: _rebuild_list())
         search.connect("activate", lambda _e: _exec_selected())
@@ -1298,7 +1657,12 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         key_ctrl.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
 
         def on_key(_ctrl: Any, keyval: int, _keycode: int, mods: Gdk.ModifierType) -> bool:
-            if keyval == Gdk.KEY_Escape:
+            ctrl_held = bool(mods & Gdk.ModifierType.CONTROL_MASK)
+            super_held = bool(mods & Gdk.ModifierType.SUPER_MASK)
+            shift_held = bool(mods & Gdk.ModifierType.SHIFT_MASK)
+
+            if keyval == Gdk.KEY_Escape or (super_held and keyval in (Gdk.KEY_k, Gdk.KEY_K, Gdk.KEY_slash)):
+                _cancel_blur_timer()
                 win.close()
                 return True
             if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
@@ -1310,18 +1674,35 @@ def _run_gui(initial_plane: str = "ALL") -> int:
             if keyval == Gdk.KEY_Up:
                 _move_sel(-1)
                 return True
-            if keyval == Gdk.KEY_Tab:
+            if keyval == Gdk.KEY_Page_Down:
+                _move_sel(6)
+                return True
+            if keyval == Gdk.KEY_Page_Up:
+                _move_sel(-6)
+                return True
+            if keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
                 all_tabs = ("ALL", *PLANES)
-                idx = (all_tabs.index(state["plane"]) + 1) % len(all_tabs)
+                step_t = -1 if (shift_held or keyval == Gdk.KEY_ISO_Left_Tab) else 1
+                idx = (all_tabs.index(state["plane"]) + step_t) % len(all_tabs)
                 state["plane"] = all_tabs[idx]
                 _refresh_tabs()
                 _rebuild_list()
                 return True
-            ctrl_held = bool(mods & Gdk.ModifierType.CONTROL_MASK)
-            if (ctrl_held or not search.get_text()) and keyval in (Gdk.KEY_j, Gdk.KEY_J):
+            if ctrl_held and keyval in (Gdk.KEY_u, Gdk.KEY_U, Gdk.KEY_l, Gdk.KEY_L):
+                search.set_text("")
+                search.grab_focus()
+                return True
+            if ctrl_held and keyval in (Gdk.KEY_n, Gdk.KEY_N, Gdk.KEY_j, Gdk.KEY_J):
                 _move_sel(1)
                 return True
-            if (ctrl_held or not search.get_text()) and keyval in (Gdk.KEY_k, Gdk.KEY_K):
+            if ctrl_held and keyval in (Gdk.KEY_p, Gdk.KEY_P, Gdk.KEY_k, Gdk.KEY_K):
+                _move_sel(-1)
+                return True
+            # Bare Vim j/k only when search input is NOT focused (never hijack typing 'j'/'k' into search!)
+            if not search.has_focus() and keyval in (Gdk.KEY_j, Gdk.KEY_J):
+                _move_sel(1)
+                return True
+            if not search.has_focus() and keyval in (Gdk.KEY_k, Gdk.KEY_K):
                 _move_sel(-1)
                 return True
             return False
@@ -1334,8 +1715,24 @@ def _run_gui(initial_plane: str = "ALL") -> int:
         win.present()
         search.grab_focus()
 
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        GLib.idle_add(app.quit)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_signal)
+        signal.signal(signal.SIGINT, _on_signal)
+    except Exception:
+        pass
+
     app.connect("activate", on_activate)
-    return int(app.run([]))
+    try:
+        return int(app.run([]))
+    finally:
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def run_self_test() -> int:

@@ -33,18 +33,30 @@ export function worldPerPixel(
   fovDegrees: number,
   viewportHeightPx: number,
 ): number {
-  if (viewportHeightPx <= 0) return 0;
+  if (
+    !Number.isFinite(depth)
+    || !Number.isFinite(fovDegrees)
+    || !Number.isFinite(viewportHeightPx)
+    || depth <= 0
+    || fovDegrees <= 0
+    || fovDegrees >= 180
+    || viewportHeightPx <= 0
+  ) {
+    return 0;
+  }
   const half = (fovDegrees * Math.PI) / 360;
   return (2 * depth * Math.tan(half)) / viewportHeightPx;
 }
 
 export function clampAxis(value: number, bound: number): number {
-  return Math.max(-bound, Math.min(bound, value));
+  const limit = Number.isFinite(bound) ? Math.abs(bound) : 0;
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(-limit, Math.min(limit, value));
 }
 
 /** Is the pointer's travel since down a drag, or a click-sized wiggle? */
 export function activated(travelPx: number): boolean {
-  return travelPx >= DRAG_ACTIVATION_PX;
+  return Number.isFinite(travelPx) && travelPx >= DRAG_ACTIVATION_PX;
 }
 
 /** The avatar's new ground position for a pointer event at (clientX, clientY).
@@ -56,10 +68,47 @@ export function dragTarget(
   clientX: number,
   clientY: number,
 ): { x: number; z: number } {
+  if (!Number.isFinite(clientX) || !Number.isFinite(clientY) || !Number.isFinite(frame.wpp)) {
+    return {
+      x: clampAxis(frame.start.x, frame.bound),
+      z: clampAxis(frame.start.z, frame.bound),
+    };
+  }
   const dx = clientX - frame.startClient.x;
   const dy = clientY - frame.startClient.y;
   return {
     x: clampAxis(frame.start.x + dx * frame.wpp, frame.bound),
     z: clampAxis(frame.start.z + dy * frame.wpp, frame.bound),
   };
+}
+
+/** Frame-rate-independent critically-damped exponential smoothing: eliminates 1000 Hz
+ *  pointer micro-stutter while keeping the avatar magnetically glued to the cursor.
+ *  Snaps cleanly to `target` once within `epsilon` so motion always settles. */
+export function dampValue(
+  current: number,
+  target: number,
+  dtSeconds: number,
+  lambda = 28,
+  epsilon = 0.0005,
+): number {
+  if (!Number.isFinite(target)) return Number.isFinite(current) ? current : 0;
+  if (!Number.isFinite(current) || !Number.isFinite(dtSeconds) || dtSeconds <= 0) return current;
+  if (Math.abs(target - current) <= epsilon) return target;
+  const alpha = 1 - Math.exp(-Math.max(1, lambda) * Math.min(dtSeconds, 0.1));
+  const next = current + (target - current) * alpha;
+  return Math.abs(target - next) <= epsilon ? target : next;
+}
+
+/** Smooth 2D ground point follow (pure, unit-tested). */
+export function dampPoint(
+  current: { x: number; z: number },
+  target: { x: number; z: number },
+  dtSeconds: number,
+  lambda = 28,
+  epsilon = 0.0005,
+): { x: number; z: number; settled: boolean } {
+  const x = dampValue(current.x, target.x, dtSeconds, lambda, epsilon);
+  const z = dampValue(current.z, target.z, dtSeconds, lambda, epsilon);
+  return { x, z, settled: x === target.x && z === target.z };
 }

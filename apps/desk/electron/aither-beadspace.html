@@ -7,150 +7,314 @@
 <link rel="stylesheet" href="./darkglass-theme.css" />
 <style>
   :root {
-    --bg: #111214;
-    --panel: rgba(22, 24, 28, 0.88);
-    --border: rgba(56, 189, 248, 0.26);
-    --cyan: #38BDF8;
-    --violet: #A855F7;
-    --emerald: #34D399;
-    --amber: #F59E0B;
-    --rose: #FB7185;
-    --text: #e6e8ec;
-    --muted: #9096a2;
+    --dg-canvas: #07080b;
+    --dg-base: #090b10;
+    --dg-surface: #0c0e13;
+    --dg-elevated: #141824;
+    --dg-border-subtle: rgba(255, 255, 255, 0.06);
+    --dg-border: rgba(255, 255, 255, 0.09);
+    --dg-border-hover: rgba(255, 255, 255, 0.18);
+    --dg-specular: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --bg: #07080b;
+    --panel: rgba(12, 14, 19, 0.88);
+    --border: rgba(255, 255, 255, 0.09);
+    --cyan: #38bdf8;
+    --violet: #a855f7;
+    --emerald: #34d399;
+    --amber: #f5a642;
+    --rose: #f87171;
+    --text: #f1f5f9;
+    --dim: #94a3b8;
+    --muted: #7b8ba1;
+    --radius-xs: 6px;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+    --radius-pill: 999px;
+    --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-fast: 140ms;
+    --dur-pop: 180ms;
+    --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Code", ui-monospace, monospace;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
-    width: 100%; height: 100%; background: var(--bg); color: var(--text);
-    overflow: hidden; font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    width: 100%; height: 100%; background: var(--dg-canvas); color: var(--text);
+    overflow: hidden; font-family: var(--font-sans); -webkit-font-smoothing: antialiased;
   }
   canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
   #beadLayer { position: fixed; inset: 0; pointer-events: none; z-index: 5; }
+  #globeLayer { position: fixed; inset: 0; pointer-events: none; z-index: 6; }
+
   .bead-node {
     position: absolute; transform: translate(-50%, -50%); pointer-events: auto; cursor: pointer;
-    display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px;
-    background: rgba(10, 14, 23, 0.80); border: 1px solid rgba(56, 189, 248, 0.42);
-    backdrop-filter: blur(8px); font-size: 11px; font-weight: 600; color: var(--text);
-    box-shadow: 0 0 18px rgba(56, 189, 248, 0.22);
-    transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-    white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: var(--radius-pill);
+    background: rgba(12, 14, 19, 0.88); border: 1px solid var(--dg-border);
+    backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    font-size: 11px; font-weight: 550; line-height: 1.25; color: var(--text);
+    box-shadow: var(--dg-specular), 0 6px 18px rgba(0, 0, 0, 0.45);
+    transition:
+      transform var(--dur-fast) var(--ease-fluid),
+      border-color var(--dur-fast) var(--ease-fluid),
+      background var(--dur-fast) var(--ease-fluid),
+      box-shadow var(--dur-fast) var(--ease-fluid);
+    white-space: nowrap; user-select: none;
   }
-  .bead-node:hover { transform: translate(-50%, -50%) scale(1.08); border-color: #fff; }
-  .bead-node.selected { border-color: #fff; box-shadow: 0 0 24px rgba(56, 189, 248, 0.55); }
-  .bead-node.live { border-color: rgba(52, 211, 153, 0.65); box-shadow: 0 0 20px rgba(52, 211, 153, 0.28); }
-  .bead-node.warn { border-color: rgba(245, 158, 11, 0.72); box-shadow: 0 0 22px rgba(245, 158, 11, 0.35); }
-  .bead-node.offline { border-color: rgba(251, 113, 133, 0.80); box-shadow: 0 0 22px rgba(251, 113, 133, 0.42); }
-  .bead-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; transition: background 0.2s ease, box-shadow 0.2s ease; }
+  .bead-node:hover {
+    transform: translate(-50%, -50%) scale(1.05);
+    background: rgba(20, 24, 36, 0.94);
+    border-color: var(--dg-border-hover);
+    z-index: 12;
+  }
+  .bead-node:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+    border-color: var(--cyan);
+    z-index: 14;
+  }
+  .bead-node.selected {
+    background: rgba(20, 24, 36, 0.96);
+    border-color: color-mix(in srgb, var(--cyan) 72%, rgba(255, 255, 255, 0.25));
+    box-shadow: var(--dg-specular), 0 0 0 1px color-mix(in srgb, var(--cyan) 32%, transparent), 0 10px 26px rgba(0, 0, 0, 0.58);
+    z-index: 11;
+  }
+  .bead-node.live { border-color: rgba(52, 211, 153, 0.42); }
+  .bead-node.warn { border-color: rgba(245, 166, 66, 0.46); }
+  .bead-node.offline { border-color: var(--dg-border); }
+  .bead-node.globe-pin {
+    padding: 3px 9px; font-size: 10.5px;
+    background: rgba(9, 11, 16, 0.90);
+    border-color: rgba(255, 255, 255, 0.10);
+  }
+  .bead-node.globe-pin.selected {
+    border-color: var(--emerald);
+    box-shadow: var(--dg-specular), 0 0 0 1px rgba(52, 211, 153, 0.35), 0 8px 22px rgba(0, 0, 0, 0.55);
+  }
+  .bead-dot {
+    width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0;
+    transition: background var(--dur-pop) var(--ease-fluid), box-shadow var(--dur-pop) var(--ease-fluid);
+  }
   .bead-tag {
-    font-size: 9.5px; font-weight: 700; font-family: "JetBrains Mono", "Consolas", monospace;
-    padding: 1px 5px; border-radius: 999px; background: rgba(56, 189, 248, 0.14); color: var(--cyan);
+    font-size: 9.5px; font-weight: 650; font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+    padding: 1px 6px; border-radius: var(--radius-pill);
+    background: rgba(255, 255, 255, 0.06); color: var(--dim);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    letter-spacing: 0.02em;
   }
-  .bead-tag.up { background: rgba(52, 211, 153, 0.16); color: var(--emerald); }
-  .bead-tag.warn { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
-  .bead-tag.down { background: rgba(251, 113, 133, 0.20); color: var(--rose); }
+  .bead-tag.up { background: rgba(52, 211, 153, 0.14); color: var(--emerald); border-color: rgba(52, 211, 153, 0.28); }
+  .bead-tag.warn { background: rgba(245, 166, 66, 0.15); color: var(--amber); border-color: rgba(245, 166, 66, 0.30); }
+  .bead-tag.down { background: rgba(248, 113, 113, 0.15); color: var(--rose); border-color: rgba(248, 113, 113, 0.30); }
+  .bead-tag.standby { background: rgba(148, 163, 184, 0.10); color: var(--dim); border-color: rgba(148, 163, 184, 0.18); }
 
   .hud-top {
     position: fixed; top: 14px; left: 14px; right: 14px; z-index: 10;
-    display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; pointer-events: none;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; pointer-events: none;
   }
   .hud-box {
-    pointer-events: auto; background: var(--panel); border: 1px solid var(--border);
-    backdrop-filter: blur(12px); border-radius: 14px; padding: 11px 14px;
-    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+    pointer-events: auto; background: var(--panel); border: 1px solid var(--dg-border);
+    backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-radius: var(--radius-lg); padding: 10px 14px;
+    box-shadow: var(--dg-specular), 0 16px 40px rgba(0, 0, 0, 0.56);
   }
-  .title { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
-  .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); transition: background 0.25s ease, box-shadow 0.25s ease; }
-  .meta { font-size: 10.5px; color: var(--muted); margin-top: 3px; font-family: "JetBrains Mono", "Consolas", monospace; }
-  .controls-col { display: flex; flex-direction: column; gap: 6px; align-items: flex-end; max-width: 72%; }
-  .controls { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+  .brand-card { min-width: 260px; max-width: 340px; }
+  .title { font-size: 13.5px; font-weight: 650; letter-spacing: 0.01em; display: flex; align-items: center; gap: 8px; }
+  .pulse {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--cyan); flex: none;
+    box-shadow: 0 0 10px var(--cyan);
+    transition: background var(--dur-pop) var(--ease-fluid), box-shadow var(--dur-pop) var(--ease-fluid);
+  }
+  .meta {
+    font-size: 11px; color: var(--dim); margin-top: 3px;
+    font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .meta-sub { font-family: var(--font-sans); font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+  .controls-col { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; max-width: calc(100vw - 376px); }
+  .controls {
+    display: flex; gap: 4px; flex-wrap: nowrap; align-items: center; justify-content: flex-end;
+    padding: 6px 8px; border-radius: var(--radius-md);
+  }
+  .controls.scene-bar {
+    display: grid; grid-template-columns: repeat(10, auto); gap: 4px;
+  }
+  .controls.action-bar { gap: 6px; flex-wrap: wrap; }
+
   .btn {
-    background: rgba(56, 189, 248, 0.10); color: var(--cyan); border: 1px solid var(--border);
-    padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; cursor: pointer;
-    transition: all 0.16s ease; white-space: nowrap;
+    display: inline-flex; align-items: center; gap: 5px;
+    background: rgba(255, 255, 255, 0.03); color: var(--dim);
+    border: 1px solid var(--dg-border-subtle);
+    padding: 5px 9px; border-radius: var(--radius-sm);
+    font-family: var(--font-sans); font-size: 11px; font-weight: 550; line-height: 1.15;
+    cursor: pointer; white-space: nowrap;
+    transition:
+      background var(--dur-fast) var(--ease-fluid),
+      color var(--dur-fast) var(--ease-fluid),
+      border-color var(--dur-fast) var(--ease-fluid),
+      transform var(--dur-fast) var(--ease-fluid);
   }
-  .btn:hover, .btn.active { background: var(--cyan); color: #05070A; }
-  .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .btn.fire { background: rgba(245, 158, 11, 0.16); color: var(--amber); border-color: rgba(245, 158, 11, 0.5); }
-  .btn.fire:hover { background: var(--amber); color: #05070A; box-shadow: 0 0 22px rgba(245, 158, 11, 0.55); }
-  .btn.violet { background: rgba(168, 85, 247, 0.16); color: #D8B4FE; border-color: rgba(168, 85, 247, 0.5); }
-  .btn.violet:hover { background: var(--violet); color: #05070A; }
-  .btn.audio-on { background: rgba(52, 211, 153, 0.20); color: var(--emerald); border-color: rgba(52, 211, 153, 0.65); }
-  .btn.audio-on:hover { background: var(--emerald); color: #05070A; }
+  .btn:hover:not(:disabled) {
+    background: var(--dg-elevated); color: var(--text); border-color: var(--dg-border-hover);
+  }
+  .btn:active:not(:disabled) { transform: scale(0.97); }
+  .btn:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
+  .btn.active {
+    background: color-mix(in srgb, var(--cyan) 18%, var(--dg-elevated));
+    color: var(--text);
+    border-color: color-mix(in srgb, var(--cyan) 56%, transparent);
+    box-shadow: var(--dg-specular);
+  }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn .keycap {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 15px; height: 15px; padding: 0 4px; border-radius: var(--radius-xs);
+    font-family: var(--font-mono); font-size: 9.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+    background: rgba(255, 255, 255, 0.06); color: var(--muted);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+  .btn.active .keycap {
+    background: color-mix(in srgb, var(--cyan) 24%, transparent);
+    color: var(--cyan); border-color: color-mix(in srgb, var(--cyan) 45%, transparent);
+  }
+  .btn.fire {
+    background: rgba(245, 166, 66, 0.12); color: var(--amber); border-color: rgba(245, 166, 66, 0.32);
+  }
+  .btn.fire:hover:not(:disabled) {
+    background: rgba(245, 166, 66, 0.22); color: #fde68a; border-color: rgba(245, 166, 66, 0.58);
+  }
+  .btn.violet {
+    background: rgba(168, 85, 247, 0.12); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.32);
+  }
+  .btn.violet:hover:not(:disabled) {
+    background: rgba(168, 85, 247, 0.22); color: #f3e8ff; border-color: rgba(168, 85, 247, 0.58);
+  }
+  .btn.audio-on {
+    background: rgba(52, 211, 153, 0.16); color: var(--emerald); border-color: rgba(52, 211, 153, 0.48);
+  }
+  .btn.audio-on:hover:not(:disabled) {
+    background: rgba(52, 211, 153, 0.24); color: #a7f3d0;
+  }
 
   .hud-bottom {
     position: fixed; bottom: 14px; left: 14px; right: 14px; z-index: 10;
     display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; pointer-events: none;
   }
   .inspector {
-    width: min(520px, 60vw);
-    display: flex; flex-direction: column; gap: 7px;
+    width: min(470px, 52vw);
+    display: flex; flex-direction: column; gap: 8px;
+    border-radius: var(--radius-md); padding: 12px 14px;
   }
   .inspector-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-  .inspector h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--cyan); }
-  .inspector p { font-size: 11.5px; color: var(--text); line-height: 1.45; }
+  .inspector h3 { font-size: 12px; font-weight: 650; letter-spacing: 0.04em; text-transform: uppercase; color: var(--cyan); }
+  .inspector p { font-size: 12px; color: var(--text); line-height: 1.48; }
+  .inspector-details {
+    border: 1px solid var(--dg-border-subtle); border-radius: var(--radius-sm);
+    background: rgba(7, 8, 11, 0.55); padding: 5px 9px;
+  }
+  .inspector-details summary {
+    cursor: pointer; font-size: 11px; font-weight: 550; color: var(--dim);
+    list-style-position: inside; user-select: none;
+  }
+  .inspector-details summary:hover { color: var(--text); }
+  .inspector-details summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; border-radius: 4px; }
   .inspector-metrics {
-    font-family: "JetBrains Mono", "Consolas", monospace; font-size: 10.5px; color: #CBD5E1;
-    background: rgba(7, 8, 11, 0.72); border: 1px solid rgba(56, 189, 248, 0.18);
-    border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; word-break: break-word;
-    max-height: 110px; overflow-y: auto;
+    margin-top: 6px;
+    font-family: var(--font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--dim);
+    white-space: pre-wrap; word-break: break-word;
+    max-height: 108px; overflow-y: auto; line-height: 1.45;
   }
-  .inspector-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+  .inspector-actions { display: flex; flex-wrap: wrap; gap: 6px; }
   .inspector-output {
-    font-family: "JetBrains Mono", "Consolas", monospace; font-size: 10.5px; color: #E2E8F0;
-    background: rgba(7, 8, 11, 0.84); border: 1px solid rgba(168, 85, 247, 0.30);
-    border-radius: 8px; padding: 6px 8px; white-space: pre-wrap; word-break: break-word;
-    max-height: 120px; overflow-y: auto; display: none;
+    font-family: var(--font-mono); font-size: 10.5px; color: var(--text);
+    background: rgba(9, 11, 16, 0.88); border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: var(--radius-sm); padding: 7px 9px; white-space: pre-wrap; word-break: break-word;
+    max-height: 112px; overflow-y: auto; display: none; line-height: 1.45;
   }
-  .hint { font-size: 10.5px; color: var(--muted); max-width: 36vw; }
+  .hint {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    font-size: 11px; color: var(--dim); max-width: min(680px, 50vw);
+    border-radius: var(--radius-md); padding: 8px 12px;
+  }
+  .hint-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .hint kbd {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 1px 5px; border-radius: var(--radius-xs);
+    font-family: var(--font-mono); font-size: 10px; font-weight: 600; color: var(--text);
+    background: rgba(255, 255, 255, 0.06); border: 1px solid var(--dg-border);
+  }
+
+  @media (max-width: 1320px) {
+    .controls.scene-bar { grid-template-columns: repeat(5, auto); }
+    .controls-col { max-width: calc(100vw - 320px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bead-node, .btn, .pulse, .bead-dot { transition: none !important; animation: none !important; }
+  }
+  [data-reduce-motion="true"] .bead-node,
+  [data-reduce-motion="true"] .btn,
+  [data-reduce-motion="true"] .pulse,
+  [data-reduce-motion="true"] .bead-dot { transition: none !important; animation: none !important; }
 </style>
 </head>
 <body>
 <canvas id="gpuCanvas"></canvas>
 <canvas id="threadCanvas" style="pointer-events:none;z-index:4;"></canvas>
-<div id="beadLayer"></div>
-<div id="globeLayer" style="position:fixed;inset:0;pointer-events:none;z-index:6;"></div>
+<div id="beadLayer" aria-label="BeadSpace constellation nodes"></div>
+<div id="globeLayer" aria-label="Planet Earth markers"></div>
 
 <div class="hud-top">
-  <div class="hud-box">
+  <div class="hud-box brand-card">
     <div class="title"><span class="pulse" id="titlePulse"></span> <span id="surfaceBrandTitle">AitherOS · BeadSpace &amp; Planet Earth</span></div>
-    <div class="meta" id="gpuStats">Initializing WebGPU…</div>
-    <div class="meta" id="muxStats">Polling :8150 · :8126 · :8362 · :8240 AitherNet…</div>
+    <div class="meta" id="gpuStats">Initializing field…</div>
+    <div class="meta-sub" id="muxStats">Local standby · checking companion services…</div>
   </div>
   <div class="controls-col">
-    <div class="hud-box controls">
-      <button type="button" class="btn active" onclick="setScene(0)" id="sc0">0 · BeadSpace</button>
-      <button type="button" class="btn" onclick="setScene(1)" id="sc1">1 · Galaxy</button>
-      <button type="button" class="btn" onclick="setScene(2)" id="sc2">2 · Iris</button>
-      <button type="button" class="btn" onclick="setScene(3)" id="sc3">3 · Ocean</button>
-      <button type="button" class="btn" onclick="setScene(4)" id="sc4">4 · Whale</button>
-      <button type="button" class="btn" onclick="setScene(5)" id="sc5">5 · Flock</button>
-      <button type="button" class="btn" onclick="setScene(6)" id="sc6">6 · Metropolis</button>
-      <button type="button" class="btn" onclick="setScene(7)" id="sc7">7 · Mercury</button>
-      <button type="button" class="btn" onclick="setScene(8)" id="sc8">8 · Heart</button>
-      <button type="button" class="btn" onclick="setScene(9)" id="sc9">9 · Resonance</button>
+    <div class="hud-box controls scene-bar" role="tablist" aria-label="Field scenes">
+      <button type="button" class="btn active" role="tab" aria-selected="true" onclick="setScene(0)" id="sc0"><span class="keycap">0</span>BeadSpace</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(1)" id="sc1"><span class="keycap">1</span>Galaxy</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(2)" id="sc2"><span class="keycap">2</span>Iris</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(3)" id="sc3"><span class="keycap">3</span>Ocean</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(4)" id="sc4"><span class="keycap">4</span>Whale</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(5)" id="sc5"><span class="keycap">5</span>Flock</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(6)" id="sc6"><span class="keycap">6</span>Metro</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(7)" id="sc7"><span class="keycap">7</span>Mercury</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(8)" id="sc8"><span class="keycap">8</span>Heart</button>
+      <button type="button" class="btn" role="tab" aria-selected="false" onclick="setScene(9)" id="sc9"><span class="keycap">9</span>Pulse</button>
     </div>
-    <div class="hud-box controls">
-      <button type="button" class="btn fire" onclick="fire1MNeurons()" id="fireBtn">⚡ Fire 1M-Neuron Rust SIMD Gate</button>
-      <button type="button" class="btn violet" onclick="runLiveMuxSweep()" id="sweepBtn">✦ Run Live Mux Sweep</button>
-      <button type="button" class="btn" onclick="toggleAudio()" id="audioBtn">♪ Audio</button>
-      <button type="button" class="btn active" onclick="toggleBeads()" id="beadBtn">Beads: ON</button>
-      <button type="button" class="btn active" onclick="toggleGlobe()" id="globeBtn">🌐 Planet Earth: ON</button>
+    <div class="hud-box controls action-bar" role="toolbar" aria-label="Field controls">
+      <button type="button" class="btn fire" onclick="fire1MNeurons()" id="fireBtn" title="Trigger 1M-neuron SIMD gate sweep">SIMD Gate</button>
+      <button type="button" class="btn violet" onclick="runLiveMuxSweep()" id="sweepBtn" title="Run parallel branch synthesis sweep">Mux Sweep</button>
+      <button type="button" class="btn" onclick="toggleAudio()" id="audioBtn" aria-pressed="false" title="Toggle 80 BPM ambient audio (M)">Audio</button>
+      <button type="button" class="btn active" onclick="toggleBeads()" id="beadBtn" aria-pressed="true" title="Toggle BeadSpace constellation (B)">Beads</button>
+      <button type="button" class="btn active" onclick="toggleGlobe()" id="globeBtn" aria-pressed="true" title="Toggle Planet Earth overlay (G)">Earth</button>
+      <button type="button" class="btn" onclick="togglePause()" id="pauseBtn" aria-pressed="false" title="Pause or resume motion (Space)">Pause</button>
     </div>
   </div>
 </div>
 
 <div class="hud-bottom">
-  <div class="hud-box inspector" id="inspectorBox">
+  <div class="hud-box inspector" id="inspectorBox" aria-live="polite">
     <div class="inspector-hdr">
-      <h3 id="inspectorTitle">BeadSpace C2 Inspector · 0 · BeadSpace</h3>
-      <span class="bead-tag" id="inspectorStatus">POLLING</span>
+      <h3 id="inspectorTitle">AitherRouter · BeadSpace</h3>
+      <span class="bead-tag standby" id="inspectorStatus">STANDBY</span>
     </div>
-    <p id="inspectorText">Click any BeadSpace node for live telemetry &amp; C2 controls, switch across all 10 WebGPU scenes (0–9), toggle 80 BPM ambient audio (M), or fire a live 1M-Neuron SIMD Gate / Mux Sweep.</p>
-    <div class="inspector-metrics" id="inspectorMetrics">Waiting for live node telemetry (:8127, :8126, :8182, :8362, :8363)…</div>
+    <p id="inspectorText">Select any constellation node or Earth beacon for live status and actions, or switch across all 10 field scenes.</p>
+    <details class="inspector-details" id="inspectorDetails">
+      <summary>Telemetry &amp; endpoint details</summary>
+      <div class="inspector-metrics" id="inspectorMetrics">Checking local companion services…</div>
+    </details>
     <div class="inspector-actions" id="inspectorActions"></div>
-    <div class="inspector-output" id="inspectorOutput"></div>
+    <div class="inspector-output" id="inspectorOutput" role="status"></div>
   </div>
-  <div class="hud-box hint">
-    Drag: push force-field · Shift+Drag: attract · Right-Drag: orbit · Scroll: zoom · Keys 0–9: scenes · M: audio · C: reset cam · Space: pause
+  <div class="hud-box hint" aria-label="Keyboard and pointer shortcuts">
+    <span class="hint-item"><kbd>Drag</kbd> force-field</span>
+    <span class="hint-item"><kbd>Right-Drag</kbd> orbit</span>
+    <span class="hint-item"><kbd>0–9</kbd> scenes</span>
+    <span class="hint-item"><kbd>←</kbd><kbd>→</kbd> nodes</span>
+    <span class="hint-item"><kbd>Space</kbd> pause</span>
+    <span class="hint-item"><kbd>M</kbd> audio</span>
+    <span class="hint-item"><kbd>G</kbd> earth</span>
+    <span class="hint-item"><kbd>C</kbd> reset</span>
   </div>
 </div>
 
@@ -177,34 +341,45 @@ try {
 } catch {}
 
 const SCENE_NAMES = [
-  "0 · BeadSpace",
-  "1 · Galaxy",
-  "2 · Iris",
-  "3 · Ocean",
-  "4 · Whale",
-  "5 · Flock",
-  "6 · Metropolis",
-  "7 · Mercury",
-  "8 · Heart (80 BPM)",
-  "9 · Resonance",
+  "BeadSpace",
+  "Galaxy",
+  "Iris",
+  "Ocean",
+  "Whale",
+  "Flock",
+  "Metropolis",
+  "Mercury",
+  "Heart (80 BPM)",
+  "Resonance",
 ];
+
+function prefersReducedMotion() {
+  try {
+    return (
+      document.documentElement.dataset.reduceMotion === "true"
+      || Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches)
+    );
+  } catch {
+    return false;
+  }
+}
 
 // ── BeadSpace Graph Nodes (live AitherOS Constellation) ─────────────────────
 const BEADS = [
-  { id: "aither-router", label: "AitherRouter :8150", role: "Local Fusion Router & Tiered Model Orchestrator", pos: [0.0, 0.42, 0.35], color: "#10B981", links: ["awzeal-35b", "awzeal-mux", "awsh"], probed: true },
-  { id: "awzeal-mux", label: "awzeal-mux :8127", role: "Tier-0 Rust SIMD 1M-Neuron Gate & Parallel Mux Engine", pos: [0.0, 0.0, 0.0], color: "#A855F7", links: ["awzeal-35b", "mcpgateway", "atlas"], probed: true },
-  { id: "awzeal-35b", label: "AitherZeal-35B :8126", role: "$0 Local 35B MoE Silicon (CUDA Graph + DFlash2 + 8 Slots)", pos: [-0.85, 0.32, 0.25], color: "#38BDF8", links: ["mcpgateway", "demi"], probed: true },
-  { id: "mcpgateway", label: "MCPGateway :8182", role: "Unified MCP Router & Tool Registry", pos: [0.85, 0.28, -0.15], color: "#34D399", links: ["atlas", "pulse", "watch"], probed: true },
-  { id: "atlas", label: "AitherAtlas :8778", role: "A2A v0.3 · ecosystem_intelligence · Roadmap & Fleet PM", pos: [0.55, -0.58, 0.42], color: "#38BDF8", links: ["pulse", "watch"], probed: false },
-  { id: "pulse", label: "AitherPulse :8081", role: "A2A v0.3 · get_pain_level · Telemetry Bus", pos: [-0.48, -0.62, -0.35], color: "#F59E0B", links: ["watch"], probed: false },
-  { id: "watch", label: "AitherWatch :8082", role: "A2A v0.3 · health_check · Fleet Watchdog", pos: [0.05, 0.72, -0.45], color: "#34D399", links: ["awsh"], probed: false },
-  { id: "awsh", label: "awsh :8362/:8363", role: "Local & Remote Harness Control Daemon", pos: [-0.95, -0.25, -0.42], color: "#38BDF8", links: ["awzeal-mux"], probed: true },
-  { id: "demi", label: "Demiurge · 63 Agents", role: "Aitherium Roster + Composable aw* Bricks", pos: [0.98, -0.22, 0.38], color: "#A855F7", links: ["awzeal-mux"], probed: false },
-  { id: "aithernet-soc", label: "AitherNet SOC", role: "Autonomous SOC · 8 aw* Bricks (awdit Merkle + awseal Ed25519)", pos: [-0.72, 0.78, 0.48], color: "#FB7185", links: ["awzeal-mux", "an-milano", "mcpgateway"], probed: true },
-  { id: "an-milano", label: "OP-MILANO-SILK", role: "AitherNet IMF Dossier · Confidence 88% · Merkle 44771178", pos: [-1.18, 0.56, 0.12], color: "#F59E0B", links: ["aithernet-soc"], probed: false },
-  { id: "compute-peer", label: "Mesh Compute Peer", role: "AitherNet Universe · Configured Mesh Peer · Remote Inference Pool", pos: [0.72, 0.82, 0.32], color: "#38BDF8", links: ["awzeal-35b", "awzeal-mux"], probed: false },
-  { id: "local-node", label: "Local Workstation", role: "AitherNet Universe · Local Node · Desktop awkit-shell", pos: [1.16, 0.48, -0.36], color: "#34D399", links: ["awsh", "mcpgateway"], probed: false },
-  { id: "awmobile", label: "awmobile Android", role: "AitherNet Universe · tunnel.aitherium.com · Floating Fairy RC", pos: [-0.08, -0.88, 0.52], color: "#A855F7", links: ["awsh", "pulse"], probed: false },
+  { id: "aither-router", label: "AitherRouter", role: "Local Fusion Router & Tiered Model Orchestrator", pos: [0.0, 0.42, 0.25], color: "#34D399", links: ["awzeal-35b", "awzeal-mux", "awsh"], probed: true },
+  { id: "awzeal-mux", label: "SIMD Mux", role: "Tier-0 Rust SIMD 1M-Neuron Gate & Parallel Mux Engine", pos: [0.0, 0.0, 0.0], color: "#A855F7", links: ["awzeal-35b", "mcpgateway", "atlas"], probed: true },
+  { id: "awzeal-35b", label: "AitherZeal 35B", role: "Local 35B MoE Silicon (CUDA Graph + DFlash2 + 8 Slots)", pos: [-0.88, 0.24, 0.20], color: "#38BDF8", links: ["mcpgateway", "demi"], probed: true },
+  { id: "mcpgateway", label: "MCP Gateway", role: "Unified MCP Router & Tool Registry", pos: [0.80, 0.26, -0.15], color: "#34D399", links: ["atlas", "pulse", "watch"], probed: true },
+  { id: "atlas", label: "AitherAtlas", role: "A2A v0.3 · Ecosystem Intelligence · Roadmap & Fleet PM", pos: [0.56, -0.58, 0.34], color: "#38BDF8", links: ["pulse", "watch"], probed: false },
+  { id: "pulse", label: "AitherPulse", role: "A2A v0.3 · Fleet Telemetry Bus", pos: [-0.52, -0.62, -0.28], color: "#F5A642", links: ["watch"], probed: false },
+  { id: "watch", label: "AitherWatch", role: "A2A v0.3 · Autonomous Fleet Watchdog", pos: [0.04, 0.78, -0.32], color: "#34D399", links: ["awsh"], probed: false },
+  { id: "awsh", label: "Harness", role: "Local & Remote Harness Control Daemon", pos: [-0.94, -0.26, -0.32], color: "#38BDF8", links: ["awzeal-mux"], probed: true },
+  { id: "demi", label: "Demiurge · 63 Agents", role: "Aitherium Roster & Composable Bricks", pos: [0.92, -0.24, 0.30], color: "#A855F7", links: ["awzeal-mux"], probed: false },
+  { id: "aithernet-soc", label: "AitherNet SOC", role: "Autonomous SOC · Merkle & Ed25519 Verification", pos: [-0.74, 0.76, 0.38], color: "#F87171", links: ["awzeal-mux", "an-milano", "mcpgateway"], probed: true },
+  { id: "an-milano", label: "OP-MILANO-SILK", role: "AitherNet Dossier · Confidence 88%", pos: [-1.18, 0.50, 0.12], color: "#F5A642", links: ["aithernet-soc"], probed: false },
+  { id: "compute-peer", label: "Mesh Peer", role: "AitherNet Universe · Configured Remote Compute Pool", pos: [0.64, 0.80, 0.24], color: "#38BDF8", links: ["awzeal-35b", "awzeal-mux"], probed: false },
+  { id: "local-node", label: "Workstation", role: "AitherNet Universe · Local Workstation · Desktop Shell", pos: [1.06, 0.52, -0.26], color: "#34D399", links: ["awsh", "mcpgateway"], probed: false },
+  { id: "awmobile", label: "Aither Mobile", role: "AitherNet Universe · Floating Fairy Remote Companion", pos: [-0.08, -0.88, 0.42], color: "#A855F7", links: ["awsh", "pulse"], probed: false },
 ];
 
 // ── Live Service State & GPU Telemetry Uniforms ─────────────────────────────
@@ -217,7 +392,7 @@ const LIVE = {
   awsh62: { ok: false, data: null },
   awsh63: { ok: false, data: null },
   aithernet: null,
-  globeFeed: { online: false, source: "offline_fallback", markers: [] },
+  globeFeed: { online: false, source: "standby", markers: [] },
   universe: null,
   quietSlept: 0,
   slotLoad: 0.0,
@@ -231,12 +406,12 @@ let globePitch = 18.0;
 let selectedGlobePinId = "eu-milano-soc";
 
 const FALLBACK_GLOBE_PINS = [
-  { id: "us-east-core", label: "US-East · Aither Core", lat: 40.71, lon: -74.01, severity: "nominal", category: "mesh-node", summary: "Sovereign control plane standby (offline fallback)", source: "offline_fallback" },
-  { id: "eu-milano-soc", label: "Milano · AitherNet SOC", lat: 45.46, lon: 9.19, severity: "high", category: "osint-dossier", summary: "OP-MILANO-SILK corridor (local :8240 offline fallback)", source: "offline_fallback" },
-  { id: "us-west-spark", label: "US-West · DGX Spark GB10", lat: 37.39, lon: -122.08, severity: "nominal", category: "compute-node", summary: "121GB unified memory local inference lane", source: "offline_fallback" },
-  { id: "uk-london-relay", label: "London · AitherMesh Relay", lat: 51.51, lon: -0.13, severity: "medium", category: "telemetry", summary: "Encrypted WireGuard mesh peer monitor", source: "offline_fallback" },
-  { id: "ap-tokyo-edge", label: "Tokyo · Edge Threat Sensor", lat: 35.68, lon: 139.69, severity: "medium", category: "threat-feed", summary: "APAC OSINT watchpoint (awaiting :8240)", source: "offline_fallback" },
-  { id: "au-sydney-node", label: "Sydney · Southern Relay", lat: -33.87, lon: 151.21, severity: "nominal", category: "mesh-node", summary: "Southern hemisphere mesh health beacon", source: "offline_fallback" },
+  { id: "us-east-core", shortLabel: "US-East", label: "US-East · Aither Core", lat: 40.71, lon: -74.01, severity: "nominal", category: "mesh-node", summary: "Sovereign control plane standby", source: "standby" },
+  { id: "eu-milano-soc", shortLabel: "Milano SOC", label: "Milano · AitherNet SOC", lat: 45.46, lon: 9.19, severity: "high", category: "osint-dossier", summary: "OP-MILANO-SILK corridor (local standby feed)", source: "standby" },
+  { id: "us-west-spark", shortLabel: "US-West", label: "US-West · Compute Node", lat: 37.39, lon: -122.08, severity: "nominal", category: "compute-node", summary: "Unified-memory local inference lane", source: "standby" },
+  { id: "uk-london-relay", shortLabel: "London", label: "London · AitherMesh Relay", lat: 51.51, lon: -0.13, severity: "medium", category: "telemetry", summary: "Encrypted WireGuard mesh peer monitor", source: "standby" },
+  { id: "ap-tokyo-edge", shortLabel: "Tokyo", label: "Tokyo · Edge Sensor", lat: 35.68, lon: 139.69, severity: "medium", category: "threat-feed", summary: "APAC watchpoint (awaiting live feed)", source: "standby" },
+  { id: "au-sydney-node", shortLabel: "Sydney", label: "Sydney · Southern Relay", lat: -33.87, lon: 151.21, severity: "nominal", category: "mesh-node", summary: "Southern hemisphere mesh health beacon", source: "standby" },
 ];
 const GLOBE_CONTINENTS = [
   [[60,-140],[68,-100],[50,-60],[25,-80],[15,-90],[30,-118],[48,-125]],
@@ -261,7 +436,10 @@ function setScene(i) {
   targetScene = idx;
   for (let k = 0; k < 10; k++) {
     const btn = document.getElementById("sc" + k);
-    if (btn) btn.classList.toggle("active", k === idx);
+    if (btn) {
+      btn.classList.toggle("active", k === idx);
+      btn.setAttribute("aria-selected", String(k === idx));
+    }
   }
   renderInspector(false);
   if (audioState.on) updatePadChord(idx);
@@ -271,8 +449,8 @@ function toggleBeads() {
   showBeads = !showBeads;
   const btn = document.getElementById("beadBtn");
   if (btn) {
-    btn.textContent = "Beads: " + (showBeads ? "ON" : "OFF");
     btn.classList.toggle("active", showBeads);
+    btn.setAttribute("aria-pressed", String(showBeads));
   }
   document.getElementById("beadLayer").style.display = showBeads ? "block" : "none";
 }
@@ -281,11 +459,21 @@ function toggleGlobe() {
   showGlobe = !showGlobe;
   const btn = document.getElementById("globeBtn");
   if (btn) {
-    btn.textContent = "🌐 Planet Earth: " + (showGlobe ? "ON" : "OFF");
     btn.classList.toggle("active", showGlobe);
+    btn.setAttribute("aria-pressed", String(showGlobe));
   }
   const gl = document.getElementById("globeLayer");
   if (gl) gl.style.display = showGlobe ? "block" : "none";
+}
+
+function togglePause() {
+  paused = !paused;
+  const btn = document.getElementById("pauseBtn");
+  if (btn) {
+    btn.textContent = paused ? "Resume" : "Pause";
+    btn.classList.toggle("active", paused);
+    btn.setAttribute("aria-pressed", String(paused));
+  }
 }
 
 // ── Procedural WebAudio Ambient Score (80 BPM double-beat + harmonic pad) ───
@@ -441,20 +629,39 @@ function toggleAudio() {
     }
     audioState.on = true;
     btn.classList.add("audio-on");
-    btn.textContent = "♪ Audio: ON (80 BPM)";
+    btn.setAttribute("aria-pressed", "true");
+    btn.textContent = "Audio: 80 BPM";
   } else {
     audioState.on = false;
     stopAudioEngine();
     btn.classList.remove("audio-on");
-    btn.textContent = "♪ Audio";
+    btn.setAttribute("aria-pressed", "false");
+    btn.textContent = "Audio";
+  }
+}
+
+function cycleSelectedBead(delta) {
+  const idx = BEADS.findIndex((b) => b.id === selectedBeadId);
+  const next = BEADS[(Math.max(0, idx) + delta + BEADS.length) % BEADS.length];
+  if (next) {
+    selectBead(next.id);
+    const el = beadEls.get(next.id);
+    if (el) el.focus({ preventScroll: true });
   }
 }
 
 window.addEventListener("keydown", (e) => {
   if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
   if (e.key >= "0" && e.key <= "9") setScene(Number(e.key));
-  if (e.code === "Space") { e.preventDefault(); paused = !paused; }
+  if (e.code === "Space" && !e.target?.closest?.("button, [role='button'], summary")) {
+    e.preventDefault();
+    togglePause();
+  }
+  if (e.key === "ArrowRight") { e.preventDefault(); cycleSelectedBead(1); }
+  if (e.key === "ArrowLeft") { e.preventDefault(); cycleSelectedBead(-1); }
+  if (e.key === "Escape") { setInspectorOutput(""); }
   if (e.key.toLowerCase() === "c") { yaw = 0; pitch = 0.18; zoom = 1.0; globeYaw = -22; globePitch = 18; }
+  if (e.key.toLowerCase() === "b") toggleBeads();
   if (e.key.toLowerCase() === "g") toggleGlobe();
   if (e.key.toLowerCase() === "m") toggleAudio();
 });
@@ -495,24 +702,34 @@ const beadEls = new Map();
 for (const b of BEADS) {
   const el = document.createElement("div");
   el.className = "bead-node";
+  el.setAttribute("role", "button");
+  el.setAttribute("tabindex", "0");
+  el.setAttribute("aria-pressed", String(b.id === selectedBeadId));
+  el.title = `${b.label} — ${b.role}`;
   if (b.id === selectedBeadId) el.classList.add("selected");
   const dot = document.createElement("span");
   dot.className = "bead-dot";
   dot.dataset.dotFor = b.id;
   dot.style.background = b.color;
-  dot.style.boxShadow = `0 0 10px ${b.color}`;
+  dot.style.boxShadow = `0 0 8px ${b.color}`;
   const lbl = document.createElement("span");
   lbl.textContent = b.label;
   el.appendChild(dot);
   el.appendChild(lbl);
   if (b.probed) {
     const tag = document.createElement("span");
-    tag.className = "bead-tag";
+    tag.className = "bead-tag standby";
     tag.dataset.tagFor = b.id;
-    tag.textContent = "POLL";
+    tag.textContent = "Standby";
     el.appendChild(tag);
   }
   el.onclick = () => selectBead(b.id);
+  el.onkeydown = (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      selectBead(b.id);
+    }
+  };
   beadLayer.appendChild(el);
   beadEls.set(b.id, el);
 }
@@ -521,7 +738,9 @@ function selectBead(id) {
   selectedBeadId = id;
   shockwave = Math.max(shockwave, 0.55);
   for (const [bid, el] of beadEls.entries()) {
-    el.classList.toggle("selected", bid === id);
+    const on = bid === id;
+    el.classList.toggle("selected", on);
+    el.setAttribute("aria-pressed", String(on));
   }
   renderInspector(true);
 }
@@ -532,12 +751,12 @@ function setBeadVisualState(id, state, tagText) {
   if (!el || !bead) return;
   el.classList.toggle("live", state === "up");
   el.classList.toggle("warn", state === "warn");
-  el.classList.toggle("offline", state === "down");
+  el.classList.toggle("offline", state === "down" || state === "standby");
   const dot = el.querySelector(`[data-dot-for="${id}"]`);
   if (dot) {
-    const dotCol = state === "down" ? "#FB7185" : (state === "warn" ? "#F59E0B" : bead.color);
+    const dotCol = state === "down" ? "#f87171" : (state === "warn" ? "#f5a642" : (state === "standby" ? "#7b8ba1" : bead.color));
     dot.style.background = dotCol;
-    dot.style.boxShadow = `0 0 12px ${dotCol}`;
+    dot.style.boxShadow = state === "standby" ? "none" : `0 0 8px ${dotCol}`;
   }
   let tag = el.querySelector(`[data-tag-for="${id}"]`);
   if (!tag) {
@@ -603,7 +822,8 @@ function renderInspector(clearOutput = false) {
 
   if (clearOutput) setInspectorOutput("");
   if (titleEl) titleEl.textContent = `${b.label} · ${SCENE_NAMES[targetScene]}`;
-  if (textEl) textEl.textContent = `${b.role} — connected threads: ${b.links.join(", ")}`;
+  const linkLabels = b.links.map((id) => BEADS.find((x) => x.id === id)?.label || id).join(" · ");
+  if (textEl) textEl.textContent = `${b.role} — connected to ${linkLabels}`;
 
   let stClass = "up";
   let stText = "MESH";
@@ -616,19 +836,19 @@ function renderInspector(clearOutput = false) {
     if (LIVE.router.ok && LIVE.router.data) {
       const d = LIVE.router.data;
       stClass = "up";
-      stText = "LIVE :8150";
+      stText = "LIVE";
       metrics = [
         `service: ${d.service || "AitherRouter"} · preset: ${d.preset || "sovereign"}`,
         `status: ${d.status || "healthy"} · endpoint: http://127.0.0.1:8150/health`,
       ].join("\n");
     } else {
-      stClass = "warn";
-      stText = "OFFLINE FALLBACK";
-      metrics = "http://127.0.0.1:8150/health offline — running in clean local BeadSpace standby mode.";
+      stClass = "standby";
+      stText = "STANDBY";
+      metrics = "Local router standby (http://127.0.0.1:8150/health) — running clean local BeadSpace field.";
     }
     if (actionsEl) {
-      addActionButton(actionsEl, "↻ Refresh :8150", "", () => void pollHealth());
-      addActionButton(actionsEl, "🌐 Toggle Planet Earth", "", () => toggleGlobe());
+      addActionButton(actionsEl, "Refresh", "", () => void pollHealth());
+      addActionButton(actionsEl, "Toggle Earth", "", () => toggleGlobe());
     }
   } else if (b.id === "awzeal-mux") {
     if (LIVE.mux.ok && LIVE.mux.data) {
@@ -645,14 +865,14 @@ function renderInspector(clearOutput = false) {
         `tier0_gate: evaluated=${(t0.total_evaluated || 0).toLocaleString()} · skipped=${(t0.total_skipped || 0).toLocaleString()} · last=${Math.round(t0.last_bench_nps || 0).toLocaleString()} n/s (${t0.last_bench_ms ?? "?"} ms)`,
       ].join("\n");
     } else {
-      stClass = "down";
-      stText = "UNREACHABLE";
-      metrics = "http://127.0.0.1:8127/health unreachable — Rust SIMD Gate & Mux offline.";
+      stClass = "standby";
+      stText = "STANDBY";
+      metrics = "Local Rust SIMD Gate & Mux in standby (http://127.0.0.1:8127/health).";
     }
     if (actionsEl) {
-      addActionButton(actionsEl, "⚡ Fire 1M-Neuron SIMD Gate", "fire", () => void fire1MNeurons());
-      addActionButton(actionsEl, "✦ Run Live Mux Sweep", "violet", () => void runLiveMuxSweep());
-      addActionButton(actionsEl, "↻ Refresh", "", () => void pollHealth());
+      addActionButton(actionsEl, "SIMD Gate", "fire", () => void fire1MNeurons());
+      addActionButton(actionsEl, "Mux Sweep", "violet", () => void runLiveMuxSweep());
+      addActionButton(actionsEl, "Refresh", "", () => void pollHealth());
     }
   } else if (b.id === "awzeal-35b") {
     if (LIVE.zeal.ok && LIVE.zeal.data) {
@@ -669,14 +889,14 @@ function renderInspector(clearOutput = false) {
           : `gpu_weights: ${d.gpu_weights_gib ?? "?"} GiB`,
       ].join("\n");
     } else {
-      stClass = "down";
-      stText = "UNREACHABLE";
-      metrics = "http://127.0.0.1:8126/health unreachable — local AitherZeal-35B daemon offline.";
+      stClass = "standby";
+      stText = "STANDBY";
+      metrics = "Local AitherZeal 35B daemon in standby (http://127.0.0.1:8126/health).";
     }
     if (actionsEl) {
-      addActionButton(actionsEl, "↻ Refresh :8126", "", () => void pollHealth());
-      addActionButton(actionsEl, "✦ Run Live Mux Sweep", "violet", () => void runLiveMuxSweep());
-      if (hasDeskShell) addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+      addActionButton(actionsEl, "Refresh", "", () => void pollHealth());
+      addActionButton(actionsEl, "Mux Sweep", "violet", () => void runLiveMuxSweep());
+      if (hasDeskShell) addActionButton(actionsEl, "Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
     }
   } else if (b.id === "mcpgateway") {
     if (LIVE.mcp.ok && LIVE.mcp.data) {
@@ -691,15 +911,15 @@ function renderInspector(clearOutput = false) {
         `backends: ${checked} checked · primary_ok=${be.primary_ok ?? "?"} · unreachable=${unreach.length}${unreach.length ? " (" + unreach.join(", ") + ")" : ""}`,
       ].join("\n");
     } else {
-      stClass = "down";
-      stText = "UNREACHABLE";
-      metrics = "http://127.0.0.1:8182/health unreachable — AitherMCPGateway offline.";
+      stClass = "standby";
+      stText = "STANDBY";
+      metrics = "Aither MCP Gateway in standby (http://127.0.0.1:8182/health).";
     }
     if (actionsEl) {
-      addActionButton(actionsEl, "↻ Refresh :8182", "", () => void pollHealth());
+      addActionButton(actionsEl, "Refresh", "", () => void pollHealth());
       if (hasDeskShell) {
-        addActionButton(actionsEl, "⌘ Swarm UI", "", () => runDeskCmd("shell.swarm", "Swarm UI"));
-        addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+        addActionButton(actionsEl, "Swarm UI", "", () => runDeskCmd("shell.swarm", "Swarm UI"));
+        addActionButton(actionsEl, "Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
       }
     }
   } else if (b.id === "awsh") {
@@ -709,37 +929,37 @@ function renderInspector(clearOutput = false) {
     const upAny = LIVE.awsh62.ok || LIVE.awsh63.ok;
     const h62List = Array.isArray(LIVE.awsh62.data?.harnesses_installed) ? LIVE.awsh62.data.harnesses_installed.length : 0;
     const h63List = Array.isArray(LIVE.awsh63.data?.harnesses_installed) ? LIVE.awsh63.data.harnesses_installed.length : 0;
-    stClass = !upAny ? "down" : (LIVE.awsh62.ok && LIVE.awsh63.ok ? "up" : "warn");
-    stText = upAny ? `${total} SESSIONS` : "UNREACHABLE";
+    stClass = !upAny ? "standby" : (LIVE.awsh62.ok && LIVE.awsh63.ok ? "up" : "warn");
+    stText = upAny ? `${total} SESSIONS` : "STANDBY";
     const remoteUrl = String(
       LIVE.awsh62.data?.tunnel_url || LIVE.awsh63.data?.tunnel_url || "https://app.aitherium.com/remote"
     ).trim();
     metrics = [
-      `primary :8362 -> ${LIVE.awsh62.ok ? `UP (${s62} sessions · ${h62List} harnesses)` : "UNREACHABLE"}`,
-      `secondary :8363 -> ${LIVE.awsh63.ok ? `UP (${s63} sessions · ${h63List} harnesses)` : "UNREACHABLE"}`,
+      `primary daemon -> ${LIVE.awsh62.ok ? `UP (${s62} sessions · ${h62List} harnesses)` : "standby (:8362)"}`,
+      `secondary daemon -> ${LIVE.awsh63.ok ? `UP (${s63} sessions · ${h63List} harnesses)` : "standby (:8363)"}`,
       `total live sessions: ${total} · remote: ${remoteUrl}`,
     ].join("\n");
     if (actionsEl) {
-      addActionButton(actionsEl, "↗ Open Remote Control", "violet", () => openExternalTarget(remoteUrl));
+      addActionButton(actionsEl, "Remote Control", "violet", () => openExternalTarget(remoteUrl));
       if (hasDeskShell) {
-        addActionButton(actionsEl, "⚡ Harness Cockpit", "", () => runDeskCmd("shell.harness", "Harness Cockpit"));
-        addActionButton(actionsEl, "☽ Quiet Status", "", () => runDeskCmd("aw.quiet.status", "Quiet Status"));
-        addActionButton(actionsEl, "⚡ Scream Check", "fire", () => runDeskCmd("aw.quiet.scream", "Scream Check"));
+        addActionButton(actionsEl, "Harness Cockpit", "", () => runDeskCmd("shell.harness", "Harness Cockpit"));
+        addActionButton(actionsEl, "Quiet Status", "", () => runDeskCmd("aw.quiet.status", "Quiet Status"));
+        addActionButton(actionsEl, "Scream Check", "fire", () => runDeskCmd("aw.quiet.scream", "Scream Check"));
       }
-      addActionButton(actionsEl, "↻ Refresh", "", () => void pollHealth());
+      addActionButton(actionsEl, "Refresh", "", () => void pollHealth());
     }
   } else {
-    stClass = LIVE.alertLevel > 0.2 ? "warn" : "up";
+    stClass = LIVE.alertLevel > 0.5 ? "warn" : "up";
     stText = "CONSTELLATION";
     metrics = `Mesh node ${b.label} · linked to ${b.links.join(", ")}\nSlot load: ${Math.round(LIVE.slotLoad * 100)}% · Fleet alert level: ${Math.round(LIVE.alertLevel * 100)}%`;
     if (actionsEl) {
       if (hasDeskShell) {
-        if (b.id === "atlas") addActionButton(actionsEl, "◈ Open Atlas PM", "", () => runDeskCmd("spirit.atlas", "Atlas PM"));
-        if (b.id === "pulse") addActionButton(actionsEl, "♡ Open Pulse Live", "", () => runDeskCmd("app.pulse", "Pulse Live"));
-        if (b.id === "watch") addActionButton(actionsEl, "✦ Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
-        if (b.id === "demi") addActionButton(actionsEl, "✦ Demiurge Forge", "", () => runDeskCmd("spirit.demiurge", "Demiurge"));
+        if (b.id === "atlas") addActionButton(actionsEl, "Open Atlas PM", "", () => runDeskCmd("spirit.atlas", "Atlas PM"));
+        if (b.id === "pulse") addActionButton(actionsEl, "Open Pulse Live", "", () => runDeskCmd("app.pulse", "Pulse Live"));
+        if (b.id === "watch") addActionButton(actionsEl, "Mission Control", "", () => runDeskCmd("app.cmdctr", "Mission Control"));
+        if (b.id === "demi") addActionButton(actionsEl, "Demiurge Forge", "", () => runDeskCmd("spirit.demiurge", "Demiurge"));
       }
-      addActionButton(actionsEl, "↻ Refresh Fleet", "", () => void pollHealth());
+      addActionButton(actionsEl, "Refresh Fleet", "", () => void pollHealth());
     }
   }
 
@@ -772,12 +992,14 @@ function syncGlobePinElements() {
       globePinEls.delete(id);
     }
   }
-  const sevCol = { critical: "#FB7185", high: "#F97316", medium: "#FACC15", nominal: "#10B981" };
+  const sevCol = { critical: "#f87171", high: "#f5a642", medium: "#38bdf8", nominal: "#34d399" };
   for (const m of markers) {
     let el = globePinEls.get(m.id);
     if (!el) {
       el = document.createElement("div");
-      el.className = "bead-node";
+      el.className = "bead-node globe-pin";
+      el.setAttribute("role", "button");
+      el.setAttribute("tabindex", "0");
       el.dataset.globePin = m.id;
       const dot = document.createElement("span");
       dot.className = "bead-dot";
@@ -785,14 +1007,23 @@ function syncGlobePinElements() {
       el.appendChild(dot);
       el.appendChild(lbl);
       el.onclick = () => selectGlobePin(m.id);
+      el.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          selectGlobePin(m.id);
+        }
+      };
       globeLayer.appendChild(el);
       globePinEls.set(m.id, el);
     }
-    const col = sevCol[m.severity] || "#38BDF8";
+    const col = sevCol[m.severity] || "#38bdf8";
     el.firstChild.style.background = col;
-    el.firstChild.style.boxShadow = `0 0 10px ${col}`;
-    el.lastChild.textContent = m.label;
-    el.classList.toggle("selected", m.id === selectedGlobePinId);
+    el.firstChild.style.boxShadow = `0 0 8px ${col}`;
+    el.lastChild.textContent = m.shortLabel || m.label;
+    el.title = `${m.label} — ${m.summary || ""}`;
+    const isSel = m.id === selectedGlobePinId;
+    el.classList.toggle("selected", isSel);
+    el.setAttribute("aria-pressed", String(isSel));
   }
 }
 
@@ -815,7 +1046,7 @@ function selectGlobePin(pinId) {
   if (metricsEl) {
     metricsEl.textContent =
       `coords: ${Number(pin.lat).toFixed(2)}°, ${Number(pin.lon).toFixed(2)}° · category: ${pin.category}\n` +
-      `feed: ${LIVE.globeFeed.source} (${LIVE.globeFeed.online ? "LIVE :8240" : "OFFLINE FALLBACK"})`;
+      `feed: ${LIVE.globeFeed.source} (${LIVE.globeFeed.online ? "live" : "standby"})`;
   }
 }
 
@@ -834,14 +1065,16 @@ async function pollAitherNetGlobe() {
     const lat = Number(it.lat ?? it.latitude);
     const lon = Number(it.lon ?? it.lng ?? it.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const fullLabel = String(it.label || it.title || it.name || `Beacon #${i + 1}`).slice(0, 36);
     parsed.push({
       id: String(it.id || `an-${i}`),
-      label: String(it.label || it.title || it.name || `Threat #${i + 1}`).slice(0, 36),
+      shortLabel: fullLabel.split("·")[0].trim().slice(0, 18),
+      label: fullLabel,
       lat: Math.max(-90, Math.min(90, lat)),
       lon: ((lon + 180) % 360) - 180,
       severity: String(it.severity || it.level || "medium").toLowerCase(),
       category: String(it.category || it.kind || "osint"),
-      summary: String(it.summary || it.description || "Live AitherNet :8240 alert").slice(0, 140),
+      summary: String(it.summary || it.description || "Live AitherNet beacon").slice(0, 140),
       source: "aithernet:8240",
     });
   }
@@ -850,7 +1083,7 @@ async function pollAitherNetGlobe() {
   } else {
     LIVE.globeFeed = {
       online: Boolean(healthRes.ok),
-      source: healthRes.ok ? "aithernet:8240" : "offline_fallback",
+      source: healthRes.ok ? "aithernet:8240" : "standby",
       markers: FALLBACK_GLOBE_PINS.map((m) => ({ ...m })),
     };
   }
@@ -874,14 +1107,14 @@ async function probeJson(url, timeoutMs = 1800) {
 }
 
 async function pollHealth() {
-  // Poll local Router (:8150) & AitherNet (:8240) alongside awzeal-mux/zeal/awsh with clean offline fallback
+  if (document.hidden) return;
+  // Poll local Router (:8150) & AitherNet (:8240) alongside awzeal-mux/zeal/awsh with calm standby fallback
   const [snapRes, routerRes] = await Promise.all([
     probeJson(`${MUX_BASE}/v1/c2/snapshot`, 2400),
     probeJson(`${ROUTER_BASE}/health`, 1400),
   ]);
   void pollAitherNetGlobe();
   LIVE.router = routerRes;
-  setBeadVisualState("aither-router", routerRes.ok ? "up" : "warn", routerRes.ok ? "LIVE :8150" : "STANDBY");
   let muxRes, zealRes, mcpRes, h62, h63, atlasRes;
   if (snapRes.ok && snapRes.data && snapRes.data.ok) {
     const s = snapRes.data;
@@ -928,12 +1161,28 @@ async function pollHealth() {
   LIVE.awsh62 = h62;
   LIVE.awsh63 = h63;
 
+  const awshUp = Boolean(h62.ok || h63.ok);
+  const liveServices =
+    (routerRes.ok ? 1 : 0) +
+    (muxRes.ok ? 1 : 0) +
+    (zealRes.ok ? 1 : 0) +
+    (mcpRes.ok ? 1 : 0) +
+    (awshUp ? 1 : 0) +
+    (LIVE.globeFeed.online ? 1 : 0);
+  const standbyMode = liveServices === 0;
+  const offlineState = standbyMode ? "standby" : "down";
+  const offlineLabel = standbyMode ? "Standby" : "Offline";
+
+  setBeadVisualState("aither-router", routerRes.ok ? "up" : "standby", routerRes.ok ? "Live" : "Standby");
+
   if (atlasRes && atlasRes.ok) {
-    setBeadVisualState("atlas", "up", "A2A 0.3");
+    setBeadVisualState("atlas", "up", "A2A");
   }
   if (LIVE.aithernet) {
     const anUp = LIVE.aithernet.state === "active";
-    setBeadVisualState("aithernet-soc", anUp ? "up" : "warn", anUp ? "SOC LIVE" : "SLEEPING");
+    setBeadVisualState("aithernet-soc", anUp ? "up" : "standby", anUp ? "Live" : "Sleeping");
+  } else {
+    setBeadVisualState("aithernet-soc", "standby", "Standby");
   }
 
   let unreachableCount = 0;
@@ -945,10 +1194,10 @@ async function pollHealth() {
     muxSlots = Number(comp.slots_active ?? 0);
     muxTotal = Math.max(1, Number(comp.slots_total ?? 8));
     const st = muxRes.data.upstream_ok === false ? "warn" : (muxSlots >= muxTotal - 1 ? "warn" : "up");
-    setBeadVisualState("awzeal-mux", st, `LIVE ${muxSlots}/${muxTotal}`);
+    setBeadVisualState("awzeal-mux", st, `${muxSlots}/${muxTotal}`);
   } else {
     unreachableCount++;
-    setBeadVisualState("awzeal-mux", "down", "OFFLINE");
+    setBeadVisualState("awzeal-mux", offlineState, offlineLabel);
   }
 
   let zealSlots = 0;
@@ -958,48 +1207,53 @@ async function pollHealth() {
     setBeadVisualState("awzeal-35b", st, `${zealSlots}/8${zealRes.data.dflash2_ready ? " · DF2" : ""}`);
   } else {
     unreachableCount++;
-    setBeadVisualState("awzeal-35b", "down", "OFFLINE");
+    setBeadVisualState("awzeal-35b", offlineState, offlineLabel);
   }
 
   if (mcpRes.ok && mcpRes.data) {
     const be = mcpRes.data.backends || {};
     const bad = Array.isArray(be.unreachable) ? be.unreachable.length : 0;
     const st = bad > 0 || mcpRes.data.status !== "healthy" ? "warn" : "up";
-    setBeadVisualState("mcpgateway", st, `${be.checked ?? "?"} BE${bad ? ` · ${bad}!` : ""}`);
+    setBeadVisualState("mcpgateway", st, `${be.checked ?? "?"} tools${bad ? ` · ${bad}!` : ""}`);
   } else {
     unreachableCount++;
-    setBeadVisualState("mcpgateway", "down", "OFFLINE");
+    setBeadVisualState("mcpgateway", offlineState, offlineLabel);
   }
 
   const s62 = h62.ok ? (Array.isArray(h62.data?.sessions) ? h62.data.sessions.length : Number(h62.data?.sessions || 0)) : 0;
   const s63 = h63.ok ? (Array.isArray(h63.data?.sessions) ? h63.data.sessions.length : Number(h63.data?.sessions || 0)) : 0;
-  if (h62.ok || h63.ok) {
+  if (awshUp) {
     setBeadVisualState("awsh", (h62.ok && h63.ok) ? "up" : "warn", `${s62 + s63}s`);
   } else {
     unreachableCount++;
-    setBeadVisualState("awsh", "down", "OFFLINE");
+    setBeadVisualState("awsh", offlineState, offlineLabel);
   }
 
   const activeSlots = zealRes.ok ? zealSlots : muxSlots;
   LIVE.slotLoad = Math.max(0, Math.min(1, activeSlots / 8));
-  LIVE.alertLevel = Math.max(0, Math.min(1, unreachableCount / 4));
+  LIVE.alertLevel = standbyMode ? 0 : Math.max(0, Math.min(1, unreachableCount / 4));
 
   const pulseEl = document.getElementById("titlePulse");
   if (pulseEl) {
-    const col = LIVE.alertLevel > 0.2 ? "#FB7185" : (LIVE.slotLoad > 0.6 ? "#F59E0B" : "#38BDF8");
+    const col = LIVE.alertLevel > 0.2 ? "#F87171" : (LIVE.slotLoad > 0.6 ? "#F5A642" : "#38BDF8");
     pulseEl.style.background = col;
-    pulseEl.style.boxShadow = `0 0 12px ${col}`;
+    pulseEl.style.boxShadow = `0 0 10px ${col}`;
   }
 
-  const routerTxt = routerRes.ok ? ":8150 UP" : ":8150 STANDBY";
-  const muxTxt = muxRes.ok ? `:8127 UP (${muxSlots}/${muxTotal})` : ":8127 STANDBY";
-  const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 STANDBY";
-  const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 STANDBY";
-  const awshTxt = `awsh :8362=${h62.ok ? s62 : "STANDBY"} :8363=${h63.ok ? s63 : "STANDBY"}`;
-  const sbTxt = LIVE.globeFeed.online ? "SB :8240 LIVE" : "SB :8240 FALLBACK";
-  const quietTxt = LIVE.quietSlept ? `Quiet=${LIVE.quietSlept} slept` : "";
-  document.getElementById("muxStats").textContent =
-    `${routerTxt} · ${zealTxt} · ${awshTxt} · ${sbTxt} · ${muxTxt} · ${mcpTxt}${quietTxt ? ` · ${quietTxt}` : ""}`;
+  const muxStatsEl = document.getElementById("muxStats");
+  if (muxStatsEl) {
+    const routerTxt = routerRes.ok ? ":8150 UP" : ":8150 standby";
+    const muxTxt = muxRes.ok ? `:8127 UP (${muxSlots}/${muxTotal})` : ":8127 standby";
+    const zealTxt = zealRes.ok ? `:8126 UP (${zealSlots}/8)` : ":8126 standby";
+    const mcpTxt = mcpRes.ok ? `:8182 UP (${mcpRes.data?.backends?.checked ?? "?"} BE)` : ":8182 standby";
+    const awshTxt = `awsh :8362=${h62.ok ? s62 : "standby"} :8363=${h63.ok ? s63 : "standby"}`;
+    const sbTxt = LIVE.globeFeed.online ? "AitherNet :8240 live" : "AitherNet standby";
+    const quietTxt = LIVE.quietSlept ? ` · ${LIVE.quietSlept} quiet` : "";
+    muxStatsEl.title = `${routerTxt} · ${zealTxt} · ${awshTxt} · ${sbTxt} · ${muxTxt} · ${mcpTxt}${quietTxt}`;
+    muxStatsEl.textContent = standbyMode
+      ? "Local standby · interactive field ready"
+      : `${liveServices}/6 services online · ${activeSlots}/8 slots active${quietTxt}`;
+  }
 
   renderInspector(false);
 }
@@ -1008,7 +1262,7 @@ pollHealth();
 
 async function fire1MNeurons() {
   const btn = document.getElementById("fireBtn");
-  if (btn) btn.textContent = "⚡ Scanning 1,000,000 Neurons…";
+  if (btn) btn.textContent = "Scanning 1M…";
   shockwave = 1.0;
   if (audioState.on && audioState.ctx && audioState.master) {
     triggerHeartbeat(audioState.ctx, audioState.master, audioState.ctx.currentTime + 0.01, 1.5);
@@ -1022,26 +1276,26 @@ async function fire1MNeurons() {
     const d = await r.json();
     shockwave = 1.35;
     setInspectorOutput(
-      `⚡ 1,000,000-NEURON RUST SIMD SWEEP\n` +
+      `1,000,000-NEURON RUST SIMD SWEEP\n` +
       `${d.elapsed_ms} ms (${Math.round(d.neurons_per_sec).toLocaleString()} neurons/sec) · ` +
       `${d.skipped_count.toLocaleString()} skipped (${d.skip_pct}% GPU calls saved) · ` +
       `${d.woken_count} anomalies woken · ${d.arena_fp16_equiv_mb} MB fp16 arena.`
     );
     pollHealth();
   } catch {
-    setInspectorOutput("Could not reach http://127.0.0.1:8127/v1/neurons/gate — triggered local visual shockwave.");
+    setInspectorOutput("Local SIMD gate in standby — triggered visual field shockwave.");
   } finally {
-    if (btn) btn.textContent = "⚡ Fire 1M-Neuron Rust SIMD Gate";
+    if (btn) btn.textContent = "SIMD Gate";
   }
 }
 
 async function runLiveMuxSweep() {
   const btn = document.getElementById("sweepBtn");
-  if (btn) { btn.disabled = true; btn.textContent = "✦ Running Mux Sweep…"; }
+  if (btn) { btn.disabled = true; btn.textContent = "Sweeping…"; }
   shockwave = 0.85;
-  setInspectorOutput("Step 1/3: POST /v1/mux/seed …");
+  setInspectorOutput("Step 1/3: Seeding mux branch context…");
   try {
-    const liveContext = `AitherOS live snapshot: awzeal-mux=${LIVE.mux.ok ? "UP" : "DOWN"}, AitherZeal-35B=${LIVE.zeal.ok ? `UP (${LIVE.zeal.data?.active_slots ?? 0}/8 slots)` : "DOWN"}, MCPGateway=${LIVE.mcp.ok ? `UP (${LIVE.mcp.data?.backends?.checked ?? "?"} backends)` : "DOWN"}, awsh :8362=${LIVE.awsh62.ok ? LIVE.awsh62.data?.sessions ?? 0 : "DOWN"}, :8363=${LIVE.awsh63.ok ? LIVE.awsh63.data?.sessions ?? 0 : "DOWN"}.`;
+    const liveContext = `AitherOS live snapshot: awzeal-mux=${LIVE.mux.ok ? "UP" : "STANDBY"}, AitherZeal-35B=${LIVE.zeal.ok ? `UP (${LIVE.zeal.data?.active_slots ?? 0}/8 slots)` : "STANDBY"}, MCPGateway=${LIVE.mcp.ok ? `UP (${LIVE.mcp.data?.backends?.checked ?? "?"} backends)` : "STANDBY"}, awsh=${LIVE.awsh62.ok ? LIVE.awsh62.data?.sessions ?? 0 : 0}/${LIVE.awsh63.ok ? LIVE.awsh63.data?.sessions ?? 0 : 0}.`;
     const seedResp = await fetch(`${MUX_BASE}/v1/mux/seed`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1050,7 +1304,7 @@ async function runLiveMuxSweep() {
     const seed = await seedResp.json();
     if (!seed || seed.ok === false) throw new Error(seed?.error || "seed failed");
 
-    setInspectorOutput(`Step 2/3: POST /v1/mux/fork_slice (slot ${seed.slot}, prefill ${seed.prefill_ms} ms) …`);
+    setInspectorOutput(`Step 2/3: Forking slice (slot ${seed.slot}, prefill ${seed.prefill_ms} ms)…`);
     const forkResp = await fetch(`${MUX_BASE}/v1/mux/fork_slice`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1066,7 +1320,7 @@ async function runLiveMuxSweep() {
     const branches = Array.isArray(fork?.branches) ? fork.branches : [];
     const findings = branches.map((br) => `[${br.id || "branch"}] ${String(br.text || br.output || "").trim()}`).filter(Boolean);
 
-    setInspectorOutput(`Step 3/3: POST /v1/mux/join (${branches.length} branches · ${Math.round(fork?.agg_decode_tps || 0)} tok/s) …`);
+    setInspectorOutput(`Step 3/3: Joining ${branches.length} branches (${Math.round(fork?.agg_decode_tps || 0)} tok/s)…`);
     const joinResp = await fetch(`${MUX_BASE}/v1/mux/join`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1080,14 +1334,54 @@ async function runLiveMuxSweep() {
     shockwave = 1.25;
     const synth = String(joined?.synthesis || joined?.text || findings.join(" | ") || "(empty synthesis)").trim();
     setInspectorOutput(
-      `✦ LIVE MUX SWEEP COMPLETE (seed ${seed.prefill_ms ?? "?"} ms · fork ${Math.round(fork?.agg_decode_tps || 0)} tok/s · join ${Math.round(joined?.decode_tps || 0)} tok/s)\n` +
+      `LIVE MUX SWEEP COMPLETE (seed ${seed.prefill_ms ?? "?"} ms · fork ${Math.round(fork?.agg_decode_tps || 0)} tok/s · join ${Math.round(joined?.decode_tps || 0)} tok/s)\n` +
       synth
     );
     pollHealth();
   } catch (err) {
-    setInspectorOutput(`Mux sweep failed: ${err && err.message ? err.message : String(err)}`);
+    setInspectorOutput(`Mux sweep unavailable in standby: ${err && err.message ? err.message : String(err)}`);
   } finally {
-    if (btn) { btn.disabled = false; btn.textContent = "✦ Run Live Mux Sweep"; }
+    if (btn) { btn.disabled = false; btn.textContent = "Mux Sweep"; }
+  }
+}
+
+function resolveLabelOverlaps(items, bounds, padX = 10, padY = 8, iterations = 12) {
+  for (const it of items) {
+    it.px = Math.max(bounds.minX + it.hw, Math.min(bounds.maxX - it.hw, it.px));
+    it.py = Math.max(bounds.minY + it.hh, Math.min(bounds.maxY - it.hh, it.py));
+  }
+  for (let step = 0; step < iterations; step++) {
+    let moved = false;
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i], b = items[j];
+        const dx = b.px - a.px;
+        const dy = b.py - a.py;
+        const minDx = a.hw + b.hw + padX;
+        const minDy = a.hh + b.hh + padY;
+        const ox = minDx - Math.abs(dx);
+        const oy = minDy - Math.abs(dy);
+        if (ox > 0 && oy > 0) {
+          moved = true;
+          if (oy <= ox * 1.15) {
+            const dir = dy === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dy);
+            const push = oy * 0.54;
+            a.py -= dir * push;
+            b.py += dir * push;
+          } else {
+            const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
+            const push = ox * 0.54;
+            a.px -= dir * push;
+            b.px += dir * push;
+          }
+          a.px = Math.max(bounds.minX + a.hw, Math.min(bounds.maxX - a.hw, a.px));
+          a.py = Math.max(bounds.minY + a.hh, Math.min(bounds.maxY - a.hh, a.py));
+          b.px = Math.max(bounds.minX + b.hw, Math.min(bounds.maxX - b.hw, b.px));
+          b.py = Math.max(bounds.minY + b.hh, Math.min(bounds.maxY - b.hh, b.py));
+        }
+      }
+    }
+    if (!moved) break;
   }
 }
 
@@ -1098,8 +1392,12 @@ function project3D(p, w, h) {
   const cp = Math.cos(pitch), sp = Math.sin(pitch);
   const ry = y * cp - rz * sp, fz = y * sp + rz * cp;
   const dist = 3.2 / zoom - fz;
-  const scale = (Math.min(w, h) * 0.62) / Math.max(0.4, dist);
-  return [w * 0.5 + rx * scale, h * 0.5 - ry * scale, dist];
+  const dual = showBeads && showGlobe;
+  const centerX = dual ? w * 0.34 : w * 0.5;
+  const centerY = h * 0.44;
+  const span = dual ? Math.min(w * 0.54, h * 0.80) : Math.min(w, h);
+  const scale = (span * (dual ? 0.56 : 0.60)) / Math.max(0.4, dist);
+  return [centerX + rx * scale, centerY - ry * scale, dist];
 }
 
 function projectGlobePoint(latDeg, lonDeg, cx, cy, r) {
@@ -1119,14 +1417,17 @@ function renderPlanetEarth(w, h) {
     for (const el of globePinEls.values()) el.style.display = "none";
     return;
   }
-  if (!paused && !dragging) globeYaw = ((globeYaw + 0.14 + 180) % 360) - 180;
-  const cx = showBeads ? w * 0.77 : w * 0.5;
-  const cy = h * 0.52;
-  const r = Math.max(96, Math.min(w, h) * (showBeads ? 0.19 : 0.30));
+  const reduced = prefersReducedMotion();
+  if (!paused && !dragging && !reduced) globeYaw = ((globeYaw + 0.14 + 180) % 360) - 180;
+  const cx = showBeads ? w * 0.80 : w * 0.5;
+  const cy = showBeads ? h * 0.49 : h * 0.48;
+  const r = showBeads
+    ? Math.max(92, Math.min(w * 0.14, h * 0.23))
+    : Math.max(120, Math.min(w, h) * 0.29);
 
   const halo = tCtx.createRadialGradient(cx, cy, r * 0.75, cx, cy, r * 1.24);
-  halo.addColorStop(0, "rgba(16, 185, 129, 0.03)");
-  halo.addColorStop(0.78, "rgba(16, 185, 129, 0.18)");
+  halo.addColorStop(0, "rgba(52, 211, 153, 0.03)");
+  halo.addColorStop(0.78, "rgba(52, 211, 153, 0.16)");
   halo.addColorStop(1, "rgba(7, 8, 11, 0)");
   tCtx.fillStyle = halo;
   tCtx.beginPath();
@@ -1141,7 +1442,7 @@ function renderPlanetEarth(w, h) {
   tCtx.beginPath();
   tCtx.arc(cx, cy, r, 0, Math.PI * 2);
   tCtx.fill();
-  tCtx.strokeStyle = "rgba(16, 185, 129, 0.55)";
+  tCtx.strokeStyle = "rgba(52, 211, 153, 0.52)";
   tCtx.lineWidth = 1.4;
   tCtx.stroke();
 
@@ -1170,7 +1471,7 @@ function renderPlanetEarth(w, h) {
     tCtx.stroke();
   }
 
-  tCtx.strokeStyle = "rgba(16, 185, 129, 0.62)";
+  tCtx.strokeStyle = "rgba(52, 211, 153, 0.60)";
   tCtx.lineWidth = 1.3;
   for (const poly of GLOBE_CONTINENTS) {
     tCtx.beginPath();
@@ -1184,7 +1485,9 @@ function renderPlanetEarth(w, h) {
     tCtx.stroke();
   }
 
+  const sevCol = { critical: "#f87171", high: "#f5a642", medium: "#38bdf8", nominal: "#34d399" };
   const markers = LIVE.globeFeed.markers || FALLBACK_GLOBE_PINS;
+  const visiblePins = [];
   for (const m of markers) {
     const el = globePinEls.get(m.id);
     if (!el) continue;
@@ -1194,9 +1497,59 @@ function renderPlanetEarth(w, h) {
       continue;
     }
     el.style.display = "flex";
-    el.style.left = `${pt.x}px`;
-    el.style.top = `${pt.y}px`;
-    el.style.opacity = String(0.55 + Math.max(0, pt.z) * 0.45);
+    const col = sevCol[m.severity] || "#38bdf8";
+    // Surface beacon dot directly at projected lat/lon
+    tCtx.fillStyle = col;
+    tCtx.beginPath();
+    tCtx.arc(pt.x, pt.y, 3.2, 0, Math.PI * 2);
+    tCtx.fill();
+    tCtx.strokeStyle = col + "66";
+    tCtx.lineWidth = 1.2;
+    tCtx.beginPath();
+    tCtx.arc(pt.x, pt.y, 6.2, 0, Math.PI * 2);
+    tCtx.stroke();
+
+    // Bias initial label slightly outward from globe center for legibility
+    const dx = pt.x - cx;
+    const dy = pt.y - cy;
+    const d = Math.hypot(dx, dy) || 1;
+    const push = Math.min(28, r * 0.16);
+    visiblePins.push({
+      id: m.id,
+      el,
+      col,
+      ax: pt.x,
+      ay: pt.y,
+      px: pt.x + (dx / d) * push,
+      py: pt.y + (dy / d) * push,
+      z: pt.z,
+      hw: Math.max(44, (el.offsetWidth || 92) * 0.5),
+      hh: Math.max(13, (el.offsetHeight || 24) * 0.5),
+    });
+  }
+
+  if (visiblePins.length > 0) {
+    const globeBounds = {
+      minX: showBeads ? Math.max(w * 0.63, cx - r * 1.38) : 20,
+      maxX: w - 18,
+      minY: 132,
+      maxY: h - 78,
+    };
+    resolveLabelOverlaps(visiblePins, globeBounds, 10, 10, 14);
+    for (const p of visiblePins) {
+      const dist = Math.hypot(p.px - p.ax, p.py - p.ay);
+      if (dist > 8) {
+        tCtx.strokeStyle = p.col + "66";
+        tCtx.lineWidth = 1.0;
+        tCtx.beginPath();
+        tCtx.moveTo(p.ax, p.ay);
+        tCtx.lineTo(p.px, p.py);
+        tCtx.stroke();
+      }
+      p.el.style.left = `${Math.round(p.px)}px`;
+      p.el.style.top = `${Math.round(p.py)}px`;
+      p.el.style.opacity = String(0.65 + Math.max(0, p.z) * 0.35);
+    }
   }
 }
 
@@ -1207,37 +1560,61 @@ function renderBeadSpace() {
   }
   tCtx.clearRect(0, 0, w, h);
   if (showBeads) {
-    const proj = {};
+    const reduced = prefersReducedMotion();
+    const layoutItems = [];
     for (const b of BEADS) {
-      const bob = Math.sin(simTime * 1.1 + b.pos[0] * 3.0) * 0.04;
+      const bob = reduced ? 0 : Math.sin(simTime * 1.1 + b.pos[0] * 3.0) * 0.032;
       const p = project3D([b.pos[0], b.pos[1] + bob, b.pos[2]], w, h);
-      proj[b.id] = p;
       const el = beadEls.get(b.id);
-      el.style.left = `${p[0]}px`;
-      el.style.top = `${p[1]}px`;
-      el.style.opacity = sceneIdx === 0 ? "0.95" : "0.46";
+      layoutItems.push({
+        id: b.id,
+        bead: b,
+        el,
+        px: p[0],
+        py: p[1],
+        hw: Math.max(54, (el?.offsetWidth || 128) * 0.5),
+        hh: Math.max(14, (el?.offsetHeight || 28) * 0.5),
+      });
     }
-    tCtx.lineWidth = 1.25;
+    const beadBounds = {
+      minX: 18,
+      maxX: showGlobe ? Math.max(420, w * 0.625) : w - 18,
+      minY: w <= 1320 ? 142 : 112,
+      maxY: Math.max(280, h - 224),
+    };
+    resolveLabelOverlaps(layoutItems, beadBounds, 10, 9, 14);
+    const proj = {};
+    for (const it of layoutItems) {
+      proj[it.id] = [it.px, it.py];
+      if (it.el) {
+        it.el.style.left = `${Math.round(it.px)}px`;
+        it.el.style.top = `${Math.round(it.py)}px`;
+        it.el.style.opacity = sceneIdx === 0 ? "0.96" : "0.46";
+      }
+    }
+    tCtx.lineWidth = 1.2;
     for (const b of BEADS) {
       const a = proj[b.id];
       for (const lid of b.links) {
         const c = proj[lid];
         if (!c) continue;
         const grad = tCtx.createLinearGradient(a[0], a[1], c[0], c[1]);
-        grad.addColorStop(0, b.color + "88");
-        grad.addColorStop(1, LIVE.alertLevel > 0.2 ? "#FB718566" : (LIVE.slotLoad > 0.5 ? "#F59E0B66" : "#38BDF844"));
+        grad.addColorStop(0, b.color + "77");
+        grad.addColorStop(1, LIVE.alertLevel > 0.2 ? "#F8717155" : (LIVE.slotLoad > 0.5 ? "#F5A64255" : "#38BDF838"));
         tCtx.strokeStyle = grad;
         tCtx.beginPath();
         tCtx.moveTo(a[0], a[1]);
         tCtx.lineTo(c[0], c[1]);
         tCtx.stroke();
-        const u = (simTime * (0.45 + LIVE.slotLoad * 0.5) + b.pos[0] * 0.7 + 10) % 1;
-        const px = a[0] + (c[0] - a[0]) * u;
-        const py = a[1] + (c[1] - a[1]) * u;
-        tCtx.fillStyle = shockwave > 0.2 || LIVE.slotLoad > 0.5 ? "#F59E0B" : (LIVE.alertLevel > 0.2 ? "#FB7185" : "#38BDF8");
-        tCtx.beginPath();
-        tCtx.arc(px, py, 2.4 + shockwave * 2.0, 0, Math.PI * 2);
-        tCtx.fill();
+        if (!reduced) {
+          const u = (simTime * (0.45 + LIVE.slotLoad * 0.5) + b.pos[0] * 0.7 + 10) % 1;
+          const px = a[0] + (c[0] - a[0]) * u;
+          const py = a[1] + (c[1] - a[1]) * u;
+          tCtx.fillStyle = shockwave > 0.2 || LIVE.slotLoad > 0.5 ? "#F5A642" : (LIVE.alertLevel > 0.2 ? "#F87171" : "#38BDF8");
+          tCtx.beginPath();
+          tCtx.arc(px, py, 2.2 + shockwave * 1.8, 0, Math.PI * 2);
+          tCtx.fill();
+        }
       }
     }
   }
@@ -1925,6 +2302,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VSOut {
   // Perspective projection
   let dist = max(0.35, 3.2 / U.cam.z - p.z);
   var ndc = vec2<f32>(p.x / (dist * U.cam.w), p.y / dist) * 1.45;
+  ndc.x += U.telemetry.w;
 
   // Interactive cursor force field
   if (abs(U.hand.z) > 0.05) {
@@ -1983,24 +2361,37 @@ async function boot() {
         });
         const uData = new Float32Array(16);
         let frames = 0, lastFpsT = performance.now(), fps = 60;
+        let offsetX = 0;
 
         function frame(now) {
+          if (document.hidden) {
+            requestAnimationFrame(frame);
+            return;
+          }
+          const reduced = prefersReducedMotion();
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
           const cw = Math.floor(window.innerWidth * dpr), ch = Math.floor(window.innerHeight * dpr);
           if (canvas.width !== cw || canvas.height !== ch) { canvas.width = cw; canvas.height = ch; }
-          if (!paused) simTime += 0.016;
+          if (!paused && !reduced) simTime += 0.016;
           if (sceneIdx !== targetScene) {
-            sceneMix = Math.min(1, sceneMix + 0.04);
-            if (sceneMix >= 1) { sceneIdx = targetScene; sceneMix = 0; }
+            if (reduced) {
+              sceneIdx = targetScene;
+              sceneMix = 0;
+            } else {
+              sceneMix = Math.min(1, sceneMix + 0.045);
+              if (sceneMix >= 1) { sceneIdx = targetScene; sceneMix = 0; }
+            }
           }
-          shockwave = Math.max(0, shockwave * 0.965 - 0.003);
-          const targetTurb = Math.min(1, LIVE.slotLoad * 0.9 + LIVE.alertLevel * 0.75 + shockwave * 0.4);
+          shockwave = reduced ? 0 : Math.max(0, shockwave * 0.965 - 0.003);
+          const targetTurb = reduced ? 0 : Math.min(1, LIVE.slotLoad * 0.9 + LIVE.alertLevel * 0.75 + shockwave * 0.4);
           LIVE.turbulence += (targetTurb - LIVE.turbulence) * 0.08;
+          const targetOffsetX = (showBeads && showGlobe && targetScene === 0) ? -0.32 : 0.0;
+          offsetX = reduced ? targetOffsetX : offsetX + (targetOffsetX - offsetX) * 0.12;
 
           uData[0] = simTime; uData[1] = sceneIdx; uData[2] = targetScene; uData[3] = sceneMix;
           uData[4] = yaw; uData[5] = pitch; uData[6] = zoom; uData[7] = cw / Math.max(1, ch);
           uData[8] = handX; uData[9] = handY; uData[10] = handForce; uData[11] = shockwave;
-          uData[12] = LIVE.slotLoad; uData[13] = LIVE.alertLevel; uData[14] = LIVE.turbulence; uData[15] = 0.0;
+          uData[12] = LIVE.slotLoad; uData[13] = LIVE.alertLevel; uData[14] = LIVE.turbulence; uData[15] = offsetX;
           device.queue.writeBuffer(uBuf, 0, uData);
 
           const enc = device.createCommandEncoder();
@@ -2023,7 +2414,7 @@ async function boot() {
           if (now - lastFpsT > 600) {
             fps = Math.round((frames * 1000) / (now - lastFpsT));
             frames = 0; lastFpsT = now;
-            statsEl.textContent = `WebGPU WGSL · ${PARTICLE_COUNT.toLocaleString()} particles · ${fps} FPS · ${SCENE_NAMES[targetScene]}`;
+            statsEl.textContent = `WebGPU · 524K particles · ${fps} FPS · ${SCENE_NAMES[targetScene]}`;
           }
           requestAnimationFrame(frame);
         }
@@ -2038,21 +2429,30 @@ async function boot() {
   // Graceful Canvas2D fallback when WebGPU is unavailable
   const c2 = canvas.getContext("2d");
   const N = 3500;
-  statsEl.textContent = `Canvas2D fallback · ${N.toLocaleString()} particles · ${SCENE_NAMES[targetScene]}`;
+  let lastSceneLabel = -1;
   function frame2D() {
+    if (document.hidden) {
+      requestAnimationFrame(frame2D);
+      return;
+    }
+    const reduced = prefersReducedMotion();
     const w = window.innerWidth, h = window.innerHeight;
     if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-    if (!paused) simTime += 0.016;
+    if (!paused && !reduced) simTime += 0.016;
     if (sceneIdx !== targetScene) sceneIdx = targetScene;
-    shockwave = Math.max(0, shockwave * 0.95);
-    c2.fillStyle = "rgba(7, 8, 11, 0.25)";
+    if (lastSceneLabel !== targetScene) {
+      lastSceneLabel = targetScene;
+      statsEl.textContent = `Canvas2D · 3.5K particles · ${SCENE_NAMES[targetScene]}`;
+    }
+    shockwave = reduced ? 0 : Math.max(0, shockwave * 0.95);
+    c2.fillStyle = reduced ? "rgba(7, 8, 11, 1)" : "rgba(7, 8, 11, 0.25)";
     c2.fillRect(0, 0, w, h);
     for (let i = 0; i < N; i++) {
       const b = BEADS[i % BEADS.length];
       const ang = (i * 0.6180339) * 6.283 + simTime * 0.5;
       const r = 0.08 + ((i * 13) % 100) / 280.0;
       const p = project3D([b.pos[0] + Math.cos(ang) * r, b.pos[1] + Math.sin(ang * 0.7) * r, b.pos[2] + Math.sin(ang) * r], w, h);
-      c2.fillStyle = shockwave > 0.2 ? "#F59E0B" : b.color;
+      c2.fillStyle = shockwave > 0.2 ? "#F5A642" : b.color;
       c2.fillRect(p[0], p[1], 1.6, 1.6);
     }
     renderBeadSpace();

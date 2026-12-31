@@ -1,44 +1,108 @@
-/* AitherOS DarkGlass — unified awkit CSS token sheet for awdesk Windows/Linux shells.
- * Matches AitherOS/apps/packages/awkit/src/awkit-vars.css; every surface, border,
- * glow, and progress bar derives from --bg-base / --bg-surface / --accent-primary / --accent-secondary
- * so changing colors at runtime recolors every window instantly. */
+/* AitherOS Obsidian DarkGlass — unified awkit CSS token sheet for desktop & web shells.
+ * Aligned to canonical Obsidian DarkGlass palette (#07080b / #090b10 / #0c0e13 / #141824),
+ * WCAG AA+ ink (#f1f5f9 / #94a3b8 / #7b8ba1), canonical 6/8/12/16px radii,
+ * crisp 1px specular hairlines, fluid 140-220ms easing, and visible focus rings. */
 :root {
-  --bg-deep: #06070a;
+  --bg-deep: #07080b;
   --bg-base: #090b10;
-  --bg-surface: #0e1118;
-  --bg-elevated: #141925;
+  --bg-surface: #0c0e13;
+  --bg-elevated: #141824;
   --bg-overlay: #1a2130;
-  --border-subtle: rgba(232, 237, 245, 0.10);
-  --border-default: rgba(232, 237, 245, 0.16);
-  --text-primary: #e8edf5;
-  --text-secondary: #b8c6db;
-  --text-muted: #7c88a6;
-  --accent-primary: #00E5FF;
-  --accent-secondary: #8B5CF6;
-  --accent-success: #22c55e;
-  --accent-warn: #f59e0b;
-  --accent-danger: #ef4444;
 
-  --dg-glass-bg: color-mix(in srgb, var(--bg-base) 90%, transparent);
-  --dg-glass-surface: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.09);
+  --border-hover: rgba(255, 255, 255, 0.18);
+  --specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #7b8ba1;
+
+  --accent-primary: #38bdf8;
+  --accent-secondary: #8b5cf6;
+  --accent-success: #34d399;
+  --accent-warn: #f5a642;
+  --accent-danger: #f87171;
+
+  --tier-hearth: #f5a642;
+  --tier-aitheros: #38bdf8;
+  --tier-uprizeos: #34d399;
+  --tier-fairies: #e8b04a;
+
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 999px;
+
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-popover: 180ms;
+  --dur-modal: 220ms;
+  --focus-ring: 0 0 0 2px var(--accent-primary);
+
+  --dg-glass-bg: color-mix(in srgb, var(--bg-base) 92%, transparent);
+  --dg-glass-surface: color-mix(in srgb, var(--bg-surface) 90%, transparent);
   --dg-accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
   --dg-accent-hover: color-mix(in srgb, var(--accent-primary) 24%, transparent);
   --dg-accent-border: color-mix(in srgb, var(--accent-primary) 44%, transparent);
   --dg-gradient: linear-gradient(90deg, var(--accent-primary), var(--accent-secondary));
-  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", "Consolas", monospace;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-popover: 0ms;
+    --dur-modal: 0ms;
+  }
+}
+
+:root[data-reduce-motion="true"] {
+  --dur-fast: 0ms;
+  --dur-popover: 0ms;
+  --dur-modal: 0ms;
 }
 
 .dg-swatches {
-  display: flex; align-items: center; gap: 5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
+
 .dg-swatch {
-  width: 14px; height: 14px; border-radius: 50%; cursor: pointer;
-  border: 1.5px solid rgba(255, 255, 255, 0.25); padding: 0;
-  transition: transform 90ms ease, border-color 90ms ease;
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  padding: 0;
+  transition: transform var(--dur-fast) var(--ease-fluid), border-color var(--dur-fast) var(--ease-fluid);
 }
-.dg-swatch:hover { transform: scale(1.18); border-color: #fff; }
+
+.dg-swatch:hover {
+  transform: scale(1.16);
+  border-color: #f1f5f9;
+}
+
+.dg-swatch:focus-visible,
+.dg-color-pick:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
 .dg-color-pick {
-  width: 18px; height: 18px; border: 1px solid var(--border-default);
-  border-radius: 5px; background: transparent; padding: 0; cursor: pointer;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-fluid);
+}
+
+.dg-color-pick:hover {
+  border-color: var(--border-hover);
 }

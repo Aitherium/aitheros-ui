@@ -170,9 +170,25 @@ except Exception:
 PY
 fi
 
-URL="${1:-https://app.aitherium.com/workspace/chats}"
+URL=""
+HINT=""
+NEW_WINDOW=0
+for arg in "$@"; do
+    case "$arg" in
+        --new-window)
+            NEW_WINDOW=1
+            ;;
+        *)
+            if [ -z "$URL" ]; then
+                URL="$arg"
+            elif [ -z "$HINT" ]; then
+                HINT="$arg"
+            fi
+            ;;
+    esac
+done
+[ -z "$URL" ] && URL="https://app.aitherium.com/workspace/chats"
 RAW_URL="$URL"
-HINT="${2:-}"
 
 case "$URL" in
     aither-aac|aac|aither-aac://*)
@@ -250,9 +266,14 @@ esac
 SLUG=$(printf '%s' "$RAW_URL" | sed -E 's|^https?://||; s|[^a-zA-Z0-9]+|-|g; s|^-+||; s|-+$||' | cut -c1-40)
 [ -z "$SLUG" ] && SLUG="webapp"
 
-GEOM_JSON="$(python3 - "$SCRIPT_DIR" <<'PY' 2>/dev/null || echo '{"wx":0,"wy":0,"ww":1920,"wh":1048,"wa_w":1920,"wa_h":1080,"top_reserved":32,"bottom_reserved":0,"target_w":1320,"target_h":860}'
-import json, subprocess, sys
+# Single consolidated Python preflight:
+# 1) Computes logical monitor work-area bounds & active workspace ONCE (eliminating 3 extra python3 forks)
+# 2) Unless --new-window is set, focuses/restores/clamps any matching live window and exits immediately
+# 3) Unless --new-window is set, enforces a 1.5s atomic flock debounce to stop double-click duplicate spawns
+PREFLIGHT_LINE="$(python3 - "$SCRIPT_DIR" "$RAW_URL" "$SLUG" "$HINT" "$NEW_WINDOW" <<'PY' 2>/dev/null || echo "LAUNCH 1320 860 0 0 1920 1048 32 1"
+import fcntl, hashlib, json, os, shutil, subprocess, sys, time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 for _wm_dir in (Path(sys.argv[1]), Path.home() / ".local" / "bin"):
     _wm_s = str(_wm_dir)
@@ -262,6 +283,52 @@ try:
     import awnix_wm as _awnix_wm
 except Exception:
     _awnix_wm = None
+
+raw_url = sys.argv[2]
+slug = sys.argv[3].lower()
+hint = sys.argv[4].lower()
+new_window = sys.argv[5] == "1"
+
+hypr_bin = shutil.which("hyprctl") or ""
+use_cli_hypr = bool(hypr_bin) and not hypr_bin.startswith(("/usr/bin/", "/bin/", "/usr/local/bin/"))
+if not hypr_bin:
+    use_cli_hypr = False
+
+def _hypr_json(args):
+    if not use_cli_hypr and _awnix_wm is not None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            res = _awnix_wm.hypr_json(args)
+            if res is not None:
+                return res
+        except Exception:
+            pass
+    if not hypr_bin:
+        return None
+    try:
+        out = subprocess.check_output([hypr_bin, *args, "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0)
+        return json.loads(out or "null")
+    except Exception:
+        return None
+
+def _cli_batch(cmds):
+    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
+    if not clean:
+        return True
+    if not use_cli_hypr and _awnix_wm is not None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            if _awnix_wm.hypr_batch(clean):
+                return True
+        except Exception:
+            pass
+    if not hypr_bin:
+        return False
+    res = subprocess.run(
+        [hypr_bin, "--batch", " ; ".join(clean)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
 
 _RATIONAL_SCALES = ((4, 3), (5, 3), (5, 4), (3, 2), (7, 4), (7, 6), (8, 5))
 
@@ -276,11 +343,7 @@ def _snap_scale(scale: float) -> float:
             return num / den
     return sc
 
-mons = []
-try:
-    mons = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
-except Exception:
-    mons = []
+mons = _hypr_json(["monitors"])
 if isinstance(mons, dict):
     mons = [mons] if ("width" in mons and "height" in mons) else []
 elif not isinstance(mons, list):
@@ -298,11 +361,7 @@ if dp.is_file():
         dcfg = {}
 
 if not mon:
-    print(json.dumps({
-        "wx": 0, "wy": 0, "ww": 1920, "wh": 1048,
-        "wa_w": 1920, "wa_h": 1080, "top_reserved": 32,
-        "bottom_reserved": 0, "target_w": 1320, "target_h": 860,
-    }))
+    wx, wy, ww, wh, top_res, target_w, target_h = 0, 0, 1920, 1048, 32, 1320, 860
 else:
     sc = _snap_scale(float(mon.get("scale") or 1.0))
     transform = int(mon.get("transform") or 0)
@@ -322,83 +381,37 @@ else:
     lm = str(dcfg.get("layout_mode") or "command").strip().lower()
     is_zen = lm in ("zen", "minimal")
     if top_r > 0:
-        top_reserved = top_r
+        top_res = top_r
     else:
-        top_reserved = 32 if (tbm == "single" or is_zen or not dcfg) else 58
+        top_res = 32 if (tbm == "single" or is_zen or not dcfg) else 58
 
     wx = mx + left_r
     wy = my
     wa_w = max(1, mon_w - left_r - right_r)
     wa_h = max(1, mon_h - bot_r)
     ww = wa_w
-    wh = max(1, wa_h - top_reserved)
+    wh = max(1, wa_h - top_res)
     target_w = min(ww, max(1, min(1320, wa_w - 48)))
-    target_h = min(wh, max(1, min(860, wa_h - top_reserved - 48)))
-    print(json.dumps({
-        "wx": wx, "wy": wy, "ww": ww, "wh": wh,
-        "wa_w": wa_w, "wa_h": wa_h,
-        "top_reserved": top_reserved, "bottom_reserved": bot_r,
-        "target_w": target_w, "target_h": target_h,
-    }))
-PY
-)"
+    target_h = min(wh, max(1, min(860, wa_h - top_res - 48)))
 
-read -r TARGET_W TARGET_H WX WY WW WH TOP_RESERVED <<<"$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["target_w"], d["target_h"], d["wx"], d["wy"], d["ww"], d["wh"], d["top_reserved"])' "$GEOM_JSON" 2>/dev/null || echo "1320 860 0 0 1920 1048 32")"
-
-# Helper: compute the deterministic Chromium Wayland app_id for --app=<url>
-# e.g. http://127.0.0.1:9446/chat -> chrome-127.0.0.1__chat-default
-#      https://app.aitherium.com/workspace/chats -> chrome-app.aitherium.com__workspace_chats-default
-if command -v hyprctl >/dev/null 2>&1; then
-    RECALL_INFO="$(python3 - "$SCRIPT_DIR" "$RAW_URL" "$SLUG" "$HINT" "$WX" "$WY" "$WW" "$WH" "$TOP_RESERVED" <<'PY' 2>/dev/null || true
-import json, subprocess, sys
-from pathlib import Path
-from urllib.parse import urlsplit
-
-for _wm_dir in (Path(sys.argv[1]), Path.home() / ".local" / "bin"):
-    _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
-        sys.path.insert(0, _wm_s)
+aw = _hypr_json(["activeworkspace"])
 try:
-    import awnix_wm as _awnix_wm
+    active_ws = max(1, int((aw or {}).get("id") or 1)) if isinstance(aw, dict) else 1
 except Exception:
-    _awnix_wm = None
+    active_ws = 1
 
-raw_url, slug, hint = sys.argv[2], sys.argv[3].lower(), sys.argv[4].lower()
-wx, wy, ww, wh, top_res = int(sys.argv[5]), int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9])
 sp = urlsplit(raw_url)
 host = (sp.hostname or "").lower()
 path_slug = sp.path.strip("/").replace("/", "_").lower()
 is_loopback = host in ("127.0.0.1", "localhost", "::1")
-expected_classes = {
-    f"awnix-app-{slug}",
-}
+expected_classes = {f"awnix-app-{slug}"}
 if path_slug:
     expected_classes.add(f"chrome-{host}__{path_slug}-default")
 elif not is_loopback:
     expected_classes.add(f"chrome-{host}__-default")
     expected_classes.add(f"chrome-{host}__index.html-default")
 
-try:
-    cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
-except Exception:
-    cs = []
-try:
-    aw = json.loads(subprocess.check_output(["hyprctl", "activeworkspace", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "{}")
-    active_ws = max(1, int(aw.get("id") or 1))
-except Exception:
-    active_ws = 1
-
-def _cli_batch(cmds):
-    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
-    if not clean:
-        return True
-    res = subprocess.run(
-        ["hyprctl", "--batch", " ; ".join(clean)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
-    return res.returncode == 0
+hint_tokens = [tok for tok in hint.replace("_", "-").split("-") if len(tok) >= 4 and tok not in ("mission", "control", "aither", "awnix", "webapp")]
 
 def matches(c):
     if _awnix_wm is not None:
@@ -414,19 +427,20 @@ def matches(c):
     if hint and hint in cls:
         return True
     if is_loopback and not path_slug and hint:
-        if cls in (f"chrome-{host}__-default", f"chrome-{host}__index.html-default") and hint in title:
-            return True
+        if cls in (f"chrome-{host}__-default", f"chrome-{host}__index.html-default"):
+            if hint in title or (hint_tokens and all(tok in title for tok in hint_tokens)):
+                return True
     return False
 
-def clamp_if_needed(c):
+def clamp_cmds_for(c, addr):
     at = c.get("at")
     sz = c.get("size")
     if not (isinstance(at, list) and len(at) >= 2 and isinstance(sz, list) and len(sz) >= 2):
-        return ""
+        return []
     cx, cy = int(at[0]), int(at[1])
     cw, ch = int(sz[0]), int(sz[1])
     if cw <= 0 or ch <= 0:
-        return ""
+        return []
     min_x = wx
     min_y = wy + top_res
     max_right = min_x + ww
@@ -435,72 +449,113 @@ def clamp_if_needed(c):
     nh = max(1, min(ch, wh))
     nx = max(min_x, min(cx, max_right - nw))
     ny = max(min_y, min(cy, max_bottom - nh))
+    out = []
+    if nw != cw or nh != ch:
+        out.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
     if nx != cx or ny != cy or nw != cw or nh != ch:
-        return f"{nx},{ny},{nw},{nh},{1 if (nw != cw or nh != ch) else 0}"
-    return ""
+        out.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+    return out
 
-for c in cs:
-    if matches(c):
+if not new_window and hypr_bin:
+    cs = _hypr_json(["clients"])
+    if not isinstance(cs, list):
+        cs = []
+    for c in cs:
+        if not isinstance(c, dict) or not matches(c):
+            continue
         addr = str(c.get("address") or "")
-        ws_id = int((c.get("workspace") or {}).get("id") or 0)
-        ws_name = str((c.get("workspace") or {}).get("name") or "")
-        if addr:
-            clamp_spec = clamp_if_needed(c)
-            if _awnix_wm is not None:
-                clamp_cmds = []
-                if clamp_spec:
-                    nx, ny, nw, nh, need_resize = (int(x) for x in clamp_spec.split(","))
-                    if need_resize:
-                        clamp_cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
-                    clamp_cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
-                if _awnix_wm.is_special_workspace(c):
-                    _awnix_wm.restore_window(
-                        addr,
-                        target_ws=active_ws,
-                        retile_if_tile_mode=True,
-                        focus=True,
-                        clients=cs,
-                        active_ws=active_ws,
-                        extra_phase2_cmds=clamp_cmds,
-                        _hypr_batch_fn=_cli_batch,
-                    )
-                else:
-                    if clamp_cmds:
-                        _cli_batch(clamp_cmds)
-                    _awnix_wm.focus_or_raise(
-                        addr,
-                        move_to_active_ws=True,
-                        clients=cs,
-                        active_ws=active_ws,
-                        _hypr_batch_fn=_cli_batch,
-                    )
-                print("RECALLED")
+        if not addr:
+            continue
+        clamp_cmds = clamp_cmds_for(c, addr)
+        if _awnix_wm is not None:
+            if _awnix_wm.is_special_workspace(c):
+                _awnix_wm.restore_window(
+                    addr,
+                    target_ws=active_ws,
+                    retile_if_tile_mode=True,
+                    focus=True,
+                    clients=cs,
+                    active_ws=active_ws,
+                    extra_phase2_cmds=clamp_cmds,
+                    _hypr_batch_fn=_cli_batch,
+                )
             else:
-                print(f"{addr}|{active_ws}|{ws_id}|{ws_name}|{clamp_spec}")
-            break
+                if clamp_cmds:
+                    _cli_batch(clamp_cmds)
+                _awnix_wm.focus_or_raise(
+                    addr,
+                    move_to_active_ws=True,
+                    clients=cs,
+                    active_ws=active_ws,
+                    _hypr_batch_fn=_cli_batch,
+                )
+        else:
+            ws_id = int((c.get("workspace") or {}).get("id") or 0)
+            ws_name = str((c.get("workspace") or {}).get("name") or "")
+            cmds = []
+            if ws_id != active_ws or ws_name.startswith("special:"):
+                cmds.append(f"dispatch movetoworkspacesilent {active_ws},address:{addr}")
+            cmds.extend(clamp_cmds)
+            cmds.append(f"dispatch focuswindow address:{addr}")
+            cmds.append(f"dispatch alterzorder top,address:{addr}")
+            _cli_batch(cmds)
+        print("RECALLED")
+        sys.exit(0)
+
+# Atomic 1.5s launch debounce lockfile (prevents double-click duplicate Chromium spawns).
+if not new_window:
+    try:
+        debounce_s = float(os.environ.get("AWNIX_OPEN_APP_DEBOUNCE_S", "1.5"))
+    except ValueError:
+        debounce_s = 1.5
+    if debounce_s > 0.0:
+        rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+        lock_dir = rt / "awnix-launch-debounce"
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            scope = f"{Path.home()}|{slug}|{hint}"
+            digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
+            lock_file = lock_dir / f"open-app-{digest}.lock"
+            now_m = time.monotonic()
+            with open(lock_file, "a+", encoding="utf-8") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    fh.seek(0)
+                    raw_l = fh.read().strip()
+                    prev_ts = 0.0
+                    if raw_l:
+                        try:
+                            prev_ts = float((json.loads(raw_l) or {}).get("ts") or 0.0)
+                        except Exception:
+                            prev_ts = 0.0
+                    if prev_ts > 0.0 and 0.0 <= (now_m - prev_ts) < debounce_s:
+                        print("DEBOUNCED")
+                        sys.exit(0)
+                    fh.seek(0)
+                    fh.truncate()
+                    fh.write(json.dumps({"ts": now_m, "pid": os.getpid(), "slug": slug, "hint": hint}))
+                    fh.flush()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+print(f"LAUNCH {target_w} {target_h} {wx} {wy} {ww} {wh} {top_res} {active_ws}")
 PY
 )"
-    if [ "$RECALL_INFO" = "RECALLED" ]; then
-        exit 0
-    fi
-    if [ -n "$RECALL_INFO" ]; then
-        IFS='|' read -r ADDR ACTIVE_WS WS_ID WS_NAME CLAMP_SPEC <<< "$RECALL_INFO"
-        BATCH=""
-        if [ "$WS_ID" != "$ACTIVE_WS" ] || [[ "$WS_NAME" == special:* ]]; then
-            BATCH="dispatch movetoworkspacesilent ${ACTIVE_WS},address:${ADDR}; "
-        fi
-        if [ -n "${CLAMP_SPEC:-}" ]; then
-            IFS=',' read -r NX NY NW NH NEED_RESIZE <<< "$CLAMP_SPEC"
-            if [ "${NEED_RESIZE:-0}" = "1" ]; then
-                BATCH="${BATCH}dispatch resizewindowpixel exact ${NW} ${NH},address:${ADDR}; "
-            fi
-            BATCH="${BATCH}dispatch movewindowpixel exact ${NX} ${NY},address:${ADDR}; "
-        fi
-        BATCH="${BATCH}dispatch focuswindow address:${ADDR}; dispatch alterzorder top,address:${ADDR}"
-        hyprctl --batch "$BATCH" >/dev/null 2>&1 || true
-        exit 0
-    fi
+
+read -r PREFLIGHT_ACT TARGET_W TARGET_H WX WY WW WH TOP_RESERVED ACTIVE_WS <<<"$PREFLIGHT_LINE"
+if [ "$PREFLIGHT_ACT" = "RECALLED" ] || [ "$PREFLIGHT_ACT" = "DEBOUNCED" ]; then
+    exit 0
 fi
+TARGET_W="${TARGET_W:-1320}"
+TARGET_H="${TARGET_H:-860}"
+WX="${WX:-0}"
+WY="${WY:-0}"
+WW="${WW:-1920}"
+WH="${WH:-1048}"
+TOP_RESERVED="${TOP_RESERVED:-32}"
+ACTIVE_WS="${ACTIVE_WS:-1}"
 
 SSO_HELPER=""
 if [ -f "${SCRIPT_DIR}/awnix_sso.py" ]; then
@@ -531,11 +586,6 @@ case "$URL" in
         ;;
 esac
 
-ACTIVE_WS=1
-if command -v hyprctl >/dev/null 2>&1; then
-    ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
-fi
-
 if command -v systemd-run >/dev/null 2>&1 && [ -S "${XDG_RUNTIME_DIR:-}/systemd/private" ]; then
     systemd-run --user --scope --quiet --collect -- \
         chromium-browser \
@@ -557,7 +607,7 @@ fi
 # AND clamp [x, y, w, h] cleanly inside [wx, wy + top_reserved, ww, wh].
 if command -v hyprctl >/dev/null 2>&1; then
     python3 - "$SCRIPT_DIR" "$RAW_URL" "$SLUG" "$HINT" "$ACTIVE_WS" "$WX" "$WY" "$WW" "$WH" "$TOP_RESERVED" <<'PY' >/dev/null 2>&1 &
-import json, subprocess, sys, time
+import json, os, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -573,6 +623,34 @@ except Exception:
 raw_url, slug, hint = sys.argv[2], sys.argv[3].lower(), sys.argv[4].lower()
 target_ws = int(sys.argv[5])
 wx, wy, ww, wh, top_res = int(sys.argv[6]), int(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9]), int(sys.argv[10])
+hypr_bin = shutil.which("hyprctl") or "hyprctl"
+use_cli_hypr = not hypr_bin.startswith(("/usr/bin/", "/bin/", "/usr/local/bin/"))
+
+def _list_clients():
+    if not use_cli_hypr and _awnix_wm is not None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            cs = _awnix_wm.hypr_json(["clients"])
+            if isinstance(cs, list):
+                return cs
+        except Exception:
+            pass
+    try:
+        return json.loads(subprocess.check_output([hypr_bin, "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
+    except Exception:
+        return []
+
+def _dispatch_batch(cmds):
+    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
+    if not clean:
+        return
+    if not use_cli_hypr and _awnix_wm is not None and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        try:
+            if _awnix_wm.hypr_batch(clean):
+                return
+        except Exception:
+            pass
+    subprocess.run([hypr_bin, "--batch", " ; ".join(clean)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
 sp = urlsplit(raw_url)
 host = (sp.hostname or "").lower()
 path_slug = sp.path.strip("/").replace("/", "_").lower()
@@ -589,12 +667,9 @@ min_y = wy + top_res
 max_right = min_x + ww
 max_bottom = min_y + wh
 
-for _ in range(30):
-    time.sleep(0.12)
-    try:
-        cs = json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], text=True, stderr=subprocess.DEVNULL, timeout=1.0) or "[]")
-    except Exception:
-        continue
+for attempt in range(20):
+    time.sleep(0.12 if attempt < 8 else (0.18 if attempt < 14 else 0.28))
+    cs = _list_clients()
     for c in cs:
         if _awnix_wm is not None and _awnix_wm.classify_window(c).get("role") in ("panel", "chrome"):
             continue
@@ -634,10 +709,7 @@ for _ in range(30):
                     clamp_cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
         if zero_geom:
             if in_special or ws_id != target_ws:
-                subprocess.run(
-                    ["hyprctl", "--batch", f"dispatch movetoworkspacesilent {target_ws},address:{addr}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
+                _dispatch_batch([f"dispatch movetoworkspacesilent {target_ws},address:{addr}"])
             break
         if _awnix_wm is not None and in_special:
             collected = []
@@ -653,10 +725,7 @@ for _ in range(30):
                 _hypr_batch_fn=collected.extend,
             )
             if collected:
-                subprocess.run(
-                    ["hyprctl", "--batch", " ; ".join(collected)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-                )
+                _dispatch_batch(collected)
             sys.exit(0)
         cmds = []
         if in_special or ws_id != target_ws:
@@ -665,14 +734,10 @@ for _ in range(30):
         if cmds:
             cmds.append(f"dispatch focuswindow address:{addr}")
             cmds.append(f"dispatch alterzorder top,address:{addr}")
-            subprocess.run(
-                ["hyprctl", "--batch", " ; ".join(cmds)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
+            _dispatch_batch(cmds)
         sys.exit(0)
     else:
         continue
-    # Only hit here if break occurred on [cw, ch] == [0, 0] -> keep polling next iteration
     continue
 PY
 fi

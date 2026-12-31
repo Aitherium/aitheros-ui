@@ -218,6 +218,13 @@ export function ChatView() {
   const [sendError, setSendError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const listRef = useRef<HTMLDivElement>(null);
+  const stickBottomRef = useRef(true);
+
+  const onListScroll = useCallback(() => {
+    const el = listRef.current;
+    if (!el) return;
+    stickBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+  }, []);
 
   const pull = useCallback(() => {
     void bridgeDeck()
@@ -269,9 +276,29 @@ export function ChatView() {
     return () => { alive = false; window.clearInterval(t); };
   }, [source, channel]);
 
+  // Smart auto-scroll: stick to bottom when already near it, never yank the user down
+  // while they are scrolled up reading older messages. Always snap on target switch.
   useEffect(() => {
+    stickBottomRef.current = true;
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
-  }, [state.relay, state.room, thread, source, channelRows]);
+  }, [source, chatTarget, channel, sessionId, thread?.anchorId]);
+
+  useEffect(() => {
+    if (!stickBottomRef.current) return;
+    listRef.current?.scrollTo({ top: listRef.current.scrollHeight });
+  }, [state.relay, state.room, thread, channelRows, sentSteers]);
+
+  // Escape exits an open direct thread back to the feed cleanly.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && thread) {
+        setThread(null);
+        setChatTarget(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [thread]);
 
   // Remember the target on every change, so the next open is one motion.
   useEffect(() => {
@@ -483,6 +510,7 @@ export function ChatView() {
         <span className="chat-head-title" title={title}>{title}</span>
         <select
           className="chat-target"
+          aria-label="Conversation target"
           value={chatTargetValue({
             source,
             agent: chatTarget,
@@ -534,17 +562,21 @@ export function ChatView() {
           ))}
         </select>
         <button
+          type="button"
           className="chat-ctl"
+          aria-label="Minimize chat"
           onClick={() => window.deskBridge?.minimize()}
           title="Minimize"
         >─</button>
         <button
+          type="button"
           className="chat-ctl chat-ctl-close"
+          aria-label="Close chat"
           onClick={() => window.deskBridge?.close()}
           title="Close"
         >×</button>
       </header>
-      <div className="chat-list" ref={listRef}>
+      <div className="chat-list" ref={listRef} onScroll={onListScroll}>
         {source === 'session' ? (
           // A mailbox has no read-back feed (that is what `channel` attach
           // is for) -- this view shows what the owner sent and, under each
@@ -559,11 +591,9 @@ export function ChatView() {
                   <span className="chat-age">{formatAge(s.at, nowMs)}</span>
                 </span>
                 <span className="chat-bubble">{s.text}</span>
-                {/* The receipt line — under the sent message, per plan U21.
-                    Scoped inline style (Deck.tsx/styles.css are peer-held). */}
+                {/* The receipt line — under the sent message, per plan U21. */}
                 <span
-                  className="chat-meta chat-receipt"
-                  style={{ fontSize: 11, opacity: 0.75, color: s.refused ? '#ff9a9a' : '#9ec1ff' }}
+                  className={`chat-meta chat-receipt${s.refused ? ' chat-receipt-refused' : ''}`}
                 >
                   {s.receipt ?? 'sending…'}
                 </span>
@@ -606,12 +636,13 @@ export function ChatView() {
       </div>
       <footer className="chat-compose">
         {(running || notice) && (
-          <p className="chat-notice" style={{ color: '#9ec1ff', fontSize: 11, margin: '0 0 4px' }}>
+          <p className="chat-notice" role="status" aria-live="polite">
             {running ? `running: ${running}` : notice}
           </p>
         )}
         <input
           className="chat-input"
+          aria-label="Message input"
           placeholder={
             thread && thread.anchorId
               ? `Reply to ${chatTarget ?? 'the thread'}…`
@@ -631,15 +662,24 @@ export function ChatView() {
             if (sendError) setSendError(null);
           }}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') send();
+            if (event.key === 'Enter') {
+              stickBottomRef.current = true;
+              send();
+            }
           }}
         />
-        <button className="chat-send" onClick={send}>Send</button>
+        <button
+          type="button"
+          className="chat-send"
+          onClick={() => {
+            stickBottomRef.current = true;
+            send();
+          }}
+        >
+          Send
+        </button>
         {sendError && (
-          <p
-            className="chat-send-error"
-            style={{ color: '#ff7a7a', fontSize: 11, margin: 0 }}
-          >
+          <p className="chat-send-error" role="alert">
             {sendError}
           </p>
         )}
