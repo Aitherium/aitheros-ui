@@ -212,6 +212,7 @@ pub struct AwdeskDaemonHandle {
     pub control_plane: ControlPlaneState,
     pub page_context: browser_parity::SharedPageContext,
     pub recorder: workspace_tools::RecorderState,
+    pub latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>>,
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -444,6 +445,39 @@ fn read_awconnect_local_session_in(auth_path: &Path) -> Option<Value> {
         }
     }
     Some(Value::Object(rec))
+}
+
+fn resolve_hub_decisions_auth() -> Option<(String, String)> {
+    let sess = read_awconnect_local_session_in(&aither_home().join("auth.json"))?;
+    let bearer = sess
+        .get("user_bearer")
+        .or_else(|| sess.get("access_token"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let base = std::env::var("AITHER_DECISIONS_HUB_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .unwrap_or_else(|| "https://app.aitherium.com/api/decisions".to_string());
+    Some((base, bearer))
+}
+
+pub fn write_desk_alive_heartbeat(port: u16, attention: &str) {
+    let dir = aither_home().join("decisions");
+    let _ = fs::create_dir_all(&dir);
+    let payload = json!({
+        "pid": std::process::id(),
+        "at": now_unix(),
+        "port": port,
+        "attention": attention,
+        "surface": "awdesk-shell",
+        "version": env!("CARGO_PKG_VERSION"),
+    });
+    if let Ok(raw) = serde_json::to_string(&payload) {
+        let _ = fs::write(dir.join(".desk-alive"), raw);
+    }
 }
 
 fn resolve_harness_token() -> String {
@@ -1482,6 +1516,13 @@ fn normalize_decision_card_value(c: &Value) -> Option<Value> {
         .and_then(|x| x.as_f64().or_else(|| x.as_u64().map(|u| u as f64)))
         .unwrap_or(0.0);
 
+    let dedupe_key = c
+        .get("dedupe_key")
+        .or_else(|| c.get("dedupeKey"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim();
+
     Some(json!({
         "id": id,
         "title": title,
@@ -1495,6 +1536,7 @@ fn normalize_decision_card_value(c: &Value) -> Option<Value> {
         "options": c.get("options").cloned().unwrap_or_else(|| json!([])),
         "recommend": recommend,
         "defaultKey": default_key,
+        "dedupeKey": dedupe_key,
         "created_at": created_at,
     }))
 }
@@ -1533,6 +1575,10 @@ pub fn read_disk_decision_cards_in(dir: &Path) -> Vec<Value> {
 
 static DISK_DECISIONS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> =
     std::sync::OnceLock::new();
+static HARNESS_DECISIONS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
+static HUB_DECISIONS_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Vec<Value>)>>> =
+    std::sync::OnceLock::new();
 
 pub fn read_disk_decision_cards() -> Vec<Value> {
     let lock = DISK_DECISIONS_CACHE.get_or_init(|| Mutex::new(None));
@@ -1551,11 +1597,114 @@ pub fn read_disk_decision_cards() -> Vec<Value> {
 }
 
 fn invalidate_disk_decisions_cache() {
-    if let Some(lock) = DISK_DECISIONS_CACHE.get() {
-        if let Ok(mut guard) = lock.lock() {
-            *guard = None;
+    for cell in [&DISK_DECISIONS_CACHE, &HARNESS_DECISIONS_CACHE, &HUB_DECISIONS_CACHE] {
+        if let Some(lock) = cell.get() {
+            if let Ok(mut guard) = lock.lock() {
+                *guard = None;
+            }
         }
     }
+}
+
+fn fetch_harness_decision_cards(timeout_ms: u64) -> Vec<Value> {
+    if timeout_ms == 0 {
+        return Vec::new();
+    }
+    let lock = HARNESS_DECISIONS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(3) {
+                return cached.clone();
+            }
+        }
+    }
+    let tok = resolve_harness_token();
+    let mut cards = Vec::new();
+    let mut seen = HashSet::new();
+    for base in ["http://127.0.0.1:8362", "http://127.0.0.1:8363"] {
+        if let Some(v) = http_get_json(&format!("{base}/decisions?status=open"), &tok, timeout_ms.min(600)) {
+            let arr = v
+                .get("decisions")
+                .and_then(|x| x.as_array())
+                .or_else(|| v.as_array());
+            if let Some(list) = arr {
+                for c in list {
+                    if let Some(norm) = normalize_decision_card_value(c) {
+                        let cid = norm.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if !cid.is_empty() && seen.insert(cid) {
+                            cards.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), cards.clone()));
+    }
+    cards
+}
+
+fn fetch_hub_decision_cards(timeout_ms: u64) -> Vec<Value> {
+    if timeout_ms < 400 {
+        return Vec::new();
+    }
+    let lock = HUB_DECISIONS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < Duration::from_secs(8) {
+                return cached.clone();
+            }
+        }
+    }
+    let mut cards = Vec::new();
+    if let Some((base, bearer)) = resolve_hub_decisions_auth() {
+        if let Some(v) = http_get_json(&format!("{base}?status=open"), &bearer, timeout_ms.min(1800)) {
+            let arr = v
+                .get("decisions")
+                .and_then(|x| x.as_array())
+                .or_else(|| v.as_array());
+            if let Some(list) = arr {
+                for c in list {
+                    if let Some(norm) = normalize_decision_card_value(c) {
+                        cards.push(norm);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), cards.clone()));
+    }
+    cards
+}
+
+fn decision_alias_keys(card: &Value) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(id) = card.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        keys.push(id.to_string());
+    }
+    if let Some(dk) = card
+        .get("dedupeKey")
+        .or_else(|| card.get("dedupe_key"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        keys.push(format!("dk:{dk}"));
+        if let Some(rest) = dk.strip_prefix("mesh:") {
+            if let Some((_, local_id)) = rest.rsplit_once(':') {
+                if !local_id.is_empty() {
+                    keys.push(local_id.to_string());
+                }
+            }
+        } else if let Some(hub_id) = dk.strip_prefix("hub-mirror:") {
+            if !hub_id.is_empty() {
+                keys.push(hub_id.to_string());
+            }
+        }
+    }
+    keys
 }
 
 pub fn answer_disk_decision_in(dir: &Path, id: &str, key: &str) -> bool {
@@ -1618,31 +1767,54 @@ pub fn fetch_waiting_inbox_with_timeout(
         }
     }
 
+    let push_if_new = |card: Value, out: &mut Vec<Value>, seen: &mut HashSet<String>, answered: &HashSet<String>| {
+        let aliases = decision_alias_keys(&card);
+        if aliases.is_empty() {
+            return;
+        }
+        if aliases.iter().any(|k| answered.contains(k) || seen.contains(k)) {
+            return;
+        }
+        for k in aliases {
+            seen.insert(k);
+        }
+        out.push(card);
+    };
+
     if !owns_47931 && remote_timeout_ms > 0 {
         if let Some(v) = http_get_json("http://127.0.0.1:47931/decisions", "", remote_timeout_ms) {
             if let Some(arr) = v.get("decisions").and_then(|x| x.as_array()) {
                 for c in arr {
                     if let Some(norm) = normalize_decision_card_value(c) {
-                        let cid = norm.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                        if !cid.is_empty() && !answered_ids.contains(&cid) && seen.insert(cid) {
-                            out.push(norm);
-                        }
+                        push_if_new(norm, &mut out, &mut seen, &answered_ids);
                     }
                 }
             }
         }
     }
 
-    for disk_card in read_disk_decision_cards() {
-        let cid = disk_card
-            .get("id")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string();
-        if !cid.is_empty() && !answered_ids.contains(&cid) && seen.insert(cid) {
-            out.push(disk_card);
-        }
+    // Live local/WSL2 harness (:8362/:8363) first so fresh WSL2 cards surface in <4s (not 15m fanout)
+    for harness_card in fetch_harness_decision_cards(remote_timeout_ms) {
+        push_if_new(harness_card, &mut out, &mut seen, &answered_ids);
     }
+
+    for disk_card in read_disk_decision_cards() {
+        push_if_new(disk_card, &mut out, &mut seen, &answered_ids);
+    }
+
+    // Mesh Hub fallback so cards raised on Onyx Zero / phone / remote nodes surface too
+    for hub_card in fetch_hub_decision_cards(remote_timeout_ms) {
+        push_if_new(hub_card, &mut out, &mut seen, &answered_ids);
+    }
+
+    out.sort_by(|a, b| {
+        let ua = a.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false);
+        let ub = b.get("urgent").and_then(|x| x.as_bool()).unwrap_or(false);
+        let ta = a.get("created_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let tb = b.get("created_at").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        ub.cmp(&ua)
+            .then_with(|| tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal))
+    });
 
     out
 }
@@ -2851,6 +3023,7 @@ fn is_sensitive_local_route(path: &str) -> bool {
         || path.starts_with("/api/clipboard")
         || path.starts_with("/api/recording")
         || path.starts_with("/api/voice/")
+        || path.starts_with("/api/fairy/")
         || path.starts_with("/api/pins")
         || path.starts_with("/api/boards")
         || path.starts_with("/api/oobe")
@@ -3284,6 +3457,18 @@ pub fn start_awdesk_daemon(
         }
     });
 
+    if owns_47931 {
+        let hb_state = state.clone();
+        thread::spawn(move || loop {
+            let mode = hb_state
+                .lock()
+                .map(|s| s.avatar_mode.clone())
+                .unwrap_or_else(|_| "fairy".to_string());
+            write_desk_alive_heartbeat(port, &mode);
+            thread::sleep(Duration::from_secs(25));
+        });
+    }
+
     Ok(AwdeskDaemonHandle {
         port,
         owns_47931,
@@ -3296,6 +3481,7 @@ pub fn start_awdesk_daemon(
         control_plane,
         page_context,
         recorder,
+        latest_voice_audio,
     })
 }
 
@@ -3565,6 +3751,19 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                     if answer_disk_decision_in(&aither_home().join("decisions"), id, &key) {
                         answered = true;
                     }
+                    let tok = resolve_harness_token();
+                    let answer_body = json!({ "key": key, "answer": key, "via": "awdesk-shell" });
+                    for base in ["http://127.0.0.1:8362", "http://127.0.0.1:8363"] {
+                        if http_post_json(&format!("{base}/decisions/{id}/answer"), &tok, &answer_body, 1200).is_some() {
+                            answered = true;
+                        }
+                    }
+                    if let Some((hub_base, bearer)) = resolve_hub_decisions_auth() {
+                        if http_post_json(&format!("{hub_base}/{id}/answer"), &bearer, &answer_body, 2000).is_some() {
+                            answered = true;
+                        }
+                    }
+                    invalidate_disk_decisions_cache();
                     cp_clone.push_event("decision", json!({ "action": "answered", "id": id, "key": key }));
                     json_resp(200, &json!({ "ok": answered, "id": id, "key": key }))
                 }
@@ -4519,87 +4718,29 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
                     let voice = body.get("voice").and_then(|x| x.as_str());
-                    let mut res = avatar_stage::speak_aither(text, voice);
-                    let clean_text = text.trim().to_string();
-                    if !clean_text.is_empty() {
-                        let mut audio_url: Option<String> = res
-                            .pointer("/data/audio_url")
-                            .or_else(|| res.pointer("/data/audioUrl"))
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string());
-                        if let Some(b64) = res.get("audioBase64").and_then(|x| x.as_str()) {
-                            if let Ok(bytes) = avatar_stage::decode_base64_strict(b64, avatar_stage::MAX_VOICE_AUDIO_BYTES) {
-                                let ct = res
-                                    .get("contentType")
-                                    .and_then(|x| x.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("audio/wav")
-                                    .to_string();
-                                if let Ok(mut guard) = voice_audio_clone.lock() {
-                                    *guard = Some((ct, bytes));
-                                }
-                                audio_url = Some("/api/voice/audio/latest".to_string());
-                                if let Some(obj) = res.as_object_mut() {
-                                    obj.insert("audioUrl".to_string(), json!("/api/voice/audio/latest"));
-                                }
-                            }
-                        }
-                        let voice_name = res
-                            .get("voice")
-                            .cloned()
-                            .unwrap_or_else(|| json!("chatterbox:aither"));
-                        let ok_flag = res.get("ok").cloned().unwrap_or_else(|| json!(false));
-                        cp_clone.push_event(
-                            "voice",
-                            json!({
-                                "speaking": true,
-                                "viseme": "aa",
-                                "amplitude": 0.78,
-                                "audioUrl": audio_url,
-                                "audioBase64": res.get("audioBase64").cloned().unwrap_or(Value::Null),
-                                "text": clean_text,
-                                "spokenReply": clean_text,
-                                "voice": voice_name,
-                                "ok": ok_flag,
-                            }),
-                        );
-                        let cp_timer = cp_clone.clone();
-                        let v_name_bg = voice_name.clone();
-                        let word_count = clean_text.split_whitespace().count().clamp(2, 16);
-                        thread::spawn(move || {
-                            const VISEMES: &[(&str, f64)] = &[
-                                ("oh", 0.85),
-                                ("ee", 0.62),
-                                ("aa", 0.92),
-                                ("ou", 0.54),
-                            ];
-                            let steps = word_count.min(8);
-                            for idx in 0..steps {
-                                thread::sleep(Duration::from_millis(140));
-                                let (viseme, amp) = VISEMES[idx % VISEMES.len()];
-                                cp_timer.push_event(
-                                    "voice",
-                                    json!({
-                                        "speaking": true,
-                                        "viseme": viseme,
-                                        "amplitude": amp,
-                                        "voice": v_name_bg,
-                                    }),
-                                );
-                            }
-                            thread::sleep(Duration::from_millis(140));
-                            cp_timer.push_event(
-                                "voice",
-                                json!({
-                                    "speaking": false,
-                                    "viseme": "sil",
-                                    "amplitude": 0.0,
-                                    "voice": v_name_bg,
-                                }),
-                            );
-                        });
-                    }
+                    let res = avatar_stage::synthesize_and_emit_voice(text, voice, cp_clone, voice_audio_clone);
                     priv_json(200, &res)
+                }
+                (Method::Post, "/api/fairy/announce") => {
+                    let body = read_body_json(&mut req);
+                    let title = body.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+                    let text = body
+                        .get("text")
+                        .or_else(|| body.get("summary"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if title.is_empty() && text.is_empty() {
+                        priv_json(400, &json!({ "ok": false, "error": "title or text is required" }))
+                    } else {
+                        cp_clone.enqueue_cmd("fairy.announce", body.clone());
+                        priv_json(200, &json!({
+                            "ok": true,
+                            "queued": true,
+                            "title": title,
+                            "speak": body.get("speak").and_then(|x| x.as_bool()).unwrap_or(true),
+                        }))
+                    }
                 }
                 (Method::Post, "/api/voice/command") => {
                     let body = read_body_json(&mut req);

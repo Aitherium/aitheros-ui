@@ -1453,6 +1453,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let cp_bus = handle.control_plane.clone();
     let page_ctx_arc = handle.page_context.clone();
     let recorder_arc = handle.recorder.clone();
+    let latest_voice_audio_arc = handle.latest_voice_audio.clone();
 
     let mut command_center_open = false;
     let mut command_center_opened_at: Option<Instant> = None;
@@ -3061,8 +3062,8 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             .map(|s| s.to_string());
                         if !text.is_empty() {
                             let bus = cp_bus.clone();
+                            let audio_store = latest_voice_audio_arc.clone();
                             let speak_ev = json!({ "speaking": true, "text": &text });
-                            bus.push_event("voice", speak_ev.clone());
                             if let Some(av) = surfaces.get("avatar") {
                                 av.dispatch_js("voice", &speak_ev);
                             }
@@ -3070,9 +3071,78 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                                 fy.dispatch_js("voice", &speak_ev);
                             }
                             std::thread::spawn(move || {
-                                let res = avatar_stage::speak_aither(&text, voice.as_deref());
-                                bus.push_event("voice", res);
+                                let _ = avatar_stage::synthesize_and_emit_voice(
+                                    &text,
+                                    voice.as_deref(),
+                                    &bus,
+                                    &audio_store,
+                                );
                             });
+                        }
+                    }
+                    "fairy.announce" => {
+                        if let Some(a) = arg {
+                            let title = a.get("title").and_then(|x| x.as_str()).unwrap_or("Aither Update").trim();
+                            let body_text = a
+                                .get("text")
+                                .or_else(|| a.get("summary"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or(title)
+                                .trim();
+                            let spirit = a
+                                .get("spirit")
+                                .or_else(|| a.get("agent"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("aither");
+                            let cid = a.get("cardId").or_else(|| a.get("card_id")).and_then(|x| x.as_str()).unwrap_or("");
+                            let should_speak = a.get("speak").and_then(|x| x.as_bool()).unwrap_or(true);
+                            let voice = a.get("voice").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            if !cid.is_empty() {
+                                seen_decision_ids.insert(cid.to_string());
+                            }
+                            show_bubble(
+                                &surfaces,
+                                &mut last_bubble_payload,
+                                right_visible,
+                                winstrip_visible,
+                                json!({
+                                    "cardId": cid,
+                                    "title": title,
+                                    "text": body_text,
+                                    "summary": body_text,
+                                    "spirit": spirit,
+                                    "agent": spirit,
+                                    "facts": a.get("facts").cloned().unwrap_or_else(|| json!([])),
+                                    "options": a.get("options").cloned().unwrap_or_else(|| json!([])),
+                                    "priority": a.get("priority").or_else(|| a.get("urgency")).cloned().unwrap_or_else(|| json!("high")),
+                                    "persistent": true
+                                }),
+                            );
+                            if should_speak {
+                                let spoken = a
+                                    .get("spokenText")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| {
+                                        let combined = if body_text.is_empty() || body_text.eq_ignore_ascii_case(title) {
+                                            format!("David, {title}")
+                                        } else {
+                                            format!("David, {title}. {body_text}")
+                                        };
+                                        combined.chars().take(240).collect()
+                                    });
+                                let bus = cp_bus.clone();
+                                let audio_store = latest_voice_audio_arc.clone();
+                                std::thread::spawn(move || {
+                                    let _ = avatar_stage::synthesize_and_emit_voice(
+                                        &spoken,
+                                        voice.as_deref(),
+                                        &bus,
+                                        &audio_store,
+                                    );
+                                });
+                            }
                         }
                     }
                     "read.aloud" => {
@@ -3093,10 +3163,14 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                             }
                         });
                         let bus = cp_bus.clone();
-                        bus.push_event("voice", json!({ "speaking": true, "text": &text }));
+                        let audio_store = latest_voice_audio_arc.clone();
                         std::thread::spawn(move || {
-                            let res = avatar_stage::speak_aither(&text, None);
-                            bus.push_event("voice", res);
+                            let _ = avatar_stage::synthesize_and_emit_voice(
+                                &text,
+                                None,
+                                &bus,
+                                &audio_store,
+                            );
                         });
                         show_osd(&surfaces, &mut osd_hide_at, "Reading Aloud", "AitherVoice");
                     }
@@ -4856,28 +4930,68 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     .unwrap_or(false);
                 if !snoozed {
                     bubble_snoozed_until = None;
-                    // Auto-pop Decision Card Bubble when a brand-new decision arrives
+                    // Auto-pop Decision Card Bubble AND speak aloud via Chatterbox when brand-new decisions arrive
+                    let mut newly_arrived: Vec<&Value> = Vec::new();
                     for card in &latest_inbox {
                         if let Some(cid) = card.get("id").and_then(|x| x.as_str()) {
                             if !cid.is_empty() && seen_decision_ids.insert(cid.to_string()) {
-                                show_bubble(
-                                    &surfaces,
-                                    &mut last_bubble_payload,
-                                    right_visible,
-                                    winstrip_visible,
-                                    json!({
-                                        "cardId": cid,
-                                        "title": card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting"),
-                                        "text": card.get("summary").and_then(|x| x.as_str()).unwrap_or(""),
-                                        "spirit": card.get("agent").and_then(|x| x.as_str()).unwrap_or("aither"),
-                                        "facts": card.get("facts").cloned().unwrap_or_else(|| json!([])),
-                                        "options": card.get("options").cloned().unwrap_or_else(|| json!([])),
-                                        "persistent": true
-                                    }),
-                                );
-                                break;
+                                newly_arrived.push(card);
                             }
                         }
+                    }
+                    if let Some(top) = newly_arrived.first() {
+                        let cid = top.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        let title = top.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting");
+                        let summary = top.get("summary").and_then(|x| x.as_str()).unwrap_or("");
+                        let spirit = top.get("agent").and_then(|x| x.as_str()).unwrap_or("aither");
+                        show_bubble(
+                            &surfaces,
+                            &mut last_bubble_payload,
+                            right_visible,
+                            winstrip_visible,
+                            json!({
+                                "cardId": cid,
+                                "title": title,
+                                "text": if summary.is_empty() { title } else { summary },
+                                "summary": summary,
+                                "spirit": spirit,
+                                "agent": spirit,
+                                "priority": top.get("urgency").cloned().unwrap_or_else(|| json!("high")),
+                                "facts": top.get("facts").cloned().unwrap_or_else(|| json!([])),
+                                "options": top.get("options").cloned().unwrap_or_else(|| json!([])),
+                                "persistent": true
+                            }),
+                        );
+                        let spoken_line: String = if newly_arrived.len() == 1 {
+                            if summary.is_empty() || summary.eq_ignore_ascii_case(title) {
+                                format!("David, Aither needs your call. {title}")
+                            } else {
+                                format!("David, Aither needs your call. {title}. {summary}")
+                            }
+                        } else {
+                            format!(
+                                "David, {} new decisions waiting. Top item: {title}.",
+                                newly_arrived.len()
+                            )
+                        }
+                        .chars()
+                        .take(240)
+                        .collect();
+                        let voice_hint = if spirit.eq_ignore_ascii_case("aither") {
+                            "chatterbox:aither".to_string()
+                        } else {
+                            format!("chatterbox:{}", spirit.to_ascii_lowercase())
+                        };
+                        let bus = cp_bus.clone();
+                        let audio_store = latest_voice_audio_arc.clone();
+                        std::thread::spawn(move || {
+                            let _ = avatar_stage::synthesize_and_emit_voice(
+                                &spoken_line,
+                                Some(&voice_hint),
+                                &bus,
+                                &audio_store,
+                            );
+                        });
                     }
                 }
 

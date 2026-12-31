@@ -23,15 +23,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_VOICE_URL: &str = "http://127.0.0.1:8084";
+pub const DEFAULT_VOICE_URL: &str = "http://127.0.0.1:8098";
 pub const DEFAULT_VOICE: &str = "chatterbox:aither";
 pub const VOICE_CONNECT_TIMEOUT_MS: u64 = 800;
+pub const VOICE_READ_TIMEOUT_SECS: u64 = 45;
 pub const MAX_CAPTURE_PNG_BYTES: usize = 16 * 1024 * 1024; // 16 MiB hard cap
 pub const MAX_VOICE_AUDIO_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SPEAK_TEXT_CHARS: usize = 4096;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 static CAPTURE_SEQ: AtomicU64 = AtomicU64::new(0);
+static VOICE_SPEECH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ---------------------------------------------------------------------------
 // 1. Local Avatar Asset Discovery & Safe Serving (Zero Path Traversal)
@@ -420,19 +422,270 @@ pub fn avatar_preview_png() -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Voice & Chatterbox TTS Bridge (AitherVoice :8084 / AITHER_VOICE_URL)
+// 2. Voice & Chatterbox TTS Bridge (Plane-1 :8098 / :8768 / :8084 / AITHER_VOICE_URL)
 // ---------------------------------------------------------------------------
 
-pub fn resolve_voice_base_url() -> String {
+pub fn voice_candidate_urls() -> Vec<String> {
     if let Ok(raw) = std::env::var("AITHER_VOICE_URL") {
         let trimmed = raw.trim().trim_end_matches('/');
         if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
             && parse_host_port(trimmed).is_some()
         {
-            return trimmed.to_string();
+            return vec![trimmed.to_string()];
         }
     }
-    DEFAULT_VOICE_URL.to_string()
+    vec![
+        DEFAULT_VOICE_URL.to_string(),
+        "http://127.0.0.1:8768".to_string(),
+        "http://127.0.0.1:10004".to_string(),
+        "http://127.0.0.1:8084".to_string(),
+    ]
+}
+
+pub fn resolve_voice_base_url() -> String {
+    let candidates = voice_candidate_urls();
+    for url in &candidates {
+        if tcp_reachable(url, 180).is_ok() {
+            return url.clone();
+        }
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DEFAULT_VOICE_URL.to_string())
+}
+
+pub fn apply_tts_phonetics(text: &str) -> String {
+    let mut out = text.trim().to_string();
+    for (pat, rep) in [
+        ("Aitherium", "Eigh-therium"),
+        ("aitherium", "Eigh-therium"),
+        ("AitherOS", "Eye-ther O S"),
+        ("aitheros", "Eye-ther O S"),
+        ("a30.sh", "A thirty dot S H"),
+        ("opencopilot.dev", "Open Copilot dot dev"),
+        ("openaw.org", "Open A W dot org"),
+        ("awdesk", "A W desk"),
+        ("awdk", "A W D K"),
+    ] {
+        out = out.replace(pat, rep);
+    }
+    out
+}
+
+fn extract_audio_b64_from_json(body: &Value) -> Option<String> {
+    for key in ["audioBase64", "audio_base64", "audio_b64", "audio"] {
+        if let Some(raw) = body.get(key).and_then(|x| x.as_str()) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let stripped = match trimmed.split_once(',') {
+                Some((prefix, rest)) if prefix.to_ascii_lowercase().contains("base64") => rest.trim(),
+                _ => trimmed,
+            };
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+struct NativeWavJob {
+    wav: Vec<u8>,
+    cp: crate::control_plane::ControlPlaneState,
+    voice: String,
+    speech_id: u64,
+}
+
+#[cfg(all(windows, not(test)))]
+static NATIVE_WAV_TX: std::sync::OnceLock<std::sync::mpsc::Sender<NativeWavJob>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(windows, not(test)))]
+fn play_wav_memory_sync(wav: &[u8]) -> bool {
+    if wav.len() < 44 || &wav[..4] != b"RIFF" {
+        return false;
+    }
+    #[link(name = "winmm")]
+    extern "system" {
+        fn PlaySoundW(psz_sound: *const u8, hmod: isize, fdw_sound: u32) -> i32;
+    }
+    const SND_SYNC: u32 = 0x0000;
+    const SND_NODEFAULT: u32 = 0x0002;
+    const SND_MEMORY: u32 = 0x0004;
+    // SAFETY: `wav` is a live immutable RIFF buffer held for the entire synchronous call.
+    unsafe { PlaySoundW(wav.as_ptr(), 0, SND_MEMORY | SND_SYNC | SND_NODEFAULT) != 0 }
+}
+
+/// Plays a WAV buffer natively on Windows speakers via serialized `winmm::PlaySoundW`,
+/// bypassing WebView2 autoplay restrictions while keeping SSE speaking state accurate.
+/// Returns `true` when native playback was enqueued (so WebView surfaces skip duplicate playback).
+pub fn enqueue_native_wav_playback(
+    wav: Vec<u8>,
+    cp: crate::control_plane::ControlPlaneState,
+    voice: String,
+    speech_id: u64,
+) -> bool {
+    #[cfg(all(windows, not(test)))]
+    {
+        if wav.len() < 44 || &wav[..4] != b"RIFF" {
+            return false;
+        }
+        let tx = NATIVE_WAV_TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<NativeWavJob>();
+            std::thread::spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = play_wav_memory_sync(&job.wav);
+                    job.cp.push_event(
+                        "voice",
+                        json!({
+                            "speaking": false,
+                            "viseme": "sil",
+                            "amplitude": 0.0,
+                            "voice": job.voice,
+                            "speechId": job.speech_id,
+                            "nativeAudioPlayed": true,
+                        }),
+                    );
+                }
+            });
+            tx
+        });
+        tx.send(NativeWavJob {
+            wav,
+            cp,
+            voice,
+            speech_id,
+        })
+        .is_ok()
+    }
+    #[cfg(not(all(windows, not(test))))]
+    {
+        let _ = (wav, cp, voice, speech_id);
+        false
+    }
+}
+
+/// Synthesizes speech via `speak_aither`, stores WAV into `latest_voice_audio` (`/api/voice/audio/latest`),
+/// plays natively through Windows speakers (serialized, zero autoplay blocks), and emits the
+/// `voice` SSE event for Fairy/Avatar orb animation.
+pub fn synthesize_and_emit_voice(
+    text: &str,
+    voice: Option<&str>,
+    cp: &crate::control_plane::ControlPlaneState,
+    latest_voice_audio: &std::sync::Arc<std::sync::Mutex<Option<(String, Vec<u8>)>>>,
+) -> Value {
+    let mut res = speak_aither(text, voice);
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return res;
+    }
+    let speech_id = VOICE_SPEECH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut audio_url: Option<String> = res
+        .pointer("/data/audio_url")
+        .or_else(|| res.pointer("/data/audioUrl"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let mut wav_bytes_opt: Option<Vec<u8>> = None;
+
+    if let Some(b64) = res.get("audioBase64").and_then(|x| x.as_str()) {
+        if let Ok(bytes) = decode_base64_strict(b64, MAX_VOICE_AUDIO_BYTES) {
+            let ct = res
+                .get("contentType")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("audio/wav")
+                .to_string();
+            if let Ok(mut guard) = latest_voice_audio.lock() {
+                *guard = Some((ct, bytes.clone()));
+            }
+            wav_bytes_opt = Some(bytes);
+            audio_url = Some("/api/voice/audio/latest".to_string());
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("audioUrl".to_string(), json!("/api/voice/audio/latest"));
+                obj.insert("speechId".to_string(), json!(speech_id));
+            }
+        }
+    }
+
+    let voice_name = res
+        .get("voice")
+        .and_then(|x| x.as_str())
+        .unwrap_or(DEFAULT_VOICE)
+        .to_string();
+    let ok_flag = res.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+    let native_played = if let Some(wav_bytes) = wav_bytes_opt {
+        enqueue_native_wav_playback(wav_bytes, cp.clone(), voice_name.clone(), speech_id)
+    } else {
+        false
+    };
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("nativeAudioPlayed".to_string(), json!(native_played));
+    }
+
+    cp.push_event(
+        "voice",
+        json!({
+            "speaking": true,
+            "viseme": "aa",
+            "amplitude": 0.82,
+            "audioUrl": audio_url,
+            "audioBase64": if native_played { Value::Null } else { res.get("audioBase64").cloned().unwrap_or(Value::Null) },
+            "nativeAudioPlayed": native_played,
+            "speechId": speech_id,
+            "text": clean_text,
+            "spokenReply": clean_text,
+            "voice": voice_name,
+            "ok": ok_flag,
+        }),
+    );
+
+    if !native_played {
+        let cp_timer = cp.clone();
+        let v_name_bg = voice_name;
+        let word_count = clean_text.split_whitespace().count().clamp(2, 16);
+        std::thread::spawn(move || {
+            const VISEMES: &[(&str, f64)] = &[
+                ("oh", 0.85),
+                ("ee", 0.62),
+                ("aa", 0.92),
+                ("ou", 0.54),
+            ];
+            let steps = word_count.min(8);
+            for idx in 0..steps {
+                std::thread::sleep(Duration::from_millis(140));
+                let (viseme, amp) = VISEMES[idx % VISEMES.len()];
+                cp_timer.push_event(
+                    "voice",
+                    json!({
+                        "speaking": true,
+                        "viseme": viseme,
+                        "amplitude": amp,
+                        "voice": v_name_bg,
+                        "speechId": speech_id,
+                        "nativeAudioPlayed": false,
+                    }),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(140));
+            cp_timer.push_event(
+                "voice",
+                json!({
+                    "speaking": false,
+                    "viseme": "sil",
+                    "amplitude": 0.0,
+                    "voice": v_name_bg,
+                    "speechId": speech_id,
+                    "nativeAudioPlayed": false,
+                }),
+            );
+        });
+    }
+
+    res
 }
 
 fn parse_host_port(base_url: &str) -> Option<(String, u16)> {
@@ -513,12 +766,27 @@ pub fn voice_status_for(base_url: &str) -> Value {
         .timeout(Duration::from_millis(1200))
         .build();
 
-    for path in ["/health", "/status", "/"] {
+    for path in ["/health", "/v1/chatterbox/status", "/status", "/"] {
         let probe_url = format!("{base}{path}");
         match agent.get(&probe_url).set("Accept", "application/json").call() {
             Ok(resp) => {
                 let status = resp.status();
                 let health = resp.into_json::<Value>().ok();
+                if let Some(ref h) = health {
+                    if h.get("chatterbox_ready").and_then(|x| x.as_bool()) == Some(false) {
+                        return json!({
+                            "ok": false,
+                            "online": true,
+                            "offline": false,
+                            "endpoint": base,
+                            "probe": probe_url,
+                            "status": status,
+                            "defaultVoice": DEFAULT_VOICE,
+                            "health": h,
+                            "error": "chatterbox_ready is false",
+                        });
+                    }
+                }
                 return json!({
                     "ok": true,
                     "online": true,
@@ -565,14 +833,24 @@ pub fn voice_status_for(base_url: &str) -> Value {
     })
 }
 
-/// Checks local `AitherVoice` (`http://127.0.0.1:8084` / `AITHER_VOICE_URL`) reachability
-/// with a short 800ms connect timeout.
+/// Checks local Chatterbox TTS (`http://127.0.0.1:8098` Plane-1 -> `:8768` -> `:10004` -> `:8084`,
+/// or `AITHER_VOICE_URL` if set) reachability with a short 800ms connect timeout.
 pub fn voice_status() -> Value {
-    let base = resolve_voice_base_url();
-    voice_status_for(&base)
+    let candidates = voice_candidate_urls();
+    let mut first_err: Option<Value> = None;
+    for base in &candidates {
+        let st = voice_status_for(base);
+        if st.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+            return st;
+        }
+        if first_err.is_none() {
+            first_err = Some(st);
+        }
+    }
+    first_err.unwrap_or_else(|| voice_status_for(DEFAULT_VOICE_URL))
 }
 
-/// Synthesizes speech via a specific AitherVoice base URL (default voice `chatterbox:aither`).
+/// Synthesizes speech via a specific AitherVoice / awzeal-plane1 base URL (default voice `chatterbox:aither`).
 /// Never fabricates success: returns honest `{ ok: false, offline: true, endpoint }` when offline.
 pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value {
     let base = base_url.trim().trim_end_matches('/');
@@ -611,24 +889,68 @@ pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value
         });
     }
 
+    let tts_text = apply_tts_phonetics(clean_text);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_millis(VOICE_CONNECT_TIMEOUT_MS))
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(VOICE_READ_TIMEOUT_SECS))
         .build();
 
-    let payload = json!({
-        "text": clean_text,
-        "voice": chosen_voice,
-        "format": "wav",
-    });
+    let routes: [(&str, Value); 5] = [
+        (
+            "/v1/audio/speech",
+            json!({
+                "model": "chatterbox-turbo",
+                "input": tts_text,
+                "voice": chosen_voice,
+                "speed": 1.0,
+                "response_format": "wav",
+            }),
+        ),
+        (
+            "/v1/speech/synthesize",
+            json!({
+                "text": tts_text,
+                "voice": chosen_voice,
+                "backend": "local",
+                "format": "wav",
+                "language": "en",
+            }),
+        ),
+        (
+            "/voice/synthesize",
+            json!({
+                "text": tts_text,
+                "voice": chosen_voice,
+                "format": "wav",
+            }),
+        ),
+        (
+            "/api/tts",
+            json!({
+                "text": tts_text,
+                "voice": chosen_voice,
+                "format": "wav",
+            }),
+        ),
+        (
+            "/speak",
+            json!({
+                "text": tts_text,
+                "voice": chosen_voice,
+                "format": "wav",
+            }),
+        ),
+    ];
 
-    for path in ["/voice/synthesize", "/api/tts", "/speak"] {
+    for (path, payload) in routes {
         let url = format!("{base}{path}");
         match agent
             .post(&url)
-            .set("Accept", "application/json, audio/*")
+            .set("Accept", "audio/wav, audio/*, application/json")
             .set("Content-Type", "application/json")
-            .send_json(payload.clone())
+            .set("X-Priority", "critical")
+            .set("X-Caller-Priority", "0")
+            .send_json(payload)
         {
             Ok(resp) => {
                 let status = resp.status();
@@ -638,7 +960,7 @@ pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value
                         Ok(body) => {
                             let server_ok =
                                 body.get("ok").and_then(|x| x.as_bool()).unwrap_or(true);
-                            return json!({
+                            let mut out = json!({
                                 "ok": server_ok,
                                 "offline": false,
                                 "endpoint": url,
@@ -646,6 +968,16 @@ pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value
                                 "status": status,
                                 "data": body,
                             });
+                            if let Some(b64) = extract_audio_b64_from_json(&out["data"]) {
+                                if let Ok(raw_bytes) = decode_base64_strict(&b64, MAX_VOICE_AUDIO_BYTES) {
+                                    if let Some(obj) = out.as_object_mut() {
+                                        obj.insert("contentType".to_string(), json!("audio/wav"));
+                                        obj.insert("bytes".to_string(), json!(raw_bytes.len()));
+                                        obj.insert("audioBase64".to_string(), json!(b64));
+                                    }
+                                }
+                            }
+                            return out;
                         }
                         Err(e) => {
                             return json!({
@@ -688,7 +1020,7 @@ pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value
                     "endpoint": url,
                     "voice": chosen_voice,
                     "status": status,
-                    "contentType": ct,
+                    "contentType": if ct.is_empty() { "audio/wav".to_string() } else { ct },
                     "bytes": buf.len(),
                     "audioBase64": encoded,
                 });
@@ -730,11 +1062,25 @@ pub fn speak_aither_at(base_url: &str, text: &str, voice: Option<&str>) -> Value
     })
 }
 
-/// Queries local `AitherVoice` (`http://127.0.0.1:8084` / `AITHER_VOICE_URL`, default voice
-/// `chatterbox:aither`) or reports honest `{ ok: false, offline: true, endpoint }` if offline.
+/// Queries local Chatterbox TTS (`http://127.0.0.1:8098` Plane-1 -> `:8768` -> `:10004` -> `:8084`,
+/// or `AITHER_VOICE_URL`, default voice `chatterbox:aither`) or reports honest offline status.
 pub fn speak_aither(text: &str, voice: Option<&str>) -> Value {
-    let base = resolve_voice_base_url();
-    speak_aither_at(&base, text, voice)
+    let clean = text.trim();
+    if clean.is_empty() || clean.chars().count() > MAX_SPEAK_TEXT_CHARS {
+        return speak_aither_at(DEFAULT_VOICE_URL, text, voice);
+    }
+    let candidates = voice_candidate_urls();
+    let mut first_err: Option<Value> = None;
+    for base in &candidates {
+        let res = speak_aither_at(base, text, voice);
+        if res.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+            return res;
+        }
+        if first_err.is_none() {
+            first_err = Some(res);
+        }
+    }
+    first_err.unwrap_or_else(|| speak_aither_at(DEFAULT_VOICE_URL, text, voice))
 }
 
 fn normalize_avatar_mode(mode: &str) -> &'static str {
@@ -1374,7 +1720,7 @@ pub const AITHER_AVATAR_STAGE_V2_HTML: &str = r##"<!doctype html>
     stage.classList.toggle("speaking", active);
 
     if (active) {
-      playVoiceAudio(p);
+      if (p.nativeAudioPlayed !== true) playVoiceAudio(p);
       voiceRing.style.borderWidth = (1.5 + level * 2.0).toFixed(1) + "px";
       if (voiceClearTimer) clearTimeout(voiceClearTimer);
       const estimatedMs = spokenText ? Math.max(1400, Math.min(9000, spokenText.length * 65)) : 3200;
@@ -2910,6 +3256,80 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
     post("radial:open", { page: 1 });
   });
 
+  let fairyAudioCtx = null;
+  let fairyAudioSrc = null;
+  let fairyAudioEl = null;
+  let lastPlayedSpeechKey = "";
+
+  function playVoiceAudio(p) {
+    if (!p || p.nativeAudioPlayed === true) return;
+    const b64 = typeof p.audioBase64 === "string" ? p.audioBase64.trim() : "";
+    const audioUrl = typeof p.audioUrl === "string" ? p.audioUrl.trim() : "";
+    if (!b64 && !audioUrl) return;
+    const key = p.speechId ? ("sid:" + String(p.speechId)) : (b64 ? ("b64:" + b64.slice(0, 48)) : ("url:" + audioUrl));
+    if (key && key === lastPlayedSpeechKey) return;
+    lastPlayedSpeechKey = key;
+    try {
+      if (fairyAudioSrc) { try { fairyAudioSrc.stop(); } catch (_) {} fairyAudioSrc = null; }
+      if (fairyAudioEl) { try { fairyAudioEl.pause(); } catch (_) {} fairyAudioEl = null; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      const playViaElement = (srcUrl) => {
+        try {
+          const el = new Audio(srcUrl);
+          fairyAudioEl = el;
+          orb.classList.add("busy");
+          el.onended = () => { if (fairyAudioEl === el) fairyAudioEl = null; orb.classList.remove("busy"); };
+          el.onerror = () => { if (fairyAudioEl === el) fairyAudioEl = null; orb.classList.remove("busy"); };
+          el.play().catch(() => { orb.classList.remove("busy"); });
+        } catch (_) {}
+      };
+      if (!AC) {
+        playViaElement(b64 ? ("data:audio/wav;base64," + b64) : (audioUrl.startsWith("/") ? (BASE + audioUrl) : audioUrl));
+        return;
+      }
+      if (!fairyAudioCtx) fairyAudioCtx = new AC();
+      if (fairyAudioCtx.state === "suspended") fairyAudioCtx.resume().catch(() => {});
+      const decodeAndPlay = (buf) => {
+        fairyAudioCtx.decodeAudioData(buf).then((decoded) => {
+          const src = fairyAudioCtx.createBufferSource();
+          src.buffer = decoded;
+          src.connect(fairyAudioCtx.destination);
+          fairyAudioSrc = src;
+          orb.classList.add("busy");
+          src.onended = () => {
+            if (fairyAudioSrc === src) fairyAudioSrc = null;
+            orb.classList.remove("busy");
+          };
+          src.start(0);
+        }).catch(() => {
+          playViaElement(b64 ? ("data:audio/wav;base64," + b64) : (audioUrl.startsWith("/") ? (BASE + audioUrl) : audioUrl));
+        });
+      };
+      if (b64) {
+        const raw = atob(b64);
+        const bytes = new Uint8Array(raw.length);
+        for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+        decodeAndPlay(bytes.buffer);
+      } else if (audioUrl) {
+        const fullUrl = audioUrl.startsWith("/") ? (BASE + audioUrl) : audioUrl;
+        fetch(fullUrl, { cache: "no-store" }).then((r) => r.arrayBuffer()).then(decodeAndPlay).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  function handleVoiceEvent(d) {
+    if (!d) return;
+    wake();
+    if (busyTimer) clearTimeout(busyTimer);
+    if (d.speaking === false) {
+      orb.classList.remove("busy");
+    } else if (d.speaking || Number(d.level || d.amplitude || 0) > 0.05 || d.audioBase64 || d.audioUrl) {
+      orb.classList.add("busy");
+      playVoiceAudio(d);
+      busyTimer = setTimeout(() => orb.classList.remove("busy"), d.nativeAudioPlayed ? 18000 : 12000);
+    }
+  }
+
   try {
     const es = new EventSource(BASE + "/events");
     es.addEventListener("decision", (ev) => {
@@ -2924,16 +3344,8 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
       }
     });
     es.addEventListener("voice", (ev) => {
-      wake();
       try {
-        const d = JSON.parse(ev.data || "{}");
-        if (busyTimer) clearTimeout(busyTimer);
-        if (d.speaking === false) {
-          orb.classList.remove("busy");
-        } else if (d.speaking || Number(d.level || d.amplitude || 0) > 0.05) {
-          orb.classList.add("busy");
-          busyTimer = setTimeout(() => orb.classList.remove("busy"), 3500);
-        }
+        handleVoiceEvent(JSON.parse(ev.data || "{}"));
       } catch (_) {}
     });
   } catch (_) {}
@@ -2941,9 +3353,8 @@ pub const AITHER_FAIRY_ORB_HTML: &str = r##"<!doctype html>
   window.__aitherDispatch = (ch, payload) => {
     if (ch === "avatar:badge" && payload && typeof payload.waiting === "number") {
       setWaiting(payload.waiting);
-    } else if (ch === "avatar:voice" && payload) {
-      wake();
-      orb.classList.toggle("busy", Boolean(payload.speaking));
+    } else if ((ch === "avatar:voice" || ch === "voice") && payload) {
+      handleVoiceEvent(payload);
     }
   };
 
@@ -3181,6 +3592,46 @@ mod tests {
         assert_eq!(live_speak["voice"], json!("chatterbox:aither"));
 
         let _ = server_thread.join();
+    }
+
+    #[test]
+    fn plane1_audio_speech_json_and_phonetics_are_extracted() {
+        assert_eq!(
+            apply_tts_phonetics("Aitherium a30.sh opencopilot.dev"),
+            "Eigh-therium A thirty dot S H Open Copilot dot dev"
+        );
+        let mock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_port = mock.local_addr().unwrap().port();
+        let mock_url = format!("http://127.0.0.1:{mock_port}");
+        let sample_wav = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00";
+        let b64 = encode_base64(sample_wav);
+        let b64_srv = b64.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = mock.accept() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    let body = format!(r#"{{"ok":true,"audio_base64":"{b64_srv}","voice":"aither"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let res = speak_aither_at(&mock_url, "Aitherium online", None);
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["audioBase64"], json!(b64));
+        assert_eq!(res["bytes"], json!(sample_wav.len()));
+        assert_eq!(res["contentType"], json!("audio/wav"));
+        assert!(AITHER_FAIRY_ORB_HTML.contains("playVoiceAudio"));
+        let _ = srv.join();
     }
 
     #[test]

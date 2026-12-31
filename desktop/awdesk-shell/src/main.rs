@@ -146,6 +146,19 @@ fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("--autoplay-policy=no-user-gesture-required") {
+            let merged = if existing.trim().is_empty() {
+                "--autoplay-policy=no-user-gesture-required".to_string()
+            } else {
+                format!("{existing} --autoplay-policy=no-user-gesture-required")
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+        }
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
