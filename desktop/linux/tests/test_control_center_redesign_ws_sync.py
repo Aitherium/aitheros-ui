@@ -68,8 +68,8 @@ def test_mission_control_rendered_pages_have_controls_modal_and_workspace_pill()
         "/api/workspace/sync",
         "showConfirmModal",
         "showInputModal",
-        "#111214",
-        "#16181c",
+        "#07080b",
+        "#0c0e13",
     ):
         assert token in home_html, f"missing {token} in Mission Control HTML"
     assert "radial-gradient" not in home_html

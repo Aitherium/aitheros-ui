@@ -2198,4 +2198,13 @@ mod tests {
         assert_eq!(start, "http://127.0.0.1:47931/aither-page/start");
         assert_eq!(tab_title_from_url(&start), "Obsidian Start");
     }
+
+    #[test]
+    fn browser_surfaces_use_canonical_obsidian_darkglass_palette() {
+        assert_eq!(BROWSER_BG_RGBA, (7, 8, 11, 255));
+        assert_eq!(BROWSER_MENU_BG_RGBA, (12, 14, 19, 255));
+        assert_eq!(normalize_browser_profile("agent"), "agent");
+        assert_eq!(normalize_browser_profile("private"), "private");
+        assert_eq!(normalize_browser_profile("human"), "human");
+    }
 }

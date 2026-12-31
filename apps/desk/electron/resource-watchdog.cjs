@@ -300,9 +300,11 @@ function relaunchAfterCooldown({ execPath = process.execPath, args = process.arg
 
 /** Electron wiring for the memory guard. */
 function startResourceWatchdog({ app, posture, reclaim, notify = () => {}, log = (l) => console.log(`[desk] watchdog: ${l}`),
-  intervalMs = SAMPLE_MS, hold = () => false, cpuReclaim = null }) {
+  intervalMs = SAMPLE_MS, hold = () => false, cpuReclaim = null, onBeforeExit = () => {} }) {
+  const { RELAUNCH_FLAG } = require("./relaunch-lock.cjs");
   const budget = posture && posture.customer ? BUDGETS.customer : BUDGETS.owner;
   const restarts = restartLog(path.join(app.getPath("userData"), "self-restarts.json"));
+  const relaunchArgs = () => [...process.argv.slice(1).filter((a) => a !== RELAUNCH_FLAG), RELAUNCH_FLAG];
   const dog = createWatchdog({
     budget,
     sample: () => app.getAppMetrics(),
@@ -313,14 +315,16 @@ function startResourceWatchdog({ app, posture, reclaim, notify = () => {}, log =
     restartsInLastHour: () => restarts.inLastHour(),
     restart: () => {
       restarts.record();
-      app.relaunch();
+      try { onBeforeExit("watchdog-restart"); } catch { /* ignore */ }
+      app.relaunch({ args: relaunchArgs() });
       app.exit(0);
     },
     quit: () => {
       // Record the quit too: a desk that vanished with no entry in self-restarts.json
       // looked like a crash, and the two 2026-11-20 disappearances were this path.
       restarts.record();
-      relaunchAfterCooldown({ log });
+      try { onBeforeExit("watchdog-cooldown"); } catch { /* ignore */ }
+      relaunchAfterCooldown({ args: relaunchArgs(), log });
       app.exit(0);
     },
   });

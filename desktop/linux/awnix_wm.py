@@ -13,13 +13,16 @@ Single authority for:
 
 from __future__ import annotations
 
+import copy
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -31,14 +34,42 @@ MINIMIZED_HOMES_FILE = Path.home() / ".local" / "state" / "awnix" / "minimized-h
 MINIMIZED_WS_CONF = Path.home() / ".config" / "hypr" / "conf.d" / "79-awnix-minimized-workspaces.conf"
 
 _RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
-    (4, 3),
-    (5, 3),
-    (5, 4),
-    (3, 2),
-    (7, 4),
+    (1, 1),
+    (13, 12),
+    (9, 8),
     (7, 6),
+    (6, 5),
+    (5, 4),
+    (4, 3),
+    (7, 5),
+    (3, 2),
     (8, 5),
+    (5, 3),
+    (7, 4),
+    (15, 8),
+    (2, 1),
+    (9, 4),
+    (5, 2),
+    (11, 4),
+    (3, 1),
 )
+
+DEFAULT_MONITOR_CACHE_TTL_S = 0.75
+_MONITOR_CACHE_LOCK = threading.Lock()
+_MONITOR_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "generation": 0,
+    "signature": "",
+    "monitors": [],
+    "last_reason": "",
+}
+_MONITOR_HOTPLUG_EVENTS = frozenset({
+    "monitoradded",
+    "monitoraddedv2",
+    "monitorremoved",
+    "monitorremovedv2",
+    "configreloaded",
+})
 
 ROLE_DEFAULTS: Dict[str, Dict[str, bool]] = {
     "app": {"manageable": True, "stageable": True, "minimizable": True, "closable": True},
@@ -371,6 +402,9 @@ def hypr_batch(cmds: Sequence[str]) -> bool:
     if not clean:
         return True
     joined = " ; ".join(clean)
+    low = joined.lower()
+    if "keyword monitor" in low or "output create" in low or "output remove" in low:
+        invalidate_monitor_cache("hypr_batch_monitor")
     if hypr_socket("[[BATCH]]" + joined, timeout=1.2) is not None:
         return True
     try:
@@ -399,33 +433,245 @@ def list_clients() -> List[Dict[str, Any]]:
     return []
 
 
-# ── Geometry & Work Area ────────────────────────────────────────────────────
+# ── Geometry, Fractional DPI & Multi-Monitor Hotplug Cache ──────────────────
 
 
-def _snap_scale(scale: float) -> float:
-    sc = float(scale or 1.0)
-    if sc <= 0:
+def normalize_monitor_scale(scale: Any) -> float:
+    """Snap Hyprland fractional DPI scales (e.g. 1.33 -> 4/3, 1.66 -> 5/3) safely into [0.5, 4.0]."""
+    try:
+        sc = float(scale if scale is not None else 1.0)
+    except (TypeError, ValueError):
         return 1.0
+    if not math.isfinite(sc) or sc <= 0.1:
+        return 1.0
+    sc = max(0.5, min(4.0, sc))
     for num, den in _RATIONAL_SCALES:
-        if abs(sc - (num / den)) < 0.006:
-            return num / den
+        ratio = num / den
+        if abs(sc - ratio) < 0.008:
+            return ratio
     return sc
 
 
-def _monitor_logical_rect(mon: Optional[Mapping[str, Any]]) -> Tuple[int, int, int, int, List[int]]:
+def _snap_scale(scale: float) -> float:
+    return normalize_monitor_scale(scale)
+
+
+def effective_monitor_dpi(mon: Optional[Mapping[str, Any]], *, base_dpi: float = 96.0) -> float:
+    """Return effective logical DPI for `mon` from its normalized scale factor."""
+    sc = normalize_monitor_scale(mon.get("scale") if isinstance(mon, Mapping) else 1.0)
+    return round(float(base_dpi) * sc, 2)
+
+
+def active_monitors(monitors: Optional[Sequence[Mapping[str, Any]]]) -> List[Mapping[str, Any]]:
+    """Return valid non-disabled monitors (falling back to all valid mappings if all report disabled)."""
+    valid = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    if not valid:
+        return []
+    enabled = [m for m in valid if not bool(m.get("disabled"))]
+    return enabled if enabled else valid
+
+
+def is_mixed_dpi_layout(
+    monitors: Optional[Sequence[Mapping[str, Any]]],
+    *,
+    tolerance: float = 0.05,
+) -> bool:
+    """Return True when >=2 active monitors run at meaningfully different fractional DPI scales."""
+    mons = active_monitors(monitors)
+    if len(mons) < 2:
+        return False
+    scales = [normalize_monitor_scale(m.get("scale")) for m in mons]
+    return (max(scales) - min(scales)) >= max(0.01, float(tolerance))
+
+
+def monitor_logical_rect(mon: Optional[Mapping[str, Any]]) -> Tuple[int, int, int, int, List[int]]:
+    """Return `(x, y, logical_w, logical_h, [left, top, right, bottom])` with rotation & fractional-DPI snapping."""
     if not isinstance(mon, Mapping):
         return (0, 0, 1920, 1080, [8, 32, 0, 56])
-    sc = _snap_scale(float(mon.get("scale") or 1.0))
-    transform = int(mon.get("transform") or 0)
+    sc = normalize_monitor_scale(mon.get("scale"))
+    try:
+        transform = int(mon.get("transform") or 0)
+    except (TypeError, ValueError):
+        transform = 0
     raw_w = mon.get("height") if (transform % 2 == 1) else mon.get("width")
     raw_h = mon.get("width") if (transform % 2 == 1) else mon.get("height")
-    mw = max(320, int(round(float(raw_w or 1920) / sc)))
-    mh = max(240, int(round(float(raw_h or 1080) / sc)))
+    try:
+        fw = float(raw_w or 0)
+    except (TypeError, ValueError):
+        fw = 0.0
+    try:
+        fh = float(raw_h or 0)
+    except (TypeError, ValueError):
+        fh = 0.0
+    if not math.isfinite(fw) or fw <= 0:
+        fw = 1920.0
+    if not math.isfinite(fh) or fh <= 0:
+        fh = 1080.0
+    mw = max(320, int(round(fw / sc)))
+    mh = max(240, int(round(fh / sc)))
     res_raw = mon.get("reserved")
     if not isinstance(res_raw, (list, tuple)) or len(res_raw) == 0:
         res_raw = [8, 32, 0, 56]
-    res = [int(res_raw[i]) if i < len(res_raw) else 0 for i in range(4)]
-    return (int(mon.get("x") or 0), int(mon.get("y") or 0), mw, mh, res)
+    res: List[int] = []
+    for i in range(4):
+        try:
+            v = int(res_raw[i]) if i < len(res_raw) else 0
+        except (TypeError, ValueError):
+            v = 0
+        res.append(max(0, v))
+    try:
+        mx = int(mon.get("x") or 0)
+    except (TypeError, ValueError):
+        mx = 0
+    try:
+        my = int(mon.get("y") or 0)
+    except (TypeError, ValueError):
+        my = 0
+    return (mx, my, mw, mh, res)
+
+
+def _monitor_logical_rect(mon: Optional[Mapping[str, Any]]) -> Tuple[int, int, int, int, List[int]]:
+    return monitor_logical_rect(mon)
+
+
+def monitor_topology_signature(monitors: Optional[Sequence[Mapping[str, Any]]]) -> str:
+    """Deterministic topology hash over active monitors for hotplug/DPI change detection."""
+    parts: List[str] = []
+    for m in active_monitors(monitors):
+        mx, my, mw, mh, res = monitor_logical_rect(m)
+        sc = normalize_monitor_scale(m.get("scale"))
+        try:
+            tr = int(m.get("transform") or 0)
+        except (TypeError, ValueError):
+            tr = 0
+        name = str(m.get("name") or "")
+        mid = str(m.get("id") if m.get("id") is not None else "")
+        parts.append(f"{name}|{mid}|{mx},{my},{mw}x{mh}|s={sc:.4f}|t={tr}|r={res[0]},{res[1]},{res[2]},{res[3]}")
+    parts.sort()
+    return ";".join(parts)
+
+
+def monitor_cache_generation() -> int:
+    """Return monotonically increasing generation bumped on every hotplug cache invalidation."""
+    with _MONITOR_CACHE_LOCK:
+        return int(_MONITOR_CACHE["generation"])
+
+
+def invalidate_monitor_cache(reason: str = "") -> int:
+    """Invalidate cached Hyprland monitors immediately (e.g. on monitoradded/monitorremoved hotplug)."""
+    with _MONITOR_CACHE_LOCK:
+        _MONITOR_CACHE["ts"] = 0.0
+        _MONITOR_CACHE["signature"] = ""
+        _MONITOR_CACHE["monitors"] = []
+        _MONITOR_CACHE["generation"] = int(_MONITOR_CACHE["generation"]) + 1
+        _MONITOR_CACHE["last_reason"] = str(reason or "manual")
+        return int(_MONITOR_CACHE["generation"])
+
+
+def handle_hypr_monitor_event(event_line: str) -> bool:
+    """Invalidate monitor cache when a Hyprland IPC2 event signals display hotplug or reload."""
+    raw = str(event_line or "").strip()
+    if not raw:
+        return False
+    ev = raw.split(">>", 1)[0].strip().lower()
+    if ev in _MONITOR_HOTPLUG_EVENTS:
+        invalidate_monitor_cache(ev)
+        return True
+    return False
+
+
+def get_monitors_cached(
+    *,
+    max_age_s: float = DEFAULT_MONITOR_CACHE_TTL_S,
+    force_refresh: bool = False,
+    include_disabled: bool = False,
+    _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
+    _now_fn: Optional[Callable[[], float]] = None,
+) -> List[Dict[str, Any]]:
+    """Return Hyprland monitors with TTL caching that auto-invalidates on hotplug or topology change."""
+    now_fn = _now_fn or time.monotonic
+    now = float(now_fn())
+    ttl = max(0.0, float(max_age_s))
+
+    with _MONITOR_CACHE_LOCK:
+        cached = _MONITOR_CACHE["monitors"]
+        age = now - float(_MONITOR_CACHE["ts"] or 0.0)
+        if not force_refresh and ttl > 0.0 and cached and 0.0 <= age < ttl:
+            rows = [copy.deepcopy(m) for m in cached]
+            return rows if include_disabled else [dict(m) for m in active_monitors(rows)]
+
+    h_json = _hypr_json_fn or hypr_json
+    raw = h_json(["monitors"]) or []
+    fresh = [copy.deepcopy(m) for m in raw if isinstance(m, Mapping)]
+    sig = monitor_topology_signature(fresh)
+
+    with _MONITOR_CACHE_LOCK:
+        prev_sig = str(_MONITOR_CACHE.get("signature") or "")
+        if prev_sig and sig != prev_sig:
+            _MONITOR_CACHE["generation"] = int(_MONITOR_CACHE["generation"]) + 1
+            _MONITOR_CACHE["last_reason"] = "topology_changed"
+        _MONITOR_CACHE["monitors"] = [copy.deepcopy(m) for m in fresh]
+        _MONITOR_CACHE["signature"] = sig
+        _MONITOR_CACHE["ts"] = now
+
+    return fresh if include_disabled else [dict(m) for m in active_monitors(fresh)]
+
+
+def xwayland_zero_scaling_configured(
+    conf_dirs: Optional[Sequence[Path | str]] = None,
+    *,
+    home: Optional[Path | str] = None,
+) -> bool:
+    """Return True if Hyprland config enables `xwayland { force_zero_scaling = true }`."""
+    paths: List[Path] = []
+    if conf_dirs is not None:
+        for item in conf_dirs:
+            p = Path(item)
+            if p.is_file():
+                paths.append(p)
+            elif p.is_dir():
+                paths.extend(sorted(p.glob("*.conf")))
+    else:
+        h = _home_path(home)
+        for cand in (
+            h / ".config" / "hypr" / "hyprland.conf",
+            h / ".config" / "hypr" / "conf.d",
+            Path(__file__).resolve().parent / "hypr-conf.d",
+        ):
+            if cand.is_file():
+                paths.append(cand)
+            elif cand.is_dir():
+                paths.extend(sorted(cand.glob("*.conf")))
+
+    for path in paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        in_xwayland = False
+        depth = 0
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            low = line.lower()
+            if re.match(r"^xwayland\s*\{", low):
+                in_xwayland = True
+                depth = line.count("{") - line.count("}")
+                if re.search(r"force_zero_scaling\s*=\s*(?:true|1|yes)\b", low):
+                    return True
+                if depth <= 0:
+                    in_xwayland = False
+                continue
+            if in_xwayland:
+                if re.search(r"\bforce_zero_scaling\s*=\s*(?:true|1|yes)\b", low):
+                    return True
+                depth += line.count("{") - line.count("}")
+                if depth <= 0:
+                    in_xwayland = False
+            elif re.match(r"^xwayland:force_zero_scaling\s*=\s*(?:true|1|yes)\b", low):
+                return True
+    return False
 
 
 def find_monitor_for_point(
@@ -433,18 +679,18 @@ def find_monitor_for_point(
     y: int,
     monitors: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Optional[Mapping[str, Any]]:
-    """Return the monitor containing logical point `(x, y)` or nearest monitor if none contains it."""
-    mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    """Return the active monitor containing logical point `(x, y)` or nearest active monitor if none contains it."""
+    mons = active_monitors(monitors)
     if not mons:
         return None
     px, py = int(x), int(y)
     for m in mons:
-        mx, my, mw, mh, _res = _monitor_logical_rect(m)
+        mx, my, mw, mh, _res = monitor_logical_rect(m)
         if mx <= px < (mx + mw) and my <= py < (my + mh):
             return m
     # Nearest monitor center fallback when point is outside all monitor bounds (e.g. unplugged display)
     def _dist_sq(m: Mapping[str, Any]) -> float:
-        mx, my, mw, mh, _ = _monitor_logical_rect(m)
+        mx, my, mw, mh, _ = monitor_logical_rect(m)
         cx = mx + mw * 0.5
         cy = my + mh * 0.5
         return (px - cx) ** 2 + (py - cy) ** 2
@@ -456,8 +702,8 @@ def find_monitor_for_client(
     client: Optional[Mapping[str, Any]],
     monitors: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Optional[Mapping[str, Any]]:
-    """Resolve the best monitor for a Hyprland `client` (by monitor id, active rect center, or focused)."""
-    mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    """Resolve the best active monitor for a Hyprland `client` (by monitor id, active rect center, or focused)."""
+    mons = active_monitors(monitors)
     if not mons:
         return None
     if isinstance(client, Mapping):
@@ -496,9 +742,9 @@ def work_area(
     point: Optional[Tuple[int, int]] = None,
     client: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[int, int, int, int]:
-    """Compute logical `(wx, wy, ww, wh)` usable work area on the target or focused monitor."""
+    """Compute logical `(wx, wy, ww, wh)` usable work area on the target or focused active monitor."""
     mons = monitors if monitors is not None else (hypr_json(["monitors"]) or [])
-    valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
+    valid_mons = active_monitors(mons)
     mon: Optional[Mapping[str, Any]] = None
     if monitor_id is not None:
         mon = next((m for m in valid_mons if m.get("id") == monitor_id), None)
@@ -514,7 +760,7 @@ def work_area(
         mon = valid_mons[0]
     if mon is None:
         return (8, 40, 1904, 1092)
-    mx, my, mw, mh, res = _monitor_logical_rect(mon)
+    mx, my, mw, mh, res = monitor_logical_rect(mon)
     if zen:
         th = max(0, int(top_bar_h))
         return (mx, my + th, max(320, mw), max(240, mh - th))
@@ -576,15 +822,15 @@ def is_rect_offscreen(
     *,
     min_visible_px: int = 64,
 ) -> bool:
-    """Return True if `(x, y, w, h)` lacks at least `min_visible_px` visible intersection on any monitor."""
-    valid_mons = [m for m in (monitors or ()) if isinstance(m, Mapping)]
+    """Return True if `(x, y, w, h)` lacks at least `min_visible_px` visible intersection on any active monitor."""
+    valid_mons = active_monitors(monitors)
     if not valid_mons:
         return False
     rx, ry, rw, rh = (int(rect[0]), int(rect[1]), max(1, int(rect[2])), max(1, int(rect[3])))
     need_w = min(max(24, int(min_visible_px)), rw)
     need_h = min(max(24, int(min_visible_px)), rh)
     for m in valid_mons:
-        mx, my, mw, mh, res = _monitor_logical_rect(m)
+        mx, my, mw, mh, res = monitor_logical_rect(m)
         top_bar = res[1] if len(res) > 1 else 0
         vis_x = min(rx + rw, mx + mw) - max(rx, mx)
         vis_y = min(ry + rh, my + mh) - max(ry, my + top_bar)
@@ -593,6 +839,48 @@ def is_rect_offscreen(
         if vis_x >= need_w and vis_y >= need_h and title_ok:
             return False
     return True
+
+
+def scale_rect_for_dpi_transfer(
+    rect: Tuple[int, int, int, int],
+    src_mon: Optional[Mapping[str, Any]],
+    dst_mon: Optional[Mapping[str, Any]],
+    dst_work_rect: Tuple[int, int, int, int],
+    *,
+    xwayland_zero_scaling: bool = False,
+    is_xwayland: bool = False,
+    margin: int = 8,
+) -> Tuple[int, int, int, int]:
+    """Compute safe mixed-DPI fallback geometry when moving/rescuing a window onto `dst_mon`."""
+    rx, ry, rw, rh = (int(rect[0]), int(rect[1]), max(120, int(rect[2])), max(96, int(rect[3])))
+    dwx, dwy, dww, dwh = (
+        int(dst_work_rect[0]),
+        int(dst_work_rect[1]),
+        max(160, int(dst_work_rect[2])),
+        max(120, int(dst_work_rect[3])),
+    )
+    src_scale = normalize_monitor_scale(src_mon.get("scale") if isinstance(src_mon, Mapping) else 1.0)
+    dst_scale = normalize_monitor_scale(dst_mon.get("scale") if isinstance(dst_mon, Mapping) else 1.0)
+
+    tw, th = rw, rh
+    if is_xwayland and xwayland_zero_scaling and abs(src_scale - dst_scale) >= 0.05:
+        # With xwayland force_zero_scaling=true, XWayland surfaces render at 1:1 physical pixels;
+        # rescale logical geometry proportionally when jumping across mixed-DPI monitors.
+        ratio = max(0.5, min(2.0, dst_scale / src_scale))
+        tw = max(240, int(round(rw * ratio)))
+        th = max(160, int(round(rh * ratio)))
+
+    # Keep relative origin anchored cleanly when transferring from a known source monitor
+    if isinstance(src_mon, Mapping):
+        sx, sy, sw, sh, _ = monitor_logical_rect(src_mon)
+        rel_x = max(0.0, min(1.0, (rx - sx) / max(1.0, float(sw))))
+        rel_y = max(0.0, min(1.0, (ry - sy) / max(1.0, float(sh))))
+        tx = dwx + int(round(rel_x * max(0, dww - min(tw, dww))))
+        ty = dwy + int(round(rel_y * max(0, dwh - min(th, dwh))))
+    else:
+        tx, ty = rx, ry
+
+    return clamp_window_rect((tx, ty, tw, th), (dwx, dwy, dww, dwh), margin=margin)
 
 
 def infer_surface_kind(client_or_kind: Any, *, home: Optional[Path | str] = None) -> str:
@@ -875,11 +1163,26 @@ def ensure_on_screen(
         return {"ok": True, "address": clean_addr, "moved": False}
 
     mons = monitors if monitors is not None else (h_json(["monitors"]) or [])
-    valid_mons = [m for m in (mons or []) if isinstance(m, Mapping)]
-    if not valid_mons or not is_rect_offscreen(rect, valid_mons):
+    valid_mons = active_monitors(mons)
+    if not valid_mons:
         return {"ok": True, "address": clean_addr, "moved": False, "rect": rect}
 
-    wa = work_area(monitors=valid_mons, client=cur_win)
+    mon_ids = {m.get("id") for m in valid_mons if m.get("id") is not None}
+    mon_names = {str(m.get("name") or "") for m in valid_mons if m.get("name")}
+    win_mon = cur_win.get("monitor")
+    stale_monitor = (
+        win_mon is not None
+        and not isinstance(win_mon, bool)
+        and (
+            (isinstance(win_mon, int) and mon_ids and win_mon not in mon_ids)
+            or (isinstance(win_mon, str) and mon_names and win_mon not in mon_names and win_mon not in {str(i) for i in mon_ids})
+        )
+    )
+    wa = work_area(monitors=[dict(m) for m in valid_mons], client=cur_win)
+    overflows_target = rect[2] > wa[2] or rect[3] > wa[3]
+    if not is_rect_offscreen(rect, valid_mons) and not stale_monitor and not overflows_target:
+        return {"ok": True, "address": clean_addr, "moved": False, "rect": rect}
+
     nx, ny, nw, nh = clamp_window_rect(rect, wa, margin=8)
     cmds = [
         f"dispatch resizewindowpixel exact {nw} {nh},address:{clean_addr}",
@@ -887,6 +1190,134 @@ def ensure_on_screen(
     ]
     h_batch(cmds)
     return {"ok": True, "address": clean_addr, "moved": True, "rect": (nx, ny, nw, nh), "cmds": cmds}
+
+
+def reconcile_windows_after_hotplug(
+    clients: Optional[Sequence[Mapping[str, Any]]] = None,
+    monitors: Optional[Sequence[Mapping[str, Any]]] = None,
+    *,
+    invalidate_cache: bool = True,
+    dry_run: bool = False,
+    xwayland_zero_scaling: Optional[bool] = None,
+    home: Optional[Path | str] = None,
+    _hypr_json_fn: Optional[Callable[[List[str]], Any]] = None,
+    _hypr_batch_fn: Optional[Callable[[List[str]], Any]] = None,
+) -> Dict[str, Any]:
+    """Rescue off-screen, disconnected-monitor, or oversized floating windows after display hotplug/DPI change."""
+    if invalidate_cache:
+        invalidate_monitor_cache("hotplug_reconcile")
+
+    h_json = _hypr_json_fn or hypr_json
+    h_batch = _hypr_batch_fn or hypr_batch
+
+    raw_mons = list(monitors) if monitors is not None else (h_json(["monitors"]) or [])
+    valid_mons = [dict(m) for m in active_monitors(raw_mons)]
+    sig = monitor_topology_signature(valid_mons)
+    mixed_dpi = is_mixed_dpi_layout(valid_mons)
+    if not valid_mons:
+        return {
+            "ok": True,
+            "monitors_count": 0,
+            "mixed_dpi": False,
+            "topology_signature": sig,
+            "rescued": [],
+            "skipped": 0,
+            "cmds": [],
+        }
+
+    raw_clients = list(clients) if clients is not None else (h_json(["clients"]) or [])
+    all_clients = [c for c in raw_clients if isinstance(c, Mapping)]
+    xw_zero = (
+        bool(xwayland_zero_scaling)
+        if xwayland_zero_scaling is not None
+        else xwayland_zero_scaling_configured(home=home)
+    )
+
+    mon_ids = {m.get("id") for m in valid_mons if m.get("id") is not None}
+    mon_names = {str(m.get("name") or "") for m in valid_mons if m.get("name")}
+    rescued: List[Dict[str, Any]] = []
+    cmds: List[str] = []
+    skipped = 0
+
+    for c in all_clients:
+        if c.get("mapped") is False or c.get("hidden") is True:
+            skipped += 1
+            continue
+        if is_special_workspace(c):
+            skipped += 1
+            continue
+        if not c.get("floating"):
+            skipped += 1
+            continue
+        addr = str(c.get("address") or "").strip()
+        if not addr:
+            skipped += 1
+            continue
+        info = classify_window(c, home=home)
+        if info["role"] in ("panel", "chrome"):
+            skipped += 1
+            continue
+        at = c.get("at") or [0, 0]
+        sz = c.get("size") or [0, 0]
+        if len(at) < 2 or len(sz) < 2:
+            skipped += 1
+            continue
+        rect = (int(at[0] or 0), int(at[1] or 0), int(sz[0] or 0), int(sz[1] or 0))
+        if rect[2] <= 0 or rect[3] <= 0:
+            skipped += 1
+            continue
+
+        win_mon = c.get("monitor")
+        stale_monitor = (
+            win_mon is not None
+            and not isinstance(win_mon, bool)
+            and (
+                (isinstance(win_mon, int) and mon_ids and win_mon not in mon_ids)
+                or (isinstance(win_mon, str) and mon_names and win_mon not in mon_names and win_mon not in {str(i) for i in mon_ids})
+            )
+        )
+        dst_mon = find_monitor_for_client(c, valid_mons)
+        wa = work_area(monitors=valid_mons, client=c)
+        offscreen = is_rect_offscreen(rect, valid_mons)
+        oversized = rect[2] > wa[2] or rect[3] > wa[3]
+        if not offscreen and not stale_monitor and not oversized:
+            continue
+
+        nx, ny, nw, nh = scale_rect_for_dpi_transfer(
+            rect,
+            None,
+            dst_mon,
+            wa,
+            xwayland_zero_scaling=xw_zero,
+            is_xwayland=bool(c.get("xwayland")),
+            margin=8,
+        )
+        if (nx, ny, nw, nh) == rect:
+            continue
+        cmds.append(f"dispatch resizewindowpixel exact {nw} {nh},address:{addr}")
+        cmds.append(f"dispatch movewindowpixel exact {nx} {ny},address:{addr}")
+        rescued.append({
+            "address": addr,
+            "from": rect,
+            "to": (nx, ny, nw, nh),
+            "target_monitor": str(dst_mon.get("name") or "") if isinstance(dst_mon, Mapping) else "",
+            "reason": "offscreen" if offscreen else ("disconnected_monitor" if stale_monitor else "oversized_dpi"),
+        })
+
+    if cmds and not dry_run:
+        h_batch(cmds)
+
+    return {
+        "ok": True,
+        "monitors_count": len(valid_mons),
+        "mixed_dpi": mixed_dpi,
+        "xwayland_zero_scaling": xw_zero,
+        "topology_signature": sig,
+        "rescued": rescued,
+        "skipped": skipped,
+        "cmds": cmds,
+        "dry_run": bool(dry_run),
+    }
 
 
 def pick_focus_fallback(

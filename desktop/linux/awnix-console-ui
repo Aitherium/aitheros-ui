@@ -16,6 +16,7 @@ import hmac
 import ipaddress
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import secrets
 import socket
 import ssl
@@ -47,11 +48,13 @@ _CONSOLE_TITLE_HINTS = ("AitherOS Control Center", "awnix-console-ui", "Control 
 
 _FALLBACK_WC_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
-    "border-left:1px solid var(--border,rgba(255,255,255,.08));flex-shrink:0}"
+    "border-left:1px solid var(--border,rgba(255,255,255,.09));flex-shrink:0}"
     ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    "background:transparent;color:#94a3b8;border:none;border-radius:6px;font-size:12px;cursor:pointer;padding:0;"
+    "transition:background-color 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1)}"
+    ".win-btn:hover{background:#141824;color:#f1f5f9}"
+    ".win-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:2px}"
+    ".win-btn.win-close:hover{background:#f87171;color:#07080b}"
 )
 _FALLBACK_WC_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -400,20 +403,21 @@ _PHONE_TWIN_FALLBACK_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <title>Virtual Phone Twin</title>
 <style>
-  body{margin:0;background:#07080B;color:#E2E8F0;font-family:Inter,system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
-  .card{max-width:420px;background:#0C0E13;border:1px solid #1E2532;border-radius:12px;padding:18px 20px;text-align:center}
+  body{margin:0;background:#07080B;color:#F1F5F9;font-family:"Inter",system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;padding:20px}
+  .card{max-width:420px;background:#0C0E13;border:1px solid rgba(255,255,255,0.09);border-radius:12px;padding:18px 20px;text-align:center;box-shadow:inset 0 1px 0 rgba(255,255,255,0.06)}
   h2{margin:0 0 8px;font-size:16px}
   p{margin:0 0 14px;font-size:12.5px;color:#94A3B8;line-height:1.5}
   .row{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-  .btn{background:#10141D;border:1px solid #1E2532;color:#E2E8F0;border-radius:7px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
+  .btn{background:#141824;border:1px solid rgba(255,255,255,0.12);color:#F1F5F9;border-radius:8px;padding:7px 12px;font-size:12px;font-weight:600;cursor:pointer;text-decoration:none}
+  .btn:focus-visible{outline:2px solid #38BDF8;outline-offset:2px}
   .btn.primary{border-color:rgba(56,189,248,.55);background:rgba(56,189,248,.14);color:#38BDF8}
 </style></head><body><div class="card">
-  <h2>📱 Virtual Phone Twin</h2>
-  <p>Canonical shared UI (<code>awdk/adk/webui/phone_twin.html</code>) is starting up or unavailable right now.</p>
+  <h2>◈ Virtual Phone Twin</h2>
+  <p>Virtual Phone Twin service is starting up or unavailable right now.</p>
   <div class="row">
     <button class="btn primary" onclick="location.reload()">↻ Retry</button>
     <button class="btn" onclick="fetch('/api/phone/open',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})">Open Desktop Window</button>
-    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer">Open :8362 ↗</a>
+    <a class="btn" href="http://127.0.0.1:8362/phone-twin" target="_blank" rel="noreferrer">Open Phone Twin ↗</a>
   </div>
 </div></body></html>"""
 
@@ -797,30 +801,35 @@ HTML_PAGE = r"""<!doctype html>
 <style>
 :root {
   --bg: #07080B;
-  --surface: rgba(12, 14, 19, 0.86);
-  --surface-2: rgba(17, 20, 27, 0.90);
-  --surface-hover: rgba(255, 255, 255, 0.045);
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
+  --surface: rgba(12, 14, 19, 0.90);
+  --surface-2: #141824;
+  --surface-hover: rgba(255, 255, 255, 0.05);
+  --border: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.18);
   --accent: #38BDF8;
   --accent-dim: rgba(56, 189, 248, 0.12);
-  --accent-border: rgba(56, 189, 248, 0.34);
+  --accent-border: rgba(56, 189, 248, 0.38);
   --ok: #34D399;
-  --ok-dim: rgba(52, 211, 153, 0.10);
-  --warn: #FBBF24;
-  --warn-dim: rgba(251, 191, 36, 0.10);
+  --ok-dim: rgba(52, 211, 153, 0.12);
+  --warn: #F5A642;
+  --warn-dim: rgba(245, 166, 66, 0.12);
   --err: #F87171;
-  --err-dim: rgba(248, 113, 113, 0.10);
+  --err-dim: rgba(248, 113, 113, 0.12);
   --text: #F1F5F9;
   --text-2: #CBD5E1;
-  --muted: #64748B;
+  --muted: #7B8BA1;
+  --ease-fluid: cubic-bezier(0.22, 1, 0.36, 1);
 }
 * { box-sizing: border-box; }
+button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 html, body {
   margin: 0; padding: 0; height: 100%;
   background: var(--bg);
   color: var(--text);
-  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-family: "Inter", system-ui, sans-serif;
   font-size: 13px;
   line-height: 1.45;
   overflow: hidden;
@@ -834,23 +843,23 @@ html, body {
 ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.14); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.28); }
 
-.mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace; }
+.mono { font-family: "JetBrains Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
 .app { display: grid; grid-template-columns: 220px 1fr; height: 100vh; }
 
 /* Left Glass Rail */
 .side {
-  background: rgba(9, 10, 14, 0.94);
+  background: rgba(9, 11, 16, 0.96);
   border-right: 1px solid var(--border);
   padding: 14px 10px;
   display: flex; flex-direction: column; gap: 3px;
-  backdrop-filter: blur(20px);
+  backdrop-filter: blur(12px);
 }
 .brand {
   display: flex; align-items: center; gap: 10px;
   padding: 6px 8px 14px; border-bottom: 1px solid var(--border); margin-bottom: 8px;
 }
 .orb {
-  width: 30px; height: 30px; border-radius: 7px;
+  width: 30px; height: 30px; border-radius: 8px;
   background: rgba(255,255,255,0.04);
   border: 1px solid var(--border-strong);
   display: grid; place-items: center;
@@ -861,9 +870,9 @@ html, body {
 
 .nav-btn {
   display: flex; align-items: center; gap: 9px; width: 100%;
-  background: transparent; border: 1px solid transparent; border-radius: 7px;
+  background: transparent; border: 1px solid transparent; border-radius: 8px;
   padding: 8px 10px; color: #94A3B8; cursor: pointer; text-align: left;
-  font-size: 12.5px; font-weight: 500; transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+  font-size: 12.5px; font-weight: 500; transition: background-color 140ms var(--ease-fluid), color 140ms var(--ease-fluid), border-color 140ms var(--ease-fluid);
 }
 .nav-btn:hover { background: var(--surface-hover); color: var(--text); }
 .nav-btn.active {
@@ -886,19 +895,19 @@ html, body {
 .topbar {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
   padding: 12px 20px; border-bottom: 1px solid var(--border);
-  background: rgba(10, 12, 16, 0.82); backdrop-filter: blur(18px);
+  background: rgba(9, 11, 16, 0.90); backdrop-filter: blur(12px);
 }
 .page-title { font-size: 15px; font-weight: 600; letter-spacing: -0.2px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 .pill {
   display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 500;
+  padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 500;
   border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: #94A3B8;
 }
-.pill.ok { border-color: rgba(52,211,153,0.28); color: var(--ok); background: var(--ok-dim); }
+.pill.ok { border-color: rgba(52,211,153,0.32); color: var(--ok); background: var(--ok-dim); }
 .pill.cyan { border-color: var(--accent-border); color: var(--accent); background: var(--accent-dim); }
-.pill.warn { border-color: rgba(251,191,36,0.28); color: var(--warn); background: var(--warn-dim); }
-.pill.err { border-color: rgba(248,113,113,0.28); color: var(--err); background: var(--err-dim); }
+.pill.warn { border-color: rgba(245,166,66,0.34); color: var(--warn); background: var(--warn-dim); }
+.pill.err { border-color: rgba(248,113,113,0.32); color: var(--err); background: var(--err-dim); }
 
 .content { flex: 1; overflow-y: auto; padding: 18px 20px 32px; }
 .grid { display: grid; gap: 12px; }
@@ -910,17 +919,17 @@ html, body {
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 14px 16px;
-  backdrop-filter: blur(16px);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+  contain: layout paint;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
 }
 .k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); font-weight: 600; }
-.v { font-size: 20px; font-weight: 600; letter-spacing: -0.3px; margin: 4px 0 2px; color: var(--text); }
+.v { font-size: 20px; font-weight: 600; letter-spacing: -0.3px; margin: 4px 0 2px; color: var(--text); font-variant-numeric: tabular-nums; }
 .sub { font-size: 11.5px; color: #94A3B8; }
 
-.bar { height: 4px; background: rgba(255,255,255,0.07); border-radius: 99px; overflow: hidden; margin-top: 10px; }
-.bar > i { display: block; height: 100%; border-radius: 99px; background: rgba(241, 245, 249, 0.72); transition: width 240ms ease; }
+.bar { height: 4px; background: rgba(255,255,255,0.07); border-radius: 999px; overflow: hidden; margin-top: 10px; }
+.bar > i { display: block; height: 100%; border-radius: 999px; background: rgba(241, 245, 249, 0.72); transition: width 220ms var(--ease-fluid); }
 .bar.accent > i { background: var(--accent); }
 .bar.green > i { background: var(--ok); }
 
@@ -929,8 +938,8 @@ html, body {
   background: rgba(255,255,255,0.035);
   border: 1px solid var(--border);
   color: var(--text-2);
-  border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 500;
-  cursor: pointer; transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+  border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: background-color 140ms var(--ease-fluid), border-color 140ms var(--ease-fluid), color 140ms var(--ease-fluid);
 }
 .btn:hover:not(:disabled) { background: rgba(255,255,255,0.08); border-color: var(--border-strong); color: #fff; }
 .btn:disabled { opacity: 0.45; cursor: default; }
@@ -962,7 +971,7 @@ html, body {
   padding: 9px 11px;
   color: var(--text-2);
   cursor: pointer;
-  transition: all 120ms ease;
+  transition: background-color 140ms var(--ease-fluid), border-color 140ms var(--ease-fluid);
 }
 .posture-card:hover:not(:disabled) {
   background: rgba(255,255,255,0.06);
@@ -986,7 +995,7 @@ table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(255,255,255,0.06); font-size: 12px; }
 th { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.6px; font-weight: 600; }
 input.inp {
-  background: rgba(7, 8, 11, 0.9); border: 1px solid var(--border-strong); border-radius: 7px;
+  background: rgba(7, 8, 11, 0.92); border: 1px solid var(--border-strong); border-radius: 8px;
   padding: 7px 10px; color: var(--text); font-size: 12.5px; width: 250px;
 }
 input.inp:focus { outline: none; border-color: var(--accent); }
@@ -1000,11 +1009,11 @@ pre.json {
 #tab-phone.active { display: flex; flex-direction: column; gap: 10px; height: calc(100vh - 104px); min-height: 540px; }
 .phone-twin-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-  background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 9px 12px;
 }
 .phone-twin-frame {
   flex: 1; width: 100%; min-height: 460px; border: 1px solid var(--border);
-  border-radius: 10px; background: #050609; display: block;
+  border-radius: 12px; background: #07080B; display: block;
 }
 
 /* Status Toast */
@@ -1015,13 +1024,15 @@ pre.json {
   color: var(--text);
   padding: 9px 14px; border-radius: 8px; font-size: 12px;
   box-shadow: 0 10px 30px rgba(0,0,0,0.6);
-  backdrop-filter: blur(14px);
+  backdrop-filter: blur(12px);
   opacity: 0; transform: translateY(8px); pointer-events: none;
-  transition: opacity 160ms ease, transform 160ms ease;
+  transition: opacity 160ms var(--ease-fluid), transform 160ms var(--ease-fluid);
 }
 #toast.show { opacity: 1; transform: translateY(0); }
 #toast.ok { border-color: rgba(52,211,153,0.4); color: var(--ok); }
 #toast.err { border-color: rgba(248,113,113,0.4); color: var(--err); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }
+:root[data-reduce-motion="true"] *, :root[data-reduce-motion="true"] *::before, :root[data-reduce-motion="true"] *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
@@ -1040,10 +1051,10 @@ pre.json {
     <button class="nav-btn" data-tab="pulse"><span class="ni">●</span> Fleet Pulse</button>
     <button class="nav-btn" data-tab="tunnel"><span class="ni">⇄</span> Tunnel &amp; Mesh</button>
     <button class="nav-btn" data-tab="services"><span class="ni">⚙</span> Services &amp; Voice</button>
-    <button class="nav-btn" data-tab="appliance"><span class="ni">▣</span> Appliance (:9443)</button>
-    <button class="nav-btn" data-tab="hotkeys"><span class="ni">⌘</span> MMO Bar &amp; Gestures</button>
+    <button class="nav-btn" data-tab="appliance"><span class="ni">▣</span> Appliance</button>
+    <button class="nav-btn" data-tab="hotkeys"><span class="ni">◈</span> MMO Bar &amp; Gestures</button>
     <div class="side-foot mono">
-      <div>STT :10004 · Shim :8195</div>
+      <div>Local Voice · STT Ready</div>
       <div id="sync-ts">Updating…</div>
     </div>
   </aside>
@@ -1082,8 +1093,8 @@ pre.json {
             <button class="btn" onclick="triggerAction('stage')">⊞ Stage Manager</button>
             <button class="btn" onclick="triggerAction('shell-toggle')">⇄ Toggle Shell / Desktop</button>
             <button class="btn" onclick="triggerAction('power')">⚡ Power &amp; Wake-on-LAN</button>
-            <button class="btn" onclick="triggerAction('voice-remote-qr')">📱 Voice Remote QR (:9448)</button>
-            <button class="btn primary" onclick="openPhoneTwinTab()">📱 Virtual Phone Twin</button>
+            <button class="btn" onclick="triggerAction('voice-remote-qr')">◈ Voice Remote QR</button>
+            <button class="btn primary" onclick="openPhoneTwinTab()">◈ Virtual Phone Twin</button>
           </div>
         </div>
       </section>
@@ -1146,7 +1157,7 @@ pre.json {
             <div class="sub" id="ts-self-sub" style="margin-top:6px;">Local Node · Tailscale</div>
           </div>
         </div>
-        <div class="section-title">AitherMesh Fleet Peers (Live TCP :22 / :8001 / :8310 / :443)</div>
+        <div class="section-title">AitherMesh Fleet Peers (Live Health Probes)</div>
         <div class="grid g-2" id="mesh-peers"></div>
       </section>
 
@@ -1155,7 +1166,7 @@ pre.json {
         <div class="card accent-cyan" style="margin-bottom:14px;">
           <div class="row" style="margin-bottom:8px;">
             <div>
-              <div class="k">Local LLM Engine Swapper (:10000 · On-Demand)</div>
+              <div class="k">Local LLM Engine Swapper (On-Demand)</div>
               <div class="sub" id="model-lane-sub">Loading local model lanes…</div>
             </div>
             <button class="btn" onclick="loadModelLanes()">↻ Refresh</button>
@@ -1170,16 +1181,16 @@ pre.json {
         </div>
       </section>
 
-      <!-- APPLIANCE CONSOLE (:9443 PROXY) -->
+      <!-- APPLIANCE CONSOLE -->
       <section class="tab-pane" id="tab-appliance">
         <div class="card accent-amber" id="console-auth-card" style="margin-bottom:14px;">
           <div class="row">
             <div>
-              <div class="k">Appliance Console Bridge (https://127.0.0.1:9443)</div>
+              <div class="k">Appliance Console Bridge</div>
               <div class="sub" id="console-auth-status">Checking session…</div>
             </div>
             <div class="wrap">
-              <input class="inp mono" id="console-code" placeholder="Console code (sudo awnix console code)" />
+              <input class="inp mono" id="console-code" placeholder="Enter console access code" />
               <button class="btn primary" onclick="consoleLogin()">Sign In</button>
               <button class="btn" onclick="loadAppliance()">↻ Load Data</button>
             </div>
@@ -1188,7 +1199,7 @@ pre.json {
         <div class="grid g-2" id="appliance-panes">
           <div class="card">
             <div class="row"><div class="k">Overview &amp; Desktop Settings</div><button class="btn" onclick="consoleAction('update-check')">Check Updates</button></div>
-            <pre class="json mono" id="ap-overview">Sign in with console code to load :9443 admin data.</pre>
+            <pre class="json mono" id="ap-overview">Sign in with your console code to load Appliance admin data.</pre>
           </div>
           <div class="card">
             <div class="row"><div class="k">Endpoints &amp; License</div><button class="btn" onclick="consoleAction('endpoints-probe')">Probe Endpoints</button></div>
@@ -1237,7 +1248,7 @@ pre.json {
 <script>
 const titles = {
   overview: 'Overview', phone: 'Virtual Phone Twin', pulse: 'AitherMesh Fleet Pulse', tunnel: 'Tunnel & AitherMesh',
-  services: 'Services & Voice Stack', appliance: 'Appliance Console (:9443)', hotkeys: 'MMO Bar, Hotkeys & Gestures'
+  services: 'Services & Voice Stack', appliance: 'Appliance Console', hotkeys: 'MMO Bar, Hotkeys & Gestures'
 };
 document.querySelectorAll('.nav-btn').forEach(b => {
   b.addEventListener('click', () => {
@@ -1262,54 +1273,98 @@ function escHtml(s) {
 async function refreshAll(liveProbe = false) {
   try {
     const r = await fetch('/api/snapshot' + (liveProbe ? '?probe=1' : ''));
+    if (!r.ok) {
+      renderSnapshot({});
+      document.getElementById('sync-ts').textContent = 'Offline';
+      return;
+    }
     const d = await r.json();
-    renderSnapshot(d);
+    renderSnapshot(d && typeof d === 'object' ? d : {});
     document.getElementById('sync-ts').textContent = 'Synced ' + new Date().toLocaleTimeString();
   } catch (e) {
-    document.getElementById('sync-ts').textContent = 'Sync error';
+    renderSnapshot({});
+    document.getElementById('sync-ts').textContent = 'Offline';
   }
 }
 
 function renderSnapshot(d) {
-  const hw = d.hardware || {};
-  const vramPct = hw.vram_tot_mb ? Math.round((hw.vram_used_mb / hw.vram_tot_mb) * 100) : 0;
+  d = (d && typeof d === 'object') ? d : {};
+  const isFin = (v) => typeof v === 'number' && Number.isFinite(v);
+  const hw = (d.hardware && typeof d.hardware === 'object') ? d.hardware : {};
+  const vramUsed = isFin(hw.vram_used_mb) ? hw.vram_used_mb : null;
+  const vramTot = (isFin(hw.vram_tot_mb) && hw.vram_tot_mb > 0) ? hw.vram_tot_mb : null;
+  const vramPct = (vramUsed != null && vramTot != null)
+    ? Math.max(0, Math.min(100, Math.round((vramUsed / vramTot) * 100)))
+    : 0;
+  const vramText = (vramUsed != null && vramTot != null)
+    ? `${(vramUsed / 1024).toFixed(1)} / ${(vramTot / 1024).toFixed(0)} GB`
+    : '—';
+  const gpuMeta = (isFin(hw.gpu_util) || isFin(hw.gpu_temp))
+    ? `${isFin(hw.gpu_util) ? hw.gpu_util + '% util' : '— util'} · ${isFin(hw.gpu_temp) ? hw.gpu_temp + '°C' : '—°C'}`
+    : 'Telemetry offline';
+
+  const ramUsed = isFin(hw.ram_used_gb) ? hw.ram_used_gb : null;
+  const ramTot = (isFin(hw.ram_tot_gb) && hw.ram_tot_gb > 0) ? hw.ram_tot_gb : null;
+  const ramPct = isFin(hw.ram_pct) ? Math.max(0, Math.min(100, hw.ram_pct)) : 0;
+  const ramText = (ramUsed != null && ramTot != null) ? `${ramUsed} / ${ramTot} GB` : '—';
+  const loadStr = Array.isArray(hw.load) && hw.load.length ? hw.load.join(' ') : '';
+  const ramMeta = isFin(hw.ram_pct)
+    ? `${hw.ram_pct}% RAM${loadStr ? ' · load ' + loadStr : ''}`
+    : (loadStr ? `Load ${loadStr}` : 'Detecting…');
+
+  const batPct = isFin(hw.bat_pct) ? Math.max(0, Math.min(100, hw.bat_pct)) : null;
+  const hasUptime = isFin(hw.uptime_s) && hw.uptime_s > 0;
+  const pwrText = batPct != null ? `${batPct}%` : (hw.bat_status ? 'AC' : '—');
+  const pwrParts = [hw.bat_status || null, hasUptime ? `up ${Math.floor(hw.uptime_s / 60)}m` : null].filter(Boolean);
+  const pwrMeta = pwrParts.length ? pwrParts.join(' · ') : 'Offline';
+  const pwrBar = batPct != null ? batPct : (hw.bat_status ? 100 : 0);
+
+  const waitCount = (d.decisions && isFin(d.decisions.waiting)) ? d.decisions.waiting : null;
+  const waitText = waitCount != null ? `${waitCount} waiting` : '—';
+
   document.getElementById('hw-cards').innerHTML = `
     <div class="card">
-      <div class="k">GPU · ${hw.gpu_name || 'RTX 5070'}</div>
-      <div class="v mono">${(hw.vram_used_mb/1024).toFixed(1)} / ${(hw.vram_tot_mb/1024).toFixed(0)} GB</div>
-      <div class="sub">${hw.gpu_util}% util · ${hw.gpu_temp}°C</div>
-      <div class="bar accent"><i style="width:${Math.min(100, vramPct)}%"></i></div>
+      <div class="k">GPU · ${escHtml(hw.gpu_name || 'Local GPU')}</div>
+      <div class="v mono">${vramText}</div>
+      <div class="sub">${gpuMeta}</div>
+      <div class="bar accent"><i style="width:${vramPct}%"></i></div>
     </div>
     <div class="card">
       <div class="k">Memory &amp; Load</div>
-      <div class="v mono">${hw.ram_used_gb} / ${hw.ram_tot_gb} GB</div>
-      <div class="sub">${hw.ram_pct}% RAM · load ${(hw.load||[]).join(' ')}</div>
-      <div class="bar"><i style="width:${Math.min(100, hw.ram_pct)}%"></i></div>
+      <div class="v mono">${ramText}</div>
+      <div class="sub">${ramMeta}</div>
+      <div class="bar"><i style="width:${ramPct}%"></i></div>
     </div>
     <div class="card">
       <div class="k">Power &amp; Uptime</div>
-      <div class="v mono">${hw.bat_pct != null ? hw.bat_pct + '%' : 'AC'}</div>
-      <div class="sub">${hw.bat_status} · up ${Math.floor((hw.uptime_s||0)/60)}m</div>
-      <div class="bar green"><i style="width:${hw.bat_pct != null ? hw.bat_pct : 100}%"></i></div>
+      <div class="v mono">${pwrText}</div>
+      <div class="sub">${escHtml(pwrMeta)}</div>
+      <div class="bar green"><i style="width:${pwrBar}%"></i></div>
     </div>
     <div class="card">
       <div class="k">Voice &amp; Fairy Decisions</div>
-      <div class="v mono">${(d.decisions && d.decisions.waiting != null) ? d.decisions.waiting + ' waiting' : '0 waiting'}</div>
-      <div class="sub">Hands-free STT :10004 + Shim :8195</div>
+      <div class="v mono">${waitText}</div>
+      <div class="sub">Hands-free Local Voice &amp; STT</div>
     </div>
   `;
 
-  const llm = d.llm || {};
-  const lh = llm.health || {};
-  const lc = lh.compute || {};
-  const lp = llm.posture || {};
+  const llm = (d.llm && typeof d.llm === 'object') ? d.llm : {};
+  const lh = (llm.health && typeof llm.health === 'object') ? llm.health : {};
+  const lc = (lh.compute && typeof lh.compute === 'object') ? lh.compute : {};
+  const lp = (llm.posture && typeof llm.posture === 'object') ? llm.posture : {};
   const activePosture = (lp.posture || (d.postures && d.postures.active) || 'dual-spirit');
   const postureList = (d.postures && d.postures.postures) || [];
   const modelIds = (llm.models || []).map(m => m.id).filter(Boolean);
-  const primaryModel = modelIds.find(id => id.includes('2.5')) || lh.model || modelIds[0] || 'offline';
-  const tps = lc.batch1_decode_tps_p50 ? lc.batch1_decode_tps_p50.toFixed(1) + ' tok/s' : '—';
-  const ttft = lc.batch1_ttft_ms_p50 ? lc.batch1_ttft_ms_p50.toFixed(0) + ' ms TTFT' : '—';
-  const ggufMb = lc.gguf_bytes ? (lc.gguf_bytes / (1024*1024)).toFixed(0) + ' MB GGUF' : '';
+  const primaryModel = modelIds.find(id => id.includes('2.5')) || lh.model || modelIds[0] || 'Standby';
+  const tps = isFin(lc.batch1_decode_tps_p50) ? lc.batch1_decode_tps_p50.toFixed(1) + ' tok/s' : '—';
+  const ttft = isFin(lc.batch1_ttft_ms_p50) ? lc.batch1_ttft_ms_p50.toFixed(0) + ' ms TTFT' : '—';
+  const ggufMb = (isFin(lc.gguf_bytes) && lc.gguf_bytes > 0) ? (lc.gguf_bytes / (1024*1024)).toFixed(0) + ' MB GGUF' : '';
+  const ctxStr = (isFin(lh.n_ctx) && lh.n_ctx > 0) ? `ctx ${lh.n_ctx}` : null;
+  const slotsStr = (isFin(lc.slots_total) && lc.slots_total > 0)
+    ? `slots ${isFin(lc.slots_active) ? lc.slots_active : 0}/${lc.slots_total}`
+    : null;
+  const llmMetaParts = [ctxStr, slotsStr, ggufMb || null].filter(Boolean);
+  const llmMeta = llmMetaParts.length ? llmMetaParts.join(' · ') : 'Standby — waiting for local model engine';
   const postureCards = postureList.map(p => {
     const isAct = p.id === activePosture;
     const isBusy = window._switchingPosture === p.id;
@@ -1326,16 +1381,16 @@ function renderSnapshot(d) {
     <div class="card">
       <div class="row" style="flex-wrap:wrap;align-items:flex-start;">
         <div>
-          <div class="k">LOCAL MODEL (:10000) · ${lh.engine || 'awzeal-core'} · POSTURE: ${activePosture.toUpperCase()}</div>
+          <div class="k">LOCAL MODEL · ${escHtml(lh.engine || 'awzeal-core')} · POSTURE: ${escHtml(activePosture.toUpperCase())}</div>
           <div class="v mono" style="font-size:19px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px;">
-            <span>${primaryModel}</span>
+            <span>${escHtml(primaryModel)}</span>
             <span class="pill ${llm.ok ? 'ok' : 'err'}">${llm.ok ? '● LOADED' : '○ OFFLINE'}</span>
             ${lh.vision ? '<span class="pill cyan">Vision</span>' : ''}
             <span class="pill mono">${tps}</span>
             <span class="pill mono">${ttft}</span>
           </div>
           <div class="sub mono" style="margin-top:5px;">
-            ctx ${lh.n_ctx || '?'} · slots ${lc.slots_active ?? 0}/${lc.slots_total ?? '?'} · ${ggufMb}
+            ${llmMeta}
           </div>
         </div>
         <div class="wrap">
@@ -1350,35 +1405,35 @@ function renderSnapshot(d) {
   `;
 
   const ports = (d.mesh && d.mesh.local_ports) || [];
-  document.getElementById('port-cards').innerHTML = ports.map(p => `
+  document.getElementById('port-cards').innerHTML = ports.length ? ports.map(p => `
     <div class="card">
       <div class="row">
         <div>
-          <div style="font-weight:700">${p.name}</div>
+          <div style="font-weight:700">${escHtml(p.name)}</div>
           <div class="sub mono">127.0.0.1:${p.port}</div>
         </div>
         <span class="pill ${p.up ? 'ok' : 'err'}">${p.up ? '● UP' + (p.ms != null ? ' ' + p.ms + 'ms' : '') : '○ DOWN'}</span>
       </div>
     </div>
-  `).join('');
+  `).join('') : '<div class="card"><div class="sub">Endpoints offline — click Live Probe to check local services.</div></div>';
 
   // Pulse
   const hosts = (d.pulse && d.pulse.hosts) || [];
   document.getElementById('hdr-pulse-pill').textContent = hosts.length ? `● Pulse (${hosts.length} hosts)` : '○ Pulse offline';
   document.getElementById('pulse-hosts').innerHTML = hosts.length ? hosts.map(h => {
     const pct = h.units_total ? Math.round((h.units_active / h.units_total) * 100) : 0;
-    const notable = (h.notable || []).slice(0, 6).map(x => `<div class="mono" style="font-size:11px;color:#FACC15">• ${x}</div>`).join('');
+    const notable = (h.notable || []).slice(0, 6).map(x => `<div class="mono" style="font-size:11px;color:#F5A642">• ${escHtml(x)}</div>`).join('');
     return `
       <div class="card ${h.stale ? 'accent-amber' : 'accent-green'}">
         <div class="row">
           <div>
-            <div style="font-size:15px;font-weight:800">${h.host}</div>
-            <div class="sub mono">load ${h.load || '?'} · booted ${h.booted_at || '?'}</div>
+            <div style="font-size:15px;font-weight:800">${escHtml(h.host)}</div>
+            <div class="sub mono">load ${escHtml(h.load || '—')} · booted ${escHtml(h.booted_at || '—')}</div>
           </div>
-          <span class="pill ${h.stale ? 'warn' : 'ok'}">${h.units_active}/${h.units_total} active · ${h.age_s ?? 0}s ago</span>
+          <span class="pill ${h.stale ? 'warn' : 'ok'}">${h.units_active ?? 0}/${h.units_total ?? 0} active · ${h.age_s ?? 0}s ago</span>
         </div>
         <div class="bar green"><i style="width:${pct}%"></i></div>
-        ${notable ? '<div style="margin-top:10px">' + notable + '</div>' : '<div class="sub" style="margin-top:8px;color:#4ADE80">All tracked units nominal</div>'}
+        ${notable ? '<div style="margin-top:10px">' + notable + '</div>' : '<div class="sub" style="margin-top:8px;color:#34D399">All tracked units nominal</div>'}
       </div>
     `;
   }).join('') : '<div class="card">Unable to reach pulse.aitherium.com/status</div>';
@@ -1599,14 +1654,14 @@ async function triggerAction(action) {
 async function consoleLogin() {
   const code = document.getElementById('console-code').value.trim();
   const r = await fetch('/console-api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
-  document.getElementById('console-auth-status').textContent = r.ok ? '● Signed into :9443 Appliance Console' : 'Sign-in failed (HTTP ' + r.status + ')';
+  document.getElementById('console-auth-status').textContent = r.ok ? '● Signed into Appliance Console' : 'Sign-in failed (HTTP ' + r.status + ')';
   if (r.ok) loadAppliance();
 }
 async function loadAppliance() {
   const s = await fetch('/console-api/session');
   const sj = await s.json().catch(() => ({}));
   if (s.ok && sj.authenticated) {
-    document.getElementById('console-auth-status').textContent = '● Authenticated on https://127.0.0.1:9443';
+    document.getElementById('console-auth-status').textContent = '● Authenticated on Appliance Console';
     const [ov, ds, ep, lic] = await Promise.all([
       fetch('/console-api/appliance/overview').then(r => r.json()).catch(() => ({})),
       fetch('/console-api/desktop/settings').then(r => r.json()).catch(() => ({})),
@@ -1626,7 +1681,8 @@ async function consoleAction(name) {
 }
 
 refreshAll(true);
-setInterval(() => refreshAll(false), 12000);
+setInterval(() => { if (!document.hidden) refreshAll(false); }, 12000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAll(false); });
 /*__AWNIX_WIN_JS__*/
 </script>
 <!--__AWNIX_MODAL_HTML__-->
@@ -2000,7 +2056,7 @@ def main() -> int:
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer((HOST, PORT), _Handler)
     print(f"[awnix-console-ui] serving AitherOS Control Center on http://{HOST}:{PORT}", flush=True)
-    srv.serve_forever()
+    srv.serve_forever(poll_interval=1.0)
     return 0
 
 

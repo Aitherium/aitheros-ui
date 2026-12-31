@@ -762,7 +762,225 @@ def test_awnix_fairy_voice_cached_mic_mute_idle_backoff_and_zero_50hz_wpctl(monk
     assert "if (metric_tick % 25) == 0" in fv_src
 
 
-# ── 7. Static Syntax & Portability Hygiene on All Owned Files ───────────────
+# ── 7. Wave 2A: `awnix-strata-indexer`, `awnix-window-fx`, `--bubble` TTL, `/api/projects|workspaces` ─
+
+
+def test_strata_indexer_pruning_checkpoint_db_reset_and_unit_caps(tmp_path: Path):
+    si = _load_script("awnix_strata_indexer_w2a_test", "awnix-strata-indexer")
+
+    # 1. Heavy dir & giant binary blob pruning rules
+    for bad in (
+        "/proj/node_modules/pkg/index.js",
+        "/proj/.git/objects/ab/1234",
+        "/proj/.next/cache/webpack/a",
+        "/proj/target/debug/bin",
+        "/proj/__pycache__/foo.pyc",
+        "/proj/.worktrees/foo/bar.py",
+        "/proj/.venv/lib/python3.13/x.py",
+        "/home/u/.cargo/registry/index",
+        "/home/u/.rustup/toolchains/stable",
+        "/models/qwen-27b.gguf",
+        "/models/weights.safetensors",
+        "/videos/demo.mp4",
+    ):
+        assert si.should_prune_path(bad) is True, f"expected {bad} to be pruned"
+    assert si.should_prune_path("/docs/architecture.md") is False
+    assert si.should_prune_path("/downloads/invoice.pdf") is False
+
+    # 2. Stale out-of-scope DB root pruning (targeted delete vs bloated DB fast reset)
+    import sqlite3
+
+    db_small = tmp_path / "files_small.db"
+    conn = sqlite3.connect(str(db_small))
+    conn.execute("CREATE TABLE roots (node_id TEXT, root TEXT, file_count INTEGER)")
+    conn.execute("CREATE TABLE files (root TEXT, path TEXT)")
+    conn.execute("INSERT INTO roots VALUES ('n1', '/keep', 10), ('n1', '/stale/home', 500)")
+    conn.execute("INSERT INTO files VALUES ('/keep', '/keep/a.txt'), ('/stale/home', '/stale/home/b.txt')")
+    conn.commit()
+    conn.close()
+    res_p = si.prune_stale_db_roots(db_small, ["/keep"], "n1", max_db_bytes=10 * 1024 * 1024)
+    assert res_p["action"] == "pruned"
+    assert res_p["stale_roots"] == ["/stale/home"]
+    conn2 = sqlite3.connect(str(db_small))
+    assert conn2.execute("SELECT root FROM roots").fetchall() == [("/keep",)]
+    assert conn2.execute("SELECT path FROM files").fetchall() == [("/keep/a.txt",)]
+    conn2.close()
+
+    # Bloated DB exceeding max_db_bytes with massive stale legacy root resets atomically
+    db_big = tmp_path / "files_big.db"
+    conn_b = sqlite3.connect(str(db_big))
+    conn_b.execute("CREATE TABLE roots (node_id TEXT, root TEXT, file_count INTEGER)")
+    conn_b.execute("INSERT INTO roots VALUES ('n1', '/stale/home', 3171530)")
+    conn_b.commit()
+    conn_b.close()
+    res_r = si.prune_stale_db_roots(db_big, ["/keep"], "n1", max_db_bytes=128)
+    assert res_r["action"] == "reset"
+    assert not db_big.exists()
+
+    # 3. Resumable mtime checkpoint skips unchanged roots and detects new files immediately
+    r1 = tmp_path / "root1"
+    r1.mkdir()
+    (r1 / "a.txt").write_text("hi", encoding="utf-8")
+    (r1 / "node_modules").mkdir()
+    (r1 / "node_modules" / "ignored.js").write_text("x", encoding="utf-8")
+    fp1 = si.compute_roots_fingerprint([str(r1)])
+    cp_file = tmp_path / "cp.json"
+    cp = {"schema": 1, "roots": {str(r1): {"pushed_at": time.time(), "fingerprint": fp1[str(r1)]}}}
+    si.save_checkpoint(cp, cp_file)
+    loaded_cp = si.load_checkpoint(cp_file)
+    assert si.roots_needing_sync([str(r1)], fp1, loaded_cp) == []
+    assert si.roots_needing_sync([str(r1)], fp1, loaded_cp, force=True) == [str(r1)]
+    # Adding a real file dirties the root fingerprint
+    (r1 / "b.txt").write_text("changed", encoding="utf-8")
+    fp2 = si.compute_roots_fingerprint([str(r1)])
+    assert si.roots_needing_sync([str(r1)], fp2, loaded_cp) == [str(r1)]
+
+    # 4. systemd unit enforces MALLOC_ARENA_MAX=2, MemoryMax, and tight TimeoutStartSec
+    svc_txt = (LINUX_DIR / "awnix-strata-index.service").read_text(encoding="utf-8")
+    assert "Environment=MALLOC_ARENA_MAX=2" in svc_txt
+    assert "MemoryMax=" in svc_txt
+    assert "MemoryHigh=" in svc_txt
+    assert "TimeoutStartSec=120" in svc_txt
+
+
+def test_window_fx_idle_memory_reclaim_and_malloc_arena():
+    fx = _load_script("awnix_window_fx_w2a_test", "awnix-window-fx")
+    fx_src = (LINUX_DIR / "awnix-window-fx").read_text(encoding="utf-8")
+    assert 'os.environ.setdefault("MALLOC_ARENA_MAX", "2")' in fx_src
+    assert "detach_buffers" in fx_src
+
+    eng = fx.BurstEngine()
+    b = eng.spawn_out(10, 20, 400, 300, now_t=1.0)
+    assert b is not None
+    b.predecoded_rgba = (b"\xff" * 64, 4, 4)
+    b.gl_tex_id = 77
+
+    # While active, idle reclaim must NOT hide or detach
+    events: List[str] = []
+    fake_renderer = types.SimpleNamespace(
+        release_idle_resources=lambda e: (events.append(f"tex:{e.drain_expired_textures()}"), 1)[1]
+    )
+    fake_gl = types.SimpleNamespace(
+        make_current=lambda: events.append("make_current"),
+        detach_buffers=lambda: events.append("detach_buffers"),
+    )
+    fake_win = types.SimpleNamespace(set_visible=lambda v: events.append(f"visible:{v}"))
+
+    r_busy = fx.release_idle_memory(
+        engine=eng, renderer=fake_renderer, gl_area=fake_gl, window=fake_win, trim_malloc=False
+    )
+    assert r_busy["skipped_active"] is True
+    assert events == []
+
+    # After burst expires, prune clears RGBA + particle lists & queues GL texture; reclaim frees everything
+    assert eng.prune(2.0) is False
+    assert b.predecoded_rgba is None and b.particles == [] and b.smoke_puffs == []
+    r_idle = fx.release_idle_memory(
+        engine=eng, renderer=fake_renderer, gl_area=fake_gl, window=fake_win, trim_malloc=True
+    )
+    assert r_idle["skipped_active"] is False
+    assert r_idle["textures_freed"] == 1
+    assert r_idle["buffers_detached"] is True
+    assert r_idle["window_hidden"] is True
+    assert events == ["make_current", "tex:[77]", "detach_buffers", "visible:False"]
+
+
+def test_fairy_voice_bubble_ttl_watchdog_orphan_reaper_and_chatterbox_allowlist(tmp_path: Path):
+    fv = _load_script("awnix_fairy_voice_w2a_test", "awnix-fairy-voice")
+
+    # 1. Non-persistent and persistent bubbles both enforce finite idle & hard ceiling TTLs
+    idle_np, ceil_np = fv.resolve_bubble_ttls(False)
+    idle_p, ceil_p = fv.resolve_bubble_ttls(True)
+    assert 15.0 <= idle_np <= 120.0
+    assert 60.0 <= idle_p <= ceil_p <= 3600.0
+    assert fv.should_expire_bubble(
+        now_mono=100.0, started_mono=10.0, last_interaction_mono=10.0, persistent=False
+    ) == (True, "idle_ttl")
+    # Persistent hovered bubble does not expire at idle_ttl, but DOES expire at hard_ceiling
+    assert fv.should_expire_bubble(
+        now_mono=700.0, started_mono=10.0, last_interaction_mono=10.0, persistent=True, hovered=True
+    ) == (False, "")
+    assert fv.should_expire_bubble(
+        now_mono=700.0, started_mono=10.0, last_interaction_mono=10.0, persistent=True, hovered=False
+    ) == (True, "idle_ttl")
+    assert fv.should_expire_bubble(
+        now_mono=2000.0, started_mono=10.0, last_interaction_mono=1999.0, persistent=True, hovered=True
+    ) == (True, "hard_ceiling")
+    assert fv.should_expire_bubble(
+        now_mono=15.0, started_mono=10.0, last_interaction_mono=15.0, persistent=True, superseded=True
+    ) == (True, "superseded")
+
+    # 2. _reap_orphan_bubble_processes reaps superseded + 3h-stuck orphans & cleans old payload JSONs
+    fake_proc = tmp_path / "proc"
+    fake_proc.mkdir()
+    (fake_proc / "uptime").write_text("50000.00 10000.00\n", encoding="utf-8")
+    rt = tmp_path / "rt"
+    rt.mkdir()
+    (rt / "awnix-fairy-bubble.pid").write_text("5002", encoding="utf-8")
+    # PID 5001: superseded orphan (not owner 5002)
+    p1 = fake_proc / "5001"
+    p1.mkdir()
+    (p1 / "cmdline").write_bytes(b"/usr/bin/python3\x00/usr/local/bin/awnix-fairy-voice\x00--bubble\x00")
+    (p1 / "stat").write_text("5001 (python3) S 1 5001 5001 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4990000 0 0\n", encoding="utf-8")
+    # PID 5002: current owner, but stuck for 3.5 hours (started at tick 3700000 -> age ~13000s)
+    p2 = fake_proc / "5002"
+    p2.mkdir()
+    (p2 / "cmdline").write_bytes(b"/usr/bin/python3\x00/usr/local/bin/awnix-fairy-voice\x00--bubble\x00")
+    (p2 / "stat").write_text("5002 (python3) S 1 5002 5002 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 3700000 0 0\n", encoding="utf-8")
+    # Stale payload file >1h old
+    old_payload = rt / "awnix-fairy-bubble-payload-999-1.json"
+    old_payload.write_text("{}", encoding="utf-8")
+    os.utime(old_payload, (1000.0, 1000.0))
+
+    killed: List[tuple] = []
+    out = fv._reap_orphan_bubble_processes(
+        proc_root=fake_proc,
+        runtime_dir=rt,
+        max_age_s=1800.0,
+        now_ts=10000.0,
+        kill_fn=lambda pid, sig: killed.append((pid, sig)),
+        my_pid=9999,
+    )
+    assert set(out["reaped_pids"]) == {5001, 5002}
+    assert len(killed) == 2
+    assert old_payload.name in out["cleaned_payloads"]
+    assert not old_payload.exists()
+
+    # 3. Preserve commit 15aa675 Chatterbox voice allowlist untouched
+    fv_src = (LINUX_DIR / "awnix-fairy-voice").read_text(encoding="utf-8")
+    assert 'if raw_agent not in ("aither", "athena", "atlas", "demiurge", "hera", "iris", "lyra", "saga", "vera"):' in fv_src
+    assert 'voice_tag = f"chatterbox:{raw_agent}"' in fv_src
+
+
+def test_uprize_desktop_projects_and_workspaces_api_routes():
+    ud = _load_script("awnix_uprize_proj_ws_test", "awnix-uprize-desktop")
+    with (
+        mock.patch.object(ud, "platform_invoke", return_value={"ok": True, "available": True, "result": {"ok": True}}),
+        mock.patch.object(ud, "collect_os_snapshot", return_value={"services": {}, "workspaces": [{"id": 1, "active": True}]}),
+    ):
+        c1, d1 = ud.platform_route("GET", "/api/projects", {}, {})
+        assert c1 == 200 and d1["ok"] is True and isinstance(d1.get("projects"), list)
+
+        c2, d2 = ud.platform_route("GET", "/api/workspaces", {"limit": ["12"]}, {})
+        assert c2 == 200 and d2["ok"] is True and isinstance(d2.get("workspaces"), list)
+
+        c3, d3 = ud.platform_route("GET", "/api/workspaces/acme/swarms/overview", {}, {})
+        assert c3 == 200 and d3["ok"] is True and d3["workspace"] == "acme"
+
+        c4, d4 = ud.platform_route("GET", "/api/projects/acme/uprize-roles", {}, {})
+        assert c4 == 200 and d4["ok"] is True and d4["org"] == "acme"
+
+        c5, d5 = ud.platform_route("POST", "/api/projects/acme/hydra-ops/brief/approve-batch", {}, {"card_ids": []})
+        assert c5 == 200 and d5["ok"] is True
+
+        # Path traversal / invalid slugs rejected with 400
+        c_bad, _ = ud.platform_route("GET", "/api/projects/..%2Fetc/uprize-roles", {}, {})
+        assert c_bad == 400
+        c_bad_ws, _ = ud.platform_route("GET", "/api/workspaces/bad;rm/swarms/overview", {}, {})
+        assert c_bad_ws == 400
+
+
+# ── 8. Static Syntax & Portability Hygiene on All Owned Files ───────────────
 
 
 def test_owned_files_syntax_lf_and_portability():
@@ -775,6 +993,8 @@ def test_owned_files_syntax_lf_and_portability():
         LINUX_DIR / "awnix-calm",
         LINUX_DIR / "awnix-uprize-desktop",
         LINUX_DIR / "awnix-fairy-voice",
+        LINUX_DIR / "awnix-strata-indexer",
+        LINUX_DIR / "awnix-window-fx",
     )
     strict_brand_files = {
         "conftest.py",
@@ -783,6 +1003,8 @@ def test_owned_files_syntax_lf_and_portability():
         "awnix-a2ui-host",
         "aither-desktop",
         "awnix-calm",
+        "awnix-strata-indexer",
+        "awnix-window-fx",
     }
     for pf in py_files:
         raw = pf.read_bytes()
@@ -793,6 +1015,9 @@ def test_owned_files_syntax_lf_and_portability():
         assert ("/run/user/" + "1000") not in txt, f"Hardcoded UID path in {pf}"
         if pf.name in strict_brand_files:
             assert ("Ae" + "ther") not in txt, f"Forbidden spelling in {pf}"
+
+    svc_file = LINUX_DIR / "awnix-strata-index.service"
+    assert b"\r\n" not in svc_file.read_bytes(), "CRLF found in awnix-strata-index.service"
 
     sh_file = LINUX_DIR / "awnix-open-app"
     raw_sh = sh_file.read_bytes()

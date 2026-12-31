@@ -4938,8 +4938,196 @@ BUBBLE_QUEUE_FILE = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "awnix-f
 BUBBLE_HISTORY_FILE = Path.home() / ".local/state/awnix/fairy-last-bubbles.json"
 BUBBLE_SNOOZE_FILE = Path.home() / ".local/state/awnix/fairy-snoozed-cards.json"
 BUBBLE_ANNOUNCED_FILE = Path.home() / ".local/state/awnix/fairy-announced-cards.json"
+BUBBLE_MAX_TTL_S = 90.0
+BUBBLE_PERSISTENT_MAX_TTL_S = 600.0
+BUBBLE_HARD_CEILING_S = 1800.0
 _ANNOUNCED_MAX_AGE_S = 30 * 86400.0
 _HOST_LOCAL_SOURCES = frozenset({"awconnect-pairing", "awcopilot-pairing"})
+
+
+def resolve_bubble_ttls(persistent: bool) -> Tuple[float, float]:
+    """Return (idle_ttl_s, hard_ceiling_s) for a fairy --bubble child so none can leak indefinitely."""
+    def _env_f(name: str, default: float, lo: float, hi: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return max(lo, min(hi, float(raw)))
+        except ValueError:
+            return default
+
+    hard_ceiling = _env_f("AWNIX_BUBBLE_HARD_CEILING_S", BUBBLE_HARD_CEILING_S, 60.0, 7200.0)
+    if persistent:
+        idle_ttl = _env_f("AWNIX_BUBBLE_PERSISTENT_MAX_TTL_S", BUBBLE_PERSISTENT_MAX_TTL_S, 30.0, hard_ceiling)
+    else:
+        idle_ttl = _env_f("AWNIX_BUBBLE_MAX_TTL_S", BUBBLE_MAX_TTL_S, 15.0, hard_ceiling)
+    return min(idle_ttl, hard_ceiling), hard_ceiling
+
+
+def should_expire_bubble(
+    *,
+    now_mono: float,
+    started_mono: float,
+    last_interaction_mono: float,
+    persistent: bool,
+    hovered: bool = False,
+    engaged: bool = False,
+    busy: bool = False,
+    superseded: bool = False,
+) -> Tuple[bool, str]:
+    """Decide whether a --bubble child should auto-close via TTL/watchdog."""
+    if superseded:
+        return True, "superseded"
+    idle_ttl_s, hard_ceiling_s = resolve_bubble_ttls(persistent)
+    if (now_mono - started_mono) >= hard_ceiling_s:
+        return True, "hard_ceiling"
+    if not (hovered or engaged or busy) and (now_mono - last_interaction_mono) >= idle_ttl_s:
+        return True, "idle_ttl"
+    return False, ""
+
+
+def _read_proc_age_s(entry: Path, *, proc_root: Path, now_ts: float, boot_uptime_s: Optional[float] = None) -> float:
+    """Estimate process age in seconds from /proc/<pid>/stat (or directory mtime fallback)."""
+    try:
+        if boot_uptime_s is not None:
+            stat_txt = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+            rp = stat_txt.rfind(")")
+            if rp > 0:
+                fields = stat_txt[rp + 2:].split()
+                if len(fields) >= 20:
+                    start_ticks = int(fields[19])
+                    clk = float(os.sysconf("SC_CLK_TCK")) or 100.0
+                    age = boot_uptime_s - (start_ticks / clk)
+                    if age >= 0.0:
+                        return age
+    except Exception:
+        pass
+    try:
+        return max(0.0, now_ts - entry.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _reap_orphan_bubble_processes(
+    *,
+    proc_root: Path = Path("/proc"),
+    runtime_dir: Optional[Path] = None,
+    max_age_s: Optional[float] = None,
+    now_ts: Optional[float] = None,
+    kill_fn: Optional[Callable[[int, int], None]] = None,
+    my_pid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Terminate stale/duplicate awnix-fairy-voice --bubble orphans and clean old payload files."""
+    rt = runtime_dir or Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    now = time.time() if now_ts is None else float(now_ts)
+    _, hard_ceiling = resolve_bubble_ttls(True)
+    eff_max_age = float(max_age_s) if max_age_s is not None else hard_ceiling
+    self_pid = int(my_pid if my_pid is not None else os.getpid())
+    do_kill = kill_fn or os.kill
+    uid = os.getuid()
+
+    pid_file = rt / "awnix-fairy-bubble.pid"
+    state_file = rt / "awnix-fairy-bubble-state.json"
+    owner_pid = 0
+    try:
+        if pid_file.is_file():
+            owner_pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
+    except Exception:
+        owner_pid = 0
+
+    state_shown_at = 0.0
+    state_pid = 0
+    try:
+        if state_file.is_file():
+            st_doc = json.loads(state_file.read_text(encoding="utf-8"))
+            if isinstance(st_doc, dict):
+                state_pid = int(st_doc.get("pid") or 0)
+                state_shown_at = float(st_doc.get("shown_at") or 0.0)
+    except Exception:
+        pass
+
+    boot_uptime_s: Optional[float] = None
+    try:
+        up_p = proc_root / "uptime"
+        if up_p.is_file():
+            boot_uptime_s = float(up_p.read_text(encoding="utf-8").split()[0])
+    except Exception:
+        boot_uptime_s = None
+
+    reaped: List[int] = []
+    surviving_payloads: Set[str] = set()
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid <= 1 or pid == self_pid:
+            continue
+        try:
+            st = entry.stat()
+            if proc_root == Path("/proc") and st.st_uid != uid:
+                continue
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw_cmd:
+            continue
+        parts = [p.decode("utf-8", errors="ignore") for p in raw_cmd.split(b"\x00") if p]
+        joined = " ".join(parts)
+        if "awnix-fairy-voice" not in joined or "--bubble" not in parts:
+            continue
+
+        age_s = _read_proc_age_s(entry, proc_root=proc_root, now_ts=now, boot_uptime_s=boot_uptime_s)
+        if pid == state_pid and state_shown_at > 0.0:
+            age_s = max(age_s, max(0.0, now - state_shown_at))
+
+        is_superseded = (owner_pid > 1 and pid != owner_pid)
+        is_expired = (age_s >= eff_max_age)
+        is_untracked_stale = (owner_pid <= 1 and age_s >= 120.0)
+
+        if is_superseded or is_expired or is_untracked_stale:
+            try:
+                do_kill(pid, signal.SIGTERM)
+                reaped.append(pid)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                pass
+            if pid == owner_pid:
+                try:
+                    pid_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if pid == state_pid:
+                try:
+                    state_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            if "--payload-file" in parts:
+                idx = parts.index("--payload-file")
+                if idx + 1 < len(parts):
+                    surviving_payloads.add(parts[idx + 1])
+
+    cleaned_payloads: List[str] = []
+    try:
+        for pf in rt.glob("awnix-fairy-bubble-payload-*.json"):
+            if str(pf) in surviving_payloads:
+                continue
+            try:
+                if (now - pf.stat().st_mtime) >= min(eff_max_age, 1800.0):
+                    pf.unlink(missing_ok=True)
+                    cleaned_payloads.append(pf.name)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+    return {"reaped_pids": reaped, "cleaned_payloads": cleaned_payloads}
 
 
 def _norm_host_token(raw: str) -> str:
@@ -5777,6 +5965,7 @@ def _run_streaming_bubble(
         box.set_size_request(456, -1)
         box.set_valign(Gtk.Align.START)
 
+        bubble_started_mono = time.monotonic()
         st = {
             "idx": 0,
             "hovered": False,
@@ -5786,6 +5975,8 @@ def _run_streaming_bubble(
             "busy": False,
             "close_id": 0,
             "anim_id": 0,
+            "watchdog_id": 0,
+            "last_interaction_mono": bubble_started_mono,
             "hist_items": _load_bubble_history(),
             "hist_pos": -1,
             "active_payload": {
@@ -6496,12 +6687,14 @@ def _run_streaming_bubble(
         def _hold_hover(*_):
             was_hov = st["hovered"]
             st["hovered"] = True
+            st["last_interaction_mono"] = time.monotonic()
             if not was_hov:
                 _write_bubble_state(hovered=True, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if not (st.get("answered") and not st["pinned"]):
                 _cancel_close()
         def _leave(*_):
             st["hovered"] = False
+            st["last_interaction_mono"] = time.monotonic()
             _write_bubble_state(hovered=False, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if st.get("answered") and not st["pinned"] and not st["busy"]:
                 if not st["close_id"]:
@@ -6571,17 +6764,58 @@ def _run_streaming_bubble(
                 except Exception:
                     pass
 
+        def _bubble_ttl_watchdog() -> bool:
+            superseded = False
+            try:
+                if BUBBLE_PID_FILE.is_file():
+                    cur_owner = int(BUBBLE_PID_FILE.read_text(encoding="utf-8").strip() or "0")
+                    if cur_owner > 1 and cur_owner != os.getpid():
+                        superseded = True
+            except Exception:
+                pass
+            expired, _reason = should_expire_bubble(
+                now_mono=time.monotonic(),
+                started_mono=bubble_started_mono,
+                last_interaction_mono=float(st.get("last_interaction_mono") or bubble_started_mono),
+                persistent=bool(st.get("pinned")),
+                hovered=bool(st.get("hovered")),
+                engaged=bool(st.get("engaged")),
+                busy=bool(st.get("busy")),
+                superseded=superseded,
+            )
+            if expired:
+                st["watchdog_id"] = 0
+                _fly_out_and_quit(force=True)
+                return False
+            return True
+
         _tick()
         st["anim_id"] = GLib.timeout_add(45, _anim_tick)
+        st["watchdog_id"] = GLib.timeout_add_seconds(15, _bubble_ttl_watchdog)
         GLib.timeout_add(step_ms, _tick)
         win.present()
         GLib.idle_add(lambda: (revealer.set_reveal_child(True), False)[1])
 
+    guard_stop_ev = threading.Event()
+    _, hard_ceiling_s = resolve_bubble_ttls(must_persist)
+
+    def _hard_ttl_guard() -> None:
+        if guard_stop_ev.wait(hard_ceiling_s + 15.0):
+            return
+        try:
+            GLib.idle_add(lambda: (app.quit(), False)[1])
+        except Exception:
+            pass
+        if not guard_stop_ev.wait(3.0):
+            os._exit(0)
+
+    threading.Thread(target=_hard_ttl_guard, daemon=True, name="fairy-bubble-ttl").start()
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
     app.connect("activate", _on_activate)
     try:
         app.run([])
     finally:
+        guard_stop_ev.set()
         was_owner = False
         try:
             if BUBBLE_PID_FILE.is_file() and BUBBLE_PID_FILE.read_text().strip() == str(os.getpid()):
@@ -6636,6 +6870,10 @@ def _surface_visual_fairy_bubble(
     if _should_defer_bubble_preemption(payload):
         _enqueue_deferred_bubble(payload)
         return
+    try:
+        _reap_orphan_bubble_processes()
+    except Exception:
+        pass
     payload_file = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / f"awnix-fairy-bubble-payload-{os.getpid()}-{int(time.time()*1000)}.json"
     bubble_log = Path.home() / ".local/state/awnix/fairy-bubble.log"
     try:
@@ -7882,7 +8120,7 @@ def _voice_room_active() -> bool:
 
 def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) -> Optional[str]:
     _LAST_ACOUSTIC["raw_pcm"] = b""
-    if _cached_is_mic_muted(ttl_s=1.5) or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _cached_voice_room_active(ttl_s=0.5):
+    if _cached_is_mic_muted(ttl_s=3.0) or _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO or _cached_voice_room_active(ttl_s=0.5):
         time.sleep(1.0)
         return None
     proc = subprocess.Popen(
@@ -7904,9 +8142,9 @@ def _listen_one_utterance(max_wait_s: float = 10.0, active_convo: bool = False) 
         while (time.monotonic() - t0) < max_wait_s:
             if _SPEAKING_EV.is_set() or time.monotonic() < _LAST_SPOKE_MONO:
                 return None
-            # Gate wpctl/voice-room checks to ~2 Hz (every 25 x 20ms frames) with 1.5s wpctl TTL,
-            # preventing 50 forks/sec (180k/hr) inside the hot audio loop while keeping wake latency 20ms.
-            if (metric_tick % 25) == 0 and (_cached_is_mic_muted(ttl_s=1.5) or _cached_voice_room_active(ttl_s=0.5)):
+            # Gate wpctl/voice-room checks to ~2 Hz (every 25 x 20ms frames) with 3.0s wpctl TTL,
+            # preventing 50 forks/sec (180k/hr) & PipeWire portal Realtime D-Bus storms while keeping 20ms wake latency.
+            if (metric_tick % 25) == 0 and (_cached_is_mic_muted(ttl_s=3.0) or _cached_voice_room_active(ttl_s=0.5)):
                 return None
             chunk = proc.stdout.read(FRAME_BYTES)
             if not chunk or len(chunk) < FRAME_BYTES:
@@ -9281,6 +9519,10 @@ def main(argv: List[str]) -> int:
                 speech_q.task_done()
 
     _reap_stale_fairy_temp_files()
+    try:
+        _reap_orphan_bubble_processes()
+    except Exception:
+        pass
     threading.Thread(target=_speech_worker, daemon=True, name="fairy-speech").start()
     threading.Thread(target=_dbus_alert_watcher, args=(speech_q, stop), daemon=True, name="fairy-dbus").start()
     threading.Thread(target=_mesh_continuous_thread_worker, args=(speech_q, stop), daemon=True, name="fairy-mesh-thread").start()
@@ -9403,11 +9645,24 @@ def main(argv: List[str]) -> int:
     bubble_miss_counts: Dict[str, int] = {}
 
     def _bubble_reconcile_worker() -> None:
+        last_orphan_reap = time.monotonic()
         while not stop["flag"]:
             has_bubble = BUBBLE_STATE_FILE.is_file()
             _sleep_interruptible(stop, 4.0 if has_bubble else 8.0)
             if stop["flag"]:
                 break
+            now_r = time.monotonic()
+            if (now_r - last_orphan_reap) >= 60.0:
+                last_orphan_reap = now_r
+                try:
+                    reaped_info = _reap_orphan_bubble_processes()
+                    if reaped_info.get("reaped_pids"):
+                        print(
+                            f"[awnix-fairy-voice] watchdog reaped stale/orphan --bubble pid(s): {reaped_info['reaped_pids']}",
+                            flush=True,
+                        )
+                except Exception:
+                    pass
             if not BUBBLE_STATE_FILE.is_file():
                 bubble_miss_counts.clear()
                 continue
@@ -9492,7 +9747,7 @@ def main(argv: List[str]) -> int:
     while not stop["flag"]:
         now = time.monotonic()
         cur_enabled = _alerts_enabled()
-        ext_busy, ext_app = _cached_external_call_busy(ttl_s=5.0 if idle_streak > 0 else 3.0)
+        ext_busy, ext_app = _cached_external_call_busy(ttl_s=8.0 if idle_streak > 0 else 6.0)
         if cur_enabled != last_mako_state[0]:
             _sync_mako_fairy_mode(cur_enabled and not ext_busy)
             last_mako_state[0] = cur_enabled
@@ -9511,7 +9766,7 @@ def main(argv: List[str]) -> int:
             _sleep_interruptible(stop, min(max(1.0, paused_until - now), 4.0))
             continue
 
-        mic_muted = _cached_is_mic_muted(ttl_s=2.0 if idle_streak > 0 else 1.5)
+        mic_muted = _cached_is_mic_muted(ttl_s=4.0 if idle_streak > 0 else 3.0)
         dictate_active = _is_dictate_active()
         is_idle_muted = (not cur_enabled) or mic_muted or dictate_active or ext_busy
 
@@ -9584,8 +9839,9 @@ def main(argv: List[str]) -> int:
 
         # Unified listen loop: biometrics ALWAYS runs (blocking TV/room speakers).
         # Start-of-utterance wake word required for cold wake so mid-sentence dictation never triggers Aither.
+        # Longer 15s idle pw-record windows halve PipeWire module-rt / xdg-desktop-portal D-Bus handshakes.
         in_window = time.monotonic() < convo_until
-        txt = _listen_one_utterance(max_wait_s=8.0 if not cards else 10.0, active_convo=in_window)
+        txt = _listen_one_utterance(max_wait_s=10.0 if (cards or in_window) else 15.0, active_convo=in_window)
         if not txt or _is_dictate_active():
             continue
         ext_busy_post, ext_app_post = _cached_external_call_busy(ttl_s=1.5)

@@ -5,11 +5,25 @@
 # Pass --new to explicitly open a second window, or --view <name> (e.g. security, ops, fleet)
 # to open a specific native Mission Control view directly.
 set -euo pipefail
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
 
 VIEW=""
 FORCE_NEW=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        -h|--help)
+            cat <<'EOF'
+awnix-mission-control — Single-instance launcher for AitherOS Mission Control
+
+Usage: awnix-mission-control [--new] [--view <name>]
+
+Options:
+  --new           Open a new window instead of recalling an existing instance
+  --view <name>   Open a specific native Mission Control view (e.g. security, ops, fleet)
+  -h, --help      Show this help message and exit
+EOF
+            exit 0
+            ;;
         --new)
             FORCE_NEW=1
             shift
@@ -40,12 +54,25 @@ if ! curl -fsS --max-time 1 http://127.0.0.1:9446/health >/dev/null 2>&1; then
     done
 fi
 
+_open_browser_app() {
+    local url="$1"
+    for br in chromium-browser chromium google-chrome; do
+        if command -v "$br" >/dev/null 2>&1; then
+            "$br" --ozone-platform=wayland --disable-pinch --app="$url" >/dev/null 2>&1 &
+            return 0
+        fi
+    done
+    if command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 &
+    fi
+}
+
 if [ -n "$VIEW" ]; then
     TARGET_URL="http://127.0.0.1:9446/?view=${VIEW}"
     if [ -x "$HOME/.local/bin/awnix-open-app" ]; then
         exec "$HOME/.local/bin/awnix-open-app" "$TARGET_URL" "mission-control-${VIEW}"
     fi
-    chromium-browser --ozone-platform=wayland --disable-pinch --app="$TARGET_URL" >/dev/null 2>&1 &
+    _open_browser_app "$TARGET_URL"
     exit 0
 fi
 
@@ -142,7 +169,7 @@ ACTIVE_WS=1
 if command -v hyprctl >/dev/null 2>&1; then
     ACTIVE_WS="$(hyprctl activeworkspace -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(max(1, int(d.get("id") or 1)))' 2>/dev/null || echo 1)"
 fi
-chromium-browser --ozone-platform=wayland --disable-pinch --app="http://127.0.0.1:9446/" >/dev/null 2>&1 &
+_open_browser_app "http://127.0.0.1:9446/"
 if command -v hyprctl >/dev/null 2>&1; then
     python3 - "$ACTIVE_WS" "$SCRIPT_DIR" <<'PY' >/dev/null 2>&1 &
 import json, pathlib, subprocess, sys, time

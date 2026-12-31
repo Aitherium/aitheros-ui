@@ -26,9 +26,87 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 VALID_TONES = frozenset({"green", "red", "gold", "warn", "crit", "cyan", "muted", "default"})
 VALID_KINDS = frozenset({"static", "http_json", "home_assistant", "file_json", "workday_progress"})
 SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+# Canonical #23 Obsidian DarkGlass surface & semantic tone tokens shared across Waybar / Companion
+OBSIDIAN_SURFACE_TOKENS: Dict[str, Any] = {
+    "bg": "#07080b",
+    "base": "#090b10",
+    "surface": "#0c0e13",
+    "elevated": "#141824",
+    "ink": "#f1f5f9",
+    "ink_dim": "#94a3b8",
+    "ink_muted": "#7b8ba1",
+    "radius_xs": 6,
+    "radius_sm": 8,
+    "radius_md": 12,
+    "radius_lg": 16,
+    "radius_pill": 999,
+}
+
+OBSIDIAN_TONE_PALETTE: Dict[str, str] = {
+    "cyan": "#38bdf8",
+    "green": "#34d399",
+    "gold": "#f5a642",
+    "warn": "#f5a642",
+    "red": "#f87171",
+    "crit": "#f87171",
+    "muted": "#7b8ba1",
+    "default": "#f1f5f9",
+}
+
+_REMOTE_CACHE_TTL_S = 10.0
+
+
+def _remote_cache_path() -> Path:
+    rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    return rt / "awnix-widget-rail-cache.json"
+
+
+def _read_remote_cache(key: str, ttl_s: float = _REMOTE_CACHE_TTL_S) -> Optional[Dict[str, Any]]:
+    if os.environ.get("AITHER_WIDGETS_NO_CACHE") == "1":
+        return None
+    p = _remote_cache_path()
+    try:
+        if not p.is_file():
+            return None
+        doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        ent = doc.get(key) if isinstance(doc, dict) else None
+        if isinstance(ent, dict) and (time.time() - float(ent.get("ts") or 0.0)) < ttl_s:
+            return ent
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _write_remote_cache(key: str, value: Any, extra_unit: str = "") -> None:
+    if os.environ.get("AITHER_WIDGETS_NO_CACHE") == "1":
+        return
+    p = _remote_cache_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        doc: Dict[str, Any] = {}
+        if p.is_file():
+            try:
+                loaded = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(loaded, dict):
+                    doc = loaded
+            except (OSError, ValueError):
+                doc = {}
+        now = time.time()
+        doc = {k: v for k, v in doc.items() if isinstance(v, dict) and (now - float(v.get("ts") or 0.0)) < 120.0}
+        doc[key] = {"value": value, "unit": extra_unit, "ts": now}
+        tmp = p.with_suffix(".json.tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        tmp.replace(p)
+    except OSError:
+        pass
 
 
 def config_path(override: str = "") -> Path:
@@ -82,6 +160,8 @@ def save_config(cfg: Path, data: Dict[str, Any], *, snapshot: bool = True) -> No
 
 
 def signal_waybar() -> None:
+    if os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1":
+        return
     try:
         subprocess.run(["pkill", "-RTMIN+12", "waybar"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
@@ -215,16 +295,24 @@ def evaluate_widget(w: Dict[str, Any], *, now: Optional[datetime.datetime] = Non
             display = "--"
     elif kind == "http_json":
         url = str(src.get("url") or "").strip()
+        jpath = str(src.get("json_path") or "")
         if url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "AitherWidgetRail/1.0", "Accept": "application/json"})
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                raw_val = _extract_json_path(doc, str(src.get("json_path") or ""))
+            ckey = f"http:{url}|{jpath}"
+            cached = _read_remote_cache(ckey)
+            if cached is not None:
+                raw_val = cached.get("value")
                 display = _format_num(raw_val, precision, unit)
-            except (OSError, ValueError, urllib.error.URLError) as exc:
-                err = str(exc)[:60]
-                display = "--"
+            else:
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "AitherWidgetRail/1.0", "Accept": "application/json"})
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
+                        doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    raw_val = _extract_json_path(doc, jpath)
+                    display = _format_num(raw_val, precision, unit)
+                    _write_remote_cache(ckey, raw_val)
+                except (OSError, ValueError, urllib.error.URLError):
+                    err = "offline"
+                    display = "--"
         else:
             err = "disallowed_url"
             display = "--"
@@ -232,20 +320,28 @@ def evaluate_widget(w: Dict[str, Any], *, now: Optional[datetime.datetime] = Non
         entity_id = str(src.get("entity_id") or "").strip()
         ha_url, ha_tok = _load_ha_creds()
         if ha_url and ha_tok and entity_id:
-            try:
-                req = urllib.request.Request(
-                    f"{ha_url}/api/states/{entity_id}",
-                    headers={"Authorization": f"Bearer {ha_tok}", "Accept": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=1.5) as resp:
-                    doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                raw_val = doc.get("state")
-                attrs = doc.get("attributes") or {}
-                eff_unit = unit or str(attrs.get("unit_of_measurement") or "")
+            ckey = f"ha:{ha_url}|{entity_id}"
+            cached = _read_remote_cache(ckey)
+            if cached is not None:
+                raw_val = cached.get("value")
+                eff_unit = unit or str(cached.get("unit") or "")
                 display = _format_num(raw_val, precision, eff_unit)
-            except (OSError, ValueError, urllib.error.URLError) as exc:
-                err = str(exc)[:60]
-                display = "--"
+            else:
+                try:
+                    req = urllib.request.Request(
+                        f"{ha_url}/api/states/{entity_id}",
+                        headers={"Authorization": f"Bearer {ha_tok}", "Accept": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=1.5) as resp:
+                        doc = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    raw_val = doc.get("state")
+                    attrs = doc.get("attributes") or {}
+                    eff_unit = unit or str(attrs.get("unit_of_measurement") or "")
+                    display = _format_num(raw_val, precision, eff_unit)
+                    _write_remote_cache(ckey, raw_val, eff_unit)
+                except (OSError, ValueError, urllib.error.URLError):
+                    err = "offline"
+                    display = "--"
         else:
             err = "ha_unconfigured"
             display = "--"

@@ -13,8 +13,10 @@ Mounted by `awnix-mission-control-server` (:9446) on `/studio` and `/api/studio/
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import socket
 import ssl
 import sys
@@ -54,7 +56,7 @@ _SANA_PLAN_CANDIDATES = (
 _SANA_LIB_PATH = "/opt/awzeal/out-bonsai/libawzeal_sana.so"
 
 AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
-    {"id": "aither", "name": "Aither", "role": "Prime Spirit", "voice": "chatterbox:aither", "accent": "#6ea8fe", "prompt": "Aither, silver-white tousled layered hair, gunmetal headband, glowing electric-cyan eyes, sleek obsidian tactical cyber-bodysuit with glowing cyan energy trim"},
+    {"id": "aither", "name": "Aither", "role": "Prime Spirit", "voice": "chatterbox:aither", "accent": "#38BDF8", "prompt": "Aither, silver-white tousled layered hair, gunmetal headband, glowing electric-cyan eyes, sleek obsidian tactical cyber-bodysuit with glowing cyan energy trim"},
     {"id": "neon", "name": "Neon", "role": "Gemini 4 Neon", "voice": "chatterbox:iris", "accent": "#db61a2", "prompt": "Neon, sleek midnight-violet hair with glowing neon-magenta prism highlights, luminous violet-pink eyes, iridescent obsidian-and-chrome cyber-couture outfit"},
     {"id": "iris", "name": "Iris", "role": "Visual Artisan", "voice": "chatterbox:iris", "accent": "#EC4899", "prompt": "Iris, chromatic cyberpunk visual director woman with holographic prism highlights and dark studio couture jacket"},
     {"id": "lyra", "name": "Lyra", "role": "Research Librarian", "voice": "chatterbox:lyra", "accent": "#F59E0B", "prompt": "Lyra, silver hair, warm amber eyes, tailored cyberpunk obsidian leather jacket with gold geometric trim"},
@@ -69,8 +71,8 @@ AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
     {"id": "ignis", "name": "Ignis", "role": "Fire Verifier", "voice": "chatterbox:demiurge", "accent": "#F97316", "prompt": "Ignis, fierce cyberpunk elemental in scorched-obsidian armor veined with ember-orange plasma"},
     {"id": "hydra", "name": "Hydra", "role": "Code Elemental", "voice": "chatterbox:lyra", "accent": "#38BDF8", "prompt": "Hydra, cyber-aquatic specialist with shimmering electric-blue fiber-optic trails"},
     {"id": "chaos", "name": "Chaos", "role": "Red Team Warden", "voice": "chatterbox:demiurge", "accent": "#EF4444", "prompt": "Chaos, cyberpunk red-team warden in jagged obsidian coat with glowing crimson glitch seams"},
-    {"id": "love", "name": "Love", "role": "Resonance Spirit", "voice": "chatterbox:iris", "accent": "#F472B6", "prompt": "Love, radiant cyberpunk spirit woman in rose-quartz and obsidian couture with warm pink light halo"},
-    {"id": "genesis", "name": "Genesis", "role": "System Kernel & Root Architect", "voice": "chatterbox:aither", "accent": "#6ea8fe", "prompt": "Genesis, luminous sovereign AI architect clad in white-gold and obsidian lattice armor with glowing cyan core"},
+    {"id": "love", "name": "Love", "role": "Resonance Spirit", "voice": "chatterbox:iris", "accent": "#FB7185", "prompt": "Love, radiant cyberpunk spirit woman in rose-quartz and obsidian couture with warm pink light halo"},
+    {"id": "genesis", "name": "Genesis", "role": "System Kernel & Root Architect", "voice": "chatterbox:aither", "accent": "#38BDF8", "prompt": "Genesis, luminous sovereign AI architect clad in white-gold and obsidian lattice armor with glowing cyan core"},
     {"id": "aeon", "name": "Aeon", "role": "Multi-Agent Visionary & Memory Chorus", "voice": "chatterbox:aither", "accent": "#60A5FA", "prompt": "Aeon, serene cyber-ethereal visionary with starry silver-blue aura and translucent holographic mantle"},
     {"id": "prometheus", "name": "Prometheus", "role": "Infrastructure & Flame Bearer", "voice": "chatterbox:atlas", "accent": "#FB923C", "prompt": "Prometheus, sleek dark-iron cyber engineer with warm amber thermal conduits and glowing forge lantern"},
     {"id": "executive", "name": "Executive", "role": "Strategic Command Officer", "voice": "chatterbox:atlas", "accent": "#CBD5E1", "prompt": "Executive, sharp tailored obsidian cyber-suit strategist with minimalist platinum accents"},
@@ -78,7 +80,7 @@ AGENTS_OF_AITHERIUM: List[Dict[str, str]] = [
     {"id": "terra", "name": "Terra", "role": "Elemental of Earth · Sovereign Infra", "voice": "chatterbox:atlas", "accent": "#22C55E", "prompt": "Terra, grounded cyber-industrial guardian in obsidian-basalt exo-vest with emerald-green circuit seams"},
     {"id": "aeros", "name": "Aeros", "role": "Elemental of Air · Mesh & APIs", "voice": "chatterbox:vera", "accent": "#7DD3FC", "prompt": "Aeros, agile sleek sky-cyan cyber courier with wind-swept silver hair and glowing translucent wing-ribbons"},
     {"id": "guinevere", "name": "Dame Guinevere", "role": "Sovereign Envoy & Diplomacy", "voice": "chatterbox:hera", "accent": "#FBBF24", "prompt": "Dame Guinevere, poised cyber-royal noblewoman in sleek pearl-obsidian and brushed-gold tech armor"},
-    {"id": "galatea", "name": "Dame Galatea", "role": "Sculptor of Synthetic Forms", "voice": "chatterbox:iris", "accent": "#F472B6", "prompt": "Dame Galatea, sculptural ivory-and-chrome cyber-artisan woman with luminous rose-gold accents"},
+    {"id": "galatea", "name": "Dame Galatea", "role": "Sculptor of Synthetic Forms", "voice": "chatterbox:iris", "accent": "#E879F9", "prompt": "Dame Galatea, sculptural ivory-and-chrome cyber-artisan woman with luminous rose-gold accents"},
     {"id": "viviane", "name": "Dame Viviane", "role": "Keeper of Memory Vaults", "voice": "chatterbox:vera", "accent": "#60A5FA", "prompt": "Dame Viviane, serene cyber-archivist woman in dark silk-tech robes trimmed with glowing aqua light"},
     {"id": "isolde", "name": "Isolde", "role": "Harmonic Resonance Specialist", "voice": "chatterbox:iris", "accent": "#FB7185", "prompt": "Isolde, expressive cyber-musician knight woman in sleek crimson-obsidian attire with glowing acoustic rings"},
     {"id": "elaine", "name": "Elaine", "role": "Mirror of Telemetry", "voice": "chatterbox:lyra", "accent": "#93C5FD", "prompt": "Elaine, silver-gilded cyber sentinel woman with crystal-blue eyes and sleek holographic cape"},
@@ -370,11 +372,17 @@ def sana_generate(data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
 
 
 def native_studio_state(draw_status: Dict[str, Any], gallery: List[Dict[str, Any]]) -> Dict[str, Any]:
-    iris = _local_json_any_scheme("127.0.0.1:8786", "/health", timeout=1.5)
-    comfy = _local_json_any_scheme("127.0.0.1:8188", "/system_stats", timeout=1.2)
-    nb3 = _local_json_any_scheme("127.0.0.1:8786", "/api/v1/nanobanana/status", timeout=2.0, auth=True)
-    dm = _local_json_any_scheme("127.0.0.1:8797", "/health", timeout=1.2)
-    sana = sana_status()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+        f_iris = ex.submit(_local_json_any_scheme, "127.0.0.1:8786", "/health", timeout=1.2)
+        f_comfy = ex.submit(_local_json_any_scheme, "127.0.0.1:8188", "/system_stats", timeout=1.0)
+        f_nb3 = ex.submit(_local_json_any_scheme, "127.0.0.1:8786", "/api/v1/nanobanana/status", timeout=1.4, auth=True)
+        f_dm = ex.submit(_local_json_any_scheme, "127.0.0.1:8797", "/health", timeout=1.0)
+        f_sana = ex.submit(sana_status)
+        iris = f_iris.result()
+        comfy = f_comfy.result()
+        nb3 = f_nb3.result()
+        dm = f_dm.result()
+        sana = f_sana.result()
     return {
         "ok": True,
         "host": socket.gethostname(),
@@ -510,40 +518,45 @@ def render_native_studio_html(nav_html: str) -> str:
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Iris &amp; Eusyra Studio · Agents of Aitherium · AitherOS Native</title>
 <style>
-  :root {{ --bg:#111214; --card:#16181c; --surface-2:#1f2228; --line:rgba(255,255,255,.08); --line-strong:rgba(255,255,255,.14); --ink:#e6e8ec; --dim:#8b919d; --cyan:#6ea8fe; --pink:#db61a2; --ok:#3fb950; --gold:#d29922; }}
+  :root {{ --bg:#07080b; --card:#0c0e13; --surface-2:#141824; --line:rgba(255,255,255,.09); --line-strong:rgba(255,255,255,.16); --ink:#f1f5f9; --dim:#94a3b8; --cyan:#38bdf8; --pink:#c084fc; --ok:#34d399; --gold:#f5a642; --ease:cubic-bezier(0.22, 1, 0.36, 1); }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; background:var(--bg); color:var(--ink); font:13px/1.5 Inter,system-ui,-apple-system,sans-serif; min-height:100vh; }}
-  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:9px 14px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; }}
+  .topbar {{ display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:9px 14px; border-bottom:1px solid var(--line); background:var(--card); position:sticky; top:0; z-index:10; box-shadow:inset 0 1px 0 rgba(255,255,255,.04); }}
   .brand {{ font:600 12px/1 Inter,system-ui,sans-serif; letter-spacing:.02em; color:var(--ink); margin-right:8px; }}
-  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 9px; border:1px solid transparent; border-radius:6px; font-size:12px; }}
+  .nav-pill {{ color:var(--dim); text-decoration:none; padding:5px 9px; border:1px solid transparent; border-radius:6px; font-size:12px; transition:background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }}
   .nav-pill:hover {{ color:var(--ink); border-color:var(--line); background:var(--surface-2); }}
-  .nav-pill.active {{ color:#b7d4ff; background:rgba(110,168,254,.14); border-color:rgba(110,168,254,.4); }}
+  .nav-pill.active {{ color:#e0f2fe; background:rgba(56,189,248,.16); border-color:rgba(56,189,248,.45); }}
   .wrap {{ max-width:1280px; margin:0 auto; padding:16px 16px 40px; }}
   .hdr {{ display:flex; justify-content:space-between; align-items:flex-end; gap:12px; flex-wrap:wrap; margin-bottom:14px; }}
   h1 {{ margin:0; font-size:18px; font-weight:600; }}
   .sub {{ color:var(--dim); font-size:12px; margin-top:4px; }}
-  .tabs {{ display:flex; gap:5px; flex-wrap:wrap; margin-bottom:12px; border-bottom:1px solid var(--line); padding-bottom:9px; }}
-  .tab {{ background:var(--card); color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; }}
-  .tab.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
+  .tabs {{ display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; border-bottom:1px solid var(--line); padding-bottom:9px; }}
+  .tab {{ background:var(--card); color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; transition:background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }}
+  .tab:hover {{ color:var(--ink); border-color:var(--line-strong); background:var(--surface-2); }}
+  .tab.active {{ color:#e0f2fe; border-color:rgba(56,189,248,.5); background:rgba(56,189,248,.16); }}
   .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:9px; margin-bottom:12px; }}
   .split {{ display:grid; grid-template-columns:380px 1fr; gap:12px; }}
   @media (max-width:920px) {{ .split {{ grid-template-columns:1fr; }} }}
-  .card {{ background:var(--card); border:1px solid var(--line); border-radius:10px; padding:13px; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:12px; padding:13px; box-shadow:inset 0 1px 0 rgba(255,255,255,.04); }}
   .k {{ font:600 10px/1 "JetBrains Mono",monospace; letter-spacing:.09em; text-transform:uppercase; color:var(--dim); margin-bottom:6px; }}
   .v {{ font-size:16px; font-weight:600; }}
   .ok {{ color:var(--ok); }} .warn {{ color:var(--gold); }}
-  .btn {{ background:var(--surface-2); color:#d6dae2; border:1px solid var(--line); border-radius:7px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }}
-  .btn:hover {{ border-color:var(--line-strong); background:#272b33; color:var(--ink); }}
-  .btn.primary {{ background:rgba(110,168,254,.18); color:#b7d4ff; border-color:rgba(110,168,254,.45); font-weight:600; }}
-  .btn.pink {{ background:rgba(219,97,162,.16); color:#f2b5d4; border-color:rgba(219,97,162,.42); font-weight:600; }}
-  input, select, textarea {{ width:100%; background:var(--bg); color:var(--ink); border:1px solid var(--line-strong); border-radius:7px; padding:7px 10px; font:12.5px/1.4 Inter,sans-serif; margin-bottom:8px; outline:none; }}
+  .btn {{ background:var(--surface-2); color:#e2e8f0; border:1px solid var(--line); border-radius:8px; padding:6px 11px; cursor:pointer; font:500 11.5px/1 Inter,system-ui,sans-serif; text-decoration:none; display:inline-flex; align-items:center; gap:6px; transition:background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }}
+  .btn:hover {{ border-color:var(--line-strong); background:#1b2131; color:var(--ink); }}
+  .btn.primary {{ background:rgba(56,189,248,.18); color:#e0f2fe; border-color:rgba(56,189,248,.48); font-weight:600; }}
+  .btn.pink {{ background:rgba(192,132,252,.16); color:#f3e8ff; border-color:rgba(192,132,252,.45); font-weight:600; }}
+  input, select, textarea {{ width:100%; background:var(--bg); color:var(--ink); border:1px solid var(--line-strong); border-radius:8px; padding:7px 10px; font:12.5px/1.4 Inter,sans-serif; margin-bottom:8px; outline:none; transition:border-color 140ms var(--ease); }}
   input:focus, select:focus, textarea:focus {{ border-color:var(--cyan); }}
   .pill-grid {{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }}
-  .pill {{ background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:7px; padding:5px 9px; cursor:pointer; font:500 11px/1 "JetBrains Mono",monospace; }}
-  .pill.active {{ color:#b7d4ff; border-color:rgba(110,168,254,.45); background:rgba(110,168,254,.14); }}
-  .stage {{ min-height:280px; border:1px solid var(--line); border-radius:9px; background:var(--bg); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; gap:10px; }}
-  .stage img, .stage video {{ max-width:100%; max-height:480px; border-radius:7px; }}
+  .pill {{ background:var(--bg); color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:5px 9px; cursor:pointer; font:500 11px/1 "JetBrains Mono",monospace; transition:background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease); }}
+  .pill:hover {{ color:var(--ink); border-color:var(--line-strong); }}
+  .pill.active {{ color:#e0f2fe; border-color:rgba(56,189,248,.5); background:rgba(56,189,248,.16); }}
+  .stage {{ min-height:280px; border:1px solid var(--line); border-radius:12px; background:var(--bg); display:flex; flex-direction:column; align-items:center; justify-content:center; padding:14px; gap:10px; }}
+  .stage img, .stage video {{ max-width:100%; max-height:480px; border-radius:8px; }}
   .status {{ font:11.5px/1.4 "JetBrains Mono",monospace; color:var(--cyan); margin-top:6px; white-space:pre-wrap; }}
+  :focus-visible {{ outline:2px solid var(--cyan); outline-offset:2px; }}
+  @media (prefers-reduced-motion: reduce) {{ *, *::before, *::after {{ animation-duration:0.01ms !important; transition-duration:0.01ms !important; scroll-behavior:auto !important; }} }}
+  [data-reduce-motion="true"] *, [data-reduce-motion="true"] *::before, [data-reduce-motion="true"] *::after {{ animation-duration:0.01ms !important; transition-duration:0.01ms !important; }}
   /*__AWNIX_WIN_CSS__*/
 </style>
 </head>
@@ -625,7 +638,7 @@ def render_native_studio_html(nav_html: str) -> str:
       </div>
       <div class="card">
         <div class="k">Video Workflow Notes</div>
-        <p style="color:var(--dim);margin-top:0;">Submits tracked async jobs directly to local Iris (:8786) <code>/api/op/animate/async</code>, <code>flf2v/async</code>, and <code>direct_clip/async</code> with WAN 2.2 / LTX-2.3 stack switching.</p>
+        <p style="color:var(--dim);margin-top:0;" title="Local Iris Engine (:8786)">Submits tracked async jobs directly to local Iris (<code>/api/op/animate/async</code>, <code>flf2v/async</code>, and <code>direct_clip/async</code>) with WAN 2.2 / LTX-2.3 stack switching.</p>
         <pre id="vid-raw" style="background:#050608;border:1px solid var(--line);border-radius:8px;padding:10px;color:#CBD5E1;overflow:auto;">Ready.</pre>
       </div>
     </div>
@@ -683,13 +696,13 @@ async function refreshState() {{
   try {{
     const d = await (await fetch('/api/studio/state', {{cache:'no-store'}})).json();
     const cards = [
-      ['Local Iris (:8786)', d.iris_local_8786 ? 'LIVE (TLS)' : 'OFFLINE', d.iris_local_8786 ? 'ok' : 'warn'],
-      ['Nano Banana 3', d.nanobanana3_ready ? 'READY' : 'BYO KEY', d.nanobanana3_ready ? 'ok' : 'warn'],
-      ['Sana 1.6B TRT ($0)', d.sana_trt_ready ? 'RTX 5090 READY' : 'UNAVAILABLE', d.sana_trt_ready ? 'ok' : 'warn'],
-      ['ComfyUI (:8188)', d.comfyui_local_8188 ? 'WARM' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn'],
-      ['DarkMatter Town (:8797)', d.darkmatter_town_8797 ? 'LIVE' : 'OFFLINE', d.darkmatter_town_8797 ? 'ok' : 'warn'],
+      ['Local Iris', d.iris_local_8786 ? 'LIVE (TLS)' : 'OFFLINE', d.iris_local_8786 ? 'ok' : 'warn', 'Local Iris Engine (:8786)'],
+      ['Nano Banana 3', d.nanobanana3_ready ? 'READY' : 'BYO KEY', d.nanobanana3_ready ? 'ok' : 'warn', 'Gemini Nano Banana 3 API'],
+      ['Sana 1.6B TRT ($0)', d.sana_trt_ready ? 'GPU READY' : 'UNAVAILABLE', d.sana_trt_ready ? 'ok' : 'warn', 'Local / AitherMesh TensorRT Sana 1.6B'],
+      ['ComfyUI', d.comfyui_local_8188 ? 'WARM' : 'ON-DEMAND', d.comfyui_local_8188 ? 'ok' : 'warn', 'Local ComfyUI Engine (:8188)'],
+      ['DarkMatter Town', d.darkmatter_town_8797 ? 'LIVE' : 'OFFLINE', d.darkmatter_town_8797 ? 'ok' : 'warn', 'DarkMatter Town 3D Engine (:8797)'],
     ];
-    document.getElementById('cards').innerHTML = cards.map(([k,v,c]) => `<div class="card"><div class="k">${{k}}</div><div class="v ${{c}}">${{v}}</div></div>`).join('');
+    document.getElementById('cards').innerHTML = cards.map(([k,v,c,t]) => `<div class="card" title="${{t}}"><div class="k">${{k}}</div><div class="v ${{c}}">${{v}}</div></div>`).join('');
   }} catch (e) {{}}
 }}
 async function runGen() {{

@@ -13,17 +13,69 @@ Zero external dependencies (no ydotool, no root, no wtype required):
 """
 from __future__ import annotations
 
+import copy
 import json
+import math
 import os
 import select
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+_xr_self_dir = str(Path(__file__).resolve().parent)
+if _xr_self_dir in sys.path:
+    sys.path.remove(_xr_self_dir)
+sys.path.insert(0, _xr_self_dir)
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None
+
+_LOCAL_RATIONAL_SCALES: Tuple[Tuple[int, int], ...] = (
+    (1, 1),
+    (13, 12),
+    (9, 8),
+    (7, 6),
+    (6, 5),
+    (5, 4),
+    (4, 3),
+    (7, 5),
+    (3, 2),
+    (8, 5),
+    (5, 3),
+    (7, 4),
+    (15, 8),
+    (2, 1),
+    (9, 4),
+    (5, 2),
+    (11, 4),
+    (3, 1),
+)
+
+
+def _snap_scale(scale: Any) -> float:
+    if _awnix_wm is not None and hasattr(_awnix_wm, "normalize_monitor_scale"):
+        return float(_awnix_wm.normalize_monitor_scale(scale))
+    try:
+        sc = float(scale if scale is not None else 1.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(sc) or sc <= 0.1:
+        return 1.0
+    sc = max(0.5, min(4.0, sc))
+    for num, den in _LOCAL_RATIONAL_SCALES:
+        ratio = num / den
+        if abs(sc - ratio) < 0.008:
+            return ratio
+    return sc
 
 # Linux input-event-codes.h button constants
 BTN_LEFT = 0x110
@@ -417,10 +469,32 @@ class WaylandVirtualPointer:
 # ---------------------------------------------------------------------------
 
 class HyprBridge:
-    """Fast direct-socket IPC client for Hyprland."""
+    """Fast direct-socket IPC client for Hyprland with hotplug-safe monitor caching & fractional DPI math."""
 
-    def __init__(self, rt: Optional[Path] = None) -> None:
+    def __init__(self, rt: Optional[Path] = None, *, monitor_cache_ttl: float = 0.0) -> None:
         self._rt = rt
+        self._mon_lock = threading.Lock()
+        self._mon_cache: List[Dict[str, Any]] = []
+        self._mon_cache_ts: float = 0.0
+        self._mon_cache_gen: int = (
+            _awnix_wm.monitor_cache_generation()
+            if _awnix_wm is not None and hasattr(_awnix_wm, "monitor_cache_generation")
+            else 0
+        )
+        self._mon_cache_ttl: float = max(0.0, float(monitor_cache_ttl))
+
+    @staticmethod
+    def snap_scale(scale: Any) -> float:
+        return _snap_scale(scale)
+
+    def invalidate_monitor_cache(self, reason: str = "xr_hotplug") -> None:
+        with self._mon_lock:
+            self._mon_cache = []
+            self._mon_cache_ts = 0.0
+        if _awnix_wm is not None and hasattr(_awnix_wm, "invalidate_monitor_cache"):
+            gen = _awnix_wm.invalidate_monitor_cache(reason)
+            with self._mon_lock:
+                self._mon_cache_gen = int(gen)
 
     def _sock_path(self) -> Optional[Path]:
         base = self._rt or runtime_dir()
@@ -512,11 +586,14 @@ class HyprBridge:
             return False
 
     def keyword(self, option: str, value: str) -> bool:
-        if self.raw(f"keyword {option} {value}", timeout=0.6) is not None:
+        opt = str(option or "").strip()
+        if opt.lower() == "monitor":
+            self.invalidate_monitor_cache("keyword_monitor")
+        if self.raw(f"keyword {opt} {value}", timeout=0.6) is not None:
             return True
         try:
             r = subprocess.run(
-                ["hyprctl", "keyword", option, value],
+                ["hyprctl", "keyword", opt, value],
                 env=hypr_env(self._rt),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -527,35 +604,103 @@ class HyprBridge:
         except Exception:
             return False
 
-    def monitors(self) -> List[Dict[str, Any]]:
-        data = self.query_json("monitors")
-        return data if isinstance(data, list) else []
+    def monitors(
+        self,
+        *,
+        use_cache: Optional[bool] = None,
+        max_age_s: Optional[float] = None,
+        include_disabled: bool = False,
+    ) -> List[Dict[str, Any]]:
+        ttl = self._mon_cache_ttl if max_age_s is None else max(0.0, float(max_age_s))
+        want_cache = (ttl > 0.0) if use_cache is None else bool(use_cache and ttl > 0.0)
+        wm_gen = (
+            _awnix_wm.monitor_cache_generation()
+            if _awnix_wm is not None and hasattr(_awnix_wm, "monitor_cache_generation")
+            else 0
+        )
+        now = time.monotonic()
+        if want_cache:
+            with self._mon_lock:
+                if (
+                    self._mon_cache
+                    and self._mon_cache_gen == wm_gen
+                    and 0.0 <= (now - self._mon_cache_ts) < ttl
+                ):
+                    rows = [copy.deepcopy(m) for m in self._mon_cache]
+                    return rows if include_disabled else self._filter_active_monitors(rows)
 
-    def focused_monitor(self) -> Dict[str, Any]:
-        mons = self.monitors()
+        data = self.query_json("monitors")
+        fresh = [copy.deepcopy(m) for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+        with self._mon_lock:
+            self._mon_cache = [copy.deepcopy(m) for m in fresh]
+            self._mon_cache_ts = now
+            self._mon_cache_gen = wm_gen
+        return fresh if include_disabled else self._filter_active_monitors(fresh)
+
+    def cached_monitors(self, max_age_s: float = 0.75, *, include_disabled: bool = False) -> List[Dict[str, Any]]:
+        return self.monitors(use_cache=True, max_age_s=max_age_s, include_disabled=include_disabled)
+
+    @staticmethod
+    def _filter_active_monitors(mons: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        valid = [m for m in mons if isinstance(m, dict)]
+        enabled = [m for m in valid if not bool(m.get("disabled"))]
+        return enabled if enabled else valid
+
+    def focused_monitor(self, *, monitors: Optional[Sequence[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        mons = self._filter_active_monitors(list(monitors) if monitors is not None else self.monitors())
         for m in mons:
-            if isinstance(m, dict) and m.get("focused"):
+            if m.get("focused"):
                 return m
-        if mons and isinstance(mons[0], dict):
+        if mons:
             return mons[0]
         return {"name": "", "width": 1920, "height": 1080, "x": 0, "y": 0, "scale": 1.0, "reserved": [0, 0, 0, 0]}
 
     def monitor_logical_rect(self, mon: Optional[Dict[str, Any]] = None) -> Tuple[int, int, int, int, List[int]]:
         m = mon or self.focused_monitor()
-        sc = float(m.get("scale") or 1.0)
-        if sc <= 0.1:
-            sc = 1.0
-        w = max(1, int(round(float(m.get("width") or 1920) / sc)))
-        h = max(1, int(round(float(m.get("height") or 1080) / sc)))
+        sc = _snap_scale(m.get("scale"))
+        try:
+            transform = int(m.get("transform") or 0)
+        except (TypeError, ValueError):
+            transform = 0
+        raw_w = m.get("height") if (transform % 2 == 1) else m.get("width")
+        raw_h = m.get("width") if (transform % 2 == 1) else m.get("height")
+        try:
+            fw = float(raw_w or 0)
+        except (TypeError, ValueError):
+            fw = 0.0
+        try:
+            fh = float(raw_h or 0)
+        except (TypeError, ValueError):
+            fh = 0.0
+        if not math.isfinite(fw) or fw <= 0:
+            fw = 1920.0
+        if not math.isfinite(fh) or fh <= 0:
+            fh = 1080.0
+        w = max(320, int(round(fw / sc)))
+        h = max(240, int(round(fh / sc)))
         x = int(m.get("x") or 0)
         y = int(m.get("y") or 0)
         res = list(m.get("reserved") or [0, 0, 0, 0])
         while len(res) < 4:
             res.append(0)
-        return (x, y, w, h, [int(v or 0) for v in res[:4]])
+        return (x, y, w, h, [max(0, int(v or 0)) for v in res[:4]])
 
-    def work_area(self, mon: Optional[Dict[str, Any]] = None) -> Tuple[int, int, int, int]:
-        x, y, w, h, res = self.monitor_logical_rect(mon)
+    def work_area(
+        self,
+        mon: Optional[Dict[str, Any]] = None,
+        *,
+        client: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[int, int, int, int]:
+        target = mon
+        if target is None and client is not None:
+            mons = self.monitors()
+            if _awnix_wm is not None and hasattr(_awnix_wm, "find_monitor_for_client"):
+                hit = _awnix_wm.find_monitor_for_client(client, mons)
+                if isinstance(hit, dict):
+                    target = hit
+            if target is None:
+                target = self.focused_monitor(monitors=mons)
+        x, y, w, h, res = self.monitor_logical_rect(target)
         return (x + res[0], y + res[1], max(320, w - res[0] - res[2]), max(240, h - res[1] - res[3]))
 
     def active_window(self) -> Dict[str, Any]:
@@ -579,6 +724,7 @@ class HyprBridge:
     def create_headless_output(self, name: str = "XREAL-V1") -> bool:
         res = self.raw(f"output create headless {name}", timeout=1.0)
         if res is not None and "ok" in res.lower():
+            self.invalidate_monitor_cache("output_create")
             return True
         try:
             r = subprocess.run(
@@ -589,13 +735,17 @@ class HyprBridge:
                 timeout=1.5,
                 check=False,
             )
-            return r.returncode == 0
+            if r.returncode == 0:
+                self.invalidate_monitor_cache("output_create")
+                return True
+            return False
         except Exception:
             return False
 
     def remove_output(self, name: str) -> bool:
         res = self.raw(f"output remove {name}", timeout=1.0)
         if res is not None and "ok" in res.lower():
+            self.invalidate_monitor_cache("output_remove")
             return True
         try:
             r = subprocess.run(
@@ -606,7 +756,10 @@ class HyprBridge:
                 timeout=1.5,
                 check=False,
             )
-            return r.returncode == 0
+            if r.returncode == 0:
+                self.invalidate_monitor_cache("output_remove")
+                return True
+            return False
         except Exception:
             return False
 
@@ -635,18 +788,27 @@ class InputInjector:
                     mon = m
                     break
         if mon is None:
-            mon = self.hypr.focused_monitor()
+            mon = self.hypr.focused_monitor(monitors=mons)
         ox, oy, mw, mh, _ = self.hypr.monitor_logical_rect(mon)
         cx = max(0.0, min(1.0, float(nx)))
         cy = max(0.0, min(1.0, float(ny)))
-        tx = ox + int(round(cx * mw))
-        ty = oy + int(round(cy * mh))
+        tx = max(ox, min(ox + max(1, mw) - 1, ox + int(round(cx * max(1, mw - 1)))))
+        ty = max(oy, min(oy + max(1, mh) - 1, oy + int(round(cy * max(1, mh - 1)))))
+
+        # Compute global virtual-desktop bounds so negative-origin & mixed-DPI layouts map cleanly.
+        rects = [self.hypr.monitor_logical_rect(m) for m in mons] if mons else [(ox, oy, mw, mh, [0, 0, 0, 0])]
+        min_x = min(r[0] for r in rects)
+        min_y = min(r[1] for r in rects)
+        max_x = max(r[0] + r[2] for r in rects)
+        max_y = max(r[1] + r[3] for r in rects)
+        extent_x = max(1, max_x - min_x)
+        extent_y = max(1, max_y - min_y)
 
         # Prefer Hyprland exact multi-monitor movecursor (handles monitor offsets cleanly),
         # while WaylandVirtualPointer handles buttons, relative motion, and smooth scroll.
         moved = self.hypr.dispatch("movecursor", str(tx), str(ty))
         backend = "hyprctl" if moved else "none"
-        if not moved and self.pointer.move_abs(tx, ty, max(1, ox + mw), max(1, oy + mh)):
+        if not moved and self.pointer.move_abs(tx - min_x, ty - min_y, extent_x, extent_y):
             moved = True
             backend = "zwlr_virtual_pointer_v1"
         return {"ok": moved, "x": tx, "y": ty, "backend": backend}

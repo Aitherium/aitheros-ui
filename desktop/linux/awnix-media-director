@@ -22,6 +22,7 @@ import io
 import json
 import math
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import re
 import signal
 import subprocess
@@ -34,7 +35,10 @@ import wave
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+except ImportError:  # headless CI runners without Pillow
+    Image = ImageDraw = ImageFilter = ImageFont = None  # type: ignore[assignment]
 
 RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
 PID_FILE = RT_DIR / "awnix-media-director.pid"
@@ -60,116 +64,151 @@ SAMPLE_RATE = 16000
 FRAME_SAMPLES = 320
 FRAME_BYTES = 640
 
-CSS = b"""
-window, .background {
-    background-color: #111214;
-    color: #e6e8ec;
+def _is_reduced_motion() -> bool:
+    try:
+        dc = Path.home() / ".config" / "awnix" / "desktop.json"
+        if dc.is_file():
+            data = json.loads(dc.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict):
+                return bool(data.get("reduce_motion", False))
+    except Exception:
+        pass
+    return False
+
+
+def build_director_css(*, reduce_motion: bool = False) -> bytes:
+    tr = "" if reduce_motion else "transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;"
+    return f"""
+window, .background {{
+    background-color: #07080b;
+    color: #f1f5f9;
     font-family: "Inter", "JetBrains Mono", sans-serif;
     font-size: 12.5px;
-}
-.studio-root {
-    background-color: #111214;
+}}
+.studio-root {{
+    background-color: #07080b;
     padding: 12px 14px;
-}
-.hdr-bar {
-    background-color: #16181c;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 10px;
+}}
+.hdr-bar {{
+    background-color: #0c0e13;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 12px;
     padding: 8px 12px;
-}
-.stage-card {
-    background-color: #16181c;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 10px;
+}}
+.stage-card {{
+    background-color: #0c0e13;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
     padding: 10px;
-}
-.log-box {
-    background-color: #16181c;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+}}
+.log-box {{
+    background-color: #0c0e13;
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 8px;
     padding: 8px 10px;
-    color: #c5cad3;
-}
-.mono { font-family: "JetBrains Mono", monospace; font-size: 11px; }
-.muted { color: #8b919d; font-size: 11px; }
-.cyan { color: #6ea8fe; font-weight: 600; }
-button.act-btn {
-    background-color: #1f2228;
+    color: #cbd5e1;
+}}
+.mono {{ font-family: "JetBrains Mono", monospace; font-size: 11px; }}
+.muted {{ color: #94a3b8; font-size: 11px; }}
+.cyan {{ color: #38bdf8; font-weight: 600; }}
+button.act-btn {{
+    background-color: #141824;
+    background-image: none;
     border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 10px;
-    color: #d6dae2;
+    color: #cbd5e1;
     font-size: 11.5px;
     font-weight: 500;
-}
-button.act-btn:hover {
-    background-color: #272b33;
-    border-color: rgba(255, 255, 255, 0.18);
-    color: #f3f5f8;
-}
-button.primary-btn {
-    background-color: rgba(110, 168, 254, 0.16);
-    border: 1px solid rgba(110, 168, 254, 0.42);
-    border-radius: 7px;
+    {tr}
+}}
+button.act-btn:hover {{
+    background-color: #1b2131;
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #f1f5f9;
+}}
+button.primary-btn {{
+    background-color: rgba(56, 189, 248, 0.16);
+    background-image: none;
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    border-radius: 8px;
     padding: 5px 12px;
-    color: #b7d4ff;
+    color: #e0f2fe;
     font-size: 11.5px;
     font-weight: 600;
-}
-button.primary-btn:hover {
-    background-color: rgba(110, 168, 254, 0.26);
-    border-color: rgba(110, 168, 254, 0.65);
+    {tr}
+}}
+button.primary-btn:hover {{
+    background-color: rgba(56, 189, 248, 0.26);
+    border-color: rgba(56, 189, 248, 0.72);
     color: #ffffff;
-}
-button.live-on {
-    background-color: rgba(248, 81, 73, 0.16);
-    border: 1px solid rgba(248, 81, 73, 0.55);
-    color: #ffa198;
+}}
+button.live-on {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border: 1px solid rgba(248, 113, 113, 0.58);
+    color: #fca5a5;
     font-weight: 600;
-}
-button.close-btn {
+}}
+button.close-btn {{
     background: transparent;
+    background-image: none;
     border: 1px solid transparent;
     border-radius: 6px;
     padding: 4px 8px;
-    color: #8b919d;
+    color: #94a3b8;
     font-size: 12px;
-}
-button.close-btn:hover {
-    background-color: rgba(248, 81, 73, 0.16);
-    border-color: rgba(248, 81, 73, 0.4);
-    color: #ffa198;
-}
-button.cap-item {
+    {tr}
+}}
+button.close-btn:hover {{
+    background-color: rgba(248, 113, 113, 0.16);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fca5a5;
+}}
+button.cap-item {{
     background: transparent;
+    background-image: none;
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 8px;
-    color: #aeb5c2;
+    color: #94a3b8;
     font-size: 11px;
-}
-button.cap-item:hover {
-    background-color: #1f2228;
+    {tr}
+}}
+button.cap-item:hover {{
+    background-color: #141824;
     border-color: rgba(255, 255, 255, 0.10);
-    color: #e6e8ec;
-}
-button.cap-item.selected {
-    background-color: rgba(110, 168, 254, 0.14);
-    border-color: rgba(110, 168, 254, 0.42);
-    color: #b7d4ff;
-}
-entry.cmd-entry {
-    background-color: #16181c;
+    color: #f1f5f9;
+}}
+button.cap-item.selected {{
+    background-color: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.48);
+    color: #e0f2fe;
+}}
+button.act-btn:focus-visible,
+button.primary-btn:focus-visible,
+button.close-btn:focus-visible,
+button.cap-item:focus-visible {{
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+}}
+entry.cmd-entry {{
+    background-color: #0c0e13;
     border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 6px 10px;
-    color: #e6e8ec;
+    color: #f1f5f9;
     font-size: 12.5px;
-}
-entry.cmd-entry:focus {
-    border-color: rgba(110, 168, 254, 0.55);
-}
-"""
+    {tr}
+}}
+entry.cmd-entry:focus-within {{
+    border-color: #38bdf8;
+    outline: 2px solid rgba(56, 189, 248, 0.28);
+}}
+""".encode("utf-8")
+
+
+CSS = build_director_css()
 
 
 def _speak(text: str) -> None:
@@ -709,7 +748,7 @@ def main(argv: List[str]) -> int:
     from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
     css = Gtk.CssProvider()
-    css.load_from_data(CSS)
+    css.load_from_data(build_director_css(reduce_motion=_is_reduced_motion()))
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
@@ -743,7 +782,7 @@ def main(argv: List[str]) -> int:
         title = Gtk.Label()
         title.set_xalign(0.0)
         title.set_hexpand(True)
-        title.set_markup("<span foreground='#6ea8fe'>●</span> <span foreground='#e6e8ec'><b>Aither &amp; Iris</b></span>  <span foreground='#8b919d'>Live Voice Clip &amp; Screenshot Director</span>")
+        title.set_markup("<span foreground='#38bdf8'>●</span> <span foreground='#f1f5f9'><b>Aither &amp; Iris</b></span>  <span foreground='#94a3b8'>Live Voice Clip &amp; Screenshot Director</span>")
 
         live_btn = Gtk.ToggleButton(label="Mic OFF")
         live_btn.add_css_class("act-btn")
@@ -858,7 +897,13 @@ def main(argv: List[str]) -> int:
                 pic.set_filename(str(prev))
 
         def _refresh_list(auto_select_new: bool = True) -> bool:
+            if auto_select_new and not win.is_visible():
+                return True
             items = scan_recent_media(18)
+            fp = tuple((str(p), round(p.stat().st_mtime, 1) if p.is_file() else 0.0) for p in items)
+            if auto_select_new and fp == st.get("last_fp") and st["current"] is not None:
+                return True
+            st["last_fp"] = fp
             ch = cap_list.get_first_child()
             while ch is not None:
                 nxt = ch.get_next_sibling()
@@ -957,7 +1002,7 @@ def main(argv: List[str]) -> int:
 
         win.set_child(root)
         _refresh_list(True)
-        GLib.timeout_add_seconds(2, _refresh_list, True)
+        GLib.timeout_add_seconds(3, _refresh_list, True)
         win.present()
 
     signal.signal(signal.SIGTERM, lambda *_: (stop_ev.set(), app.quit()))

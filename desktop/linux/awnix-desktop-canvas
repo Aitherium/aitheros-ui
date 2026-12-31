@@ -34,6 +34,15 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 os.environ.setdefault("GDK_DISABLE", "vulkan")
 os.environ.setdefault("GSK_RENDERER", "cairo")
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+_wm_self_dir = str(Path(__file__).resolve().parent)
+if _wm_self_dir not in sys.path:
+    sys.path.insert(0, _wm_self_dir)
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None
 
 try:
     ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
@@ -79,121 +88,199 @@ def _configured_screenshot_dirs() -> List[Path]:
 INK_COLORS: List[Tuple[str, str, Tuple[float, float, float]]] = [
     ("white", "#F1F5F9", (0.95, 0.96, 0.98)),
     ("ice", "#38BDF8", (0.22, 0.74, 0.97)),
-    ("pink", "#F472B6", (0.96, 0.45, 0.71)),
-    ("amber", "#FBBF24", (0.98, 0.75, 0.14)),
+    ("pink", "#FB7185", (0.98, 0.44, 0.52)),
+    ("amber", "#F5A642", (0.96, 0.65, 0.26)),
     ("emerald", "#34D399", (0.20, 0.83, 0.60)),
     ("slate", "#94A3B8", (0.58, 0.64, 0.72)),
 ]
 
-CSS = b"""
-window, .background {
+
+def _is_reduced_motion(home: Optional[Path] = None) -> bool:
+    """Honor explicit AITHER_REDUCE_MOTION env, desktop.json reduce_motion, or GTK animations setting."""
+    env_rm = (os.environ.get("AITHER_REDUCE_MOTION") or os.environ.get("AWNIX_REDUCE_MOTION") or "").strip().lower()
+    if env_rm in ("1", "true", "yes", "on"):
+        return True
+    if env_rm in ("0", "false", "no", "off"):
+        return False
+    h = home or Path.home()
+    try:
+        p = h / ".config" / "awnix" / "desktop.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(d, dict) and (d.get("reduce_motion") or d.get("reduced_motion")):
+                return True
+    except Exception:
+        pass
+    try:
+        if _GTK_AVAILABLE and Gtk is not None:
+            st = Gtk.Settings.get_default()
+            if st is not None and not bool(st.get_property("gtk-enable-animations")):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+_CANVAS_OCC_LOCK = threading.Lock()
+_CANVAS_OCC_CACHE: Dict[str, Any] = {"val": False, "ts": 0.0}
+
+
+def _is_canvas_occluded(*, max_age_s: float = 2.0) -> bool:
+    """Cached Hyprland occlusion check via awnix_wm (zero raw hyprctl forks) so hidden canvas idles at ~0% CPU."""
+    now = time.monotonic()
+    with _CANVAS_OCC_LOCK:
+        if (now - float(_CANVAS_OCC_CACHE["ts"])) < max_age_s:
+            return bool(_CANVAS_OCC_CACHE["val"])
+    occ = False
+    if _awnix_wm is not None:
+        try:
+            ws = _awnix_wm.hypr_json(["activeworkspace"])
+            if isinstance(ws, dict):
+                if ws.get("hasfullscreen"):
+                    occ = True
+                elif int(ws.get("windows") or 0) > 0:
+                    ws_id = int(ws.get("id") or 0)
+                    for cl in (_awnix_wm.list_clients() or []):
+                        if isinstance(cl, dict) and cl.get("mapped") and int((cl.get("workspace") or {}).get("id") or 0) == ws_id:
+                            if not cl.get("floating"):
+                                occ = True
+                                break
+        except Exception:
+            occ = False
+    with _CANVAS_OCC_LOCK:
+        _CANVAS_OCC_CACHE["val"] = occ
+        _CANVAS_OCC_CACHE["ts"] = time.monotonic()
+    return occ
+
+
+def build_canvas_css(*, reduce_motion: bool = False) -> bytes:
+    """Build canonical Obsidian DarkGlass GTK4 CSS (strict {6,8,12,16,999}px radii, AA+ ink, focus rings)."""
+    dur = "0ms" if reduce_motion else "140ms"
+    css = f"""
+window, .background {{
     background-color: transparent;
-    color: #F1F5F9;
+    color: #f1f5f9;
     font-family: "Inter", "JetBrains Mono", "Symbols Nerd Font Mono", sans-serif;
-}
-.canvas-dock {
-    background: rgba(10, 12, 17, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    border-radius: 10px;
-    padding: 5px 8px;
-}
-.cd-btn {
-    background: rgba(255, 255, 255, 0.035);
-    color: #CBD5E1;
+}}
+.canvas-dock {{
+    background: rgba(12, 14, 19, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    padding: 6px 8px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.65);
+}}
+.cd-btn {{
+    background: rgba(255, 255, 255, 0.04);
+    color: #cbd5e1;
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 5px 9px;
     font-size: 11px;
     font-weight: 500;
     min-height: 0;
-}
-.cd-btn:hover {
-    background: rgba(255, 255, 255, 0.09);
-    border-color: rgba(255, 255, 255, 0.22);
-    color: #FFFFFF;
-}
-.cd-btn.active {
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), border-color {dur} cubic-bezier(0.22, 1, 0.36, 1), color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.cd-btn:hover {{
+    background: rgba(20, 24, 36, 0.96);
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #f1f5f9;
+}}
+.cd-btn:focus-visible,
+.cd-swatch:focus-visible,
+.sticky-mini:focus-visible {{
+    outline: 2px solid #38bdf8;
+    outline-offset: 2px;
+}}
+.cd-btn.active {{
     background: rgba(56, 189, 248, 0.15);
     border-color: rgba(56, 189, 248, 0.45);
-    color: #E0F2FE;
-}
-.cd-swatch {
+    color: #f1f5f9;
+}}
+.cd-swatch {{
     min-width: 16px;
     min-height: 16px;
     padding: 0;
     margin: 0 1px;
-    border-radius: 99px;
-    border: 1.5px solid rgba(255, 255, 255, 0.25);
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
     background-image: none;
-}
-.cd-swatch:hover { border-color: rgba(255, 255, 255, 0.85); }
-.cd-swatch.active { border: 2px solid #FFFFFF; }
-.sticky-card {
-    background: rgba(11, 13, 18, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    border-radius: 10px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
-}
-.sticky-card:hover {
-    border-color: rgba(255, 255, 255, 0.28);
-}
-.sticky-card.editing {
+    transition: border-color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.cd-swatch:hover {{ border-color: rgba(255, 255, 255, 0.85); }}
+.cd-swatch.active {{ border: 2px solid #f1f5f9; }}
+.sticky-card {{
+    background: rgba(12, 14, 19, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 12px 32px rgba(0, 0, 0, 0.65);
+    transition: border-color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.sticky-card:hover {{
+    border-color: rgba(255, 255, 255, 0.22);
+}}
+.sticky-card.editing {{
     border-color: rgba(56, 189, 248, 0.78);
     box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35), 0 12px 32px rgba(0, 0, 0, 0.72);
-}
-.sticky-card.ice     { border-top: 2px solid rgba(56, 189, 248, 0.55); }
-.sticky-card.pink    { border-top: 2px solid rgba(244, 114, 182, 0.55); }
-.sticky-card.amber   { border-top: 2px solid rgba(251, 191, 36, 0.55); }
-.sticky-card.emerald { border-top: 2px solid rgba(52, 211, 153, 0.55); }
-.sticky-placeholder {
-    color: rgba(148, 163, 184, 0.55);
+}}
+.sticky-card.ice     {{ border-top: 2px solid rgba(56, 189, 248, 0.62); }}
+.sticky-card.pink    {{ border-top: 2px solid rgba(251, 113, 133, 0.62); }}
+.sticky-card.amber   {{ border-top: 2px solid rgba(245, 166, 66, 0.62); }}
+.sticky-card.emerald {{ border-top: 2px solid rgba(52, 211, 153, 0.62); }}
+.sticky-placeholder {{
+    color: #7b8ba1;
     font-size: 11.5px;
     padding: 8px 10px;
-}
-.sticky-hdr {
-    background: rgba(255, 255, 255, 0.035);
+}}
+.sticky-hdr {{
+    background: rgba(20, 24, 36, 0.72);
     border-bottom: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 9px 9px 0 0;
+    border-radius: 12px 12px 0 0;
     padding: 4px 8px;
-}
-.sticky-title {
+}}
+.sticky-title {{
     font-size: 10.5px;
     font-weight: 600;
-    color: #94A3B8;
+    color: #94a3b8;
     letter-spacing: 0.06em;
-}
-.sticky-mini {
+}}
+.sticky-mini {{
     background: transparent;
     border: none;
-    color: #94A3B8;
-    padding: 1px 5px;
+    border-radius: 6px;
+    color: #94a3b8;
+    padding: 2px 6px;
     min-height: 0;
     min-width: 0;
     font-size: 10.5px;
-}
-.sticky-mini:hover { color: #FFFFFF; }
-.sticky-tv, .sticky-tv text, textview.sticky-tv, textview.sticky-tv text {
+    transition: background-color {dur} cubic-bezier(0.22, 1, 0.36, 1), color {dur} cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.sticky-mini:hover {{ background: rgba(255, 255, 255, 0.08); color: #f1f5f9; }}
+.sticky-tv, .sticky-tv text, textview.sticky-tv, textview.sticky-tv text {{
     background-color: transparent;
     background-image: none;
-    color: #E2E8F0;
-    caret-color: #38BDF8;
+    color: #f1f5f9;
+    caret-color: #38bdf8;
     font-size: 12px;
-}
-.sticky-tv selection, textview.sticky-tv text selection {
+}}
+.sticky-tv selection, textview.sticky-tv text selection {{
     background-color: rgba(56, 189, 248, 0.25);
-    color: #FFFFFF;
-}
-scrolledwindow.sticky-sc, scrolledwindow.sticky-sc viewport {
+    color: #f1f5f9;
+}}
+scrolledwindow.sticky-sc, scrolledwindow.sticky-sc viewport {{
     background-color: transparent;
     background-image: none;
     border: none;
-}
-.pin-body {
+}}
+.pin-body {{
     padding: 8px 10px;
-    color: #CBD5E1;
+    color: #cbd5e1;
     font-size: 11.5px;
-}
+}}
 """
+    return css.encode("utf-8")
+
+
+CSS = build_canvas_css(reduce_motion=False)
 
 
 def _load_state() -> Dict[str, Any]:
@@ -342,7 +429,7 @@ FALLBACK_OSINT_MARKERS: List[Dict[str, Any]] = [
         "lon": -74.01,
         "severity": "nominal",
         "category": "mesh-node",
-        "summary": "Sovereign control plane standby (offline fallback)",
+        "summary": "Sovereign control plane offline fallback",
         "source": "offline_fallback",
     },
     {
@@ -352,7 +439,7 @@ FALLBACK_OSINT_MARKERS: List[Dict[str, Any]] = [
         "lon": 9.19,
         "severity": "high",
         "category": "osint-dossier",
-        "summary": "OP-MILANO-SILK watch corridor (local :8240 offline fallback)",
+        "summary": "OP-MILANO-SILK watch corridor (local threat feed offline)",
         "source": "offline_fallback",
     },
     {
@@ -382,7 +469,7 @@ FALLBACK_OSINT_MARKERS: List[Dict[str, Any]] = [
         "lon": 139.69,
         "severity": "medium",
         "category": "threat-feed",
-        "summary": "APAC threat-intel watchpoint (awaiting :8240)",
+        "summary": "APAC threat-intel watchpoint (offline snapshot)",
         "source": "offline_fallback",
     },
     {
@@ -436,7 +523,7 @@ def poll_beadspace_telemetry(
         model_name = str(llm.get("model") or "local-llm")[:28]
         slots_active = 0
     else:
-        model_name = "offline-standby"
+        model_name = "offline-local"
         slots_active = 0
 
     awsh_sessions = 0
@@ -517,7 +604,7 @@ def poll_aithernet_globe(
             "lon": lon_f,
             "severity": str(it.get("severity") or it.get("level") or "medium").lower(),
             "category": str(it.get("category") or it.get("kind") or "osint"),
-            "summary": str(it.get("summary") or it.get("description") or "Live AitherNet :8240 telemetry")[:120],
+            "summary": str(it.get("summary") or it.get("description") or "Live AitherNet telemetry")[:120],
             "source": "aithernet:8240",
         })
 
@@ -715,12 +802,18 @@ class DesktopCanvasApp(_GtkAppBase):
     def _poll_telemetry_loop(self) -> None:
         while True:
             try:
-                self.telemetry.update(poll_beadspace_telemetry(timeout=1.0))
+                active_view = bool(self.bead_space or self.globe_enabled)
+                vis = self.win is not None and (not hasattr(self.win, "is_visible") or bool(self.win.is_visible()))
+                if not active_view or not vis or _is_canvas_occluded():
+                    time.sleep(12.0)
+                    continue
+                if self.bead_space:
+                    self.telemetry.update(poll_beadspace_telemetry(timeout=1.0))
                 if self.globe_enabled:
                     self.globe.update_feed(poll_aithernet_globe(timeout=1.0))
             except Exception:
                 pass
-            time.sleep(3.5)
+            time.sleep(10.0)
 
     def _schedule_save(self) -> None:
         if self._save_timer:
@@ -733,8 +826,9 @@ class DesktopCanvasApp(_GtkAppBase):
         return False
 
     def do_activate(self) -> None:
+        self._reduced_motion = _is_reduced_motion()
         prov = Gtk.CssProvider()
-        prov.load_from_data(CSS)
+        prov.load_from_data(build_canvas_css(reduce_motion=self._reduced_motion))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -854,12 +948,15 @@ class DesktopCanvasApp(_GtkAppBase):
 
         threading.Thread(target=self._poll_telemetry_loop, daemon=True).start()
         self._last_state_mtime: float = STATE_PATH.stat().st_mtime if STATE_PATH.is_file() else 0.0
+        self._idle_tick_stride: int = 0
         GLib.timeout_add(33, self._physics_and_bead_tick)
-        GLib.timeout_add(1100, self._poll_external_pins)
+        GLib.timeout_add(2500, self._poll_external_pins)
 
     def _poll_external_pins(self) -> bool:
         """Hot-mount new pins added externally by Aither Capture Studio / awnix-capture without restarting Canvas."""
         try:
+            if self.win is not None and hasattr(self.win, "is_visible") and not self.win.is_visible():
+                return True
             if not STATE_PATH.is_file():
                 return True
             mt = STATE_PATH.stat().st_mtime
@@ -1083,7 +1180,23 @@ class DesktopCanvasApp(_GtkAppBase):
             "agents": (rx, by),
         }
 
+    def _has_active_motion(self) -> bool:
+        for b in self.bodies.values():
+            if b.get("dragging") or abs(float(b.get("vx") or 0.0)) >= 0.18 or abs(float(b.get("vy") or 0.0)) >= 0.18:
+                return True
+        return False
+
     def _physics_and_bead_tick(self) -> bool:
+        has_motion = self._has_active_motion()
+        wants_anim = bool(self.bead_space or self.globe_enabled) and not bool(getattr(self, "_reduced_motion", False))
+        if not has_motion:
+            if not wants_anim:
+                return True
+            self._idle_tick_stride += 1
+            if (self._idle_tick_stride % 6) != 0:
+                return True
+            if _is_canvas_occluded():
+                return True
         # 1. Step 2D inertia + elastic wall bounce + soft card repulsion for sticky notes & pins
         min_x, max_x = 16.0, max(600.0, float(self._canvas_w - 16))
         min_y, max_y = 42.0, max(400.0, float(self._canvas_h - 68))
@@ -1233,7 +1346,7 @@ class DesktopCanvasApp(_GtkAppBase):
         # Draw the 4 Obsidian Glass Islands
         islands = [
             ("status", "STATUS BOARD",
-             f"LLM: {'ONLINE' if self.telemetry['llm_ok'] else 'STANDBY'} · {self.telemetry['llm_model'][:18]}",
+             f"LLM: {'ONLINE' if self.telemetry['llm_ok'] else 'READY'} · {self.telemetry['llm_model'][:18]}",
              (0.20, 0.83, 0.60) if self.telemetry["llm_ok"] else (0.58, 0.64, 0.72)),
             ("todos", "TO-DOS & DECISIONS",
              f"{self.telemetry['decisions_n']} waiting · {self.telemetry['top_decision'][:22]}",
@@ -1423,7 +1536,7 @@ class DesktopCanvasApp(_GtkAppBase):
             cw = min(float(w - 64), max(340.0, max(w1, w2) + 28.0))
             ch = 56.0
             x0, y0 = cx - cw * 0.5, cy + r + 14.0
-            self._draw_rounded_rect(cr, x0, y0, cw, ch, 9.0)
+            self._draw_rounded_rect(cr, x0, y0, cw, ch, 12.0)
             cr.set_source_rgba(0.05, 0.07, 0.09, 0.88)
             cr.fill_preserve()
             cr.set_source_rgba(0.06, 0.73, 0.51, 0.36)

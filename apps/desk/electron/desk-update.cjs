@@ -463,6 +463,8 @@ function safeReleaseUrl(url) {
   return u.href;
 }
 
+const { isStaleAsarBackupName, pruneStaleAsarBackups } = require("./background-hibernation.cjs");
+
 module.exports = { ASSET_SUFFIX, DeskUpdater, KINDS, MAC_SWAP_SCRIPT, RELEASE_API, assetSuffix, expectedHash,
-  POWERSHELL_EXE, RELEASES_PAGE, installKind, installerArgs, installerLaunch, isNewer, macBundle, pickAsset,
-  safeReleaseUrl, targetPath, updateTrayItems };
+  POWERSHELL_EXE, RELEASES_PAGE, installKind, installerArgs, installerLaunch, isNewer, isStaleAsarBackupName,
+  macBundle, pickAsset, pruneStaleAsarBackups, safeReleaseUrl, targetPath, updateTrayItems };

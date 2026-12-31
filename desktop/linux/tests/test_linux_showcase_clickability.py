@@ -162,7 +162,7 @@ def test_control_center_stack_quota_css_and_tier_branding(tmp_path: Path) -> Non
 
     # 2. tab_counts["aither"] updated, footer says "1-6 Tabs", async pair, input_focused, tz changed
     assert 'tab_counts["aither"].set_text(' in src
-    assert "1-6 Tabs  ·  / Filter  ·  Esc Close" in src
+    assert "1-6 Tabs  ·  N Alerts  ·  / Filter  ·  Esc Close" in src
     assert "1-5 Tabs" not in src
     assert 'name="awnix-cc-pair"' in src
     assert "input_focused=_input_widget_focused()" in src

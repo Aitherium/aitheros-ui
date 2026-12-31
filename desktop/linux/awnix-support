@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 import re
 import socket
 import subprocess
@@ -100,32 +101,51 @@ def submit_report(payload: Dict[str, Any]) -> Dict[str, Any]:
 CSS = """
 window.awnix-support-win {
     background-color: #07080B;
-    color: #E2E8F0;
+    color: #F1F5F9;
+    font-family: "Inter", system-ui, sans-serif;
+}
+button {
+    background-image: none;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 140ms cubic-bezier(0.22, 1, 0.36, 1),
+                color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+button:focus-visible,
+entry:focus-visible,
+textview:focus-visible,
+checkbutton:focus-visible {
+    outline: 2px solid #38BDF8;
+    outline-offset: 2px;
 }
 .sup-root {
     background-color: #07080B;
     padding: 16px 18px;
 }
 .sup-title {
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", system-ui, sans-serif;
     font-weight: 700;
     font-size: 15px;
-    color: #F8FAFC;
+    color: #F1F5F9;
 }
 .sup-sub {
-    font-family: "JetBrains Mono", monospace;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 11px;
-    color: #64748B;
+    color: #7B8BA1;
 }
 .sup-tab {
     background-color: #0C0E13;
-    border: 1px solid #1E2532;
+    border: 1px solid rgba(255, 255, 255, 0.09);
     border-radius: 8px;
     color: #94A3B8;
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", system-ui, sans-serif;
     font-size: 12px;
     font-weight: 600;
     padding: 7px 12px;
+}
+.sup-tab:hover {
+    background-color: #141824;
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #F1F5F9;
 }
 .sup-tab.active {
     background-color: rgba(56, 189, 248, 0.14);
@@ -135,24 +155,27 @@ window.awnix-support-win {
 .sup-input, textview.sup-text, textview.sup-text text {
     background-color: #0C0E13;
     color: #F1F5F9;
-    border: 1px solid #1E2532;
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 8px;
-    font-family: "Inter", sans-serif;
+    font-family: "Inter", system-ui, sans-serif;
     font-size: 13px;
 }
 .sup-submit {
     background-color: #38BDF8;
-    color: #050507;
-    border-radius: 9px;
-    font-family: "Inter", sans-serif;
+    color: #07080B;
+    border-radius: 8px;
+    font-family: "Inter", system-ui, sans-serif;
     font-weight: 700;
     font-size: 13px;
     padding: 9px 16px;
 }
+.sup-submit:hover {
+    background-color: #7DD3FC;
+}
 .sup-danger {
-    background-color: rgba(251, 113, 133, 0.16);
-    border: 1px solid rgba(251, 113, 133, 0.45);
-    color: #FB7185;
+    background-color: rgba(248, 113, 113, 0.16);
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    color: #F87171;
     border-radius: 8px;
     font-size: 11px;
     font-weight: 600;
@@ -160,14 +183,15 @@ window.awnix-support-win {
 }
 .sup-card {
     background-color: #0C0E13;
-    border: 1px solid #1E2532;
-    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
     padding: 10px 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .sup-receipt {
-    font-family: "JetBrains Mono", monospace;
+    font-family: "JetBrains Mono", ui-monospace, monospace;
     font-size: 11px;
-    color: #4ADE80;
+    color: #34D399;
 }
 """
 
@@ -212,7 +236,7 @@ def _launch_ui(initial_tab: str = "bug") -> int:
         # Active Support Assist status banner
         assist_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         assist_bar.add_css_class("sup-card")
-        assist_lbl = Gtk.Label(label="Checking live Remote Assist (:9449)…")
+        assist_lbl = Gtk.Label(label="Checking live Remote Assist…")
         assist_lbl.set_xalign(0.0)
         assist_lbl.set_hexpand(True)
         assist_lbl.add_css_class("sup-sub")
@@ -234,14 +258,14 @@ def _launch_ui(initial_tab: str = "bug") -> int:
 
                 def _apply() -> bool:
                     if st is None:
-                        assist_lbl.set_text("awnix-remote (:9449) offline — reports still queue to support-outbox")
+                        assist_lbl.set_text("Remote Assist standby — reports still queue safely to your support outbox")
                         revoke_btn.set_visible(False)
                     elif sess:
                         mins = max(1, int(sess.get("remaining_seconds", 0)) // 60)
                         assist_lbl.set_text(f"● Live Assist ACTIVE ({sess.get('mode')}) · {mins}m left · {sess.get('viewer_url')}")
                         revoke_btn.set_visible(True)
                     else:
-                        assist_lbl.set_text("○ Live Remote Assist ready (:9449) — off until you opt in below")
+                        assist_lbl.set_text("○ Live Remote Assist ready — off until you opt in below")
                         revoke_btn.set_visible(False)
                     return False
 
@@ -323,7 +347,7 @@ def _launch_ui(initial_tab: str = "bug") -> int:
         )
         chk_clip.set_active(bool(latest_clip))
         chk_clip.set_sensitive(bool(latest_clip))
-        chk_assist = Gtk.CheckButton(label="Grant 15-min revocable Live Support Screen Assist (:9449)")
+        chk_assist = Gtk.CheckButton(label="Grant 15-min revocable Live Support Screen Assist")
         chk_assist.set_active(False)
 
         opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)

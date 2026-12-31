@@ -29,6 +29,8 @@ import webbrowser
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 DEFAULT_PORT = int(os.environ.get("AWNIX_AAC_PORT", "9470"))
 WIN_CLASS_HINTS = ("aither-aac", "awnix-app-aither-aac")
 WIN_TITLE_HINTS = ("aitheraac", "aither-aac")
@@ -52,9 +54,13 @@ _FALLBACK_WIN_CSS = (
     ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
     "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
     ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    "background:transparent;color:#94A3B8;border:none;border-radius:6px;font-size:12px;cursor:pointer;padding:0;"
+    "transition:background-color 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1)}"
+    ".win-btn:hover{background:#141824;color:#F1F5F9}"
+    ".win-btn:focus-visible{outline:2px solid #38BDF8;outline-offset:1px}"
+    ".win-btn.win-close:hover{background:#F87171;color:#07080B}"
+    "@media (prefers-reduced-motion:reduce){.win-btn{transition:none}}"
+    "[data-reduce-motion=\"true\"] .win-btn{transition:none}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -78,8 +84,9 @@ def _inject_win_controls(html: str, *, floating_bar: bool = False) -> str:
     js = getattr(_wc, "WIN_CONTROLS_JS", "") if _wc is not None else ""
     extra_css = (
         f"\n{css}\n"
-        + (".awnix-win-bar{position:fixed;top:6px;right:6px;z-index:250;background:rgba(22,24,28,.88);"
-           "border:1px solid rgba(255,255,255,.10);border-radius:6px;padding:2px 4px;}" if floating_bar else "")
+        + (".awnix-win-bar{position:fixed;top:6px;right:6px;z-index:250;background:rgba(12,14,19,.92);"
+           "border:1px solid rgba(255,255,255,.09);border-radius:8px;padding:2px 4px;"
+           "box-shadow:inset 0 1px 0 rgba(255,255,255,.08);}" if floating_bar else "")
     )
     bar_html = f'<div class="awnix-win-bar" data-awnix-drag="1">{controls}</div>' if floating_bar else ""
     out = html.replace("</style>", f"{extra_css}</style>", 1)
@@ -376,58 +383,154 @@ def detect_lan_ip() -> str:
 
 
 def build_pair_page(lan_url: str, local_url: str) -> str:
-    safe_lan = lan_url.replace("&", "&amp;").replace("<", "&lt;")
-    safe_local = local_url.replace("&", "&amp;").replace("<", "&lt;")
+    safe_lan = lan_url.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+    safe_local = local_url.replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#07080b" />
   <title>AitherAAC — Pair Phone or Tablet</title>
   <style>
+    :root {{
+      --canvas: #07080B;
+      --surface: #0C0E13;
+      --elevated: #141824;
+      --hairline: rgba(255, 255, 255, 0.09);
+      --hairline-hi: rgba(255, 255, 255, 0.18);
+      --ink: #F1F5F9;
+      --ink-dim: #94A3B8;
+      --ink-muted: #7B8BA1;
+      --accent: #38BDF8;
+      --ok: #34D399;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }}
+    * {{ box-sizing: border-box; }}
     body {{
       margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-      background: #0b1220; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif;
-      padding: 20px; box-sizing: border-box;
+      background: var(--canvas); color: var(--ink);
+      font-family: "Inter", system-ui, sans-serif;
+      padding: 20px;
     }}
     .card {{
-      max-width: 520px; width: 100%; background: #111c30; border: 2px solid #25385c;
-      border-radius: 24px; padding: 28px; text-align: center; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+      max-width: 520px; width: 100%; background: var(--surface);
+      border: 1px solid var(--hairline);
+      border-radius: 16px; padding: 28px; text-align: center;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.08);
     }}
-    h1 {{ margin: 0 0 8px; font-size: 24px; }}
-    p {{ color: #cbd5e1; line-height: 1.5; font-size: 15px; }}
+    .kicker {{
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px; font-weight: 700; letter-spacing: 0.14em;
+      color: var(--accent); text-transform: uppercase; margin-bottom: 6px;
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; font-weight: 700; color: var(--ink); }}
+    p {{ color: var(--ink-dim); line-height: 1.55; font-size: 14px; margin: 0; }}
     .qr-wrap {{
-      background: #ffffff; display: inline-block; padding: 14px; border-radius: 16px; margin: 16px 0;
+      background: #FFFFFF; display: inline-block; padding: 14px;
+      border-radius: 16px; margin: 18px 0 14px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
     }}
     .qr-wrap img {{ width: 220px; height: 220px; display: block; }}
-    .url {{
-      font-family: monospace; background: #0b1220; border: 1.5px solid #334155;
-      padding: 10px 14px; border-radius: 12px; font-size: 15px; color: #38bdf8; word-break: break-all;
+    .url-row {{
+      display: flex; align-items: center; gap: 8px;
+      background: var(--elevated); border: 1px solid var(--hairline);
+      padding: 8px 10px 8px 14px; border-radius: 12px;
     }}
-    .steps {{ text-align: left; margin: 16px 0; padding-left: 20px; color: #e2e8f0; line-height: 1.6; }}
+    .url {{
+      flex: 1; text-align: left;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 13px; color: var(--accent); word-break: break-all;
+    }}
+    .copy-btn {{
+      flex-shrink: 0; background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35); color: var(--ink);
+      border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600;
+      cursor: pointer;
+      transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+    }}
+    .copy-btn:hover {{
+      background: rgba(56, 189, 248, 0.22); border-color: var(--accent); color: #FFFFFF;
+    }}
+    .steps {{
+      text-align: left; margin: 16px 0 18px; padding-left: 20px;
+      color: var(--ink-dim); line-height: 1.65; font-size: 14px;
+    }}
+    .steps strong {{ color: var(--ink); }}
     a.open-btn {{
-      display: inline-block; margin-top: 10px; background: #10b981; color: #042f2e;
-      text-decoration: none; font-weight: 800; padding: 12px 22px; border-radius: 12px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      background: var(--ok); color: #042F2E; text-decoration: none;
+      font-weight: 700; font-size: 14px; padding: 11px 22px; border-radius: 12px;
+      transition: filter 140ms var(--ease), transform 140ms var(--ease);
+    }}
+    a.open-btn:hover {{ filter: brightness(1.06); }}
+    a.open-btn:active {{ transform: scale(0.98); }}
+    details.local-info {{
+      margin-top: 16px; text-align: left; background: rgba(255, 255, 255, 0.02);
+      border: 1px solid var(--hairline); border-radius: 8px; padding: 8px 12px;
+    }}
+    details.local-info summary {{
+      cursor: pointer; font-size: 12px; color: var(--ink-muted); font-weight: 600;
+    }}
+    details.local-info code {{
+      display: block; margin-top: 6px; font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 12px; color: var(--ink-dim); word-break: break-all;
+    }}
+    a:focus-visible, button:focus-visible, summary:focus-visible {{
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }}
+    @media (prefers-reduced-motion: reduce) {{
+      *, *::before, *::after {{ transition: none !important; animation: none !important; }}
+    }}
+    html[data-reduce-motion="true"] *, html[data-reduce-motion="true"] *::before, html[data-reduce-motion="true"] *::after {{
+      transition: none !important; animation: none !important;
     }}
   </style>
 </head>
 <body>
   <main class="card">
-    <h1>📱 Pair Any Phone or Tablet</h1>
-    <p>Free, offline-first AAC voice board — zero accounts, zero cloud lock-in.</p>
+    <div class="kicker">AitherAAC · Offline-First Voice</div>
+    <h1>Pair Any Phone or Tablet</h1>
+    <p>Free, private AAC voice board on your home Wi-Fi — zero accounts, zero cloud lock-in.</p>
     <div class="qr-wrap">
       <img src="/api/qr.svg" alt="QR Code to open AitherAAC on home Wi-Fi" />
     </div>
-    <div class="url">{safe_lan}</div>
+    <div class="url-row">
+      <div class="url" id="pair-url">{safe_lan}</div>
+      <button class="copy-btn" id="copy-url-btn" type="button">Copy Link</button>
+    </div>
     <ol class="steps">
       <li>Connect your phone, iPad, or Android tablet to the same home Wi-Fi.</li>
       <li>Point the camera at this QR code and open the link.</li>
       <li>Tap <strong>Share → Add to Home Screen</strong> (or <strong>Install App</strong>).</li>
-      <li>Once installed, it works <strong>100% offline</strong> everywhere — even in Airplane Mode!</li>
+      <li>Once installed, it works <strong>100% offline</strong> everywhere — even in Airplane Mode.</li>
     </ol>
     <a class="open-btn" href="/">Open AAC Board Here →</a>
-    <p style="font-size:12px;margin-top:12px;color:#94a3b8;">Local PC URL: {safe_local}</p>
+    <details class="local-info">
+      <summary>This computer’s local address</summary>
+      <code>{safe_local}</code>
+    </details>
   </main>
+  <script>
+    (function () {{
+      var btn = document.getElementById('copy-url-btn');
+      var urlEl = document.getElementById('pair-url');
+      if (!btn || !urlEl) return;
+      btn.addEventListener('click', function () {{
+        var txt = (urlEl.textContent || '').trim();
+        if (!txt) return;
+        var done = function () {{
+          btn.textContent = 'Copied!';
+          setTimeout(function () {{ btn.textContent = 'Copy Link'; }}, 1500);
+        }};
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(txt).then(done).catch(done);
+        }} else {{
+          done();
+        }}
+      }});
+    }})();
+  </script>
 </body>
 </html>
 """

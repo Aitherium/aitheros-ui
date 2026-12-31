@@ -30,9 +30,12 @@ from __future__ import annotations
 import collections
 import copy
 import math
+import os
 import threading
 import time
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 ACCESSIBILITY_PRESETS: Tuple[str, ...] = ("eyes-only", "eyes-head", "eyes-mouth", "full-face")
 OUTPUT_MODES: Tuple[str, ...] = ("desktop", "game")
@@ -201,6 +204,8 @@ DEFAULT_ACCESSIBILITY_CONFIG: Dict[str, Any] = {
 
 
 def _clamp(val: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    if not math.isfinite(val):
+        return lo
     return lo if val < lo else (hi if val > hi else val)
 
 
@@ -246,7 +251,9 @@ def _first_float(d: Dict[str, Any], keys: Sequence[str], default: float = 0.0) -
     for k in keys:
         if k in d and d[k] is not None:
             try:
-                return float(d[k])
+                v = float(d[k])
+                if math.isfinite(v):
+                    return v
             except (TypeError, ValueError):
                 pass
     return default

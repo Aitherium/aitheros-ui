@@ -68,6 +68,7 @@ const fairyFlight = require("./fairy-flight.cjs");
 const followFocus = require("./follow-focus.cjs");
 const fairyDrop = require("./fairy-drop.cjs");
 const cardStay = require("./card-stay.cjs");
+const bgHibernation = require("./background-hibernation.cjs");
 
 const ORB_SIZE = Object.freeze({ width: 72, height: 72 });
 const BUBBLE_SIZE = Object.freeze({ width: 424, height: 540 });
@@ -781,13 +782,14 @@ function ensureOrb() {
     webPreferences: {
       preload: path.join(__dirname, "orb-preload.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
-      // Transparent focusable:false fairy windows are treated as occluded/background by
-      // Chromium if backgroundThrottling is true, collapsing render FPS to ~2 FPS.
-      backgroundThrottling: false,
+      // Start throttled while hidden (`show: false`); attachWindowHibernation flips
+      // throttling off only while the orb is actually visible on screen.
+      backgroundThrottling: true,
       // The nudge chime (WebAudio) plays without a click: the fairy is never clicked first.
       autoplayPolicy: "no-user-gesture-required",
     },
   });
+  bgHibernation.attachWindowHibernation(orbWindow, { allowUnthrottledVisible: true });
   orbWindow.setAlwaysOnTop(true, "floating");
   try { orbWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* Windows: no-op */ }
   orbWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -883,9 +885,10 @@ function ensureSwarm() {
     webPreferences: {
       preload: path.join(__dirname, "orb-preload.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
-      backgroundThrottling: false,
+      backgroundThrottling: true,
     },
   });
+  bgHibernation.attachWindowHibernation(swarmWindow, { allowUnthrottledVisible: true });
   swarmWindow.setAlwaysOnTop(true, "floating");
   try { swarmWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* no-op */ }
   swarmWindow.setIgnoreMouseEvents(true, { forward: true });
@@ -2237,6 +2240,8 @@ function showOrb({ auto = false } = {}) {
   }
   suppressed = false;
   if (!win.isVisible()) win.showInactive();
+  startSeek();
+  startHover();
   try { win.setAlwaysOnTop(true, "floating"); } catch { /* older Electron */ }
   if (alive(nudgeWindow) && nudgeWindow.isVisible()) {
     try { nudgeWindow.setAlwaysOnTop(true, "screen-saver", 2); nudgeWindow.moveTop(); } catch { /* gone */ }
@@ -2339,6 +2344,9 @@ function hideOrb({ auto = false } = {}) {
   if (alive(bubbleWindow)) bubbleWindow.hide();
   if (alive(orbWindow)) orbWindow.hide();
   if (alive(swarmWindow)) swarmWindow.hide();
+  if (hoverTimer) { clearInterval(hoverTimer); hoverTimer = null; }
+  if (seekTimer) { clearInterval(seekTimer); seekTimer = null; }
+  stopOrbit();
   hideMenu();
   hideTip();
   hideVeil();
@@ -5136,11 +5144,12 @@ function ensureNudge() {
     webPreferences: {
       preload: path.join(__dirname, "orb-preload.cjs"),
       contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true,
-      // An occluded transparent window is throttled: its fade stalled mid-way and the
-      // last frame (~30%) stayed over the page (owner 2026-11-14). It is small; let it paint.
+      // An occluded transparent whisper still finishes its fade when visible (orb-window.test.cjs);
+      // attachWindowHibernation immediately flips setBackgroundThrottling(true) whenever hidden.
       backgroundThrottling: false,
     },
   });
+  bgHibernation.attachWindowHibernation(nudgeWindow, { allowUnthrottledVisible: true });
   nudgeWindow.setAlwaysOnTop(true, "screen-saver", 2);
   try { nudgeWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* no-op */ }
   nudgeWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -7211,15 +7220,20 @@ function startOrb(opts = {}) {
     }
   }
   loadAttention();
-  ensureOrb();
-  placeOrb();
+  const deferHiddenWindow = Boolean(opts.deferWindow && !state.visible);
+  if (!deferHiddenWindow) {
+    ensureOrb();
+    placeOrb();
+  }
   ensureOps();
   if (state.visible) showOrb();
   pruneCaptures(null); // a previous session's full-display PNG does not wait for another ask
   kick();
-  startSeek();
-  startHover();
-  setTimeout(() => { void seekAvatar(); }, 3000).unref?.();
+  if (state.visible) {
+    startSeek();
+    startHover();
+    setTimeout(() => { void seekAvatar(); }, 3000).unref?.();
+  }
   // The fairy dresses as the sprite once the desk's sign-in has had a moment.
   if (spriteKick) clearTimeout(spriteKick);
   spriteKick = setTimeout(() => { spriteKick = null; void refreshSprite(); }, 4000);

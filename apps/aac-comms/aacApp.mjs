@@ -851,7 +851,14 @@ async function startCameraTracker() {
     state.camera.ctx = canvas.getContext("2d", { willReadFrequently: true });
 
     const loop = () => {
-      if (!state.camera.active) return;
+      if (!state.camera.active) {
+        state.camera.rafId = 0;
+        return;
+      }
+      if (document.visibilityState === "hidden") {
+        state.camera.rafId = 0;
+        return;
+      }
       if (dom.camPreview.readyState >= 2 && state.board.settings.accessMode === "eye") {
         const ctx = state.camera.ctx;
         ctx.drawImage(dom.camPreview, 0, 0, 64, 48);
@@ -882,7 +889,24 @@ async function startCameraTracker() {
       }
       state.camera.rafId = requestAnimationFrame(loop);
     };
-    state.camera.rafId = requestAnimationFrame(loop);
+    state.camera.loopFn = loop;
+    if (!state.camera.visBound) {
+      state.camera.visBound = true;
+      document.addEventListener("visibilitychange", () => {
+        if (!state.camera.active) return;
+        if (document.visibilityState === "hidden") {
+          if (state.camera.rafId) {
+            cancelAnimationFrame(state.camera.rafId);
+            state.camera.rafId = 0;
+          }
+        } else if (!state.camera.rafId && typeof state.camera.loopFn === "function") {
+          state.camera.rafId = requestAnimationFrame(state.camera.loopFn);
+        }
+      });
+    }
+    if (document.visibilityState !== "hidden") {
+      state.camera.rafId = requestAnimationFrame(loop);
+    }
     return true;
   } catch {
     return false;
@@ -891,7 +915,11 @@ async function startCameraTracker() {
 
 function stopCameraTracker() {
   state.camera.active = false;
-  if (state.camera.rafId) cancelAnimationFrame(state.camera.rafId);
+  if (state.camera.rafId) {
+    cancelAnimationFrame(state.camera.rafId);
+    state.camera.rafId = 0;
+  }
+  state.camera.loopFn = null;
   if (state.camera.stream) {
     state.camera.stream.getTracks().forEach((t) => t.stop());
     state.camera.stream = null;
@@ -1589,6 +1617,9 @@ function bindGlobalControls() {
   // Caregiver modal controls
   setupCaregiverLock();
   dom.caregiverCloseBtn.onclick = closeCaregiverModal;
+  dom.caregiverModal.addEventListener("click", (e) => {
+    if (e.target === dom.caregiverModal) closeCaregiverModal();
+  });
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.onclick = () => {
       state.caregiverTab = btn.dataset.tab;
@@ -1609,13 +1640,33 @@ function bindGlobalControls() {
   dom.pinSubmitBtn.onclick = verifyPin;
   dom.pinCancelBtn.onclick = closePinPrompt;
   dom.pinCloseBtn.onclick = closePinPrompt;
+  dom.pinModal.addEventListener("click", (e) => {
+    if (e.target === dom.pinModal) closePinPrompt();
+  });
   dom.pinInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") verifyPin();
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closePinPrompt();
+    }
   });
 
-  // Hardware Bluetooth switch / keyboard scanning support
+  // Hardware Bluetooth switch / keyboard scanning support & modal Escape dismiss
   window.addEventListener("keydown", (e) => {
-    if (state.caregiverOpen || dom.pinModal.classList.contains("open")) return;
+    if (dom.pinModal.classList.contains("open")) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closePinPrompt();
+      }
+      return;
+    }
+    if (state.caregiverOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeCaregiverModal();
+      }
+      return;
+    }
     const mode = state.board.settings.accessMode;
     if (mode === "1-switch" && (e.key === " " || e.key === "Enter")) {
       e.preventDefault();

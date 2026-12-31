@@ -370,6 +370,21 @@ pub(crate) fn spawn_surface(
     )
 }
 
+pub(crate) const OBSIDIAN_CANVAS_BG_RGBA: (u8, u8, u8, u8) = (7, 8, 11, 255);
+pub(crate) const OBSIDIAN_SURFACE_BG_RGBA: (u8, u8, u8, u8) = (9, 11, 16, 255);
+pub(crate) const NATIVE_NAV_BAR_CSS: &str = concat!(
+    "#__aither_native_nav{position:sticky;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:6px;padding:0 10px;background:#090b10;border-bottom:1px solid rgba(255,255,255,0.09);box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);font:600 11.5px/1 'Inter','Segoe UI',system-ui,sans-serif;color:#f1f5f9;user-select:none;}",
+    "#__aither_native_nav button{all:unset;cursor:pointer;padding:3px 7px;border-radius:6px;border:1px solid rgba(255,255,255,0.09);background:#141824;color:#f1f5f9;font:700 12px/1 'JetBrains Mono',monospace;transition:border-color 140ms cubic-bezier(0.22,1,0.36,1),background 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1);}",
+    "#__aither_native_nav button:hover{border-color:#38bdf8;color:#ffffff;background:rgba(56,189,248,0.16);}",
+    "#__aither_native_nav button:focus-visible{outline:2px solid #38bdf8;outline-offset:2px;}",
+    "#__aither_native_nav .nav-loc{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11px/1.2 'JetBrains Mono',monospace;color:#94a3b8;padding:0 6px;}",
+    ".win-controls, #btn-win-min, #btn-win-max, #btn-win-close{display:none !important;}",
+    ".topbar{top:30px !important;}",
+    ".__aither_nav_fit{height:calc(100vh - 30px) !important;max-height:calc(100vh - 30px) !important;min-height:0 !important;}",
+    "@media (prefers-reduced-motion:reduce){#__aither_native_nav button{transition:none !important;}}",
+    "[data-reduce-motion=\"true\"] #__aither_native_nav button{transition:none !important;}"
+);
+
 pub(crate) fn spawn_surface_with_options(
     event_loop: &EventLoopWindowTarget<UserEvent>,
     proxy: EventLoopProxy<UserEvent>,
@@ -429,7 +444,7 @@ pub(crate) fn spawn_surface_with_options(
     });
 
     if !transparent {
-        builder = builder.with_background_color((9, 11, 16, 255));
+        builder = builder.with_background_color(OBSIDIAN_SURFACE_BG_RGBA);
     }
 
     let webview = build_window_webview(builder, &window)
@@ -489,27 +504,21 @@ pub(crate) fn spawn_native_app_window(
 
     let mut init_js = build_awdesk_init_script_with_cap(role, port, None);
     let home_url_json = serde_json::to_string(url).unwrap_or_else(|_| "\"http://127.0.0.1:9446/\"".to_string());
+    let nav_css_json = serde_json::to_string(NATIVE_NAV_BAR_CSS).unwrap_or_else(|_| "\"\"".to_string());
     init_js.push_str(&format!(
         r##"
 (function() {{
   if (window !== window.top || window.__aitherNativeNavInstalled) return;
   window.__aitherNativeNavInstalled = true;
   const HOME_URL = {home_url_json};
+  const NAV_CSS = {nav_css_json};
   function sendIpc(obj) {{
     try {{ window.ipc && window.ipc.postMessage(JSON.stringify(obj)); }} catch {{}}
   }}
   function injectNav() {{
     if (!document.body || document.getElementById("__aither_native_nav")) return;
     const style = document.createElement("style");
-    style.textContent = [
-      "#__aither_native_nav{{position:sticky;top:0;left:0;right:0;height:30px;z-index:2147483647;display:flex;align-items:center;gap:6px;padding:0 10px;background:#090B10;border-bottom:1px solid rgba(148,163,184,0.18);font:600 11.5px/1 'Inter','Segoe UI',system-ui,sans-serif;color:#CBD5E1;user-select:none;}}",
-      "#__aither_native_nav button{{all:unset;cursor:pointer;padding:3px 7px;border-radius:5px;border:1px solid rgba(148,163,184,0.18);background:#121620;color:#CBD5E1;font:700 12px/1 'JetBrains Mono',monospace;}}",
-      "#__aither_native_nav button:hover{{border-color:#38BDF8;color:#FFF;background:rgba(56,189,248,0.14);}}",
-      "#__aither_native_nav .nav-loc{{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:500 11px/1.2 'JetBrains Mono',monospace;color:#94A3B8;padding:0 6px;}}",
-      ".win-controls, #btn-win-min, #btn-win-max, #btn-win-close{{display:none !important;}}",
-      ".topbar{{top:30px !important;}}",
-      ".__aither_nav_fit{{height:calc(100vh - 30px) !important;max-height:calc(100vh - 30px) !important;min-height:0 !important;}}",
-    ].join("");
+    style.textContent = NAV_CSS;
     (document.head || document.documentElement).appendChild(style);
     const bar = document.createElement("div");
     bar.id = "__aither_native_nav";
@@ -575,7 +584,7 @@ pub(crate) fn spawn_native_app_window(
         WebViewBuilder::new()
             .with_url(url)
             .with_transparent(false)
-            .with_background_color((7, 8, 11, 255))
+            .with_background_color(OBSIDIAN_CANVAS_BG_RGBA)
             .with_initialization_script(&init_js)
             .with_ipc_handler(move |req| {
                 let _ = proxy_ipc.send_event(UserEvent::WindowIpc(sender_wid, req.body().to_string()));
@@ -5851,5 +5860,20 @@ mod drawer_tab_tests {
             compute_drawer_drag_frame("right", 1480, 1482, true, 0, 1920, 432, 26);
         assert!(!rmoved_click);
         assert!(!resolve_drawer_drag_release(true, rmoved_click, rprog_click));
+    }
+
+    #[test]
+    fn native_nav_and_surfaces_use_obsidian_darkglass_tokens() {
+        assert_eq!(OBSIDIAN_CANVAS_BG_RGBA, (7, 8, 11, 255));
+        assert_eq!(OBSIDIAN_SURFACE_BG_RGBA, (9, 11, 16, 255));
+        assert!(NATIVE_NAV_BAR_CSS.contains("#090b10"));
+        assert!(NATIVE_NAV_BAR_CSS.contains("#141824"));
+        assert!(NATIVE_NAV_BAR_CSS.contains("#38bdf8"));
+        assert!(NATIVE_NAV_BAR_CSS.contains("border-radius:6px"));
+        assert!(NATIVE_NAV_BAR_CSS.contains(":focus-visible"));
+        assert!(NATIVE_NAV_BAR_CSS.contains("prefers-reduced-motion:reduce"));
+        assert!(NATIVE_NAV_BAR_CSS.contains("data-reduce-motion=\"true\""));
+        assert!(!NATIVE_NAV_BAR_CSS.contains("-apple-system"));
+        assert!(!NATIVE_NAV_BAR_CSS.to_ascii_lowercase().contains("aether"));
     }
 }

@@ -38,6 +38,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
@@ -74,13 +76,17 @@ try:
 except Exception:
     _wc = None
 
+# Canonical #23 Obsidian DarkGlass fallback controls (#07080b/#0c0e13/#141824/#38bdf8;
+# upgraded from R2 calm-obsidian #111214/#16181c/#1f2228/#6ea8fe while preserving OLED #000000 prism canvas).
 _FALLBACK_WIN_CSS = (
-    ".win-controls{display:flex;align-items:center;gap:2px;margin-left:4px;padding-left:8px;"
-    "border-left:1px solid rgba(255,255,255,.08);flex-shrink:0}"
-    ".win-btn{width:28px;height:26px;display:inline-flex;align-items:center;justify-content:center;"
-    "background:transparent;color:#9096a2;border:none;border-radius:5px;font-size:12px;cursor:pointer;padding:0}"
-    ".win-btn:hover{background:#1f2228;color:#e6e8ec}"
-    ".win-btn.win-close:hover{background:#c94a53;color:#fff}"
+    ".win-controls{display:flex;align-items:center;gap:4px;margin-left:6px;padding-left:8px;"
+    "border-left:1px solid rgba(255,255,255,.09);flex-shrink:0}"
+    ".win-btn{width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;"
+    "background:transparent;color:#94a3b8;border:1px solid transparent;border-radius:6px;font-size:12px;"
+    "cursor:pointer;padding:0;transition:background 140ms cubic-bezier(0.22,1,0.36,1),color 140ms cubic-bezier(0.22,1,0.36,1),border-color 140ms cubic-bezier(0.22,1,0.36,1)}"
+    ".win-btn:hover{background:#141824;border-color:rgba(255,255,255,.18);color:#f1f5f9}"
+    ".win-btn:focus-visible{outline:2px solid #38bdf8;outline-offset:1px}"
+    ".win-btn.win-close:hover{background:#f87171;border-color:#f87171;color:#07080b}"
 )
 _FALLBACK_WIN_HTML = (
     '<div class="win-controls" aria-label="Window controls">'
@@ -91,14 +97,16 @@ _FALLBACK_WIN_HTML = (
 )
 _FALLBACK_MODAL_HTML = (
     '<div id="awnix-modal" role="dialog" aria-modal="true" style="display:none;position:fixed;inset:0;'
-    'align-items:center;justify-content:center;background:rgba(0,0,0,.56);z-index:300">'
-    '<div style="width:min(400px,92vw);background:#16181c;border:1px solid rgba(255,255,255,.16);border-radius:8px;padding:16px">'
-    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#e6e8ec"></div>'
-    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#9096a2;display:none"></div>'
-    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px" />'
+    'align-items:center;justify-content:center;background:rgba(7,8,11,.72);z-index:300">'
+    '<div style="width:min(400px,92vw);background:#0c0e13;border:1px solid rgba(255,255,255,.18);'
+    'box-shadow:inset 0 1px 0 rgba(255,255,255,.08);border-radius:12px;padding:16px">'
+    '<div id="awnix-modal-title" style="font-size:14px;font-weight:600;color:#f1f5f9"></div>'
+    '<div id="awnix-modal-msg" style="font-size:12.5px;color:#94a3b8;display:none"></div>'
+    '<input id="awnix-modal-input" type="text" style="display:none;width:100%;margin-top:8px;'
+    'background:#141824;border:1px solid rgba(255,255,255,.18);border-radius:8px;padding:8px 10px;color:#f1f5f9" />'
     '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">'
-    '<button id="awnix-modal-cancel" type="button">Cancel</button>'
-    '<button id="awnix-modal-ok" type="button">Confirm</button></div></div></div>'
+    '<button id="awnix-modal-cancel" type="button" style="background:#141824;color:#f1f5f9;border:1px solid rgba(255,255,255,.09);border-radius:8px;padding:6px 12px;cursor:pointer">Cancel</button>'
+    '<button id="awnix-modal-ok" type="button" style="background:rgba(56,189,248,.16);color:#38bdf8;border:1px solid #38bdf8;border-radius:8px;padding:6px 12px;cursor:pointer">Confirm</button></div></div></div>'
 )
 
 
@@ -369,12 +377,16 @@ class XrDisplayManager:
         mons = detect_xreal_monitors(self.hypr.monitors())
         targets = [m for m in mons if not monitor_name or m["name"] == monitor_name]
         scale = float(dcfg.get("scale", 1.0))
+        if hasattr(self.hypr, "snap_scale"):
+            scale = float(self.hypr.snap_scale(scale))
         for m in targets:
             mode = self._select_mode(m, str(dcfg.get("preferred_mode") or "1920x1200@120"), str(dcfg.get("fallback_mode") or "1920x1080@120"))
-            spec = f"{m['name']},{mode},auto,{scale:.2f}".rstrip("0").rstrip(".")
+            spec = f"{m['name']},{mode},auto,{scale:.4f}".rstrip("0").rstrip(".")
             if not dry_run:
                 self.hypr.keyword("monitor", spec)
             applied_monitors.append(spec)
+        if applied_monitors and not dry_run and hasattr(self.hypr, "invalidate_monitor_cache"):
+            self.hypr.invalidate_monitor_cache()
 
         # Optical-see-through Micro-OLED optimization:
         # True #000000 black emits zero light through XREAL prisms, making non-window space physically transparent.
@@ -384,18 +396,18 @@ class XrDisplayManager:
                 "keyword decoration:shadow:enabled false",
                 "keyword general:gaps_in 6",
                 "keyword general:gaps_out 10",
-                "keyword general:col.active_border rgba(6ea8feee)",
-                "keyword general:col.inactive_border rgba(272b33aa)",
-                "keyword misc:background_color 0x111214",
+                "keyword general:col.active_border rgba(38bdf8ee)",
+                "keyword general:col.inactive_border rgba(141824aa)",
+                "keyword misc:background_color 0x000000",
             ])
-            # Notify aither-desktop DarkGlass IPC (:47936) if running
+            # Notify aither-desktop DarkGlass IPC if running
             try:
                 body = json.dumps({
-                    "bg_deep": "#111214",
-                    "bg_base": "#111214",
-                    "bg_surface": "#16181c",
-                    "bg_elevated": "#1f2228",
-                    "accent": "#6ea8fe",
+                    "bg_deep": "#000000",
+                    "bg_base": "#07080b",
+                    "bg_surface": "#0c0e13",
+                    "bg_elevated": "#141824",
+                    "accent": "#38bdf8",
                     "opacity": 0.96,
                 }).encode("utf-8")
                 req = urllib.request.Request("http://127.0.0.1:47936/theme", data=body, headers={"Content-Type": "application/json"}, method="POST")
@@ -418,7 +430,10 @@ class XrDisplayManager:
             self.hypr.batch([
                 "keyword decoration:blur:enabled true",
                 "keyword decoration:shadow:enabled true",
+                "keyword misc:background_color 0x07080b",
             ])
+            if hasattr(self.hypr, "invalidate_monitor_cache"):
+                self.hypr.invalidate_monitor_cache()
             if self.snapshot_file.is_file():
                 try:
                     snap = json.loads(self.snapshot_file.read_text(encoding="utf-8"))
@@ -443,11 +458,15 @@ class XrDisplayManager:
         ok = self.hypr.create_headless_output(clean)
         if ok:
             self.hypr.keyword("monitor", f"{clean},1920x1200@60,auto,1")
+            if hasattr(self.hypr, "invalidate_monitor_cache"):
+                self.hypr.invalidate_monitor_cache()
         return {"ok": ok, "name": clean}
 
     def remove_virtual_monitor(self, name: str = "XREAL-V1") -> Dict[str, Any]:
         clean = "".join(c for c in str(name or "XREAL-V1") if c.isalnum() or c in "-_")[:24] or "XREAL-V1"
         ok = self.hypr.remove_output(clean)
+        if ok and hasattr(self.hypr, "invalidate_monitor_cache"):
+            self.hypr.invalidate_monitor_cache()
         return {"ok": ok, "name": clean}
 
 
@@ -554,46 +573,89 @@ XR_HUD_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
 <title>◈ AitherOS XR — Spatial Computer-Use Glass HUD</title>
 <style>
-  /* Optical-See-Through Micro-OLED Theme: pure #000000 renders physically transparent on XREAL prisms, paired with calm-obsidian surfaces */
-  :root{--bg:#000000;--bg-deep:#111214;--surface:#16181c;--surface-2:#1f2228;--surface-3:#272b33;--glass:rgba(22,24,28,0.92);--card:#16181c;--line:rgba(255,255,255,0.08);--line-strong:rgba(255,255,255,0.16);--bd:rgba(255,255,255,0.16);--bd2:rgba(255,255,255,0.08);--fg:#e6e8ec;--text:#e6e8ec;--muted:#9096a2;--subtle:#656c78;--accent:#6ea8fe;--accent-soft:rgba(110,168,254,0.14);--cyan:#6ea8fe;--violet:#9096a2;--green:#5cb874;--amber:#e5a83c;--rose:#e06c75}
+  /* Optical-See-Through Micro-OLED Theme: pure #000000 renders physically transparent on XREAL prisms, paired with Obsidian DarkGlass surfaces */
+  :root{
+    --bg:#000000;
+    --bg-deep:#07080b;
+    --bg-base:#090b10;
+    --surface:#0c0e13;
+    --surface-2:#141824;
+    --surface-3:#1a2030;
+    --glass:rgba(12,14,19,0.92);
+    --card:#0c0e13;
+    --line-subtle:rgba(255,255,255,0.06);
+    --line:rgba(255,255,255,0.09);
+    --line-strong:rgba(255,255,255,0.18);
+    --specular:inset 0 1px 0 rgba(255,255,255,0.08);
+    --fg:#f1f5f9;
+    --text:#f1f5f9;
+    --muted:#94a3b8;
+    --subtle:#7b8ba1;
+    --accent:#38bdf8;
+    --accent-soft:rgba(56,189,248,0.14);
+    --cyan:#38bdf8;
+    --violet:#94a3b8;
+    --green:#34d399;
+    --amber:#f5a642;
+    --rose:#f87171;
+    --ease:cubic-bezier(0.22,1,0.36,1);
+  }
   *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
-  html,body{height:100%;background:var(--bg);color:var(--fg);font-family:Inter,system-ui,-apple-system,sans-serif;overflow:hidden;touch-action:none}
+  html,body{height:100%;background:var(--bg);color:var(--fg);font-family:"Inter",system-ui,sans-serif;overflow:hidden;touch-action:none}
   body{display:flex;flex-direction:column}
-  header{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--glass);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+  header{display:flex;align-items:center;gap:8px;padding:10px 14px;background:var(--glass);border-bottom:1px solid var(--line);box-shadow:var(--specular);flex-wrap:wrap}
   .brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:var(--accent)}
-  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:11px;padding:4px 9px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
-  .pill.ok{border-color:rgba(92,184,116,0.45);color:var(--green)}
-  .pill.cyan{border-color:var(--line-strong);color:var(--accent)}
-  .tab{background:var(--surface);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:7px 13px;font-size:12.5px;font-weight:700;cursor:pointer}
+  .pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:11px;padding:4px 10px;border-radius:999px;border:1px solid var(--line);background:var(--surface-2);color:var(--muted)}
+  .pill.ok{border-color:rgba(52,211,153,0.45);color:var(--green)}
+  .pill.cyan{border-color:rgba(56,189,248,0.42);color:var(--accent)}
+  .pill.warn{border-color:rgba(245,166,66,0.45);color:var(--amber)}
+  .tab{background:var(--surface);border:1px solid var(--line);color:var(--fg);border-radius:8px;padding:7px 12px;font-size:12.5px;font-weight:600;cursor:pointer;transition:background 140ms var(--ease),border-color 140ms var(--ease),color 140ms var(--ease)}
   .tab.active,.tab:hover{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
   .spacer{flex:1}
   main{flex:1;display:flex;overflow:hidden;position:relative;padding:12px;gap:12px}
   .panel{display:none;flex:1;flex-direction:column;gap:10px;min-height:0;min-width:0}
   .panel.active{display:flex}
-  .pad-area{flex:1;background:var(--surface);border:1px solid var(--line-strong);border-radius:18px;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
+  .pad-area{flex:1;background:var(--surface);border:1px solid var(--line-strong);box-shadow:var(--specular);border-radius:16px;position:relative;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
   .pad-hint{pointer-events:none;text-align:center;color:var(--muted);font-size:13px;line-height:1.7;padding:18px}
   .pad-hint b{color:var(--accent)}
   .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-  .btn{background:var(--card);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:9px 14px;font-size:12.5px;font-weight:700;cursor:pointer;display:inline-flex;align-items:center;gap:6px}
-  .btn:hover,.btn:active{border-color:var(--accent);background:var(--accent-soft);color:var(--fg)}
-  .btn.primary{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+  .btn{background:var(--card);border:1px solid var(--line);box-shadow:var(--specular);color:var(--fg);border-radius:8px;padding:8px 13px;font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px;text-decoration:none;transition:background 140ms var(--ease),border-color 140ms var(--ease),color 140ms var(--ease),transform 140ms var(--ease)}
+  .btn:hover{border-color:var(--line-strong);background:var(--surface-2);color:var(--fg)}
+  .btn:active{transform:translateY(1px);border-color:var(--accent);background:var(--accent-soft)}
+  .btn.primary{border-color:rgba(56,189,248,0.55);background:var(--accent-soft);color:var(--accent)}
+  .btn.primary:hover{border-color:var(--accent);background:rgba(56,189,248,0.22);color:var(--fg)}
   .btn.violet{border-color:var(--line-strong);color:var(--muted)}
-  .btn.rose{border-color:rgba(224,108,117,0.45);color:var(--rose)}
-  .btn.green{border-color:rgba(92,184,116,0.45);color:var(--green)}
+  .btn.rose{border-color:rgba(248,113,113,0.45);color:var(--rose)}
+  .btn.rose:hover{background:rgba(248,113,113,0.14);border-color:var(--rose)}
+  .btn.green{border-color:rgba(52,211,153,0.45);color:var(--green)}
+  .btn.green:hover{background:rgba(52,211,153,0.14);border-color:var(--green)}
   canvas.ink{width:100%;height:100%;display:block;cursor:crosshair}
   .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;overflow-y:auto;padding-bottom:8px}
-  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;cursor:pointer}
-  .card:hover{border-color:var(--accent);background:var(--surface-2)}
-  .card-title{font-weight:800;font-size:13.5px;color:var(--fg)}
-  .card-desc{font-size:11.5px;color:var(--muted);line-height:1.4}
+  .card{background:var(--card);border:1px solid var(--line);box-shadow:var(--specular);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:6px;cursor:pointer;transition:background 140ms var(--ease),border-color 140ms var(--ease),transform 140ms var(--ease)}
+  .card:hover{border-color:var(--line-strong);background:var(--surface-2)}
+  .card:active{transform:translateY(1px);border-color:var(--accent)}
+  .card-title{font-weight:700;font-size:13.5px;color:var(--fg)}
+  .card-desc{font-size:11.5px;color:var(--muted);line-height:1.45}
   .dpad{display:grid;grid-template-columns:repeat(3,84px);grid-template-rows:repeat(3,72px);gap:10px;justify-content:center;align-content:center;margin:8px 0}
-  .dpad button{font-size:26px;font-weight:800;border-radius:14px;background:var(--card);border:1px solid var(--line-strong);color:var(--accent);cursor:pointer}
-  .dpad button:active{background:var(--accent-soft)}
-  .desk-wrap{flex:1;display:flex;align-items:center;justify-content:center;border:1px solid var(--line-strong);border-radius:16px;overflow:hidden;background:var(--bg-deep)}
+  .dpad button{font-size:24px;font-weight:700;border-radius:12px;background:var(--card);border:1px solid var(--line-strong);box-shadow:var(--specular);color:var(--accent);cursor:pointer;transition:background 140ms var(--ease),border-color 140ms var(--ease),transform 140ms var(--ease)}
+  .dpad button:hover{background:var(--surface-2);border-color:var(--accent)}
+  .dpad button:active{transform:translateY(1px);background:var(--accent-soft)}
+  .desk-wrap{flex:1;display:flex;align-items:center;justify-content:center;border:1px solid var(--line-strong);box-shadow:var(--specular);border-radius:16px;overflow:hidden;background:var(--bg-deep)}
   #desk-img{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair}
-  footer{display:flex;gap:8px;padding:10px 14px;background:var(--glass);border-top:1px solid var(--line);align-items:center;flex-wrap:wrap}
-  input[type=text]{flex:1;min-width:180px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:10px;padding:9px 12px;color:var(--fg);font-size:13px;outline:none}
-  .seq-pill{font-family:"JetBrains Mono",monospace;font-size:18px;letter-spacing:4px;color:var(--accent);min-height:28px}
+  footer{display:flex;gap:8px;padding:10px 14px;background:var(--glass);border-top:1px solid var(--line);box-shadow:var(--specular);align-items:center;flex-wrap:wrap}
+  input[type=text]{flex:1;min-width:180px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:8px;padding:9px 12px;color:var(--fg);font-size:13px;font-family:"Inter",system-ui,sans-serif;transition:border-color 140ms var(--ease)}
+  input[type=text]::placeholder{color:var(--subtle)}
+  input[type=text]:focus{border-color:var(--accent);outline:none}
+  .seq-pill{font-family:"JetBrains Mono",ui-monospace,monospace;font-variant-numeric:tabular-nums;font-size:18px;letter-spacing:4px;color:var(--accent);min-height:28px}
+  .dwell-track{flex:1;min-width:140px;height:12px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:999px;overflow:hidden}
+  .dwell-fill{height:100%;width:0%;background:var(--accent);transition:width 80ms linear}
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important;scroll-behavior:auto!important}
+  }
+  [data-reduce-motion="true"] *,[data-reduce-motion="true"] *::before,[data-reduce-motion="true"] *::after{
+    animation-duration:0.01ms!important;transition-duration:0.01ms!important;scroll-behavior:auto!important
+  }
 </style>
 </head>
 <body>
@@ -601,16 +663,16 @@ XR_HUD_HTML = """<!doctype html>
   <span class="brand">◈ AITHER XR</span>
   <span id="host-pill" class="pill cyan">connecting…</span>
   <span id="vp-pill" class="pill">pointer…</span>
-  <button class="tab active" onclick="showTab('pad',this)">✋ Spatial Pad</button>
-  <button class="tab" onclick="showTab('desk',this)">🖥 Live Desktop</button>
-  <button class="tab" onclick="showTab('rune',this)">✧ Air-Runes</button>
-  <button class="tab" onclick="showTab('strat',this)">⚡ Stratagems</button>
-  <button class="tab" onclick="showTab('auto',this)">⚙ Automations</button>
-  <button class="tab" onclick="showTab('a11y',this)">👁 Accessibility</button>
+  <button class="tab active" type="button" onclick="showTab('pad',this)">◎ Spatial Pad</button>
+  <button class="tab" type="button" onclick="showTab('desk',this)">◫ Live Desktop</button>
+  <button class="tab" type="button" onclick="showTab('rune',this)">✧ Air-Runes</button>
+  <button class="tab" type="button" onclick="showTab('strat',this)">⚡ Stratagems</button>
+  <button class="tab" type="button" onclick="showTab('auto',this)">◈ Automations</button>
+  <button class="tab" type="button" onclick="showTab('a11y',this)">◉ Accessibility</button>
   <span class="spacer"></span>
-  <button class="btn primary" onclick="g('voice.dictate')">🎙 Dictate</button>
-  <button class="btn violet" onclick="g('radial.open')">✦ Radial</button>
-  <button class="btn green" onclick="toggleGlassMode()" id="glass-btn">🥽 OLED Glass</button>
+  <button class="btn primary" type="button" onclick="g('voice.dictate')">◉ Dictate</button>
+  <button class="btn violet" type="button" onclick="g('radial.open')">✦ Radial</button>
+  <button class="btn green" type="button" onclick="toggleGlassMode()" id="glass-btn">◇ OLED Glass</button>
   <!--AWNIX_WIN_CONTROLS-->
 </header>
 
@@ -618,17 +680,17 @@ XR_HUD_HTML = """<!doctype html>
   <!-- 1. Spatial Hand / Compute-Puck Touchpad -->
   <section id="tab-pad" class="panel active">
     <div class="row">
-      <button class="btn" onclick="g('workspace.prev')">◂ Prev WS</button>
-      <button class="btn" onclick="g('workspace.next')">Next WS ▸</button>
-      <button class="btn" onclick="g('window.snap_left')">◧ Snap L</button>
-      <button class="btn" onclick="g('window.snap_right')">◨ Snap R</button>
-      <button class="btn" onclick="g('window.maximize')">⛶ Maximize</button>
-      <button class="btn" onclick="g('window.minimize')">↓ Stage Park</button>
-      <button class="btn" onclick="g('stage.toggle')">◫ Stage</button>
-      <button class="btn" onclick="g('mission_control')">⊞ Mission</button>
-      <button class="btn" onclick="g('layer.next')">⇅ Layer</button>
-      <button class="btn" onclick="g('draw_type.open')">✎ Draw-Type</button>
-      <button class="btn" onclick="g('vision.ask')">👁 Vision</button>
+      <button class="btn" type="button" onclick="g('workspace.prev')">◂ Prev WS</button>
+      <button class="btn" type="button" onclick="g('workspace.next')">Next WS ▸</button>
+      <button class="btn" type="button" onclick="g('window.snap_left')">◧ Snap L</button>
+      <button class="btn" type="button" onclick="g('window.snap_right')">◨ Snap R</button>
+      <button class="btn" type="button" onclick="g('window.maximize')">⛶ Maximize</button>
+      <button class="btn" type="button" onclick="g('window.minimize')">↓ Stage Park</button>
+      <button class="btn" type="button" onclick="g('stage.toggle')">◫ Stage</button>
+      <button class="btn" type="button" onclick="g('mission_control')">⊞ Mission</button>
+      <button class="btn" type="button" onclick="g('layer.next')">⇅ Layer</button>
+      <button class="btn" type="button" onclick="g('draw_type.open')">✎ Draw-Type</button>
+      <button class="btn" type="button" onclick="g('vision.ask')">◎ Vision</button>
     </div>
     <div id="pad" class="pad-area">
       <div class="pad-hint">
@@ -639,28 +701,28 @@ XR_HUD_HTML = """<!doctype html>
       </div>
     </div>
     <div class="row">
-      <button class="btn primary" onclick="g('pointer.click')">Left Click</button>
-      <button class="btn" onclick="g('pointer.rclick')">Right Click</button>
-      <button class="btn" onclick="g('pointer.dblclick')">Double Click</button>
-      <button class="btn" onclick="toggleGrab()" id="grab-btn">✋ Grab Window</button>
-      <button class="btn" onclick="g('media.brightness',{delta:-5})">☀ −</button>
-      <button class="btn" onclick="g('media.brightness',{delta:5})">☀ +</button>
-      <button class="btn" onclick="g('media.volume',{delta:-5})">🔊 −</button>
-      <button class="btn" onclick="g('media.volume',{delta:5})">🔊 +</button>
-      <button class="btn rose" onclick="g('window.close')">✕ Close Win</button>
+      <button class="btn primary" type="button" onclick="g('pointer.click')">Left Click</button>
+      <button class="btn" type="button" onclick="g('pointer.rclick')">Right Click</button>
+      <button class="btn" type="button" onclick="g('pointer.dblclick')">Double Click</button>
+      <button class="btn" type="button" onclick="toggleGrab()" id="grab-btn">✛ Grab Window</button>
+      <button class="btn" type="button" onclick="g('media.brightness',{delta:-5})">☀ −</button>
+      <button class="btn" type="button" onclick="g('media.brightness',{delta:5})">☀ +</button>
+      <button class="btn" type="button" onclick="g('media.volume',{delta:-5})">Vol −</button>
+      <button class="btn" type="button" onclick="g('media.volume',{delta:5})">Vol +</button>
+      <button class="btn rose" type="button" onclick="g('window.close')">✕ Close Win</button>
     </div>
   </section>
 
   <!-- 2. Live Desktop Stream -->
   <section id="tab-desk" class="panel">
     <div class="row">
-      <button class="btn primary" onclick="refreshDesk(true)">↻ Live Stream</button>
-      <button class="btn" onclick="g('workspace.goto',{workspace:'1'})">WS 1</button>
-      <button class="btn" onclick="g('workspace.goto',{workspace:'2'})">WS 2</button>
-      <button class="btn" onclick="g('workspace.goto',{workspace:'3'})">WS 3</button>
-      <button class="btn" onclick="g('workspace.goto',{workspace:'4'})">WS 4</button>
-      <button class="btn" onclick="g('exec.preset',{preset:'terminal'})">Terminal</button>
-      <a id="sunshine-a" class="btn green" target="_blank" rel="noreferrer" href="#">120Hz Sunshine ↗</a>
+      <button class="btn primary" type="button" onclick="refreshDesk(true)">↻ Live Stream</button>
+      <button class="btn" type="button" onclick="g('workspace.goto',{workspace:'1'})">WS 1</button>
+      <button class="btn" type="button" onclick="g('workspace.goto',{workspace:'2'})">WS 2</button>
+      <button class="btn" type="button" onclick="g('workspace.goto',{workspace:'3'})">WS 3</button>
+      <button class="btn" type="button" onclick="g('workspace.goto',{workspace:'4'})">WS 4</button>
+      <button class="btn" type="button" onclick="g('exec.preset',{preset:'terminal'})">Terminal</button>
+      <a id="sunshine-a" class="btn green" target="_blank" rel="noreferrer" href="#">Low-Latency Stream ↗</a>
     </div>
     <div class="desk-wrap">
       <img id="desk-img" alt="awnix Live Desktop"/>
@@ -676,26 +738,26 @@ XR_HUD_HTML = """<!doctype html>
     <div class="row">
       <span id="rune-result" class="pill cyan">Draw any rune in one continuous stroke → release to cast</span>
       <span class="spacer"></span>
-      <button class="btn" onclick="clearRune()">Clear</button>
+      <button class="btn" type="button" onclick="clearRune()">Clear</button>
     </div>
   </section>
 
   <!-- 4. Tactical Air-Stratagems -->
   <section id="tab-strat" class="panel">
     <div class="row">
-      <button class="btn primary" onclick="setBank('command')">COMMAND</button>
-      <button class="btn violet" onclick="setBank('spirits')">SPIRITS</button>
-      <button class="btn" onclick="setBank('tactical')">TACTICAL</button>
-      <button class="btn rose" onclick="setBank('capture')">CAPTURE</button>
+      <button class="btn primary" type="button" onclick="setBank('command')">COMMAND</button>
+      <button class="btn violet" type="button" onclick="setBank('spirits')">SPIRITS</button>
+      <button class="btn" type="button" onclick="setBank('tactical')">TACTICAL</button>
+      <button class="btn rose" type="button" onclick="setBank('capture')">CAPTURE</button>
       <span class="spacer"></span>
       <span id="strat-seq" class="seq-pill"></span>
-      <button class="btn" onclick="stratReset()">Reset</button>
+      <button class="btn" type="button" onclick="stratReset()">Reset</button>
     </div>
-    <div style="display:flex;gap:18px;flex:1;min-height:0;align-items:stretch;flex-wrap:wrap">
+    <div style="display:flex;gap:16px;flex:1;min-height:0;align-items:stretch;flex-wrap:wrap">
       <div class="dpad">
-        <div></div><button onclick="stratDir('U')">↑</button><div></div>
-        <button onclick="stratDir('L')">←</button><button onclick="stratReset()" style="font-size:13px">CLR</button><button onclick="stratDir('R')">→</button>
-        <div></div><button onclick="stratDir('D')">↓</button><div></div>
+        <div></div><button type="button" onclick="stratDir('U')">↑</button><div></div>
+        <button type="button" onclick="stratDir('L')">←</button><button type="button" onclick="stratReset()" style="font-size:13px">CLR</button><button type="button" onclick="stratDir('R')">→</button>
+        <div></div><button type="button" onclick="stratDir('D')">↓</button><div></div>
       </div>
       <div id="strat-list" class="grid" style="flex:1"></div>
     </div>
@@ -704,11 +766,11 @@ XR_HUD_HTML = """<!doctype html>
   <!-- 5. Spatial Automations & Head IMU -->
   <section id="tab-auto" class="panel">
     <div class="row">
-      <button class="btn primary" onclick="g('imu.recenter')">◎ Recenter Head IMU</button>
-      <button class="btn green" onclick="g('decision.approve')">✓ Approve Card</button>
-      <button class="btn rose" onclick="g('decision.dismiss')">✕ Dismiss Card</button>
-      <button class="btn" onclick="displayAction('virtual-add')">+ Virtual XR Monitor</button>
-      <button class="btn" onclick="displayAction('virtual-remove')">− Virtual Monitor</button>
+      <button class="btn primary" type="button" onclick="g('imu.recenter')">◎ Recenter Head IMU</button>
+      <button class="btn green" type="button" onclick="g('decision.approve')">✓ Approve Card</button>
+      <button class="btn rose" type="button" onclick="g('decision.dismiss')">✕ Dismiss Card</button>
+      <button class="btn" type="button" onclick="displayAction('virtual-add')">+ Virtual XR Monitor</button>
+      <button class="btn" type="button" onclick="displayAction('virtual-remove')">− Virtual Monitor</button>
     </div>
     <div id="macro-grid" class="grid"></div>
   </section>
@@ -716,28 +778,28 @@ XR_HUD_HTML = """<!doctype html>
   <!-- 6. Hands-Free Accessibility Mode (Eyes / Head / Mouth) -->
   <section id="tab-a11y" class="panel">
     <div class="row">
-      <button class="btn primary" id="a11y-enable-btn" onclick="toggleA11yEnabled()">👁 Enable Hands-Free</button>
-      <button class="btn violet" id="a11y-pause-btn" onclick="toggleA11yPause()">⏸ Pause / Safe Rest</button>
+      <button class="btn primary" type="button" id="a11y-enable-btn" onclick="toggleA11yEnabled()">◉ Enable Hands-Free</button>
+      <button class="btn violet" type="button" id="a11y-pause-btn" onclick="toggleA11yPause()">⏸ Pause / Safe Rest</button>
       <span id="a11y-state-pill" class="pill">OFF</span>
-      <button class="btn" onclick="a11yPatch({recenter:true})">◎ Recenter Head</button>
+      <button class="btn" type="button" onclick="a11yPatch({recenter:true})">◎ Recenter Head</button>
       <span class="spacer"></span>
       <span class="pill cyan" id="a11y-last-action">last: none</span>
     </div>
     <div class="row">
       <span class="pill">Preset:</span>
-      <button class="btn" data-a11y-preset="eyes-only" onclick="a11yPatch({preset:'eyes-only'})">Eyes Only</button>
-      <button class="btn" data-a11y-preset="eyes-head" onclick="a11yPatch({preset:'eyes-head'})">Eyes + Head</button>
-      <button class="btn" data-a11y-preset="eyes-mouth" onclick="a11yPatch({preset:'eyes-mouth'})">Eyes + Mouth</button>
-      <button class="btn" data-a11y-preset="full-face" onclick="a11yPatch({preset:'full-face'})">Full Face</button>
+      <button class="btn" type="button" data-a11y-preset="eyes-only" onclick="a11yPatch({preset:'eyes-only'})">Eyes Only</button>
+      <button class="btn" type="button" data-a11y-preset="eyes-head" onclick="a11yPatch({preset:'eyes-head'})">Eyes + Head</button>
+      <button class="btn" type="button" data-a11y-preset="eyes-mouth" onclick="a11yPatch({preset:'eyes-mouth'})">Eyes + Mouth</button>
+      <button class="btn" type="button" data-a11y-preset="full-face" onclick="a11yPatch({preset:'full-face'})">Full Face</button>
       <span class="pill" style="margin-left:8px">Output:</span>
-      <button class="btn" data-a11y-mode="desktop" onclick="a11yPatch({output_mode:'desktop'})">🖥 Desktop OS</button>
-      <button class="btn" data-a11y-mode="game" onclick="a11yPatch({output_mode:'game'})">🎮 Game Controls</button>
+      <button class="btn" type="button" data-a11y-mode="desktop" onclick="a11yPatch({output_mode:'desktop'})">◫ Desktop OS</button>
+      <button class="btn" type="button" data-a11y-mode="game" onclick="a11yPatch({output_mode:'game'})">◈ Game Controls</button>
     </div>
     <div class="row">
       <label class="pill cyan" for="a11y-dwell-range">Dwell Click: <b id="a11y-dwell-val">750</b> ms</label>
       <input id="a11y-dwell-range" type="range" min="300" max="1500" step="50" value="750" oninput="document.getElementById('a11y-dwell-val').textContent=this.value" onchange="a11yPatch({dwell_ms:Number(this.value)})"/>
-      <div style="flex:1;min-width:140px;height:12px;background:var(--surface-2);border:1px solid var(--line-strong);border-radius:999px;overflow:hidden">
-        <div id="a11y-dwell-bar" style="height:100%;width:0%;background:var(--accent);transition:width 80ms linear"></div>
+      <div class="dwell-track">
+        <div id="a11y-dwell-bar" class="dwell-fill"></div>
       </div>
       <span class="pill">Safety: &lt;220ms blinks ignored · Close eyes 1.1s / 3× blink / brow-hold = Pause</span>
     </div>
@@ -747,8 +809,8 @@ XR_HUD_HTML = """<!doctype html>
 
 <footer>
   <input id="agent-input" type="text" placeholder="Ask Aither Agent-Do to operate your desktop, or prefix /type to type text…" onkeydown="if(event.key==='Enter')sendPrompt()"/>
-  <button class="btn primary" onclick="sendPrompt()">⚡ Agent Do</button>
-  <button class="btn" onclick="sendType()">⌨ Type</button>
+  <button class="btn primary" type="button" onclick="sendPrompt()">⚡ Agent Do</button>
+  <button class="btn" type="button" onclick="sendType()">⌨ Type</button>
   <span id="toast" class="pill">ready</span>
 </footer>
 
@@ -758,38 +820,83 @@ const XR_TOKEN = qs.get('token') || sessionStorage.getItem('aither_xr_token') ||
 if (XR_TOKEN) sessionStorage.setItem('aither_xr_token', XR_TOKEN);
 let glassActive = false;
 let grabbing = false;
+let activeTab = 'pad';
+let statusTimer = null;
+const STATUS_POLL_MS = 15000;
 
 async function api(path, body, method){
   const headers = {'Content-Type':'application/json'};
   if (XR_TOKEN) headers['X-Aither-XR-Token'] = XR_TOKEN;
   const r = await fetch(path, {method: method || (body ? 'POST' : 'GET'), headers, body: body ? JSON.stringify(body) : undefined});
-  return r.json();
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const data = await r.json();
+  return (data && typeof data === 'object') ? data : {};
 }
-function toast(t){ document.getElementById('toast').textContent = t; }
+function toast(t){
+  const el = document.getElementById('toast');
+  if (el) el.textContent = t;
+}
+function renderOfflineState(){
+  const hp = document.getElementById('host-pill');
+  if (hp) {
+    hp.textContent = 'XR Standby';
+    hp.className = 'pill warn';
+    hp.title = 'Waiting for Aither XR service';
+  }
+  const vp = document.getElementById('vp-pill');
+  if (vp) {
+    vp.textContent = 'Pointer: standby';
+    vp.className = 'pill';
+  }
+  toast('Offline — waiting for Aither XR');
+}
 async function g(action, extra){
-  const res = await api('/api/xr/gesture', Object.assign({action}, extra || {}));
-  toast(res.ok ? ('✓ ' + action) : ('✕ ' + (res.error || action)));
-  return res;
+  try {
+    const res = await api('/api/xr/gesture', Object.assign({action}, extra || {}));
+    toast(res?.ok ? ('✓ ' + action) : ('✕ ' + (res?.error || action)));
+    return res;
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+    return {ok: false, offline: true};
+  }
+}
+function stopDeskStream(){
+  if (deskImg && deskImg.getAttribute('src')) {
+    deskImg.removeAttribute('src');
+  }
 }
 function showTab(name, btn){
+  activeTab = name;
   document.querySelectorAll('.panel').forEach(p=>p.classList.remove('active'));
   document.querySelectorAll('header .tab').forEach(b=>b.classList.remove('active'));
   document.getElementById('tab-'+name).classList.add('active');
   if (btn) btn.classList.add('active');
-  if (name === 'desk') refreshDesk(true);
+  if (name === 'desk') {
+    if (!document.hidden) refreshDesk(true);
+  } else {
+    stopDeskStream();
+  }
   if (name === 'rune') resizeRuneCanvas();
   if (name === 'strat') loadStrat();
   if (name === 'a11y') loadA11y();
 }
 async function toggleGlassMode(){
-  const res = await api('/api/xr/display', {mode: glassActive ? 'restore' : 'apply'});
-  glassActive = !!res.glasses_mode;
-  document.getElementById('glass-btn').textContent = glassActive ? '🥽 OLED Glass: ON' : '🥽 OLED Glass';
-  toast(glassActive ? 'OLED transparent black active' : 'Desktop theme restored');
+  try {
+    const res = await api('/api/xr/display', {mode: glassActive ? 'restore' : 'apply'});
+    glassActive = Boolean(res?.glasses_mode);
+    document.getElementById('glass-btn').textContent = glassActive ? '◇ OLED Glass: ON' : '◇ OLED Glass';
+    toast(glassActive ? 'OLED transparent black active' : 'Desktop theme restored');
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+  }
 }
 async function displayAction(mode){
-  const res = await api('/api/xr/display', {mode});
-  toast(res.ok ? ('display: ' + mode) : ('err: ' + (res.error || mode)));
+  try {
+    const res = await api('/api/xr/display', {mode});
+    toast(res?.ok ? ('display: ' + mode) : ('✕ ' + (res?.error || mode)));
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+  }
 }
 async function toggleGrab(){
   grabbing = !grabbing;
@@ -887,6 +994,7 @@ pad.addEventListener('pointerup', e => {
 // --- Live Desktop Image Click ---
 const deskImg = document.getElementById('desk-img');
 function refreshDesk(live){
+  if (document.hidden || activeTab !== 'desk') return;
   deskImg.src = (live ? '/api/xr/desktop/stream.mjpeg?fps=6&q=68&t=' : '/api/xr/desktop/frame.jpg?q=76&t=') + Date.now();
 }
 deskImg.addEventListener('click', e => {
@@ -899,14 +1007,18 @@ deskImg.addEventListener('contextmenu', e => {
   g('pointer.rclick', {nx:(e.clientX-r.left)/r.width, ny:(e.clientY-r.top)/r.height});
 });
 
-// --- Air-Rune $1 Canvas ---
+// --- Air-Rune $1 Canvas (DPR-crisp Obsidian Sky Stroke) ---
 const rCanvas = document.getElementById('rune-canvas');
 const rCtx = rCanvas.getContext('2d');
 let rPts = [], rDrawing = false;
 function resizeRuneCanvas(){
   const box = rCanvas.parentElement.getBoundingClientRect();
-  rCanvas.width = Math.max(300, box.width);
-  rCanvas.height = Math.max(220, box.height);
+  const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  const cssW = Math.max(300, Math.round(box.width));
+  const cssH = Math.max(220, Math.round(box.height));
+  rCanvas.width = Math.round(cssW * dpr);
+  rCanvas.height = Math.round(cssH * dpr);
+  rCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
 }
 function clearRune(){ rPts = []; rCtx.clearRect(0,0,rCanvas.width,rCanvas.height); }
 rCanvas.addEventListener('pointerdown', e => {
@@ -921,9 +1033,10 @@ rCanvas.addEventListener('pointermove', e => {
   const r = rCanvas.getBoundingClientRect();
   const p = [e.clientX-r.left, e.clientY-r.top];
   rPts.push(p);
-  rCtx.strokeStyle = '#6ea8fe';
-  rCtx.lineWidth = 4;
+  rCtx.strokeStyle = '#38bdf8';
+  rCtx.lineWidth = 3.5;
   rCtx.lineCap = 'round';
+  rCtx.lineJoin = 'round';
   rCtx.shadowColor = 'transparent';
   rCtx.shadowBlur = 0;
   rCtx.beginPath();
@@ -935,19 +1048,23 @@ rCanvas.addEventListener('pointermove', e => {
 rCanvas.addEventListener('pointerup', async () => {
   if (!rDrawing) return;
   rDrawing = false;
-  const res = await api('/api/xr/rune', {points: rPts, execute: true});
-  document.getElementById('rune-result').textContent = res.matched
-    ? `✓ Cast ${res.glyph} ${res.name} (${Math.round(res.score*100)}%)`
-    : `No match (${Math.round((res.score||0)*100)}% closest: ${res.closest||'none'})`;
-  toast(res.matched ? ('Rune: ' + res.name) : 'Rune unmatched');
+  try {
+    const res = await api('/api/xr/rune', {points: rPts, execute: true});
+    document.getElementById('rune-result').textContent = res?.matched
+      ? `✓ Cast ${res.glyph || '✦'} ${res.name || 'Rune'} (${Math.round((res.score || 0)*100)}%)`
+      : `No match (${Math.round((res?.score||0)*100)}% closest: ${res?.closest||'none'})`;
+    toast(res?.matched ? ('Rune: ' + (res.name || 'cast')) : 'Rune unmatched');
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+  }
 });
 
 // --- Stratagems ---
 async function loadStrat(){
-  const s = await api('/api/xr/stratagem');
-  renderStrat(s);
+  try { renderStrat(await api('/api/xr/stratagem')); } catch (_e) { toast('Offline — waiting for Aither XR'); }
 }
 function renderStrat(s){
+  if (!s || typeof s !== 'object') return;
   document.getElementById('strat-seq').textContent = s.buffer_glyphs || ('[' + String(s.bank||'command').toUpperCase() + ']');
   const box = document.getElementById('strat-list');
   box.innerHTML = '';
@@ -958,23 +1075,35 @@ function renderStrat(s){
     box.appendChild(d);
   }
 }
-async function setBank(bank){ renderStrat(await api('/api/xr/stratagem', {bank})); }
-async function stratReset(){ renderStrat(await api('/api/xr/stratagem', {reset:true})); }
+async function setBank(bank){
+  try { renderStrat(await api('/api/xr/stratagem', {bank})); } catch (_e) { toast('Offline — waiting for Aither XR'); }
+}
+async function stratReset(){
+  try { renderStrat(await api('/api/xr/stratagem', {reset:true})); } catch (_e) { toast('Offline — waiting for Aither XR'); }
+}
 async function stratDir(dir){
-  const res = await api('/api/xr/stratagem', {dir});
-  if (res.status === 'deploy' && res.deployed) toast('⚡ Deployed: ' + res.deployed.label);
-  loadStrat();
+  try {
+    const res = await api('/api/xr/stratagem', {dir});
+    if (res?.status === 'deploy' && res?.deployed) toast('⚡ Deployed: ' + res.deployed.label);
+    loadStrat();
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+  }
 }
 
 // --- Hands-Free Accessibility Controls ---
 let a11yState = {enabled:false, paused:false, preset:'eyes-only', output_mode:'desktop', dwell_ms:750};
 async function loadA11y(){
-  try { renderA11y(await api('/api/xr/accessibility')); } catch(e){}
+  try { renderA11y(await api('/api/xr/accessibility')); } catch(_e){}
 }
 async function a11yPatch(patch){
-  const res = await api('/api/xr/accessibility', patch);
-  renderA11y(res);
-  toast('Accessibility updated');
+  try {
+    const res = await api('/api/xr/accessibility', patch);
+    renderA11y(res);
+    toast('Accessibility updated');
+  } catch (_e) {
+    toast('Offline — waiting for Aither XR');
+  }
 }
 async function toggleA11yEnabled(){ return a11yPatch({enabled: !a11yState.enabled}); }
 async function toggleA11yPause(){ return a11yPatch({toggle_pause: true}); }
@@ -985,13 +1114,13 @@ function renderA11y(st){
   const pBtn = document.getElementById('a11y-pause-btn');
   const pill = document.getElementById('a11y-state-pill');
   if (enBtn) {
-    enBtn.textContent = st.enabled ? '👁 Hands-Free: ON' : '👁 Enable Hands-Free';
+    enBtn.textContent = st.enabled ? '◉ Hands-Free: ON' : '◉ Enable Hands-Free';
     enBtn.classList.toggle('green', !!st.enabled);
   }
   if (pBtn) pBtn.textContent = st.paused ? '▶ Resume Control' : '⏸ Pause / Safe Rest';
   if (pill) {
     pill.textContent = !st.enabled ? 'OFF' : (st.paused ? 'PAUSED (SAFE REST)' : ('ACTIVE · ' + st.preset));
-    pill.className = 'pill ' + (!st.enabled ? '' : (st.paused ? 'cyan' : 'ok'));
+    pill.className = 'pill ' + (!st.enabled ? '' : (st.paused ? 'warn' : 'ok'));
   }
   document.querySelectorAll('[data-a11y-preset]').forEach(b => b.classList.toggle('primary', b.dataset.a11yPreset === st.preset));
   document.querySelectorAll('[data-a11y-mode]').forEach(b => b.classList.toggle('primary', b.dataset.a11yMode === st.output_mode));
@@ -1015,41 +1144,99 @@ function renderA11y(st){
 }
 
 async function boot(){
+  if (document.hidden) return;
   try {
     const st = await api('/api/xr/status');
-    document.getElementById('host-pill').textContent = `${st.hostname} (${st.mesh_ip||'local'}) · ${st.hardware.connected ? 'XREAL LIVE' : 'XR Ready'}`;
+    const hasPayload = Boolean(
+      st && typeof st === 'object' && st.ok !== false &&
+      (st.hostname || st.hardware || st.glasses || st.virtual_pointer)
+    );
+    if (!hasPayload) {
+      renderOfflineState();
+      return;
+    }
+    const hwConnected = Boolean(st?.hardware?.connected ?? st?.glasses?.connected);
+    const hostLabel = st?.hostname || 'Local XR';
+    const hp = document.getElementById('host-pill');
+    if (hp) {
+      hp.textContent = `${hostLabel} · ${hwConnected ? 'XREAL LIVE' : 'XR Ready'}`;
+      hp.className = 'pill ' + (hwConnected ? 'ok' : 'cyan');
+      hp.title = st?.mesh_ip ? ('Mesh peer: ' + st.mesh_ip) : 'Local XR session';
+    }
+    const vpOk = Boolean(st?.virtual_pointer?.ok);
     const vp = document.getElementById('vp-pill');
-    vp.textContent = st.virtual_pointer.ok ? 'Wayland Virtual Pointer: LIVE' : 'Pointer: fallback';
-    vp.className = 'pill ' + (st.virtual_pointer.ok ? 'ok' : '');
-    glassActive = !!st.glasses_mode;
-    document.getElementById('glass-btn').textContent = glassActive ? '🥽 OLED Glass: ON' : '🥽 OLED Glass';
-    document.getElementById('sunshine-a').href = `https://${st.mesh_ip || '127.0.0.1'}:47990`;
+    if (vp) {
+      vp.textContent = vpOk ? 'Spatial Pointer: LIVE' : 'Pointer: fallback';
+      vp.className = 'pill ' + (vpOk ? 'ok' : '');
+    }
+    glassActive = Boolean(st?.glasses_mode);
+    const gbtn = document.getElementById('glass-btn');
+    if (gbtn) gbtn.textContent = glassActive ? '◇ OLED Glass: ON' : '◇ OLED Glass';
+    const sun = document.getElementById('sunshine-a');
+    if (sun) sun.href = `https://${st?.mesh_ip || '127.0.0.1'}:47990`;
 
     // Populate rune badges
     const rc = document.getElementById('rune-chips');
-    rc.innerHTML = '';
-    for (const r of (st.runes || [])) {
-      const sp = document.createElement('span');
-      sp.className = 'pill cyan';
-      sp.textContent = `${r.glyph || '✦'} ${r.name}`;
-      rc.appendChild(sp);
+    if (rc) {
+      rc.innerHTML = '';
+      for (const r of (Array.isArray(st?.runes) ? st.runes : [])) {
+        const sp = document.createElement('span');
+        sp.className = 'pill cyan';
+        sp.textContent = `${r?.glyph || '✦'} ${r?.name || 'Rune'}`;
+        rc.appendChild(sp);
+      }
     }
 
     // Populate automation macros
     const mg = document.getElementById('macro-grid');
-    mg.innerHTML = '';
-    for (const [id, m] of Object.entries((st.config && st.config.macros) || {})) {
-      const c = document.createElement('div');
-      c.className = 'card';
-      c.onclick = () => api('/api/xr/macro', {id}).then(()=>toast('Macro: '+m.label));
-      c.innerHTML = `<div class="card-title">${m.icon||'⚡'} ${m.label}</div><div class="card-desc">${m.desc||''}</div>`;
-      mg.appendChild(c);
+    if (mg) {
+      mg.innerHTML = '';
+      const macros = (st?.config && typeof st.config.macros === 'object' && st.config.macros) || {};
+      for (const [id, m] of Object.entries(macros)) {
+        if (!m || typeof m !== 'object') continue;
+        const c = document.createElement('div');
+        c.className = 'card';
+        c.onclick = () => api('/api/xr/macro', {id}).then(()=>toast('Macro: '+(m.label||id))).catch(()=>toast('Offline — waiting for Aither XR'));
+        c.innerHTML = `<div class="card-title">${m.icon||'⚡'} ${m.label||id}</div><div class="card-desc">${m.desc||''}</div>`;
+        mg.appendChild(c);
+      }
     }
-    if (st.accessibility) renderA11y(st.accessibility);
-  } catch (e) { toast('offline: ' + e.message); }
+    if (st?.accessibility) renderA11y(st.accessibility);
+    toast('ready');
+  } catch (_e) {
+    renderOfflineState();
+  }
 }
+
+function scheduleStatusPoll(){
+  if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+  if (document.hidden) return;
+  statusTimer = setInterval(() => {
+    if (!document.hidden) boot();
+  }, STATUS_POLL_MS);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (statusTimer) { clearInterval(statusTimer); statusTimer = null; }
+    stopDeskStream();
+  } else {
+    boot();
+    scheduleStatusPoll();
+    if (activeTab === 'desk') refreshDesk(true);
+  }
+});
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    const inp = document.getElementById('agent-input');
+    if (document.activeElement === inp) { inp.blur(); }
+    else if (activeTab === 'strat') { stratReset(); }
+  }
+});
+
 boot();
-setInterval(boot, 10000);
+scheduleStatusPoll();
 </script>
 </body>
 </html>
@@ -1452,6 +1639,8 @@ def serve_daemon(port: int = PORT) -> int:
             if cfg.get("display", {}).get("auto_profile_on_plug", True):
                 hw = detect_xreal_hardware(bus.hypr)
                 now_connected = bool(hw.get("monitors"))
+                if now_connected != was_connected and hasattr(bus.hypr, "invalidate_monitor_cache"):
+                    bus.hypr.invalidate_monitor_cache()
                 if now_connected and not was_connected and not display_mgr.active:
                     display_mgr.apply_glasses_mode()
                 elif not now_connected and was_connected and display_mgr.active:
@@ -1459,7 +1648,7 @@ def serve_daemon(port: int = PORT) -> int:
                 was_connected = now_connected
         except Exception:
             pass
-        stop_evt.wait(4.0)
+        stop_evt.wait(3.0 if was_connected else 6.0)
 
     for s in servers:
         try:

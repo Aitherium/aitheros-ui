@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no" />
-  <meta name="theme-color" content="#0b1220" />
+  <meta name="theme-color" content="#07080b" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="description" content="Free, offline-first, privacy-first AAC communication board for nonverbal children." />
@@ -13,19 +13,20 @@
   <link rel="apple-touch-icon" href="./icon.svg" />
   <style>
     :root {
-      --bg: #0b1220;
-      --surface: #111c30;
-      --surface-2: #182742;
-      --border: #25385c;
-      --text: #f8fafc;
+      --bg: #07080b;
+      --surface: #0c0e13;
+      --surface-2: #141824;
+      --border: rgba(255, 255, 255, 0.11);
+      --text: #f1f5f9;
       --text-muted: #94a3b8;
-      --shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08);
       --focus-ring: #38bdf8;
       --scan-row-ring: #fde047;
       --scan-cell-ring: #22d3ee;
       --dwell-color: #38bdf8;
-      --speak-bg: #10b981;
+      --speak-bg: #34d399;
       --speak-text: #042f2e;
+      --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
       --radius-tile: 16px;
       --radius-pill: 12px;
       --tile-border-w: 2.5px;
@@ -146,7 +147,7 @@
       overflow: hidden;
       background: var(--bg);
       color: var(--text);
-      font-family: "Atkinson Hyperlegible", "Nunito", "Segoe UI", system-ui, -apple-system, sans-serif;
+      font-family: "Atkinson Hyperlegible", "Inter", system-ui, sans-serif;
     }
 
     .aac-shell {
@@ -195,7 +196,7 @@
       white-space: nowrap;
       cursor: pointer;
       min-height: 44px;
-      transition: transform 90ms ease, filter 120ms ease;
+      transition: transform 140ms var(--ease-out), filter 140ms var(--ease-out);
       overflow: hidden;
     }
 
@@ -347,7 +348,7 @@
       padding: 0 14px;
       min-height: 48px;
       cursor: pointer;
-      transition: transform 90ms ease;
+      transition: transform 140ms var(--ease-out), background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
     }
 
     .action-btn:active {
@@ -454,7 +455,7 @@
       cursor: pointer;
       box-shadow: var(--shadow);
       overflow: hidden;
-      transition: transform 90ms ease, box-shadow 120ms ease, filter 120ms ease;
+      transition: transform 140ms var(--ease-out), box-shadow 140ms var(--ease-out), filter 140ms var(--ease-out);
       min-width: 0;
       min-height: 0;
       touch-action: manipulation;
@@ -533,7 +534,7 @@
       width: min(64%, 92px);
       height: min(56%, 76px);
       object-fit: cover;
-      border-radius: 10px;
+      border-radius: 8px;
       border: 2px solid rgba(255, 255, 255, 0.25);
       pointer-events: none;
     }
@@ -584,7 +585,7 @@
       height: 100%;
       pointer-events: none;
       opacity: 0;
-      transition: opacity 90ms ease;
+      transition: opacity 140ms var(--ease-out);
     }
 
     .aac-tile.is-dwelling .dwell-ring-svg,
@@ -633,7 +634,7 @@
       box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
       opacity: 0;
       pointer-events: none;
-      transition: opacity 160ms ease, transform 160ms ease;
+      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
       z-index: 950;
       max-width: 90vw;
       white-space: nowrap;
@@ -670,8 +671,8 @@
     .modal-backdrop {
       position: fixed;
       inset: 0;
-      background: rgba(2, 6, 23, 0.78);
-      backdrop-filter: blur(6px);
+      background: rgba(7, 8, 11, 0.80);
+      backdrop-filter: blur(8px);
       display: none;
       align-items: center;
       justify-content: center;
@@ -690,9 +691,9 @@
       flex-direction: column;
       background: var(--surface);
       color: var(--text);
-      border: 2px solid var(--border);
-      border-radius: 20px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
       overflow: hidden;
     }
 
@@ -701,7 +702,7 @@
       align-items: center;
       justify-content: space-between;
       padding: 14px 18px;
-      border-bottom: 1.5px solid var(--border);
+      border-bottom: 1px solid var(--border);
       background: var(--surface-2);
     }
 
@@ -715,7 +716,7 @@
       display: flex;
       gap: 6px;
       padding: 10px 16px;
-      border-bottom: 1.5px solid var(--border);
+      border-bottom: 1px solid var(--border);
       overflow-x: auto;
       flex-shrink: 0;
     }
@@ -725,11 +726,12 @@
       background: var(--surface-2);
       color: var(--text);
       padding: 8px 14px;
-      border-radius: 10px;
+      border-radius: 8px;
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
       white-space: nowrap;
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), color 140ms var(--ease-out);
     }
 
     .tab-btn.active {
@@ -770,7 +772,7 @@
       background: var(--bg);
       color: var(--text);
       border: 1.5px solid var(--border);
-      border-radius: 10px;
+      border-radius: 8px;
       padding: 9px 11px;
       font-size: 14px;
       font-weight: 600;
@@ -792,33 +794,36 @@
       background: var(--speak-bg);
       color: var(--speak-text);
       border: none;
-      border-radius: 10px;
+      border-radius: 8px;
       padding: 9px 15px;
       font-weight: 800;
       font-size: 13px;
       cursor: pointer;
+      transition: filter 140ms var(--ease-out);
     }
 
     .btn-secondary {
       background: var(--surface-2);
       color: var(--text);
       border: 1.5px solid var(--border);
-      border-radius: 10px;
+      border-radius: 8px;
       padding: 9px 14px;
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
     }
 
     .btn-danger {
-      background: #7f1d1d;
+      background: rgba(248, 113, 113, 0.16);
       color: #fecaca;
-      border: 1.5px solid #ef4444;
-      border-radius: 10px;
+      border: 1.5px solid #f87171;
+      border-radius: 8px;
       padding: 9px 14px;
       font-weight: 700;
       font-size: 13px;
       cursor: pointer;
+      transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
     }
 
     .tile-manager-list {
@@ -838,7 +843,7 @@
       align-items: center;
       gap: 6px;
       padding: 7px 9px;
-      border-radius: 10px;
+      border-radius: 8px;
       border: 1.5px solid var(--border);
       background: var(--surface);
       color: var(--text);
@@ -863,7 +868,7 @@
       align-items: center;
       gap: 16px;
       padding: 12px;
-      border-radius: 14px;
+      border-radius: 12px;
       border: 1.5px solid var(--border);
       background: var(--bg);
       flex-wrap: wrap;
@@ -872,7 +877,7 @@
     .qr-box img {
       width: 128px;
       height: 128px;
-      border-radius: 10px;
+      border-radius: 8px;
       background: #ffffff;
       padding: 6px;
     }
@@ -882,6 +887,30 @@
       color: var(--text-muted);
       line-height: 1.45;
       margin: 0;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    a:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    html[data-reduce-motion="true"] *,
+    html[data-reduce-motion="true"] *::before,
+    html[data-reduce-motion="true"] *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
     }
 
     @media (max-width: 640px) {

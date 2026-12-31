@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 from dataclasses import dataclass, field
+import gc
 import json
 import math
 import os
@@ -34,6 +35,8 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
 for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
     _wm_s = str(_wm_dir)
@@ -55,6 +58,7 @@ MATERIALIZE_SMOKE_COUNT = 22
 DEMATERIALIZE_SMOKE_COUNT = 28
 MAX_CONCURRENT_BURSTS = 6
 BURST_DEDUP_WINDOW_S = 0.045
+DEFAULT_IDLE_RECLAIM_DELAY_MS = 1500
 
 _REDUCED_MOTION_CACHE: Tuple[float, bool] = (0.0, False)
 
@@ -884,8 +888,12 @@ class BurstEngine:
             # Bound concurrent shader passes so batch open/close storms never drop frames
             while len(self.bursts) >= self._max_concurrent:
                 evicted = self.bursts.pop(0)
+                evicted.predecoded_rgba = None
+                evicted.particles.clear()
+                evicted.smoke_puffs.clear()
                 if evicted.gl_tex_id:
                     self.expired_tex_ids.append(evicted.gl_tex_id)
+                    evicted.gl_tex_id = 0
             self.bursts.append(burst)
             if not self.timer_running:
                 self.timer_running = True
@@ -901,13 +909,31 @@ class BurstEngine:
             for b in self.bursts:
                 if now <= b.end_t:
                     kept.append(b)
-                elif b.gl_tex_id:
-                    self.expired_tex_ids.append(b.gl_tex_id)
+                else:
+                    b.predecoded_rgba = None
+                    b.particles.clear()
+                    b.smoke_puffs.clear()
+                    if b.gl_tex_id:
+                        self.expired_tex_ids.append(b.gl_tex_id)
+                        b.gl_tex_id = 0
             self.bursts = kept
             if not self.bursts:
                 self.timer_running = False
                 return False
             return True
+
+    def has_active_bursts(self) -> bool:
+        with self._lock:
+            return bool(self.bursts)
+
+    def clear_idle_buffers(self) -> List[int]:
+        """Release any lingering pixel/particle buffers when no bursts are active and drain expired GL textures."""
+        with self._lock:
+            if not self.bursts:
+                out = list(self.expired_tex_ids)
+                self.expired_tex_ids.clear()
+                return out
+            return []
 
     def drain_expired_textures(self) -> List[int]:
         with self._lock:
@@ -1172,6 +1198,11 @@ class EpoxyGLRenderer:
         self.glBlendFunc.argtypes = [ctypes.c_uint, ctypes.c_uint]
         self.glDrawArrays = fn("glDrawArrays")
         self.glDrawArrays.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_int]
+        try:
+            self.glFlush = fn("glFlush")
+            self.glFlush.argtypes = []
+        except AttributeError:
+            self.glFlush = None
 
     def _compile(self, kind: int, src: str) -> int:
         sh = self.glCreateShader(kind)
@@ -1272,6 +1303,88 @@ class EpoxyGLRenderer:
                 arr = ctypes.c_uint(tid)
                 self.glDeleteTextures(1, ctypes.byref(arr))
 
+    def release_idle_resources(self, engine: BurstEngine) -> int:
+        """Delete expired GL textures and unbind active GPU state after bursts complete."""
+        if not self.ready:
+            return 0
+        expired = engine.drain_expired_textures()
+        if expired:
+            self.delete_textures(expired)
+        try:
+            self.glBindTexture(GL_TEXTURE_2D, 0)
+            self.glBindVertexArray(0)
+            self.glUseProgram(0)
+            if self.glFlush is not None:
+                self.glFlush()
+        except Exception:
+            pass
+        return len(expired)
+
+
+def _malloc_trim_libc() -> bool:
+    """Ask glibc to return freed top-of-heap arenas to the OS immediately after idle buffer teardown."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim_fn = getattr(libc, "malloc_trim", None)
+        if trim_fn is not None:
+            trim_fn.argtypes = [ctypes.c_size_t]
+            trim_fn.restype = ctypes.c_int
+            return bool(trim_fn(0))
+    except Exception:
+        pass
+    return False
+
+
+def release_idle_memory(
+    *,
+    engine: Optional[BurstEngine] = None,
+    renderer: Optional[Any] = None,
+    gl_area: Optional[Any] = None,
+    window: Optional[Any] = None,
+    trim_malloc: bool = True,
+) -> Dict[str, Any]:
+    """Release idle GL/Cairo/overlay swapchain buffers & trim glibc arenas after FX bursts finish."""
+    info: Dict[str, Any] = {
+        "skipped_active": False,
+        "textures_freed": 0,
+        "buffers_detached": False,
+        "window_hidden": False,
+        "gc_collected": 0,
+        "malloc_trimmed": False,
+    }
+    if engine is not None and engine.has_active_bursts():
+        info["skipped_active"] = True
+        return info
+
+    if renderer is not None and engine is not None:
+        try:
+            if gl_area is not None and hasattr(gl_area, "make_current"):
+                gl_area.make_current()
+            info["textures_freed"] = int(renderer.release_idle_resources(engine) or 0)
+        except Exception:
+            pass
+    elif engine is not None:
+        info["textures_freed"] = len(engine.clear_idle_buffers())
+
+    if gl_area is not None and hasattr(gl_area, "detach_buffers"):
+        try:
+            gl_area.detach_buffers()
+            info["buffers_detached"] = True
+        except Exception:
+            pass
+
+    if window is not None and hasattr(window, "set_visible"):
+        try:
+            window.set_visible(False)
+            info["window_hidden"] = True
+        except Exception:
+            pass
+
+    info["gc_collected"] = int(gc.collect())
+    if trim_malloc:
+        info["malloc_trimmed"] = _malloc_trim_libc()
+    return info
+
     def render(self, logical_w: int, logical_h: int, scale: int, engine: BurstEngine) -> None:
         if not self.ready:
             return
@@ -1318,6 +1431,7 @@ class EpoxyGLRenderer:
 
 
 def _run_daemon() -> int:
+    os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "gl")
     _preload_layer_shell()
@@ -1337,6 +1451,7 @@ def _run_daemon() -> int:
     win_ref: List[Any] = []
     bound_surfaces: set[int] = set()
     gl_renderer_ref: List[Optional[EpoxyGLRenderer]] = [None]
+    idle_reclaim_id: List[int] = [0]
 
     def _gtk_animations_enabled() -> Optional[bool]:
         try:
@@ -1355,6 +1470,31 @@ def _run_daemon() -> int:
 
     engine = BurstEngine(on_timer_start=_schedule_timer, reduced_motion_fn=_daemon_reduced_motion)
 
+    def _cancel_idle_reclaim() -> None:
+        if idle_reclaim_id[0]:
+            try:
+                GLib.source_remove(idle_reclaim_id[0])
+            except Exception:
+                pass
+            idle_reclaim_id[0] = 0
+
+    def _on_idle_reclaim() -> bool:
+        idle_reclaim_id[0] = 0
+        if engine.has_active_bursts():
+            return False
+        release_idle_memory(
+            engine=engine,
+            renderer=gl_renderer_ref[0],
+            gl_area=widget_ref[0] if widget_ref else None,
+            window=win_ref[0] if win_ref else None,
+            trim_malloc=True,
+        )
+        return False
+
+    def _schedule_idle_reclaim(delay_ms: int = DEFAULT_IDLE_RECLAIM_DELAY_MS) -> None:
+        _cancel_idle_reclaim()
+        idle_reclaim_id[0] = GLib.timeout_add(max(250, int(delay_ms)), _on_idle_reclaim)
+
     def _queue_redraw() -> None:
         if not widget_ref:
             return
@@ -1367,10 +1507,15 @@ def _run_daemon() -> int:
     def _tick() -> bool:
         alive = engine.prune()
         _queue_redraw()
+        if not alive:
+            _schedule_idle_reclaim()
         return alive
 
     def _start_tick() -> bool:
+        _cancel_idle_reclaim()
         if win_ref:
+            if not win_ref[0].get_visible():
+                win_ref[0].set_visible(True)
             _apply_click_through(win_ref[0])
         _queue_redraw()
         GLib.timeout_add(16, _tick)
@@ -1529,6 +1674,8 @@ def _run_daemon() -> int:
         win.connect("notify::scale-factor", lambda w, _ps: _apply_click_through(w))
         win.present()
         GLib.idle_add(lambda: (_apply_click_through(win), False)[1])
+        # Release full-screen GPU/Wayland swapchain buffers once initial realize finishes if idle
+        _schedule_idle_reclaim(DEFAULT_IDLE_RECLAIM_DELAY_MS)
 
     def _is_transient_popup(cls: str, title: str, w: int = 0, h: int = 0) -> bool:
         cl = str(cls or "").strip().lower()

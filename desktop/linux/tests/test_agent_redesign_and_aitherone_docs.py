@@ -36,9 +36,10 @@ def test_all_agent_apps_use_calm_obsidian_with_zero_neon():
         assert "#00E5FF" not in src and "#00e5ff" not in src, f"neon cyan remains in {rel}"
         assert "#FF2BD6" not in src and "#ff2bd6" not in src, f"neon magenta remains in {rel}"
         assert "#8B5CF6" not in src and "#8b5cf6" not in src, f"neon violet remains in {rel}"
-        assert "#111214" in src, f"missing Calm-Obsidian --bg #111214 in {rel}"
-        assert ("#16181c" in src or "rgba(22, 24, 28," in src), f"missing Calm-Obsidian surface #16181c in {rel}"
-        assert "#6ea8fe" in src, f"missing Calm-Obsidian accent #6ea8fe in {rel}"
+        low = src.lower()
+        assert ("#07080b" in low or "#111214" in low), f"missing Obsidian --bg (#07080b/#111214) in {rel}"
+        assert ("#0c0e13" in low or "#16181c" in low or "rgba(22, 24, 28," in low), f"missing Obsidian surface (#0c0e13/#16181c) in {rel}"
+        assert ("#38bdf8" in low or "#6ea8fe" in low), f"missing Obsidian accent (#38bdf8/#6ea8fe) in {rel}"
 
     # Verify all 10 flagship apps render cleanly with calm-obsidian & window controls
     apps_mod = _load("test_flagship_apps_mod", "awnix_agent_apps.py")
