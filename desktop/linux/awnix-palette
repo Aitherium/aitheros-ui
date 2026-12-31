@@ -1400,16 +1400,29 @@ def extract_shortcut_and_clean_copy(title: str, subtitle: str = "") -> Tuple[str
     return disp_title, disp_sub, kbd
 
 
-def build_empty_state_actions(term: str) -> List[Dict[str, str]]:
-    """Return helpful keyboard-selectable fallback actions when no catalog item matches."""
+def build_empty_state_actions(term: str, *, os_tier: Optional[str] = None, home: Optional[Path] = None) -> List[Dict[str, str]]:
+    """Return helpful tier-aware keyboard-selectable fallback actions when no catalog item matches."""
     q = (term or "").strip()
     if not q:
         return []
-    return [
+    ab = _a30_search_bridge_mod()
+    caps = (
+        ab.get_tier_capabilities(os_tier, home=home)
+        if ab is not None
+        else {"tier": "aitheros", "opencopilot": True, "a30_specialists": False, "all_unlocked": False}
+    )
+    if caps.get("a30_specialists"):
+        ask_sub = "Search AitherSearch locally first ($0), with 1-click a30.sh 5-specialist escalation"
+    elif caps.get("opencopilot"):
+        ask_sub = "Search AitherSearch locally ($0) or continue in openCopilot"
+    else:
+        ask_sub = "Ask Hearth & local AitherSearch ($0) in plain English"
+
+    actions: List[Dict[str, str]] = [
         {
             "id": "fallback:ask",
             "title": f"Ask Aither: {q}",
-            "subtitle": "Send this query to your local Aither assistant with active context",
+            "subtitle": ask_sub,
             "badge": "ASK",
             "kind": "fallback-ask",
             "term": q,
@@ -1422,15 +1435,18 @@ def build_empty_state_actions(term: str) -> List[Dict[str, str]]:
             "kind": "fallback-files",
             "term": q,
         },
-        {
+    ]
+    # Keep HomeOS (Tier 1) calm & family-safe; unlock shell command fallback from AitherOS (Tier 2+) upward
+    if caps.get("opencopilot") or caps.get("tier") != "hearth":
+        actions.append({
             "id": "fallback:cmd",
             "title": f"Run “{q}” in AitherShell",
             "subtitle": "Execute directly as a shell command (> prefix)",
             "badge": "CMD",
             "kind": "fallback-cmd",
             "term": q,
-        },
-    ]
+        })
+    return actions
 
 
 def _is_reduce_motion_enabled(home: Optional[Path] = None) -> bool:
@@ -1858,6 +1874,96 @@ def build_palette_css(pal: Optional[Dict[str, str]] = None, *, reduce_motion: bo
         color: {p['fg']};
         font-family: "JetBrains Mono", monospace;
         font-size: 12px;
+    }}
+    .obsidian-answer-card {{
+        background-color: {p['surface']};
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-top: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 12px;
+        padding: 12px 14px;
+        margin: 8px 12px;
+    }}
+    .answer-badge {{
+        background-color: {ar12};
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 6px;
+        padding: 2px 7px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }}
+    .answer-title {{
+        color: {p['fg']};
+        font-size: 12.5px;
+        font-weight: 600;
+    }}
+    .answer-meta {{
+        color: {p['muted']};
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+    }}
+    .answer-body {{
+        color: {p['fg']};
+        font-size: 12.5px;
+    }}
+    button.answer-cit-btn {{
+        background-color: rgba(255, 255, 255, 0.04);
+        background-image: none;
+        box-shadow: none;
+        color: #CBD5E1;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 8px;
+        padding: 4px 9px;
+        min-height: 24px;
+        font-size: 11px;
+        transition: {trans};
+    }}
+    button.answer-cit-btn:hover {{
+        background-color: {p['elevated']};
+        border-color: {ar42};
+        color: {p['fg']};
+    }}
+    button.answer-cit-btn:focus-visible {{
+        outline: 2px solid {p['accent']};
+    }}
+    button.answer-spec-pill {{
+        background-color: rgba(255, 255, 255, 0.04);
+        background-image: none;
+        box-shadow: none;
+        color: {p['muted']};
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 6px;
+        padding: 3px 8px;
+        min-height: 24px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 600;
+        transition: {trans};
+    }}
+    button.answer-spec-pill:hover {{
+        background-color: {p['elevated']};
+        border-color: rgba(255, 255, 255, 0.20);
+        color: {p['fg']};
+    }}
+    button.answer-spec-pill-active {{
+        background-color: {ar12};
+        background-image: none;
+        box-shadow: none;
+        color: {p['accent']};
+        border: 1px solid {ar42};
+        border-radius: 6px;
+        padding: 3px 8px;
+        min-height: 24px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 10px;
+        font-weight: 700;
+        transition: {trans};
+    }}
+    button.answer-spec-pill:focus-visible,
+    button.answer-spec-pill-active:focus-visible {{
+        outline: 2px solid {p['accent']};
     }}
     .obsidian-foot {{
         background-color: {p['base']};
@@ -3123,6 +3229,150 @@ def ask_local_model(
         return (msg.get("content") or "").strip() or "(empty reply)"
     except (urllib.error.URLError, OSError, ValueError, TimeoutError) as exc:
         return f"Local model ({model_id}) did not answer ({exc}). Use Super+A for awsh."
+
+
+_A30_BRIDGE_MOD: Any = None
+_A30_BRIDGE_TRIED = False
+
+
+def _a30_search_bridge_mod() -> Any:
+    """Lazy-load sibling awnix_a30_search_bridge.py without impacting launcher startup."""
+    global _A30_BRIDGE_MOD, _A30_BRIDGE_TRIED
+    if _A30_BRIDGE_TRIED:
+        return _A30_BRIDGE_MOD
+    _A30_BRIDGE_TRIED = True
+    try:
+        sdir = str(Path(__file__).resolve().parent)
+        if sdir not in sys.path:
+            sys.path.insert(0, sdir)
+        lbin = str(Path.home() / ".local" / "bin")
+        if lbin not in sys.path:
+            sys.path.append(lbin)
+        import awnix_a30_search_bridge as _ab  # type: ignore[import-not-found]
+        _A30_BRIDGE_MOD = _ab
+    except Exception:
+        _A30_BRIDGE_MOD = None
+    return _A30_BRIDGE_MOD
+
+
+def ask_aither_inline(
+    prompt: str,
+    *,
+    specialist: Optional[str] = None,
+    escalate_to_a30: bool = False,
+    mode: str = "unified",
+    os_tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    bridge_mod: Any = None,
+    local_model_fn: Optional[Callable[..., str]] = None,
+) -> Dict[str, Any]:
+    """Tier-aware local-first AitherSearch + 1-click a30.sh 5-Specialist inline Ask handler.
+
+    Enforces the canonical 4-Tier OS Capability Ladder:
+      - Tier 1 (HomeOS / hearth): calm Hearth + local AitherSearch ($0) only.
+      - Tier 2 (AitherOS / aitheros): HomeOS + openCopilot.dev integration.
+      - Tier 3 (UprizeOS / uprizeos): AitherOS + Hydra Business + a30.sh 5-Specialists.
+      - Tier 4 (FAIRIES / fairies): All unlocked.
+    Never leaks raw `:port` strings in display labels.
+    """
+    q = str(prompt or "").strip()
+    ab = bridge_mod if bridge_mod is not None else _a30_search_bridge_mod()
+    tier_caps = (
+        ab.get_tier_capabilities(os_tier, home=home)
+        if ab is not None
+        else {
+            "tier": str(os_tier or "aitheros"),
+            "label": "AitherOS",
+            "hearth_openaw": True,
+            "aithersearch_local": True,
+            "opencopilot": True,
+            "hydra_business": False,
+            "a30_specialists": False,
+            "fairies_cluster": False,
+            "all_unlocked": False,
+        }
+    )
+    a30_unlocked = bool(tier_caps.get("a30_specialists"))
+
+    if not q:
+        return {
+            "ok": False,
+            "engine": "offline_fallback",
+            "badge": "ASK",
+            "tier": tier_caps["tier"],
+            "tier_label": tier_caps["label"],
+            "tier_capabilities": tier_caps,
+            "show_a30_specialists": a30_unlocked,
+            "header": "Ask AitherSearch",
+            "status_label": "Enter a question",
+            "body": (
+                "Type a question after ? to search locally or escalate to an a30.sh specialist."
+                if a30_unlocked
+                else "Type a question after ? to search locally with AitherSearch ($0)."
+            ),
+            "citations": [],
+            "footer": f"{tier_caps['label']} · Local-first search",
+            "specialist": None,
+            "recommended_specialist": "lyra" if a30_unlocked else None,
+            "escalate_url": "https://a30.sh/?from=awnix" if a30_unlocked else "",
+            "plain_text": "Type a question after ? to search locally with AitherSearch.",
+        }
+
+    if ab is not None:
+        explicit_spec, _ = ab.parse_specialist_prefix(q)
+        want_a30 = bool(
+            a30_unlocked
+            and (
+                escalate_to_a30
+                or (specialist and str(specialist).lower() != "auto")
+                or explicit_spec
+            )
+        )
+        res = ab.ask_unified(
+            q,
+            mode=mode,
+            specialist=(specialist or explicit_spec) if a30_unlocked else None,
+            escalate_to_a30=want_a30,
+            allow_fallback_a30=want_a30,
+            limit=5,
+            home=home,
+        )
+        if res.get("ok") or want_a30:
+            return ab.format_cited_answer_card(res, max_citations=4, os_tier=tier_caps["tier"], home=home)
+
+    # Graceful fallback to local model when local AitherSearch is offline
+    ask_fn = local_model_fn or ask_local_model
+    rec_spec = ab.recommend_specialist(q) if (ab is not None and a30_unlocked) else None
+    esc_url = (
+        ab.build_a30_escalate_url(q, rec_spec)
+        if (ab is not None and a30_unlocked)
+        else ""
+    )
+    raw_ans = _scrub_display_noise(str(ask_fn(q, home=home) or ""), strip_keywords=False)
+    return {
+        "ok": bool(raw_ans and "did not answer" not in raw_ans.lower()),
+        "engine": "local_model",
+        "badge": f"{tier_caps['label'].upper()} · LOCAL",
+        "tier": tier_caps["tier"],
+        "tier_label": tier_caps["label"],
+        "tier_capabilities": tier_caps,
+        "show_a30_specialists": a30_unlocked,
+        "header": "HomeOS Assistant" if tier_caps["tier"] == "hearth" else "Aither Local Assistant",
+        "status_label": "Local Model Fallback",
+        "body": raw_ans or "Local search and assistant are offline.",
+        "citations": [],
+        "footer": (
+            f"{tier_caps['label']} · Escalate to a30.sh for live specialist citations"
+            if a30_unlocked
+            else f"{tier_caps['label']} · Local-only private mode ($0)"
+        ),
+        "specialist": None,
+        "recommended_specialist": rec_spec,
+        "escalate_url": esc_url,
+        "auth_required": False,
+        "signin_url": "",
+        "plain_text": raw_ans,
+    }
 
 
 def drive_with_context(
@@ -4428,6 +4678,169 @@ def _run_gtk(
         output_lbl.set_visible(False)
         card.append(output_lbl)
 
+        answer_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        answer_card.add_css_class("obsidian-answer-card")
+        answer_card.set_visible(False)
+        card.append(answer_card)
+
+        def _clear_answer_card() -> None:
+            while True:
+                ch = answer_card.get_first_child()
+                if ch is None:
+                    break
+                answer_card.remove(ch)
+            answer_card.set_visible(False)
+
+        def _open_external_url(url: str) -> None:
+            safe_u = str(url or "").strip()
+            if not safe_u.startswith(("http://", "https://")):
+                return
+            lbin = Path.home() / ".local" / "bin"
+            opener = str(lbin / "awnix-open-browser") if (lbin / "awnix-open-browser").is_file() else (shutil.which("xdg-open") or "xdg-open")
+            try:
+                subprocess.Popen(
+                    [opener, safe_u],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+
+        def _render_answer_card(card_doc: Dict[str, Any], query_text: str) -> None:
+            _clear_answer_card()
+            output_lbl.set_visible(False)
+
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            badge = Gtk.Label(label=str(card_doc.get("badge") or "LOCAL · $0"))
+            badge.add_css_class("answer-badge")
+            top_row.append(badge)
+
+            hdr = Gtk.Label(label=str(card_doc.get("header") or "AitherSearch"), xalign=0.0)
+            hdr.add_css_class("answer-title")
+            hdr.set_hexpand(True)
+            top_row.append(hdr)
+
+            copy_btn = Gtk.Button(label="Copy")
+            copy_btn.add_css_class("answer-spec-pill")
+            copy_btn.set_tooltip_text("Copy answer & citations to clipboard")
+            copy_btn.connect(
+                "clicked",
+                lambda _b, txt=str(card_doc.get("plain_text") or card_doc.get("body") or ""): _copy_to_clipboard_and_paste(txt, auto_paste=False),
+            )
+            top_row.append(copy_btn)
+
+            close_ans = Gtk.Button(label="✕")
+            close_ans.add_css_class("answer-spec-pill")
+            close_ans.set_tooltip_text("Hide answer card")
+            close_ans.connect("clicked", lambda _b: _clear_answer_card())
+            top_row.append(close_ans)
+            answer_card.append(top_row)
+
+            body_lbl = Gtk.Label(label=str(card_doc.get("body") or ""), xalign=0.0)
+            body_lbl.add_css_class("answer-body")
+            body_lbl.set_wrap(True)
+            body_lbl.set_selectable(True)
+            answer_card.append(body_lbl)
+
+            cits = card_doc.get("citations") if isinstance(card_doc.get("citations"), list) else []
+            if cits:
+                cit_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                for cit in cits[:4]:
+                    c_url = str(cit.get("url") or "")
+                    c_lbl = str(cit.get("label") or cit.get("title") or c_url)
+                    cbtn = Gtk.Button(label=c_lbl)
+                    cbtn.add_css_class("answer-cit-btn")
+                    cbtn.set_halign(Gtk.Align.START)
+                    cbtn.set_tooltip_text(c_url)
+                    cbtn.connect("clicked", lambda _b, u=c_url: (_open_external_url(u), _dismiss()))
+                    cit_box.append(cbtn)
+                answer_card.append(cit_box)
+
+            # 1-Click a30.sh 5-Specialist Escalation Bar (unlocked on Tier 3 UprizeOS & Tier 4 Fairies)
+            if card_doc.get("show_a30_specialists"):
+                spec_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                esc_lbl = Gtk.Label(label="a30.sh:", xalign=0.0)
+                esc_lbl.add_css_class("answer-meta")
+                spec_row.append(esc_lbl)
+                ab = _a30_search_bridge_mod()
+                specs = (
+                    list(ab.A30_CORE_SPECIALISTS)
+                    if ab is not None
+                    else [
+                        {"id": "plutus", "name": "Plutus", "title": "Markets"},
+                        {"id": "themis", "name": "Themis", "title": "Law"},
+                        {"id": "lyra", "name": "Lyra", "title": "Research"},
+                        {"id": "hera", "name": "Hera", "title": "News"},
+                        {"id": "vera", "name": "Vera", "title": "Specs"},
+                    ]
+                )
+                active_spec = str(card_doc.get("specialist") or card_doc.get("recommended_specialist") or "lyra")
+                for sp in specs:
+                    sid = str(sp["id"])
+                    sbtn = Gtk.Button(label=str(sp["name"]))
+                    sbtn.add_css_class("answer-spec-pill-active" if sid == active_spec else "answer-spec-pill")
+                    sbtn.set_tooltip_text(f"Escalate to {sp['name']} ({sp['title']}) on a30.sh")
+                    sbtn.connect(
+                        "clicked",
+                        lambda _b, s=sid, q=query_text: _run_inline_ask(q, specialist=s, escalate_to_a30=True),
+                    )
+                    spec_row.append(sbtn)
+
+                esc_url = str(card_doc.get("escalate_url") or "")
+                if esc_url:
+                    open_a30 = Gtk.Button(label="Open a30.sh ↗")
+                    open_a30.add_css_class("answer-spec-pill")
+                    open_a30.set_tooltip_text("Continue full expedition in browser on a30.sh")
+                    open_a30.connect("clicked", lambda _b, u=esc_url: (_open_external_url(u), _dismiss()))
+                    spec_row.append(open_a30)
+                answer_card.append(spec_row)
+
+            meta_txt = str(card_doc.get("footer") or "")
+            if meta_txt:
+                meta_lbl = Gtk.Label(label=meta_txt, xalign=0.0)
+                meta_lbl.add_css_class("answer-meta")
+                answer_card.append(meta_lbl)
+
+            answer_card.set_visible(True)
+
+        def _run_inline_ask(
+            q_term: str,
+            *,
+            specialist: Optional[str] = None,
+            escalate_to_a30: bool = False,
+        ) -> None:
+            q_clean = str(q_term or "").strip()
+            if not q_clean:
+                return
+            async_op_gen[0] += 1
+            my_op = async_op_gen[0]
+            _clear_answer_card()
+            wait_msg = (
+                f"Escalating to {str(specialist).title()} on a30.sh…"
+                if (escalate_to_a30 and specialist and specialist != "auto")
+                else ("Asking a30.sh specialist…" if escalate_to_a30 else "Searching AitherSearch locally…")
+            )
+            output_lbl.set_text(wait_msg)
+            output_lbl.set_visible(True)
+
+            def _ask_worker() -> None:
+                card_doc = ask_aither_inline(
+                    q_clean,
+                    specialist=specialist,
+                    escalate_to_a30=escalate_to_a30,
+                )
+
+                def _apply_card() -> bool:
+                    if async_op_gen[0] == my_op and win.get_visible():
+                        _render_answer_card(card_doc, q_clean)
+                    return False
+
+                GLib.idle_add(_apply_card)
+
+            threading.Thread(target=_ask_worker, daemon=True).start()
+
         foot = Gtk.Label(
             label="↑↓ / Ctrl+N,P navigate  ·  Enter run  ·  Tab wheel  ·  Ctrl+U clear  ·  Esc close"
         )
@@ -4657,7 +5070,7 @@ def _run_gtk(
             if mode in ("command", "ask", "drive", "spirit"):
                 prompt_hint = {
                     "command": f"Run `{term or '...'}` in AitherShell",
-                    "ask": f"Ask Aither (with active context): {term or '...'}",
+                    "ask": f"Ask AitherSearch (local-first): {term or '...'}",
                     "drive": f"Act on screen via awdive: {term or '...'}",
                     "spirit": f"Send to Spirit / awsh: {term or '...'}",
                 }[mode]
@@ -4679,6 +5092,35 @@ def _run_gtk(
                 listbox.append(r)
                 row_actions.append({"kind": "prefix", "mode": mode, "term": term})
                 listbox.select_row(r)
+                if mode == "ask" and term:
+                    ab = _a30_search_bridge_mod()
+                    tier_caps = ab.get_tier_capabilities() if ab is not None else {"a30_specialists": False}
+                    if tier_caps.get("a30_specialists"):
+                        rec_sid = ab.recommend_specialist(term) if ab is not None else "lyra"
+                        rec_meta = (
+                            ab.SPECIALISTS_BY_ID.get(rec_sid, ab.SPECIALISTS_BY_ID["lyra"])
+                            if ab is not None
+                            else {"id": "lyra", "name": "Lyra", "title": "Deep Research & Science"}
+                        )
+                        r2 = Gtk.ListBoxRow()
+                        r2.add_css_class("palette-row")
+                        h2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                        b2 = Gtk.Label(label="a30.sh", xalign=0.5)
+                        b2.add_css_class("row-badge-rolodex")
+                        b2.set_valign(Gtk.Align.CENTER)
+                        v2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                        v2.set_hexpand(True)
+                        t2 = Gtk.Label(label=f"Ask {rec_meta['name']} on a30.sh: {term}", xalign=0.0)
+                        t2.add_css_class("row-title")
+                        s2 = Gtk.Label(label=f"5-Specialist A2A escalation · {rec_meta['title']}", xalign=0.0)
+                        s2.add_css_class("row-sub")
+                        v2.append(t2)
+                        v2.append(s2)
+                        h2.append(b2)
+                        h2.append(v2)
+                        r2.set_child(h2)
+                        listbox.append(r2)
+                        row_actions.append({"kind": "prefix-a30", "specialist": rec_sid, "term": term})
                 return
 
             if mode == "calc":
@@ -4860,24 +5302,9 @@ def _run_gtk(
                 run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --cmd {shlex.quote(act['term'])}"})
                 _dismiss()
             elif act["kind"] == "fallback-ask":
-                async_op_gen[0] += 1
-                my_op = async_op_gen[0]
-                q_term = act["term"]
-                output_lbl.set_text("Asking Aither…")
-                output_lbl.set_visible(True)
-
-                def _fb_ask_worker() -> None:
-                    ans = ask_local_model(q_term)
-
-                    def _apply_fb() -> bool:
-                        if async_op_gen[0] == my_op and win.get_visible():
-                            output_lbl.set_text(ans)
-                            output_lbl.set_visible(True)
-                        return False
-
-                    GLib.idle_add(_apply_fb)
-
-                threading.Thread(target=_fb_ask_worker, daemon=True).start()
+                _run_inline_ask(act["term"], escalate_to_a30=False)
+            elif act["kind"] == "prefix-a30":
+                _run_inline_ask(act["term"], specialist=act.get("specialist"), escalate_to_a30=True)
             elif act["kind"] == "calc":
                 res = act["res"]
                 if res.get("ok"):
@@ -4926,23 +5353,7 @@ def _run_gtk(
                     run_item({"dispatch": "exec", "cmd": f"~/.local/bin/awdesk terminal --awsh --cmd {shlex.quote(term)}"})
                     _dismiss()
                 elif mode == "ask":
-                    async_op_gen[0] += 1
-                    my_op = async_op_gen[0]
-                    output_lbl.set_text("Asking Aither…")
-                    output_lbl.set_visible(True)
-
-                    def worker() -> None:
-                        ans = ask_local_model(term)
-
-                        def _apply_ans() -> bool:
-                            if async_op_gen[0] == my_op and win.get_visible():
-                                output_lbl.set_text(ans)
-                                output_lbl.set_visible(True)
-                            return False
-
-                        GLib.idle_add(_apply_ans)
-
-                    threading.Thread(target=worker, daemon=True).start()
+                    _run_inline_ask(term, escalate_to_a30=False)
                 elif mode == "drive":
                     async_op_gen[0] += 1
                     my_op = async_op_gen[0]
@@ -6703,6 +7114,7 @@ def _run_gtk(
                     entry.set_text("")
                     output_lbl.set_text("")
                     output_lbl.set_visible(False)
+                    _clear_answer_card()
                     entry.grab_focus()
                     return True
                 if page == "clipboard":
@@ -6860,6 +7272,7 @@ def _run_gtk(
             if output_lbl.get_visible():
                 output_lbl.set_text("")
                 output_lbl.set_visible(False)
+            _clear_answer_card()
             if clear_entries:
                 if entry.get_text():
                     entry.set_text("")

@@ -331,7 +331,7 @@ def test_control_center_css_radii_focus_and_plain_english_ui():
 def test_settings_sections_plain_english_and_safe_reset_to_defaults(tmp_path):
     st = _load_script("awnix_settings_polish_mod", LINUX_DIR / "awnix-settings")
 
-    assert len(st.SETTINGS_SECTIONS) == 7
+    assert len(st.SETTINGS_SECTIONS) == 8
     assert st.normalize_settings_section("care") == "care"
     assert st.normalize_settings_section("calm") == "care"
     assert st.normalize_settings_section("theme") == "appearance"
@@ -340,6 +340,8 @@ def test_settings_sections_plain_english_and_safe_reset_to_defaults(tmp_path):
     assert st.normalize_settings_section("battery") == "power"
     assert st.normalize_settings_section("security") == "privacy"
     assert st.normalize_settings_section("aither") == "workspace"
+    assert st.normalize_settings_section("updates") == "updates"
+    assert st.normalize_settings_section("awpack") == "updates"
     assert st.normalize_settings_section("unknown-section") == "care"
 
     # Plain-English descriptions: no raw CLI flags or port numbers

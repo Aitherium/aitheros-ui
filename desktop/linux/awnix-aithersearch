@@ -36,6 +36,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
 _here_dir = Path(__file__).resolve().parent
 _local_bin_dir = Path.home() / ".local" / "bin"
 if _here_dir.is_dir() and str(_here_dir) not in sys.path:
@@ -46,6 +48,10 @@ try:
     import awnix_win_controls as _wc  # type: ignore
 except Exception:
     _wc = None  # type: ignore[assignment]
+try:
+    import awnix_a30_search_bridge as _a30_bridge  # type: ignore
+except Exception:
+    _a30_bridge = None  # type: ignore[assignment]
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8114
@@ -526,6 +532,83 @@ class LocalSearchEngine:
 
         return response
 
+    def recall(self, query: str, *, limit: int = 8) -> Dict[str, Any]:
+        """Fast local recall across in-memory search history and local AitherNexus memory."""
+        q = (query or "").strip()
+        if not q:
+            raise ValueError("query must not be empty")
+        if len(q) > QUERY_MAX_CHARS:
+            raise ValueError(f"query is {len(q)} chars (max {QUERY_MAX_CHARS})")
+        lim = max(1, min(25, int(limit or 8)))
+        t0 = time.perf_counter()
+        rows: List[Dict[str, Any]] = []
+        used_providers: List[str] = []
+
+        if self.offline_mode:
+            rows.append(
+                {
+                    "title": f"{q} — Local Memory Recall",
+                    "url": f"https://aithersearch.test/recall?q={urllib.parse.quote_plus(q)}",
+                    "snippet": f"Offline local recall match for {q} from AitherSearch cache.",
+                    "source": "recall",
+                    "score": 0.94,
+                }
+            )
+            used_providers.append("recall")
+        else:
+            q_low = q.lower()
+            tokens = [tok for tok in re.split(r"\W+", q_low) if len(tok) >= 2]
+            with self._lock:
+                cached_vals = list(self._cache.values())
+            for _ts, doc in cached_vals:
+                for item in (doc.get("results") or []):
+                    hay = f"{item.get('title', '')} {item.get('snippet', '')}".lower()
+                    if q_low in hay or (tokens and all(tok in hay for tok in tokens[:3])):
+                        rows.append(dict(item))
+                        if len(rows) >= lim:
+                            break
+                if len(rows) >= lim:
+                    break
+            if rows:
+                used_providers.append("cache")
+            if len(rows) < lim:
+                nex = _search_local_nexus(q, limit=lim, nexus_url=self.nexus_url)
+                if nex:
+                    rows.extend(nex)
+                    used_providers.append("nexus")
+
+        deduped: List[Dict[str, Any]] = []
+        seen_urls = set()
+        for row in rows:
+            u = str(row.get("url") or "")
+            if not u or u in seen_urls:
+                continue
+            seen_urls.add(u)
+            deduped.append(row)
+            if len(deduped) >= lim:
+                break
+
+        citations = [r["url"] for r in deduped if str(r.get("url", "")).startswith(("http://", "https://"))]
+        answer = None
+        if deduped:
+            bullets = [
+                f"[{idx}] {r['title']}: {r.get('snippet') or r['title']} ({r['url']})"
+                for idx, r in enumerate(deduped[:4], 1)
+            ]
+            answer = f"Local recall for '{q}':\n" + "\n".join(bullets)
+        return {
+            "ok": True,
+            "query": q,
+            "mode": "recall",
+            "provider": "+".join(used_providers) if used_providers else "recall",
+            "answer": answer,
+            "results": deduped,
+            "citations": citations,
+            "cached": False,
+            "search_time_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "total_results": len(deduped),
+        }
+
     def fetch_url(self, url: str, *, timeout: float = 15.0) -> Dict[str, Any]:
         u = (url or "").strip()
         if not u.startswith(("http://", "https://")):
@@ -740,6 +823,14 @@ def _make_handler(engine: LocalSearchEngine):
             if path == "/stats":
                 self._send_json(200, engine.stats_info())
                 return
+            if path == "/a30/specialists":
+                specs = (
+                    [dict(s) for s in _a30_bridge.A30_CORE_SPECIALISTS]
+                    if _a30_bridge is not None
+                    else []
+                )
+                self._send_json(200, {"ok": True, "specialists": specs, "portal": "https://a30.sh"})
+                return
             self._send_json(404, {"detail": f"not found: {path}"})
 
         do_HEAD = do_GET
@@ -753,6 +844,32 @@ def _make_handler(engine: LocalSearchEngine):
                 return
 
             try:
+                if path == "/search/recall":
+                    out = engine.recall(
+                        str(body.get("query") or body.get("q") or ""),
+                        limit=self._safe_int(body.get("limit"), 8, min_val=1, max_val=25, field="limit"),
+                    )
+                    self._send_json(200, out)
+                    return
+
+                if path == "/a30/ask":
+                    if _a30_bridge is None:
+                        self._send_json(503, {"ok": False, "error": "a30_search_bridge_unavailable"})
+                        return
+                    q_txt = str(body.get("query") or body.get("q") or "").strip()
+                    if not q_txt:
+                        self._send_json(400, {"ok": False, "error": "query_required"})
+                        return
+                    res = _a30_bridge.ask_a30_specialist(
+                        q_txt,
+                        specialist=body.get("specialist"),
+                        mode=str(body.get("mode") or "quick"),
+                        force=bool(body.get("force", False)),
+                    )
+                    res["card"] = _a30_bridge.format_cited_answer_card(res)
+                    self._send_json(200, res)
+                    return
+
                 if path in ("/search", "/search/quick", "/search/deep", "/v1/unified"):
                     mode = body.get("mode") or "quick"
                     if path == "/search/quick":
@@ -913,10 +1030,26 @@ def run_self_test() -> int:
         if st != 200 or not prov.get("providers"):
             failures.append(f"GET /providers failed: {st} {prov}")
 
-        for ep in ("/search", "/search/quick", "/search/deep", "/v1/unified"):
+        for ep in ("/search", "/search/quick", "/search/deep", "/v1/unified", "/search/recall"):
             st, res = req("POST", ep, {"query": "AitherOS", "limit": 3, "include_answer": True})
             if st != 200 or not res.get("results") or res.get("query") != "AitherOS":
                 failures.append(f"POST {ep} failed: {st} {res}")
+
+        st, sp = req("GET", "/a30/specialists")
+        if st != 200 or len(sp.get("specialists") or []) != 5:
+            failures.append(f"GET /a30/specialists failed: {st} {sp}")
+
+        if _a30_bridge is not None:
+            _a30_bridge.clear_caches()
+            b_res = _a30_bridge.ask_unified(
+                "AitherOS architecture",
+                mode="unified",
+                base_url=f"http://127.0.0.1:{port}",
+                allow_fallback_a30=False,
+                force=True,
+            )
+            if not b_res.get("ok") or b_res.get("engine") != "aithersearch_local":
+                failures.append(f"bridge ask_unified local-first failed: {b_res}")
 
         st, bad = req("POST", "/search", {"query": "   "})
         if st != 400:
@@ -952,10 +1085,42 @@ def run_self_test() -> int:
     return 0
 
 
+def run_ask_cli(
+    query: str,
+    *,
+    mode: str = "unified",
+    specialist: Optional[str] = None,
+    escalate_to_a30: bool = False,
+    base_url: Optional[str] = None,
+    as_json: bool = False,
+) -> int:
+    """Run local-first AitherSearch + optional a30.sh 5-Specialist A2A query from CLI."""
+    if _a30_bridge is None:
+        err = {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        print(json.dumps(err, indent=2) if as_json else err["error"], file=sys.stderr)
+        return 1
+    res = _a30_bridge.ask_unified(
+        query,
+        mode=mode,
+        specialist=specialist,
+        escalate_to_a30=escalate_to_a30,
+        base_url=base_url,
+    )
+    card = _a30_bridge.format_cited_answer_card(res)
+    res["card"] = card
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(card["plain_text"])
+        if card.get("escalate_url"):
+            print(f"\nContinue on a30.sh: {card['escalate_url']}")
+    return 0 if res.get("ok") else 2
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="awnix-aithersearch",
-        description="Local AitherSearch (:8114) service launcher and awfind/awbrowse config bootstrap.",
+        description="Local AitherSearch service launcher, config bootstrap, and a30.sh 5-Specialist CLI.",
     )
     parser.add_argument("--host", default=os.environ.get("AITHER_SEARCH_HOST", DEFAULT_HOST))
     parser.add_argument("--port", type=int, default=int(os.environ.get("AITHER_SEARCH_PORT", str(DEFAULT_PORT))))
@@ -965,11 +1130,46 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--bootstrap-config", action="store_true", help="Idempotently write awfind.json & awbrowse.json")
     parser.add_argument("--force-config", action="store_true", help="Overwrite existing configs during --bootstrap-config")
     parser.add_argument("--standalone", action="store_true", help="Force pure-stdlib keyless local server")
+    parser.add_argument("--ask", default=None, help="Ask a local-first AitherSearch question (optional --specialist / --a30)")
+    parser.add_argument(
+        "--mode",
+        choices=("unified", "quick", "deep", "recall"),
+        default="unified",
+        help="Search mode for --ask (default: unified)",
+    )
+    parser.add_argument(
+        "--specialist",
+        choices=("auto", "plutus", "themis", "lyra", "hera", "vera", "council"),
+        default=None,
+        help="Route --ask to an a30.sh specialist (Plutus, Themis, Lyra, Hera, Vera)",
+    )
+    parser.add_argument("--a30", action="store_true", help="Escalate --ask directly to a30.sh specialists")
+    parser.add_argument("--specialists", action="store_true", help="List the 5 canonical a30.sh specialists")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output for --ask / --specialists")
     parser.add_argument("--self-test", action="store_true", help="Run offline self-test")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+
+    if args.specialists:
+        specs = [dict(s) for s in _a30_bridge.A30_CORE_SPECIALISTS] if _a30_bridge is not None else []
+        if args.json:
+            print(json.dumps({"ok": True, "specialists": specs, "portal": "https://a30.sh"}, indent=2))
+        else:
+            for s in specs:
+                print(f"[{s['badge']}] {s['name']} — {s['title']}: {s['tagline']}")
+        return 0
+
+    if args.ask is not None:
+        return run_ask_cli(
+            args.ask,
+            mode=args.mode,
+            specialist=args.specialist,
+            escalate_to_a30=bool(args.a30 or (args.specialist and args.specialist != "auto")),
+            base_url=f"http://{args.host}:{args.port}",
+            as_json=args.json,
+        )
 
     if args.bootstrap_config:
         res = bootstrap_configs(

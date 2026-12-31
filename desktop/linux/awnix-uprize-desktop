@@ -1689,6 +1689,8 @@ OCCUPYSAAS_MODULE = "awnix_occupysaas_suite"
 SERVER_MANAGER_MODULE = "awnix_server_manager"
 HYDRA_A2A_MODULE = "awnix_hydra_a2a"
 PLATFORM_BRIDGE_MODULE = "awnix_platform_bridge"
+A30_SEARCH_BRIDGE_MODULE = "awnix_a30_search_bridge"
+AWPACK_MODULE = "awnix_awpack_manager"
 PLATFORM_API_PREFIXES = (
     "/api/extensions",
     "/api/posture",
@@ -1699,6 +1701,13 @@ PLATFORM_API_PREFIXES = (
     "/api/server/",
     "/api/hydra/",
     "/api/search/",
+    "/api/aithersearch/",
+    "/api/a30/",
+    "/api/tier/",
+    "/api/trinity/",
+    "/api/opencopilot/",
+    "/api/awpack/",
+    "/api/awcode/",
     "/api/research/",
     "/api/browse",
     "/api/awm/",
@@ -2615,6 +2624,135 @@ def _platform_route_m4_m5(
                 return 200, s_doc
         return code, doc
 
+    # ── Wave 3 Pillar 1: Native AitherSearch (:8114) + a30.sh 5-Specialist A2A Bridge + 4-Tier Ladder ──
+    if path == "/api/tier/capabilities" and m == "GET":
+        req_tier = _clean_str((query.get("tier") or [""])[0], 32)
+        s_bridge = _load_a30_search_bridge()
+        try:
+            import awnix_tier_profiles as _atp  # type: ignore
+            active_info = _atp.read_active_tier()
+            active_tier = active_info["tier"]
+            eff_tier = _atp.normalize_tier_id(req_tier, default=active_tier) if req_tier else active_tier
+            caps = _atp.get_tier_capabilities(eff_tier)
+            ladder = copy.deepcopy(_atp.TIER_CAPABILITIES) if "copy" in globals() else dict(_atp.TIER_CAPABILITIES)
+            order = list(_atp.CANONICAL_TIER_ORDER)
+        except Exception:
+            if s_bridge is None:
+                return 503, {"ok": False, "error": "tier_capabilities_unavailable"}
+            caps = s_bridge.get_tier_capabilities(req_tier or None)
+            eff_tier = caps["tier"]
+            active_tier = eff_tier
+            ladder = {k: dict(v) for k, v in s_bridge.TIER_CAPABILITIES.items()}
+            order = list(s_bridge.CANONICAL_TIER_ORDER)
+        return 200, {
+            "ok": True,
+            "tier": eff_tier,
+            "active_tier": active_tier,
+            "capabilities": caps,
+            "ladder": ladder,
+            "order": order,
+        }
+
+    if path == "/api/aithersearch/health" and m == "GET":
+        s_bridge = _load_a30_search_bridge()
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        force_q = str((query.get("force") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        return 200, s_bridge.get_search_bridge_health(base_url=AITHERSEARCH_URL, force=force_q)
+
+    if path == "/api/aithersearch/ask" and m == "POST":
+        s_bridge = _load_a30_search_bridge()
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        qtext = _clean_str(body.get("query") or body.get("q"), 512)
+        if not qtext:
+            return 400, {"ok": False, "error": "query_required"}
+        lim_a, err_a = _safe_int_param(body.get("limit"), 6, min_val=1, max_val=25, field="limit")
+        if err_a is not None:
+            return err_a
+        assert lim_a is not None
+        mode_a = _clean_str(body.get("mode") or "unified", 24).lower() or "unified"
+        if mode_a not in ("unified", "quick", "deep", "recall"):
+            mode_a = "unified"
+        req_tier = _clean_str(body.get("tier") or body.get("os_tier"), 32) or None
+        caps = s_bridge.get_tier_capabilities(req_tier)
+        eff_tier = str(caps.get("tier") or "aitheros")
+        a30_unlocked = bool(caps.get("a30_specialists"))
+        escalate_flag = bool(a30_unlocked and body.get("escalate_to_a30", False))
+        allow_fb_a30 = bool(a30_unlocked and body.get("allow_fallback_a30", True))
+        req_spec = _clean_str(body.get("specialist"), 24).lower() or None
+        res = s_bridge.ask_unified(
+            qtext,
+            mode=mode_a,
+            specialist=req_spec if escalate_flag else None,
+            escalate_to_a30=escalate_flag,
+            allow_fallback_a30=allow_fb_a30,
+            limit=lim_a,
+            base_url=AITHERSEARCH_URL,
+            force=bool(body.get("force", False)),
+        )
+        if a30_unlocked and req_spec and req_spec in s_bridge.SPECIALISTS_BY_ID and not res.get("specialist"):
+            res["recommended_specialist"] = req_spec
+        elif not a30_unlocked:
+            res["recommended_specialist"] = None
+            res["escalate_url"] = ""
+        res["tier"] = eff_tier
+        res["tier_capabilities"] = caps
+        res["card"] = s_bridge.format_cited_answer_card(res, os_tier=eff_tier)
+        return 200, res
+
+    if path == "/api/a30/ask" and m == "POST":
+        s_bridge = _load_a30_search_bridge()
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        qtext = _clean_str(body.get("query") or body.get("q"), 512)
+        if not qtext:
+            return 400, {"ok": False, "error": "query_required"}
+        req_tier = _clean_str(body.get("tier") or body.get("os_tier"), 32) or None
+        caps = s_bridge.get_tier_capabilities(req_tier)
+        eff_tier = str(caps.get("tier") or "aitheros")
+        if not caps.get("a30_specialists"):
+            return 403, {
+                "ok": False,
+                "error": "tier_locked",
+                "required_tier": "uprizeos",
+                "tier": eff_tier,
+                "capabilities": caps,
+                "message": "a30.sh 5-Specialist A2A requires Tier 3 UprizeOS or Tier 4 FAIRIES.",
+            }
+        lim_s, err_s = _safe_int_param(body.get("limit"), 6, min_val=1, max_val=25, field="limit")
+        if err_s is not None:
+            return err_s
+        assert lim_s is not None
+        spec_s = _clean_str(body.get("specialist") or "auto", 24).lower() or "auto"
+        mode_s = "deep" if _clean_str(body.get("mode") or "quick", 24).lower() == "deep" else "quick"
+        fallback_local = bool(body.get("fallback_local", True))
+        if fallback_local:
+            res = s_bridge.ask_unified(
+                qtext,
+                mode=mode_s,
+                specialist=spec_s,
+                escalate_to_a30=True,
+                limit=lim_s,
+                base_url=AITHERSEARCH_URL,
+                force=bool(body.get("force", False)),
+            )
+        else:
+            res = s_bridge.ask_a30_specialist(
+                qtext,
+                specialist=spec_s,
+                mode=mode_s,
+                force=bool(body.get("force", False)),
+            )
+        res["tier"] = eff_tier
+        res["tier_capabilities"] = caps
+        res["card"] = s_bridge.format_cited_answer_card(res, os_tier=eff_tier)
+        return 200, res
+
+    # ── Wave 3C: Native awpack Package Manager & AwCode Launcher API (4-Tier Gated) ──
+    if path.startswith("/api/awpack/") or path.startswith("/api/awcode/"):
+        return _dispatch_awpack_and_awcode_routes(m, path, query, body, spawner=spawner)
+
     if path == "/api/research/start" and m == "POST":
         question = _clean_str(body.get("question") or body.get("topic") or body.get("query") or body.get("q"), 500)
         if not question:
@@ -3228,6 +3366,644 @@ def _uprize_deployed_apps(method: str, body: Optional[Dict[str, Any]] = None, *,
 
 _UPRIZE_BRIDGE_MOD: Any = None
 _UPRIZE_BRIDGE_LOCK = threading.Lock()
+_A30_SEARCH_BRIDGE_MOD: Any = None
+_A30_SEARCH_BRIDGE_LOCK = threading.Lock()
+_AWCODE_MOD: Any = None
+_AWCODE_MOD_LOCK = threading.Lock()
+
+_SAFE_AWPACK_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_HOMEOS_SAFE_AWPACK_KINDS = frozenset({"os-image", "ui", "kernel", "bundle"})
+_HOMEOS_SAFE_AWPACK_NAMES = frozenset({"aitheros-ui", "awnix", "awnix-os", "hearth", "homeos"})
+
+
+def _load_awcode_launcher() -> Any:
+    """Lazy-load sibling awnix-awcode executable module (pure stdlib)."""
+    global _AWCODE_MOD
+    with _AWCODE_MOD_LOCK:
+        if _AWCODE_MOD is not None:
+            return _AWCODE_MOD
+        sdir = Path(__file__).resolve().parent
+        for cand in (sdir / "awnix-awcode", Path.home() / ".local" / "bin" / "awnix-awcode"):
+            if not cand.is_file():
+                continue
+            try:
+                loader = importlib.machinery.SourceFileLoader("_awnix_uprize_awcode", str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                _AWCODE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _resolve_awpack_tier(
+    req_tier: str = "",
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """Resolve effective canonical OS tier ('hearth'|'aitheros'|'uprizeos'|'fairies') & capabilities."""
+    active = _read_active_os_tier(home=home)
+    s_bridge = _load_a30_search_bridge()
+    try:
+        import awnix_tier_profiles as _atp  # type: ignore
+
+        if not req_tier:
+            active = str(_atp.read_active_tier(home=home).get("tier") or active)
+        eff = _atp.normalize_tier_id(req_tier, default=active) if req_tier else _atp.normalize_tier_id(active, default="uprizeos")
+        caps = dict(_atp.get_tier_capabilities(eff))
+        return eff, caps
+    except Exception:
+        pass
+    if s_bridge is not None and hasattr(s_bridge, "get_tier_capabilities"):
+        caps = dict(s_bridge.get_tier_capabilities(req_tier or active))
+        return str(caps.get("tier") or active), caps
+    eff = _STAGE_ALIASES.get(str(req_tier or active).strip().lower(), active)
+    stage_map = {"hearth": 1, "aitheros": 2, "uprizeos": 3, "fairies": 4}
+    st = stage_map.get(eff, 3)
+    return eff, {"tier": eff, "stage": st, "opencopilot": st >= 2}
+
+
+def _is_homeos_safe_pkg(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+    name = str(item.get("name") or item.get("package") or item.get("id") or "").strip().lower()
+    base = name.split(":", 1)[-1]
+    return kind in _HOMEOS_SAFE_AWPACK_KINDS or base in _HOMEOS_SAFE_AWPACK_NAMES
+
+
+def _filter_homeos_awpack_payload(doc: Dict[str, Any], tier: str, caps: Dict[str, Any]) -> Dict[str, Any]:
+    """Tier 1 HomeOS stays calm with safe OS/UI update check info only (zero dev aw*/awcode clutter)."""
+    out = dict(doc)
+    pkgs = [p for p in (out.get("packages") or []) if _is_homeos_safe_pkg(p)]
+    ups = [u for u in (out.get("updates") or []) if _is_homeos_safe_pkg(u)]
+    out["packages"] = pkgs
+    out["updates"] = ups
+    out["updates_count"] = len(ups)
+    out["available_updates"] = len(ups)
+    out["total_packages"] = len(pkgs)
+    out["installed_count"] = sum(1 for p in pkgs if isinstance(p, dict) and p.get("installed_version"))
+    out["tier"] = tier
+    out["tier_capabilities"] = caps
+    out["tier_scope"] = "os_ui_only"
+    out["scope_label"] = "Safe OS & UI Updates"
+    out["full_stack_allowed"] = False
+    out["developer_stack_visible"] = False
+    out["awcode_allowed"] = False
+    out["awcode_visible"] = False
+    out["awcode"] = {"installed": False, "allowed": False, "mode": "tier_locked"}
+    out.pop("stack_inventory", None)
+    return out
+
+
+def _awpack_cli_path(home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    local = h / ".local" / "bin" / "awpack"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    hit = shutil.which("awpack")
+    return Path(hit) if hit else None
+
+
+def _awpack_config_path(home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    for cand in (Path("/etc/aither/awpack.yaml"), h / ".config" / "aither" / "awpack.yaml"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _awpack_run_cli_fallback(args: List[str], *, home: Optional[Path] = None, timeout: float = 15.0) -> Tuple[bool, Any, str]:
+    pbin = _awpack_cli_path(home=home)
+    if pbin is None:
+        return False, None, "awpack CLI not installed"
+    cmd = [str(pbin)]
+    cfg = _awpack_config_path(home=home)
+    if cfg is not None:
+        cmd.extend(["--config", str(cfg)])
+    cmd.append("--json")
+    cmd.extend(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as exc:
+        return False, None, str(exc)[:220]
+    out_s = (proc.stdout or "").strip()
+    err_s = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, None, (err_s or out_s or f"awpack exited {proc.returncode}")[:240]
+    try:
+        parsed = json.loads(out_s) if out_s else {}
+    except Exception:
+        parsed = {"raw": out_s}
+    return True, parsed, ""
+
+
+def _awpack_fallback_status(home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    state_p = h / ".aither" / "state" / "awpack-updates.json"
+    snap: Dict[str, Any] = {}
+    try:
+        if state_p.is_file():
+            raw = json.loads(state_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                snap = raw
+    except Exception:
+        snap = {}
+    pbin = _awpack_cli_path(home=h)
+    cfg = _awpack_config_path(home=h)
+    packages = snap.get("packages") if isinstance(snap.get("packages"), list) else []
+    updates = snap.get("updates") if isinstance(snap.get("updates"), list) else []
+    holds = snap.get("holds") if isinstance(snap.get("holds"), (dict, list)) else {}
+    return {
+        "ok": True,
+        "available": pbin is not None,
+        "awpack_installed": pbin is not None,
+        "awpack_bin": str(pbin) if pbin is not None else "",
+        "config_path": str(cfg) if cfg is not None else "",
+        "packages": packages,
+        "updates": updates,
+        "updates_count": len(updates),
+        "available_updates": len(updates),
+        "holds": holds,
+        "checked_at": snap.get("checked_at") or snap.get("updated_at") or "",
+        "repos": snap.get("repos") if isinstance(snap.get("repos"), list) else [],
+        "source": "cache" if snap else "fallback",
+    }
+
+
+def _awpack_fallback_check(*, sync: bool = True, home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    pbin = _awpack_cli_path(home=h)
+    if pbin is None:
+        base = _awpack_fallback_status(home=h)
+        base["error"] = "awpack CLI not installed"
+        return base
+    sync_ok = False
+    sync_err = ""
+    if sync and os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        sync_ok, _sdoc, sync_err = _awpack_run_cli_fallback(["repo", "sync"], home=h, timeout=20.0)
+    ok_l, list_doc, _ = _awpack_run_cli_fallback(["list"], home=h, timeout=10.0)
+    ok_c, chk_doc, err_c = _awpack_run_cli_fallback(["check"], home=h, timeout=10.0)
+    packages = list_doc if isinstance(list_doc, list) else (list_doc.get("packages") if isinstance(list_doc, dict) else [])
+    updates = chk_doc if isinstance(chk_doc, list) else (chk_doc.get("updates") if isinstance(chk_doc, dict) else [])
+    if not isinstance(packages, list):
+        packages = []
+    if not isinstance(updates, list):
+        updates = []
+    res = {
+        "ok": bool(ok_c or ok_l),
+        "available": True,
+        "awpack_installed": True,
+        "awpack_bin": str(pbin),
+        "config_path": str(_awpack_config_path(home=h) or ""),
+        "synced": sync_ok,
+        "sync_error": sync_err,
+        "packages": packages,
+        "updates": updates,
+        "updates_count": len(updates),
+        "available_updates": len(updates),
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": "awpack_cli",
+    }
+    if not res["ok"] and err_c:
+        res["error"] = err_c
+    return res
+
+
+def _awpack_status_with_awcode(
+    doc: Dict[str, Any],
+    *,
+    tier: str,
+    caps: Dict[str, Any],
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if tier == "hearth":
+        return _filter_homeos_awpack_payload(doc, tier, caps)
+    out = dict(doc)
+    out.setdefault("ok", True)
+    updates = out.get("updates") if isinstance(out.get("updates"), list) else []
+    out.setdefault("updates", updates)
+    out.setdefault("updates_count", len(updates))
+    out.setdefault("available_updates", len(updates))
+    out["tier"] = tier
+    out["tier_capabilities"] = caps
+    out["tier_scope"] = "full_stack"
+    out.setdefault("scope_label", "Full Aither aw* Stack")
+    out["full_stack_allowed"] = True
+    out["developer_stack_visible"] = True
+    out["awcode_allowed"] = True
+    out["awcode_visible"] = True
+    if not isinstance(out.get("awcode"), dict):
+        awcode_mod = _load_awcode_launcher()
+        if awcode_mod is not None and hasattr(awcode_mod, "get_status"):
+            try:
+                out["awcode"] = awcode_mod.get_status(home=home)
+            except Exception:
+                out["awcode"] = {"ok": False, "installed": False}
+        else:
+            out["awcode"] = {"ok": False, "installed": False}
+    return out
+
+
+def _tier_locked_awpack_response(tier: str, caps: Dict[str, Any], feature: str) -> Tuple[int, Dict[str, Any]]:
+    return 403, {
+        "ok": False,
+        "error": "tier_locked",
+        "required_tier": "aitheros",
+        "tier": tier,
+        "tier_capabilities": caps,
+        "tier_scope": "os_ui_only",
+        "message": f"{feature} requires Tier 2 AitherOS or higher. Tier 1 HomeOS stays clean with safe OS/UI update checks only.",
+    }
+
+
+def _invoke_awpack_manager(
+    fn_names: Tuple[str, ...],
+    *,
+    positional: Tuple[Any, ...] = (),
+    named: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Invoke an exported function on awnix_awpack_manager.py (supports explicit params and **kwargs)."""
+    mod = load_platform_module(AWPACK_MODULE)
+    if mod is None:
+        return {"ok": False, "available": False, "error": f"{AWPACK_MODULE}_unavailable"}
+    fn: Optional[Callable[..., Any]] = None
+    for name in fn_names:
+        cand = getattr(mod, name, None)
+        if callable(cand):
+            fn = cand
+            break
+    if fn is None:
+        return {"ok": False, "available": True, "error": "unsupported"}
+    kw = dict(named or {})
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_varkw:
+            res = fn(*positional, **kw)
+        else:
+            res = _call_adaptive(fn, positional=positional, named=kw)
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": "backend_error", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"ok": True, "available": True, "result": res}
+
+
+def _dispatch_awpack_and_awcode_routes(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+    *,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """Wave 3C :47940 endpoints for awpack package management and AwCode smart launcher."""
+    req_tier = _clean_str(
+        (query.get("tier") or query.get("os_tier") or [""])[0]
+        if m == "GET"
+        else (body.get("tier") or body.get("os_tier") or ""),
+        32,
+    )
+    eff_tier, caps = _resolve_awpack_tier(req_tier, home=home)
+    full_stack_allowed = eff_tier in ("aitheros", "uprizeos", "fairies")
+
+    if path == "/api/awpack/status":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        refresh = str((query.get("refresh") or query.get("live") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        sync_q = str((query.get("sync") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        inv = _invoke_awpack_manager(
+            ("get_awpack_status", "get_status", "awpack_status", "status"),
+            named={"home": home, "live": refresh, "sync": sync_q, "tier": eff_tier},
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            doc = dict(inv["result"])
+        else:
+            doc = _awpack_fallback_status(home=home)
+        return 200, _awpack_status_with_awcode(doc, tier=eff_tier, caps=caps, home=home)
+
+    if path == "/api/awpack/check":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        sync_flag, err_s = _safe_bool_param(body.get("sync"), True, field="sync")
+        if err_s is not None:
+            return err_s
+        pkg = _clean_str(body.get("package") or body.get("name"), 128)
+        if pkg and (pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg)):
+            return 400, {"ok": False, "error": "invalid_package"}
+        kind = _clean_str(body.get("kind"), 32).lower()
+        if kind and not _SAFE_TOKEN_RE.fullmatch(kind):
+            return 400, {"ok": False, "error": "invalid_kind"}
+        inv = _invoke_awpack_manager(
+            ("check_updates", "run_check", "sync_and_check", "awpack_check", "check"),
+            named={
+                "sync": bool(sync_flag),
+                "package": pkg or None,
+                "kind": kind or None,
+                "home": home,
+            },
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            doc = dict(inv["result"])
+        else:
+            doc = _awpack_fallback_check(sync=bool(sync_flag), home=home)
+        return 200, _awpack_status_with_awcode(doc, tier=eff_tier, caps=caps, home=home)
+
+    if path == "/api/awpack/upgrade":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _tier_locked_awpack_response(eff_tier, caps, "awpack stack upgrades")
+        pkg = _clean_str(body.get("package") or body.get("name"), 128)
+        if pkg and (pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg)):
+            return 400, {"ok": False, "error": "invalid_package"}
+        pkg_list: List[str] = []
+        raw_pkgs = body.get("packages")
+        if raw_pkgs is not None:
+            if not isinstance(raw_pkgs, list):
+                return 400, {"ok": False, "error": "invalid_packages"}
+            for item in raw_pkgs[:64]:
+                p_clean = _clean_str(item, 128)
+                if not p_clean or p_clean.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(p_clean):
+                    return 400, {"ok": False, "error": "invalid_package"}
+                if p_clean not in pkg_list:
+                    pkg_list.append(p_clean)
+        if pkg and pkg not in pkg_list:
+            pkg_list.insert(0, pkg)
+        kind = _clean_str(body.get("kind"), 32).lower()
+        if kind and not _SAFE_TOKEN_RE.fullmatch(kind):
+            return 400, {"ok": False, "error": "invalid_kind"}
+        raw_dry = body.get("dry_run")
+        raw_apply = body.get("apply")
+        if raw_dry is not None:
+            dry_run, err_d = _safe_bool_param(raw_dry, False, field="dry_run")
+            if err_d is not None:
+                return err_d
+            apply_flag, err_a = _safe_bool_param(raw_apply, not bool(dry_run), field="apply")
+            if err_a is not None:
+                return err_a
+        else:
+            apply_flag, err_a = _safe_bool_param(raw_apply, True, field="apply")
+            if err_a is not None:
+                return err_a
+            dry_run = not bool(apply_flag)
+        execute_flag, err_e = _safe_bool_param(body.get("execute"), bool(apply_flag) and not bool(dry_run), field="execute")
+        if err_e is not None:
+            return err_e
+
+        inv = _invoke_awpack_manager(
+            ("upgrade_packages", "run_upgrade", "apply_updates", "awpack_upgrade", "upgrade"),
+            named={
+                "package": pkg or None,
+                "packages": pkg_list or None,
+                "kind": kind or None,
+                "dry_run": bool(dry_run),
+                "apply": bool(apply_flag),
+                "execute": bool(execute_flag),
+                "home": home,
+            },
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res["tier"] = eff_tier
+            res["tier_scope"] = "full_stack"
+            return (200 if res.get("ok", True) else 400), res
+
+        if pkg_list == ["awcode"] or pkg.lower() == "awcode":
+            awcode_mod = _load_awcode_launcher()
+            if awcode_mod is not None and hasattr(awcode_mod, "install_or_upgrade"):
+                res_aw = awcode_mod.install_or_upgrade(home=home, dry_run=bool(dry_run))
+                res_aw["tier"] = eff_tier
+                res_aw["tier_scope"] = "full_stack"
+                return (200 if res_aw.get("ok") else 400), res_aw
+
+        cli_args = ["upgrade"]
+        if pkg:
+            cli_args.extend(["--package", pkg])
+        if kind:
+            cli_args.extend(["--kind", kind])
+        if dry_run:
+            cli_args.append("--dry-run")
+        else:
+            if apply_flag:
+                cli_args.append("--apply")
+            if execute_flag:
+                cli_args.append("--execute")
+        ok_u, udoc, uerr = _awpack_run_cli_fallback(cli_args, home=home, timeout=60.0)
+        return (200 if ok_u else 502), {
+            "ok": ok_u,
+            "package": pkg,
+            "packages": pkg_list,
+            "kind": kind,
+            "dry_run": bool(dry_run),
+            "result": udoc,
+            "error": uerr,
+            "tier": eff_tier,
+            "tier_scope": "full_stack",
+        }
+
+    if path == "/api/awpack/hold":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _tier_locked_awpack_response(eff_tier, caps, "awpack package holds")
+        pkg = _clean_str(body.get("package") or body.get("name"), 128)
+        if not pkg:
+            return 400, {"ok": False, "error": "package_required"}
+        if pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg):
+            return 400, {"ok": False, "error": "invalid_package"}
+        action = _clean_str(body.get("action"), 16).lower()
+        unhold = action == "unhold" or body.get("unhold") is True or body.get("hold") is False
+        ver = _clean_str(body.get("version") or "*", 64) or "*"
+        if ver != "*" and (ver.startswith("-") or not _SAFE_ID_RE.fullmatch(ver)):
+            return 400, {"ok": False, "error": "invalid_version"}
+
+        fn_names = ("hold_package", "unhold_package", "awpack_hold", "set_hold", "hold")
+        inv = _invoke_awpack_manager(
+            fn_names,
+            positional=(pkg,),
+            named={"hold": not unhold, "version": ver, "home": home},
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res.setdefault("package", pkg)
+            res.setdefault("held", not unhold)
+            res["tier"] = eff_tier
+            return (200 if res.get("ok", True) else 400), res
+
+        cli_args = ["unhold", pkg] if unhold else ["hold", "--version", ver, pkg]
+        ok_h, hdoc, herr = _awpack_run_cli_fallback(cli_args, home=home, timeout=15.0)
+        return (200 if ok_h else 502), {
+            "ok": ok_h,
+            "package": pkg,
+            "held": not unhold,
+            "version": ver if not unhold else "",
+            "result": hdoc,
+            "error": herr,
+            "tier": eff_tier,
+        }
+
+    if path == "/api/awpack/rollback":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _tier_locked_awpack_response(eff_tier, caps, "awpack package rollback")
+        pkg = _clean_str(body.get("package") or body.get("name"), 128)
+        if not pkg:
+            return 400, {"ok": False, "error": "package_required"}
+        if pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg):
+            return 400, {"ok": False, "error": "invalid_package"}
+        dry_run, err_d = _safe_bool_param(body.get("dry_run"), False, field="dry_run")
+        if err_d is not None:
+            return err_d
+        execute_flag, err_e = _safe_bool_param(body.get("execute"), not bool(dry_run), field="execute")
+        if err_e is not None:
+            return err_e
+
+        inv = _invoke_awpack_manager(
+            ("rollback_package", "run_rollback", "awpack_rollback", "rollback"),
+            positional=(pkg,),
+            named={"dry_run": bool(dry_run), "execute": bool(execute_flag), "home": home},
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res.setdefault("package", pkg)
+            res["tier"] = eff_tier
+            return (200 if res.get("ok", True) else 400), res
+
+        cli_args = ["rollback"]
+        if dry_run:
+            cli_args.append("--dry-run")
+        elif execute_flag:
+            cli_args.append("--execute")
+        cli_args.append(pkg)
+        ok_r, rdoc, rerr = _awpack_run_cli_fallback(cli_args, home=home, timeout=45.0)
+        return (200 if ok_r else 502), {
+            "ok": ok_r,
+            "package": pkg,
+            "dry_run": bool(dry_run),
+            "result": rdoc,
+            "error": rerr,
+            "tier": eff_tier,
+        }
+
+    if path == "/api/awcode/status":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return 200, {
+                "ok": True,
+                "tier": eff_tier,
+                "allowed": False,
+                "installed": False,
+                "mode": "tier_locked",
+                "required_tier": "aitheros",
+            }
+        awcode_mod = _load_awcode_launcher()
+        if awcode_mod is None or not hasattr(awcode_mod, "get_status"):
+            return 503, {"ok": False, "error": "awnix_awcode_unavailable", "tier": eff_tier}
+        st = awcode_mod.get_status(home=home)
+        st["tier"] = eff_tier
+        st["allowed"] = True
+        return 200, st
+
+    if path == "/api/awcode/launch":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _tier_locked_awpack_response(eff_tier, caps, "AwCode IDE")
+        awcode_mod = _load_awcode_launcher()
+        if awcode_mod is None:
+            return 503, {"ok": False, "error": "awnix_awcode_unavailable", "tier": eff_tier}
+
+        new_win, err_nw = _safe_bool_param(body.get("new_window"), False, field="new_window")
+        if err_nw is not None:
+            return err_nw
+        dry_run, err_dr = _safe_bool_param(body.get("dry_run"), False, field="dry_run")
+        if err_dr is not None:
+            return err_dr
+        raw_dir = _clean_str(body.get("dir") or body.get("cwd"), 512)
+        raw_ws = _clean_str(body.get("workspace"), 512)
+        wdir = raw_dir or (raw_ws if raw_ws.startswith(("/", "~")) else "")
+        if "\x00" in wdir:
+            return 400, {"ok": False, "error": "invalid_dir"}
+        act = _clean_str(body.get("action"), 24).lower()
+
+        if act == "install" or body.get("install") is True:
+            res = awcode_mod.install_or_upgrade(home=home, dry_run=bool(dry_run), offline=bool(body.get("offline", False)))
+            res["tier"] = eff_tier
+            res.setdefault("detail", "AwCode native IDE install verified." if res.get("ok") else str(res.get("error") or "AwCode install failed"))
+            return (200 if res.get("ok") else 400), res
+
+        if act in ("check", "check_update") or body.get("check_update") is True:
+            res = awcode_mod.check_update(home=home, offline=bool(body.get("offline", False)))
+            res["tier"] = eff_tier
+            return 200, res
+
+        if act == "status":
+            res = awcode_mod.get_status(home=home)
+            res["tier"] = eff_tier
+            return 200, res
+
+        wrapped_spawner = (lambda argv, _env: bool(spawner(argv))) if spawner is not None else None
+        res = awcode_mod.launch_awcode(
+            new_window=bool(new_win),
+            workspace_dir=wdir,
+            home=home,
+            dry_run=bool(dry_run),
+            spawner=wrapped_spawner,
+        )
+        res["tier"] = eff_tier
+        act_done = str(res.get("action") or "launched")
+        if act_done == "recalled":
+            res.setdefault("detail", "Focused existing AwCode window.")
+        elif act_done == "debounced":
+            res.setdefault("detail", "AwCode launch already in progress.")
+        elif act_done == "headless_guarded":
+            res.setdefault("detail", "AwCode launch verified (headless test guard active).")
+        else:
+            res.setdefault("detail", "Launched AwCode Native IDE." if res.get("mode") == "native" else "Launched AwCode coding shell via AitherDesk.")
+        return (200 if res.get("ok") else 500), res
+
+    return 404, {"ok": False, "error": "not_found", "path": path}
+
+
+def _load_a30_search_bridge() -> Any:
+    """Lazy-load sibling awnix_a30_search_bridge.py (pure stdlib)."""
+    global _A30_SEARCH_BRIDGE_MOD
+    with _A30_SEARCH_BRIDGE_LOCK:
+        if _A30_SEARCH_BRIDGE_MOD is not None:
+            return _A30_SEARCH_BRIDGE_MOD
+        sdir = Path(__file__).resolve().parent
+        for cand in (sdir / "awnix_a30_search_bridge.py", Path.home() / ".local" / "bin" / "awnix_a30_search_bridge.py"):
+            if not cand.is_file():
+                continue
+            try:
+                mod = sys.modules.get("awnix_a30_search_bridge")
+                if mod is None:
+                    loader = importlib.machinery.SourceFileLoader("awnix_a30_search_bridge", str(cand))
+                    spec = importlib.util.spec_from_loader(loader.name, loader)
+                    if spec is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["awnix_a30_search_bridge"] = mod
+                    loader.exec_module(mod)
+                _A30_SEARCH_BRIDGE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
 
 
 def _load_uprize_platform_bridge() -> Any:
@@ -3509,25 +4285,40 @@ def platform_route(
         return _uprize_deployed_apps(m, body)
     if path == "/api/apps/catalog" and m == "GET":
         return _uprize_apps_catalog(tier=q1("tier"), query=q1("q"), kind=q1("kind"))
-    if path in (
-        "/api/apps/launch",
-        "/api/platform/summary",
-        "/api/mcp/tools",
-        "/api/mcp/call",
-        "/api/mcp/decisions",
-        "/api/packs-skills",
-        "/api/packs-skills/action",
-        "/api/platform/software-factory",
-        "/api/platform/dispatch",
-        "/api/theme",
-        "/api/connect/status",
-        "/api/connect/stack",
-        "/api/connect/harness",
-        "/api/connect/mcp",
-        "/api/connect/agent",
-        "/api/connect/remove",
-    ) or path.startswith("/api/mcp/decisions/"):
-        bridge = _load_uprize_platform_bridge()
+    bridge_candidate = _load_uprize_platform_bridge()
+    if (
+        path in (
+            "/api/apps/launch",
+            "/api/platform/summary",
+            "/api/mcp/tools",
+            "/api/mcp/call",
+            "/api/mcp/decisions",
+            "/api/packs-skills",
+            "/api/packs-skills/action",
+            "/api/platform/software-factory",
+            "/api/platform/dispatch",
+            "/api/theme",
+            "/api/connect/status",
+            "/api/connect/stack",
+            "/api/connect/harness",
+            "/api/connect/mcp",
+            "/api/connect/agent",
+            "/api/connect/remove",
+            "/api/trinity/status",
+            "/api/opencopilot/status",
+            "/api/opencopilot/dispatch",
+            "/api/openaw/status",
+            "/api/neuralnet/frame",
+            "/api/neuralnet/snapshot",
+            "/api/neuralnet/delta",
+            "/api/neuralnet/pulse",
+            "/api/neuralnet/action",
+            "/api/neuralnet/verb",
+        )
+        or path.startswith("/api/mcp/decisions/")
+        or (bridge_candidate is not None and callable(getattr(bridge_candidate, "is_bridge_route", None)) and bridge_candidate.is_bridge_route(path))
+    ):
+        bridge = bridge_candidate
         if bridge is None:
             return 503, {"ok": False, "error": "awnix_platform_bridge unavailable"}
         bridge_spawner = (

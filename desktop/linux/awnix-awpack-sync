@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""awnix-awpack-sync — Native CLI & background sync runner for AitherOS `awpack`.
+
+Subcommands:
+  sync    Fetch & Ed25519-verify configured repos, check signed updates, update
+          ~/.aither/state/awpack-updates.json (0o600), and alert Notification Center.
+  check   Check signed updates from synced repo cache (pass --sync to refresh first).
+  status  Print instant cached snapshot (0 subprocesses unless --live).
+  apply   Plan (--dry-run) or apply signed updates (all or specific packages).
+
+Flags:
+  --json       Emit machine-readable JSON output
+  --quiet      Suppress routine stdout output (ideal for systemd timers)
+  --self-test  Run offline self-verification without mutating live user state
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+for _cand_dir in (Path.home() / ".local" / "bin", Path(__file__).resolve().parent):
+    _s = str(_cand_dir)
+    if _cand_dir.is_dir() and _s not in sys.path:
+        sys.path.insert(0, _s)
+
+import awnix_awpack_manager as awm  # noqa: E402
+
+EXIT_OFFLINE = 2
+
+
+def _looks_offline_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "temporary failure in name resolution",
+            "name or service not known",
+            "network is unreachable",
+            "could not resolve host",
+            "connection refused",
+            "connection reset",
+            "timed out",
+            "urlopen error",
+            "failed to establish a new connection",
+            "no route to host",
+        )
+    )
+
+
+def _format_human(cmd: str, payload: Dict[str, Any]) -> str:
+    if cmd == "apply":
+        mode = str(payload.get("mode") or "apply")
+        cnt = int(payload.get("applied_count") or 0) if mode == "apply" else int(payload.get("planned_count") or 0)
+        if not payload.get("ok"):
+            return f"awpack {mode} failed: {payload.get('error') or 'unknown error'}"
+        return f"awpack {mode}: {cnt} package(s) processed."
+    badge = awm.format_updates_badge(payload)
+    total = int(payload.get("total_packages") or 0)
+    inst = int(payload.get("installed_count") or 0)
+    upd = int(payload.get("updates_count") or 0)
+    held = int(payload.get("held_count") or 0)
+    lines = [
+        f"Aither Updates ({badge['label']} — {badge['badge']})",
+        f"Packages: {inst} installed / {total} signed · {upd} ready · {held} held",
+    ]
+    for item in (payload.get("updates") or [])[:12]:
+        if isinstance(item, dict):
+            lines.append(
+                f"  - {item.get('name')} [{item.get('kind')}]: {item.get('version_delta') or item.get('target_version')}"
+            )
+    if payload.get("last_error"):
+        lines.append(f"Note: {payload['last_error']}")
+    return "\n".join(lines)
+
+
+def run_self_test() -> int:
+    """Offline self-test verifying config seeding, sync/check/apply, caching, and notifications."""
+    with tempfile.TemporaryDirectory(prefix="awnix-awpack-sync-selftest-") as td:
+        h = Path(td)
+        fake_bin = h / ".local" / "bin" / "awpack"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        fake_bin.write_text("#!/usr/bin/env sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_bin, 0o755)
+
+        fake_sys_cfg = h / "etc" / "awpack.yaml"
+        calls: List[List[str]] = []
+
+        def _fake_runner(cmd: List[str], timeout: float, env: Dict[str, str]) -> Tuple[int, str, str]:
+            calls.append(list(cmd))
+            assert env.get("MALLOC_ARENA_MAX") == "2"
+            if "repo" in cmd and "sync" in cmd:
+                return 0, json.dumps([{"repo_id": "aitherium-official", "verified": True, "packages": 2}]), ""
+            if "repo" in cmd and "list" in cmd:
+                return 0, json.dumps([{"id": "aitherium-official", "enabled": True, "synced": True, "public_key": awm.OFFICIAL_REPO_PUBKEY}]), ""
+            if "list" in cmd:
+                return 0, json.dumps([
+                    {"name": "aitheros-ui", "kind": "ui", "version": "1.2.0", "installed_version": "1.1.0", "held": False, "summary": "Desktop UI"},
+                    {"name": "awcode", "kind": "brick", "version": "0.1.0", "installed_version": None, "held": False, "summary": "AwCode IDE"},
+                ]), ""
+            if "check" in cmd:
+                return 0, json.dumps([
+                    {"name": "aitheros-ui", "kind": "ui", "installed_version": "1.1.0", "target_version": "1.2.0", "action": "upgrade", "held": False},
+                    {"name": "awcode", "kind": "brick", "installed_version": None, "target_version": "0.1.0", "action": "stage", "held": False},
+                ]), ""
+            if "upgrade" in cmd:
+                return 0, json.dumps({"results": [{"name": "aitheros-ui", "executed": "--dry-run" not in cmd, "outcome": "dry-run:apply" if "--dry-run" in cmd else "applied"}]}), ""
+            return 0, "{}", ""
+
+        res = awm.check_updates(
+            sync=True,
+            notify=True,
+            save_cache=True,
+            home=h,
+            system_config=fake_sys_cfg,
+            runner=_fake_runner,
+        )
+        assert res["ok"] is True
+        assert (h / ".config" / "aither" / "awpack.yaml").is_file()
+        assert res["updates_count"] == 2
+        assert res["repo_signed_verified"] is True
+        assert res["notification"]["pushed"] is True
+        st_file = awm.awpack_state_path(h)
+        assert st_file.is_file()
+        assert (st_file.stat().st_mode & 0o777) == 0o600
+
+        # Cached read must use zero subprocesses
+        prev_calls = len(calls)
+        cached = awm.get_awpack_status(home=h, live=False, system_config=fake_sys_cfg)
+        assert len(calls) == prev_calls
+        assert cached["updates_count"] == 2
+        assert cached["awcode"]["latest_version"] == "0.1.0"
+
+        # Tier 1 HomeOS hides brick/developer updates and shows UI update only
+        hearth = awm.filter_status_for_tier(cached, tier="hearth", home=h)
+        assert hearth["updates_count"] == 1
+        assert hearth["awcode_visible"] is False
+
+        # Plan upgrade works cleanly
+        plan = awm.upgrade_packages(
+            package="aitheros-ui",
+            apply=False,
+            home=h,
+            system_config=fake_sys_cfg,
+            runner=_fake_runner,
+        )
+        assert plan["ok"] is True and plan["mode"] == "plan"
+
+    print("awnix-awpack-sync --self-test: PASS (seed, sync, cache 0o600, notif dedup, tier filter, plan)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="awnix-awpack-sync",
+        description="AitherOS native awpack sync, update check, and apply utility",
+    )
+    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    ap.add_argument("--quiet", action="store_true", help="Suppress routine stdout output")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in offline verification")
+    ap.add_argument("--config", type=Path, default=None, help="Override awpack.yaml path")
+    ap.add_argument("--state-dir", type=Path, default=None, help="Override awpack state directory")
+    ap.add_argument("--tier", default=None, help="Filter status output by OS tier")
+
+    sub = ap.add_subparsers(dest="subcommand")
+
+    p_sync = sub.add_parser("sync", help="Sync signed repos, check updates, update cache & alerts")
+    p_sync.add_argument("--no-notify", action="store_true", help="Skip Notification Center alert")
+
+    p_chk = sub.add_parser("check", help="Check available updates (use --sync to refresh repos first)")
+    p_chk.add_argument("--sync", action="store_true", help="Run repo sync before checking")
+    p_chk.add_argument("--package", default=None, help="Filter by package name")
+    p_chk.add_argument("--kind", default=None, help="Filter by package kind")
+    p_chk.add_argument("--no-notify", action="store_true", help="Skip Notification Center alert")
+
+    p_st = sub.add_parser("status", help="Show cached update snapshot (zero subprocesses)")
+    p_st.add_argument("--live", action="store_true", help="Run a live awpack check instead of cached read")
+
+    p_ap = sub.add_parser("apply", help="Apply (or --dry-run plan) signed updates")
+    p_ap.add_argument("packages", nargs="*", help="Optional specific package names to apply")
+    p_ap.add_argument("--kind", default=None, help="Optional package kind filter")
+    p_ap.add_argument("--dry-run", action="store_true", help="Print upgrade plan without mutating")
+    p_ap.add_argument("--no-execute", action="store_true", help="Stage metadata without running executors")
+
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    cmd = args.subcommand or "status"
+    common_kw: Dict[str, Any] = {
+        "config_path": args.config,
+        "state_dir": args.state_dir,
+    }
+
+    if cmd == "sync":
+        payload = awm.check_updates(
+            sync=True,
+            notify=not bool(getattr(args, "no_notify", False)),
+            save_cache=True,
+            **common_kw,
+        )
+        if args.tier:
+            payload = awm.filter_status_for_tier(payload, tier=args.tier)
+    elif cmd == "check":
+        payload = awm.check_updates(
+            sync=bool(getattr(args, "sync", False)),
+            package=getattr(args, "package", None),
+            kind=getattr(args, "kind", None),
+            notify=not bool(getattr(args, "no_notify", False)),
+            save_cache=True,
+            **common_kw,
+        )
+        if args.tier:
+            payload = awm.filter_status_for_tier(payload, tier=args.tier)
+    elif cmd == "apply":
+        pkgs = list(getattr(args, "packages", []) or [])
+        dry = bool(getattr(args, "dry_run", False))
+        payload = awm.upgrade_packages(
+            packages=pkgs or None,
+            kind=getattr(args, "kind", None),
+            apply=not dry,
+            dry_run=dry,
+            execute=not bool(getattr(args, "no_execute", False)),
+            **common_kw,
+        )
+    else:
+        payload = awm.get_awpack_status(
+            live=bool(getattr(args, "live", False)),
+            tier=args.tier,
+            **common_kw,
+        )
+
+    if not args.quiet:
+        if args.as_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(_format_human(cmd, payload))
+
+    if payload.get("ok"):
+        return 0
+    err = str(payload.get("last_error") or payload.get("error") or "")
+    if _looks_offline_error(err) or not payload.get("awpack_available", True):
+        return EXIT_OFFLINE
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

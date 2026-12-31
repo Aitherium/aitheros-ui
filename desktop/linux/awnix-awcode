@@ -1,0 +1,1192 @@
+#!/usr/bin/env python3
+"""awnix-awcode — Smart singleton launcher, updater & fallback bridge for Aitherium/awcode.
+
+Behavior:
+  1. Locates native `awcode` binary in $PATH, ~/.local/bin/awcode, or ~/.local/opt/awcode.
+  2. Unless --new-window is set, focuses/raises an existing AwCode Hyprland window
+     and enforces an atomic 1.5s flock launch debounce to prevent duplicate spawns.
+  3. Supports --status, --check-update, and --install via signed `awpack` or
+     SHA-256-verified GitHub `Aitherium/awcode` releases.
+  4. Falls back gracefully to `awdesk terminal --awsh --title "AwCode"` when the
+     native `awcode` binary is not yet installed.
+  5. Safe under AWNIX_HEADLESS_TEST_GUARD=1 (never spawns GUI windows in tests).
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import io
+import json
+import os
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+
+for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+    _wm_s = str(_wm_dir)
+    if _wm_dir.is_dir() and _wm_s not in sys.path:
+        sys.path.insert(0, _wm_s)
+try:
+    import awnix_wm as _awnix_wm  # type: ignore
+except Exception:
+    _awnix_wm = None  # type: ignore
+
+AWCODE_REPO = "Aitherium/awcode"
+GITHUB_RELEASE_API = f"https://api.github.com/repos/{AWCODE_REPO}/releases/latest"
+DEFAULT_DEBOUNCE_S = 1.5
+_SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+(?:\.\d+)?(?:[-+][A-Za-z0-9._-]+)?)\b")
+_SHA256_HEX_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+
+
+def is_headless_guarded(env: Optional[Dict[str, str]] = None) -> bool:
+    """Return True when running under the headless test guard (must not spawn live GUI windows)."""
+    e = env if env is not None else os.environ
+    return e.get("AWNIX_HEADLESS_TEST_GUARD") == "1" and e.get("AITHER_TEST_ALLOW_LIVE_DISPLAY") != "1"
+
+
+def _runtime_dir(env: Optional[Dict[str, str]] = None) -> Path:
+    e = env if env is not None else os.environ
+    raw = str(e.get("XDG_RUNTIME_DIR") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(f"/run/user/{os.getuid()}")
+
+
+def recover_display_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Recover live Wayland/X11/Hyprland socket env vars when launched from a daemon/PTY."""
+    env = dict(base_env if base_env is not None else os.environ)
+    env.setdefault("MALLOC_ARENA_MAX", "2")
+    if is_headless_guarded(env):
+        return env
+    rt = _runtime_dir(env)
+    if not env.get("WAYLAND_DISPLAY") and rt.is_dir():
+        for sock in sorted(rt.glob("wayland-*")):
+            if sock.name.endswith(".lock"):
+                continue
+            try:
+                if sock.is_socket():
+                    env["WAYLAND_DISPLAY"] = sock.name
+                    break
+            except OSError:
+                continue
+    if not env.get("DISPLAY"):
+        xdir = Path("/tmp/.X11-unix")
+        if xdir.is_dir():
+            for xsock in sorted(xdir.glob("X*")):
+                try:
+                    if xsock.is_socket():
+                        env["DISPLAY"] = ":" + xsock.name[1:]
+                        break
+                except OSError:
+                    continue
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        hypr_dir = rt / "hypr"
+        if hypr_dir.is_dir():
+            try:
+                cands = sorted(
+                    (p for p in hypr_dir.iterdir() if p.is_dir()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                if cands:
+                    env["HYPRLAND_INSTANCE_SIGNATURE"] = cands[0].name
+            except OSError:
+                pass
+    return env
+
+
+def _is_self_launcher(candidate: Path) -> bool:
+    try:
+        self_resolved = Path(__file__).resolve()
+        cand_resolved = candidate.resolve()
+        if cand_resolved == self_resolved:
+            return True
+    except OSError:
+        pass
+    return candidate.name == "awnix-awcode"
+
+
+def _is_exec_file(p: Path) -> bool:
+    try:
+        return p.is_file() and os.access(str(p), os.X_OK) and not _is_self_launcher(p)
+    except OSError:
+        return False
+
+
+def find_awcode_binary(
+    *,
+    home: Optional[Path] = None,
+    path_env: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Path]:
+    """Locate native `awcode` executable in env override, ~/.local/bin, ~/.local/opt/awcode, or $PATH."""
+    e = env if env is not None else os.environ
+    h = home if home is not None else Path.home()
+
+    override = str(e.get("AWNIX_AWCODE_BIN") or "").strip()
+    if override:
+        ov_p = Path(override).expanduser()
+        if _is_exec_file(ov_p):
+            return ov_p
+
+    candidates = [
+        h / ".local" / "bin" / "awcode",
+        h / ".local" / "opt" / "awcode" / "awcode",
+        h / ".local" / "opt" / "awcode" / "bin" / "awcode",
+        h / ".local" / "opt" / "awcode" / "awcode.AppImage",
+    ]
+    for cand in candidates:
+        if _is_exec_file(cand):
+            return cand
+
+    search_path = path_env if path_env is not None else e.get("PATH", "")
+    hit = shutil.which("awcode", path=search_path)
+    if hit:
+        hit_p = Path(hit)
+        if _is_exec_file(hit_p):
+            return hit_p
+    return None
+
+
+def find_awpack_binary(
+    *,
+    home: Optional[Path] = None,
+    path_env: Optional[str] = None,
+) -> Optional[Path]:
+    h = home if home is not None else Path.home()
+    local_p = h / ".local" / "bin" / "awpack"
+    if local_p.is_file() and os.access(str(local_p), os.X_OK):
+        return local_p
+    hit = shutil.which("awpack", path=path_env)
+    return Path(hit) if hit else None
+
+
+def resolve_awpack_config(home: Optional[Path] = None) -> Optional[Path]:
+    h = home if home is not None else Path.home()
+    for cand in (
+        Path("/etc/aither/awpack.yaml"),
+        h / ".config" / "aither" / "awpack.yaml",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def parse_version_str(raw: str) -> str:
+    m = _SEMVER_RE.search(str(raw or ""))
+    return m.group(1) if m else ""
+
+
+def _version_tuple(ver: str) -> Tuple[int, ...]:
+    core = str(ver or "").lstrip("v").split("-", 1)[0].split("+", 1)[0]
+    parts: List[int] = []
+    for tok in core.split("."):
+        if tok.isdigit():
+            parts.append(int(tok))
+        else:
+            break
+    return tuple(parts)
+
+
+def is_newer_version(latest: str, installed: str) -> bool:
+    lt = _version_tuple(latest)
+    it = _version_tuple(installed)
+    if not lt:
+        return False
+    if not it:
+        return True
+    width = max(len(lt), len(it))
+    lt_pad = lt + (0,) * (width - len(lt))
+    it_pad = it + (0,) * (width - len(it))
+    return lt_pad > it_pad
+
+
+def get_installed_version(binary_path: Optional[Path]) -> str:
+    if binary_path is None:
+        return ""
+    env = dict(os.environ)
+    env["DISPLAY"] = ""
+    env["WAYLAND_DISPLAY"] = ""
+    env["MALLOC_ARENA_MAX"] = "2"
+    try:
+        res = subprocess.run(
+            [str(binary_path), "--version"],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        combined = (res.stdout or "").strip() or (res.stderr or "").strip()
+        ver = parse_version_str(combined)
+        if ver:
+            return ver
+        first = combined.splitlines()[0].strip() if combined else ""
+        return first[:48]
+    except Exception:
+        return ""
+
+
+def build_fallback_cmd(
+    extra_args: Optional[Sequence[str]] = None,
+    *,
+    workspace_dir: str = "",
+    home: Optional[Path] = None,
+    path_env: Optional[str] = None,
+) -> Tuple[str, List[str]]:
+    """Build graceful fallback launch command when native `awcode` is not yet installed."""
+    h = home if home is not None else Path.home()
+    awdesk_bin: Optional[str] = None
+    local_awdesk = h / ".local" / "bin" / "awdesk"
+    if local_awdesk.is_file() and os.access(str(local_awdesk), os.X_OK):
+        awdesk_bin = str(local_awdesk)
+    else:
+        awdesk_bin = shutil.which("awdesk", path=path_env)
+
+    extra = [str(a) for a in (extra_args or []) if str(a).strip()]
+    if awdesk_bin:
+        cmd = [awdesk_bin, "terminal", "--awsh", "--title", "AwCode"]
+        if workspace_dir:
+            cmd.extend(["--cwd", workspace_dir])
+        cmd.extend(extra)
+        return "fallback_awdesk", cmd
+
+    for term in ("foot", "kitty", "alacritty", "wezterm"):
+        tbin = shutil.which(term, path=path_env)
+        if tbin:
+            shell_cmd = shutil.which("awsh", path=path_env) or os.environ.get("SHELL") or "/bin/bash"
+            if term == "foot":
+                cmd = [tbin, "--title", "AwCode"]
+                if workspace_dir:
+                    cmd.extend(["--working-directory", workspace_dir])
+                cmd.append(shell_cmd)
+                return "fallback_terminal", cmd
+            if term == "kitty":
+                cmd = [tbin, "--title", "AwCode"]
+                if workspace_dir:
+                    cmd.extend(["--directory", workspace_dir])
+                cmd.append(shell_cmd)
+                return "fallback_terminal", cmd
+            cmd = [tbin, "-e", shell_cmd]
+            return "fallback_terminal", cmd
+
+    cmd = ["awdesk", "terminal", "--awsh", "--title", "AwCode"]
+    if workspace_dir:
+        cmd.extend(["--cwd", workspace_dir])
+    cmd.extend(extra)
+    return "fallback_awdesk", cmd
+
+
+def is_awcode_window(client: Dict[str, Any]) -> bool:
+    """Return True if a Hyprland client dict represents a live AwCode window."""
+    if not isinstance(client, dict):
+        return False
+    addr = str(client.get("address") or "").strip()
+    if not addr:
+        return False
+    cls = str(client.get("class") or "").strip().lower()
+    icls = str(client.get("initialClass") or "").strip().lower()
+    title = str(client.get("title") or "").strip().lower()
+    ititle = str(client.get("initialTitle") or "").strip().lower()
+
+    for c in (cls, icls):
+        if c in ("awcode", "aither-awcode", "com.aitherium.awcode", "awnix-app-awcode") or c.startswith("awcode"):
+            return True
+    for t in (title, ititle):
+        if t == "awcode" or t.startswith(("awcode ", "awcode —", "awcode -", "awcode:")):
+            return True
+    return False
+
+
+def find_existing_awcode_window(clients: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    for c in clients:
+        if is_awcode_window(c):
+            return c
+    return None
+
+
+def _hypr_batch(cmds: Sequence[str], env: Dict[str, str]) -> bool:
+    if not cmds:
+        return False
+    try:
+        subprocess.run(
+            ["hyprctl", "--batch", ";".join(cmds)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def recall_existing_window(
+    *,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    active_ws: Optional[int] = None,
+    wm_mod: Any = None,
+    batch_fn: Optional[Callable[[Sequence[str]], Any]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Focus or raise an already-running AwCode Hyprland window; returns matched client or None."""
+    e = recover_display_env(env)
+    if clients is None and is_headless_guarded(e):
+        return None
+    wm = wm_mod if wm_mod is not None else _awnix_wm
+
+    cs = clients
+    if cs is None:
+        if wm is not None and hasattr(wm, "hypr_json"):
+            cs = wm.hypr_json(["clients"]) or []
+        else:
+            try:
+                out = subprocess.check_output(
+                    ["hyprctl", "clients", "-j"],
+                    env=e,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.2,
+                )
+                cs = json.loads(out)
+            except Exception:
+                cs = []
+    if not isinstance(cs, list):
+        return None
+
+    hit = find_existing_awcode_window(cs)
+    if hit is None:
+        return None
+    addr = str(hit.get("address") or "").strip()
+    if not addr:
+        return None
+
+    ws_target = active_ws
+    if ws_target is None:
+        try:
+            aw = wm.hypr_json(["activeworkspace"]) if (wm is not None and hasattr(wm, "hypr_json")) else None
+            if aw is None and not is_headless_guarded(e):
+                out_w = subprocess.check_output(
+                    ["hyprctl", "activeworkspace", "-j"],
+                    env=e,
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                )
+                aw = json.loads(out_w)
+            ws_target = int((aw or {}).get("id") or 1)
+        except Exception:
+            ws_target = 1
+
+    exec_batch = batch_fn if batch_fn is not None else (lambda cmds: _hypr_batch(cmds, e))
+
+    if wm is not None and hasattr(wm, "focus_or_raise"):
+        try:
+            if hasattr(wm, "is_special_workspace") and wm.is_special_workspace(hit) and hasattr(wm, "restore_window"):
+                wm.restore_window(
+                    addr,
+                    target_ws=ws_target,
+                    retile_if_tile_mode=True,
+                    focus=True,
+                    clients=cs,
+                    active_ws=ws_target,
+                    _hypr_batch_fn=exec_batch,
+                )
+            else:
+                wm.focus_or_raise(
+                    addr,
+                    move_to_active_ws=True,
+                    clients=cs,
+                    active_ws=ws_target,
+                    _hypr_batch_fn=exec_batch,
+                )
+            return hit
+        except Exception:
+            pass
+
+    ws_id = int((hit.get("workspace") or {}).get("id") or 0)
+    ws_name = str((hit.get("workspace") or {}).get("name") or "")
+    cmds: List[str] = []
+    if ws_id != ws_target or ws_name.startswith("special:"):
+        cmds.append(f"dispatch movetoworkspacesilent {ws_target},address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    cmds.append(f"dispatch alterzorder top,address:{addr}")
+    exec_batch(cmds)
+    return hit
+
+
+def check_and_record_debounce(
+    *,
+    debounce_s: Optional[float] = None,
+    lock_dir: Optional[Path] = None,
+    scope_key: str = "awcode",
+    now_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Atomic flock launch debounce (default 1.5s). Returns True when suppressed as duplicate."""
+    if debounce_s is None:
+        try:
+            debounce_s = float(os.environ.get("AWNIX_AWCODE_DEBOUNCE_S", str(DEFAULT_DEBOUNCE_S)))
+        except ValueError:
+            debounce_s = DEFAULT_DEBOUNCE_S
+    if debounce_s <= 0.0:
+        return False
+
+    ldir = lock_dir if lock_dir is not None else (_runtime_dir() / "awnix-launch-debounce")
+    try:
+        ldir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(f"{Path.home()}|{scope_key}".encode("utf-8")).hexdigest()[:16]
+        lock_file = ldir / f"awcode-{digest}.lock"
+        now_m = float(now_fn())
+        with open(lock_file, "a+", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                prev_ts = 0.0
+                if raw:
+                    try:
+                        prev_ts = float((json.loads(raw) or {}).get("ts") or 0.0)
+                    except Exception:
+                        prev_ts = 0.0
+                if prev_ts > 0.0 and 0.0 <= (now_m - prev_ts) < debounce_s:
+                    return True
+                fh.seek(0)
+                fh.truncate()
+                fh.write(json.dumps({"ts": now_m, "pid": os.getpid(), "scope": scope_key}))
+                fh.flush()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        return False
+    return False
+
+
+def _arch_tokens(machine: str = "") -> Tuple[str, ...]:
+    m = (machine or platform.machine() or "x86_64").strip().lower()
+    if m in ("aarch64", "arm64"):
+        return ("aarch64", "arm64")
+    return ("x86_64", "amd64", "x64")
+
+
+def select_release_asset(
+    release: Dict[str, Any],
+    *,
+    machine: str = "",
+    system: str = "linux",
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Select best matching Linux binary/archive asset and its SHA-256 checksum asset."""
+    asset, csum, _meta = select_release_assets(release, machine=machine, system=system)
+    return asset, csum
+
+
+def select_release_assets(
+    release: Dict[str, Any],
+    *,
+    machine: str = "",
+    system: str = "linux",
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Select matching Linux binary/archive, SHA256SUMS.txt checksum asset, and linux-<arch>.json metadata."""
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        return None, None, None
+    sys_tok = (system or "linux").strip().lower()
+    arch_toks = _arch_tokens(machine)
+    other_arch = ("aarch64", "arm64") if arch_toks[0] == "x86_64" else ("x86_64", "amd64", "x64")
+
+    best_asset: Optional[Dict[str, Any]] = None
+    best_score = -1
+    checksum_candidates: List[Dict[str, Any]] = []
+    meta_asset: Optional[Dict[str, Any]] = None
+
+    for a in assets:
+        if not isinstance(a, dict):
+            continue
+        name = str(a.get("name") or "").strip()
+        low = name.lower()
+        url = str(a.get("browser_download_url") or "").strip()
+        if not name or not url:
+            continue
+        if any(tok in low for tok in ("sha256", "checksums", "shasums")) or low.endswith(".sha256"):
+            checksum_candidates.append(a)
+            continue
+        if low.endswith(".json"):
+            if sys_tok in low and any(at in low for at in arch_toks) and not any(oa in low for oa in other_arch):
+                meta_asset = a
+            continue
+        if any(bad in low for bad in (".sig", ".asc", ".sbom", ".spdx", ".yml", ".yaml", "darwin", "macos", "windows", ".exe", ".msi", ".dmg")):
+            continue
+        if any(oa in low for oa in other_arch):
+            continue
+        score = 0
+        if sys_tok in low:
+            score += 40
+        if any(at in low for at in arch_toks):
+            score += 40
+        if low.endswith(".tar.gz") or low.endswith(".tgz"):
+            score += 20
+        elif low.endswith(".appimage"):
+            score += 15
+        elif "awcode" in low and "." not in low:
+            score += 18
+        else:
+            score += 5
+        if score > best_score:
+            best_score = score
+            best_asset = a
+
+    checksum_asset: Optional[Dict[str, Any]] = None
+    if best_asset is not None:
+        bname = str(best_asset.get("name") or "").lower()
+        for c in checksum_candidates:
+            cname = str(c.get("name") or "").lower()
+            if cname in ("sha256sums.txt", "sha256sums") or cname == f"{bname}.sha256" or bname in cname:
+                checksum_asset = c
+                break
+        if checksum_asset is None and checksum_candidates:
+            checksum_asset = checksum_candidates[0]
+    return best_asset, checksum_asset, meta_asset
+
+
+def parse_sha256_manifest(text: str, asset_name: str) -> Optional[str]:
+    """Extract expected 64-char hex SHA-256 for `asset_name` from a SHA256SUMS or .sha256 file."""
+    target = Path(asset_name).name.lower()
+    lines = [ln.strip() for ln in str(text or "").splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    for ln in lines:
+        m = _SHA256_HEX_RE.search(ln)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        rest = ln[m.end():].strip().lstrip("*").strip()
+        if rest and Path(rest).name.lower() == target:
+            return digest
+    if len(lines) == 1:
+        m = _SHA256_HEX_RE.search(lines[0])
+        if m:
+            return m.group(1).lower()
+    return None
+
+
+def _default_fetch_json(url: str, timeout: float = 5.0) -> Dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "awnix-awcode/1.0",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(2_000_000).decode("utf-8", errors="replace")
+        data = json.loads(raw or "{}")
+        return data if isinstance(data, dict) else {}
+
+
+def _default_fetch_bytes(url: str, timeout: float = 20.0, max_bytes: int = 128 * 1024 * 1024) -> bytes:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "awnix-awcode/1.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("release asset exceeds size limit")
+        return data
+
+
+def _run_awpack_json(
+    args: Sequence[str],
+    *,
+    home: Optional[Path] = None,
+    timeout: float = 8.0,
+    runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
+) -> Tuple[bool, Any, str]:
+    awpack_bin = find_awpack_binary(home=home)
+    if awpack_bin is None:
+        return False, None, "awpack not installed"
+    cmd = [str(awpack_bin)]
+    cfg = resolve_awpack_config(home=home)
+    if cfg is not None:
+        cmd.extend(["--config", str(cfg)])
+    cmd.append("--json")
+    cmd.extend(args)
+    if runner is not None:
+        rc, out, err = runner(cmd, timeout)
+    else:
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            rc, out, err = proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+        except Exception as exc:
+            return False, None, str(exc)[:200]
+    if rc != 0:
+        return False, None, (err or out or f"awpack exited {rc}")[:240]
+    try:
+        parsed = json.loads(out) if out else {}
+    except Exception:
+        parsed = {"raw": out}
+    return True, parsed, ""
+
+
+def _find_awcode_in_awpack(payload: Any) -> Optional[Dict[str, Any]]:
+    items: List[Any] = []
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        for k in ("packages", "updates", "items", "plan"):
+            v = payload.get(k)
+            if isinstance(v, list):
+                items.extend(v)
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or it.get("package") or it.get("id") or "").strip().lower()
+        if name == "awcode" or name.endswith(":awcode"):
+            return it
+    return None
+
+
+def get_status(
+    *,
+    home: Optional[Path] = None,
+    path_env: Optional[str] = None,
+) -> Dict[str, Any]:
+    h = home if home is not None else Path.home()
+    native_bin = find_awcode_binary(home=h, path_env=path_env)
+    installed_ver = get_installed_version(native_bin)
+    fb_mode, fb_cmd = build_fallback_cmd(home=h, path_env=path_env)
+    awpack_bin = find_awpack_binary(home=h, path_env=path_env)
+    return {
+        "ok": True,
+        "installed": native_bin is not None,
+        "binary_path": str(native_bin) if native_bin is not None else "",
+        "installed_version": installed_ver,
+        "mode": "native" if native_bin is not None else fb_mode,
+        "fallback_cmd": fb_cmd,
+        "awpack_available": awpack_bin is not None,
+        "repo": AWCODE_REPO,
+    }
+
+
+def check_update(
+    *,
+    home: Optional[Path] = None,
+    offline: bool = False,
+    timeout: float = 5.0,
+    awpack_runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
+    fetch_json: Optional[Callable[[str, float], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Check whether a newer AwCode release is available via signed awpack or GitHub Releases."""
+    st = get_status(home=home)
+    installed_ver = str(st.get("installed_version") or "")
+    out: Dict[str, Any] = {
+        **st,
+        "latest_version": "",
+        "update_available": False,
+        "source": "offline" if offline else "none",
+        "release_url": f"https://github.com/{AWCODE_REPO}/releases",
+        "asset_name": "",
+        "sha256_available": False,
+    }
+
+    # 1. Prefer signed awpack repository index when awcode is listed
+    ok_list, list_doc, _ = _run_awpack_json(["list"], home=home, timeout=timeout, runner=awpack_runner)
+    if ok_list:
+        entry = _find_awcode_in_awpack(list_doc)
+        if entry is not None:
+            latest = parse_version_str(str(entry.get("version") or entry.get("latest") or entry.get("available_version") or ""))
+            out["source"] = "awpack"
+            out["latest_version"] = latest
+            out["update_available"] = (not st["installed"]) or is_newer_version(latest, installed_ver)
+            out["sha256_available"] = True
+            return out
+
+    if offline or os.environ.get("AITHER_TEST_OFFLINE") == "1" and fetch_json is None:
+        out["source"] = "offline"
+        return out
+
+    # 2. Fall back to official GitHub Releases metadata for Aitherium/awcode
+    fetcher = fetch_json or _default_fetch_json
+    try:
+        rel = fetcher(GITHUB_RELEASE_API, timeout)
+    except Exception as exc:
+        out["source"] = "github_error"
+        out["error"] = str(exc)[:200]
+        return out
+
+    tag = str(rel.get("tag_name") or rel.get("name") or "")
+    latest = parse_version_str(tag) or tag.lstrip("v")
+    asset, csum, meta_asset = select_release_assets(rel)
+    if meta_asset is not None and meta_asset.get("browser_download_url"):
+        try:
+            meta_doc = fetcher(str(meta_asset["browser_download_url"]), min(timeout, 4.0))
+            if isinstance(meta_doc, dict):
+                mver = parse_version_str(str(meta_doc.get("productVersion") or meta_doc.get("version") or meta_doc.get("name") or ""))
+                if mver:
+                    latest = mver
+                out["meta_asset"] = str(meta_asset.get("name") or "")
+        except Exception:
+            pass
+    out["source"] = "github_release"
+    out["latest_version"] = latest
+    out["release_url"] = str(rel.get("html_url") or out["release_url"])
+    out["asset_name"] = str((asset or {}).get("name") or "")
+    out["checksum_asset"] = str((csum or {}).get("name") or "")
+    out["sha256_available"] = csum is not None
+    out["update_available"] = (not st["installed"]) or is_newer_version(latest, installed_ver)
+    return out
+
+
+def _extract_binary_from_tarball(raw_bytes: bytes, dest_dir: Path) -> Optional[Path]:
+    """Safely extract tarball (single binary OR full directory bundle) and locate `awcode` executable."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = dest_dir.parent / f".awcode-stage-{os.getpid()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    stage_resolved = stage_dir.resolve()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw_bytes), mode="r:*") as tf:
+            members = tf.getmembers()
+            for member in members:
+                mpath = Path(member.name)
+                if mpath.is_absolute() or ".." in mpath.parts:
+                    raise ValueError(f"unsafe tar path: {member.name}")
+                if member.islnk():
+                    raise ValueError(f"unsafe tar hardlink: {member.name}")
+                target = (stage_dir / mpath).resolve()
+                target.relative_to(stage_resolved)
+                if member.issym():
+                    lpath = Path(member.linkname)
+                    if lpath.is_absolute():
+                        raise ValueError(f"unsafe absolute tar symlink: {member.name} -> {member.linkname}")
+                    link_target = (target.parent / lpath).resolve()
+                    link_target.relative_to(stage_resolved)
+            for member in members:
+                target = stage_dir / member.name
+                if member.isdir():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.parent.resolve().relative_to(stage_resolved)
+                    if target.is_symlink():
+                        raise ValueError(f"unsafe symlink directory: {member.name}")
+                    target.mkdir(parents=True, exist_ok=True)
+                    target.resolve().relative_to(stage_resolved)
+                elif member.isfile():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.parent.resolve().relative_to(stage_resolved)
+                    if target.is_symlink():
+                        raise ValueError(f"unsafe symlink file target: {member.name}")
+                    target.resolve().relative_to(stage_resolved)
+                    fobj = tf.extractfile(member)
+                    if fobj is not None:
+                        target.write_bytes(fobj.read())
+                        mode = member.mode & 0o777
+                        if mode:
+                            target.chmod(mode)
+                elif member.issym():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.parent.resolve().relative_to(stage_resolved)
+                    lpath = Path(member.linkname)
+                    if lpath.is_absolute():
+                        raise ValueError(f"unsafe absolute tar symlink: {member.name}")
+                    (target.parent.resolve() / lpath).resolve().relative_to(stage_resolved)
+                    target.unlink(missing_ok=True)
+                    target.symlink_to(member.linkname)
+
+        # Unwrap single top-level directory (e.g. awcode-1.150.0.1-linux-x64/...)
+        entries = list(stage_dir.iterdir())
+        src_root = entries[0] if (len(entries) == 1 and entries[0].is_dir()) else stage_dir
+
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        shutil.move(str(src_root), str(dest_dir))
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+    for rel_cand in (
+        dest_dir / "bin" / "awcode",
+        dest_dir / "awcode",
+    ):
+        if rel_cand.is_file():
+            rel_cand.chmod(rel_cand.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return rel_cand
+    for cand in sorted(dest_dir.rglob("awcode")):
+        if cand.is_file():
+            cand.chmod(cand.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            return cand
+    return None
+
+
+def install_or_upgrade(
+    *,
+    home: Optional[Path] = None,
+    dry_run: bool = False,
+    offline: bool = False,
+    timeout: float = 15.0,
+    awpack_runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
+    fetch_json: Optional[Callable[[str, float], Dict[str, Any]]] = None,
+    fetch_bytes: Optional[Callable[[str, float], bytes]] = None,
+) -> Dict[str, Any]:
+    """Install or upgrade AwCode via signed awpack or SHA-256-verified GitHub release."""
+    h = home if home is not None else Path.home()
+
+    # 1. Try signed awpack first when awcode is in the verified awpack index
+    ok_list, list_doc, _ = _run_awpack_json(["list"], home=h, timeout=min(timeout, 8.0), runner=awpack_runner)
+    if ok_list and _find_awcode_in_awpack(list_doc) is not None:
+        up_args = ["upgrade", "--package", "awcode", "--dry-run"] if dry_run else ["upgrade", "--package", "awcode", "--apply", "--execute"]
+        ok_up, up_doc, err_up = _run_awpack_json(up_args, home=h, timeout=timeout, runner=awpack_runner)
+        return {
+            "ok": ok_up,
+            "source": "awpack",
+            "dry_run": dry_run,
+            "result": up_doc,
+            "error": err_up,
+            "status": get_status(home=h),
+        }
+
+    if offline or (os.environ.get("AITHER_TEST_OFFLINE") == "1" and fetch_json is None):
+        return {
+            "ok": False,
+            "source": "offline",
+            "dry_run": dry_run,
+            "error": "offline_install_unavailable",
+            "status": get_status(home=h),
+        }
+
+    # 2. Signed/SHA-256-verified GitHub Release install into ~/.local/opt/awcode
+    fetcher_j = fetch_json or _default_fetch_json
+    fetcher_b = fetch_bytes or _default_fetch_bytes
+    try:
+        rel = fetcher_j(GITHUB_RELEASE_API, min(timeout, 8.0))
+    except Exception as exc:
+        return {"ok": False, "source": "github_release", "error": str(exc)[:200]}
+
+    tag = str(rel.get("tag_name") or rel.get("name") or "")
+    latest = parse_version_str(tag) or tag.lstrip("v")
+    asset, csum, meta_asset = select_release_assets(rel)
+    if meta_asset is not None and meta_asset.get("browser_download_url"):
+        try:
+            meta_doc = fetcher_j(str(meta_asset["browser_download_url"]), min(timeout, 4.0))
+            if isinstance(meta_doc, dict):
+                mver = parse_version_str(str(meta_doc.get("productVersion") or meta_doc.get("version") or meta_doc.get("name") or ""))
+                if mver:
+                    latest = mver
+        except Exception:
+            pass
+    if asset is None:
+        return {"ok": False, "source": "github_release", "latest_version": latest, "error": "no_matching_linux_asset"}
+    if csum is None:
+        return {"ok": False, "source": "github_release", "latest_version": latest, "asset_name": asset["name"], "error": "sha256_manifest_missing"}
+
+    if dry_run:
+        return {
+            "ok": True,
+            "source": "github_release",
+            "dry_run": True,
+            "latest_version": latest,
+            "asset_name": asset["name"],
+            "checksum_asset": csum["name"],
+            "install_dir": str(h / ".local" / "opt" / "awcode"),
+        }
+
+    try:
+        csum_txt = fetcher_b(str(csum["browser_download_url"]), timeout).decode("utf-8", errors="replace")
+        expected_sha = parse_sha256_manifest(csum_txt, str(asset["name"]))
+        if not expected_sha:
+            return {"ok": False, "source": "github_release", "error": "sha256_entry_missing", "asset_name": asset["name"]}
+        raw = fetcher_b(str(asset["browser_download_url"]), timeout)
+    except Exception as exc:
+        return {"ok": False, "source": "github_release", "error": str(exc)[:200]}
+
+    actual_sha = hashlib.sha256(raw).hexdigest().lower()
+    if actual_sha != expected_sha.lower():
+        return {
+            "ok": False,
+            "source": "github_release",
+            "error": "sha256_mismatch",
+            "expected_sha256": expected_sha.lower(),
+            "actual_sha256": actual_sha,
+        }
+
+    opt_dir = h / ".local" / "opt" / "awcode"
+    bin_dir = h / ".local" / "bin"
+    opt_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    aname = str(asset["name"]).lower()
+    if aname.endswith(".tar.gz") or aname.endswith(".tgz"):
+        installed_bin = _extract_binary_from_tarball(raw, opt_dir)
+        if installed_bin is None:
+            return {"ok": False, "source": "github_release", "error": "awcode_binary_not_in_archive"}
+    else:
+        target = opt_dir / ("awcode.AppImage" if aname.endswith(".appimage") else "awcode")
+        tmp_t = target.with_suffix(".tmp")
+        tmp_t.write_bytes(raw)
+        tmp_t.chmod(0o755)
+        tmp_t.replace(target)
+        installed_bin = target
+
+    link_path = bin_dir / "awcode"
+    tmp_link = bin_dir / f".awcode.link.{os.getpid()}"
+    try:
+        tmp_link.unlink(missing_ok=True)
+        tmp_link.symlink_to(installed_bin)
+        tmp_link.replace(link_path)
+    except OSError:
+        shutil.copy2(installed_bin, link_path)
+        link_path.chmod(0o755)
+
+    return {
+        "ok": True,
+        "source": "github_release",
+        "dry_run": False,
+        "installed_version": latest,
+        "binary_path": str(link_path),
+        "sha256": actual_sha,
+    }
+
+
+def launch_awcode(
+    *,
+    new_window: bool = False,
+    workspace_dir: str = "",
+    extra_args: Optional[Sequence[str]] = None,
+    home: Optional[Path] = None,
+    path_env: Optional[str] = None,
+    dry_run: bool = False,
+    debounce_s: Optional[float] = None,
+    lock_dir: Optional[Path] = None,
+    clients: Optional[List[Dict[str, Any]]] = None,
+    wm_mod: Any = None,
+    spawner: Optional[Callable[[List[str], Dict[str, str]], bool]] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Smart singleton AwCode launch: focus-or-raise -> 1.5s flock debounce -> native or awdesk fallback."""
+    h = home if home is not None else Path.home()
+    e = recover_display_env(env)
+    clean_dir = str(workspace_dir or "").strip()
+    if clean_dir:
+        clean_dir = str(Path(clean_dir).expanduser())
+    extra = [str(a) for a in (extra_args or []) if str(a).strip()]
+
+    native_bin = find_awcode_binary(home=h, path_env=path_env, env=e)
+    if native_bin is not None:
+        mode = "native"
+        cmd = [str(native_bin)]
+        if new_window:
+            cmd.append("--new-window")
+        if clean_dir:
+            cmd.append(clean_dir)
+        cmd.extend(extra)
+    else:
+        mode, cmd = build_fallback_cmd(extra, workspace_dir=clean_dir, home=h, path_env=path_env)
+
+    if not new_window and not dry_run:
+        recalled = recall_existing_window(clients=clients, wm_mod=wm_mod, env=e)
+        if recalled is not None:
+            return {
+                "ok": True,
+                "action": "recalled",
+                "mode": mode,
+                "address": str(recalled.get("address") or ""),
+                "title": str(recalled.get("title") or ""),
+                "cmd": cmd,
+                "spawned": False,
+            }
+        if check_and_record_debounce(debounce_s=debounce_s, lock_dir=lock_dir, scope_key="awcode"):
+            return {
+                "ok": True,
+                "action": "debounced",
+                "mode": mode,
+                "cmd": cmd,
+                "spawned": False,
+            }
+
+    if dry_run:
+        return {
+            "ok": True,
+            "action": "dry_run",
+            "mode": mode,
+            "cmd": cmd,
+            "spawned": False,
+        }
+
+    if is_headless_guarded(e) and spawner is None:
+        return {
+            "ok": True,
+            "action": "headless_guarded",
+            "mode": mode,
+            "cmd": cmd,
+            "spawned": False,
+        }
+
+    if spawner is not None:
+        ok = bool(spawner(cmd, e))
+        return {
+            "ok": ok,
+            "action": "launched" if ok else "launch_failed",
+            "mode": mode,
+            "cmd": cmd,
+            "spawned": ok,
+        }
+
+    try:
+        subprocess.Popen(
+            cmd,
+            env=e,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return {
+            "ok": True,
+            "action": "launched",
+            "mode": mode,
+            "cmd": cmd,
+            "spawned": True,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "action": "launch_failed",
+            "mode": mode,
+            "cmd": cmd,
+            "spawned": False,
+            "error": str(exc)[:200],
+        }
+
+
+def run_self_test() -> int:
+    with tempfile.TemporaryDirectory(prefix="awnix-awcode-selftest-") as td:
+        tmp = Path(td)
+        # 1. Native binary discovery & self-recursion rejection
+        opt_bin = tmp / ".local" / "opt" / "awcode" / "awcode"
+        opt_bin.parent.mkdir(parents=True)
+        opt_bin.write_text("#!/bin/sh\necho 'awcode 0.1.0'\n", encoding="utf-8")
+        opt_bin.chmod(0o755)
+        found = find_awcode_binary(home=tmp, path_env="", env={})
+        assert found == opt_bin, f"expected {opt_bin}, got {found}"
+        assert get_installed_version(found) == "0.1.0"
+
+        # 2. Fallback command when native binary is absent
+        empty_home = tmp / "empty"
+        empty_home.mkdir()
+        fb_mode, fb_cmd = build_fallback_cmd(home=empty_home, path_env="")
+        assert fb_mode == "fallback_awdesk" and fb_cmd[:5] == ["awdesk", "terminal", "--awsh", "--title", "AwCode"]
+
+        # 3. Singleton Hyprland match + focus recall
+        fake_clients = [
+            {"address": "0x111", "class": "firefox", "title": "Docs"},
+            {"address": "0x222", "class": "Desk", "title": "AwCode", "workspace": {"id": 2, "name": "2"}},
+        ]
+        assert find_existing_awcode_window(fake_clients)["address"] == "0x222"  # type: ignore[index]
+
+        # 4. Atomic flock debounce
+        ticks = iter([100.0, 100.4, 102.0])
+        ldir = tmp / "locks"
+        assert check_and_record_debounce(debounce_s=1.5, lock_dir=ldir, now_fn=lambda: next(ticks)) is False
+        assert check_and_record_debounce(debounce_s=1.5, lock_dir=ldir, now_fn=lambda: next(ticks)) is True
+        assert check_and_record_debounce(debounce_s=1.5, lock_dir=ldir, now_fn=lambda: next(ticks)) is False
+
+        # 5. Release asset & SHA-256 verification
+        fake_rel = {
+            "tag_name": "v0.2.0",
+            "assets": [
+                {"name": "awcode-0.2.0-linux-x86_64.tar.gz", "browser_download_url": "https://example.invalid/a.tar.gz"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://example.invalid/SHA256SUMS"},
+            ],
+        }
+        asset, csum = select_release_asset(fake_rel, machine="x86_64", system="linux")
+        assert asset is not None and asset["name"] == "awcode-0.2.0-linux-x86_64.tar.gz"
+        assert csum is not None and csum["name"] == "SHA256SUMS"
+        digest = "a" * 64
+        assert parse_sha256_manifest(f"{digest}  awcode-0.2.0-linux-x86_64.tar.gz\n", asset["name"]) == digest
+
+        # 6. Headless guard prevents real spawn
+        res_h = launch_awcode(home=tmp, path_env="", env={"AWNIX_HEADLESS_TEST_GUARD": "1"}, lock_dir=tmp / "locks2")
+        assert res_h["ok"] is True and res_h["action"] == "headless_guarded" and res_h["spawned"] is False
+
+    print("awnix-awcode --self-test: PASS (discovery + singleton + 1.5s flock debounce + awdesk fallback + SHA-256 release + headless guard verified)")
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="awnix-awcode",
+        description="Smart singleton launcher, updater & awdesk fallback for Aitherium/awcode.",
+    )
+    ap.add_argument("--new-window", action="store_true", help="Open a new AwCode window bypassing singleton focus/debounce")
+    ap.add_argument("--dir", dest="workspace_dir", default="", help="Optional project directory to open")
+    ap.add_argument("--status", action="store_true", help="Print installed binary & fallback status")
+    ap.add_argument("--check-update", action="store_true", help="Check for AwCode updates via awpack or GitHub Releases")
+    ap.add_argument("--install", action="store_true", help="Install or upgrade native AwCode via awpack or SHA-256-verified release")
+    ap.add_argument("--dry-run", action="store_true", help="Plan launch or install without mutating/spawning")
+    ap.add_argument("--offline", action="store_true", help="Skip remote GitHub Release network checks")
+    ap.add_argument("--json", action="store_true", help="Emit JSON output")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in headless self-test and exit")
+    args, extra = ap.parse_known_args(list(argv) if argv is not None else sys.argv[1:])
+
+    if args.self_test:
+        return run_self_test()
+
+    if args.status:
+        st = get_status()
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            state = f"installed ({st['binary_path']} {st['installed_version']})" if st["installed"] else f"fallback ({' '.join(st['fallback_cmd'])})"
+            print(f"AwCode: {state}")
+        return 0
+
+    if args.check_update:
+        cu = check_update(offline=args.offline)
+        if args.json:
+            print(json.dumps(cu, indent=2))
+        else:
+            print(f"AwCode installed={cu['installed_version'] or 'none'} latest={cu['latest_version'] or 'unknown'} update={cu['update_available']} ({cu['source']})")
+        return 0
+
+    if args.install:
+        res = install_or_upgrade(dry_run=args.dry_run, offline=args.offline)
+        if args.json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(f"AwCode install: {'ok' if res.get('ok') else res.get('error', 'failed')} ({res.get('source', '')})")
+        return 0 if res.get("ok") else 1
+
+    res = launch_awcode(
+        new_window=args.new_window,
+        workspace_dir=args.workspace_dir,
+        extra_args=extra,
+        dry_run=args.dry_run,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

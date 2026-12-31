@@ -3565,6 +3565,280 @@ def collect_quota_telemetry(
     }
 
 
+SOVEREIGN_ENGINE_IDS: Tuple[str, ...] = ("openaw", "opencopilot", "a30")
+
+_AWPACK_UI_CACHE_LOCK = threading.Lock()
+_AWPACK_UI_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+
+
+def _load_awpack_mgr_module() -> Optional[Any]:
+    for cand in (Path.home() / ".local" / "bin", Path(__file__).resolve().parent):
+        s = str(cand)
+        if cand.is_dir() and s not in sys.path:
+            sys.path.insert(0, s)
+    try:
+        import awnix_awpack_manager as _mod  # type: ignore
+        return _mod
+    except Exception:
+        return None
+
+
+def read_awpack_updates_fast(
+    *,
+    home: Optional[Path] = None,
+    tier: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Mtime-cached read of `~/.aither/state/awpack-updates.json` (ZERO subprocesses)."""
+    h = (home or Path.home()).expanduser()
+    eff_tier = resolve_control_center_tier(tier, home=h)
+    state_p = h / ".aither" / "state" / "awpack-updates.json"
+    awm = _load_awpack_mgr_module()
+    if awm is not None:
+        raw = awm.read_cached_updates(home=h)
+        filtered = awm.filter_status_for_tier(raw, tier=eff_tier, home=h)
+        badge = awm.format_updates_badge(filtered)
+        return {
+            "awpack_available": bool(filtered.get("awpack_available", False)),
+            "repo_signed_verified": bool(filtered.get("repo_signed_verified", False)),
+            "updates_count": int(filtered.get("updates_count") or 0),
+            "yanked_count": int(filtered.get("yanked_count") or 0),
+            "total_packages": int(filtered.get("total_packages") or 0),
+            "installed_count": int(filtered.get("installed_count") or 0),
+            "tier": eff_tier,
+            "badge": badge,
+            "updates": list(filtered.get("updates") or [])[:6],
+            "updated_at": float(filtered.get("updated_at") or 0.0),
+        }
+
+    # Pure-stdlib mtime-cached fallback if awnix_awpack_manager isn't co-located
+    key = str(state_p)
+    doc: Dict[str, Any] = {}
+    try:
+        st = state_p.stat()
+        with _AWPACK_UI_CACHE_LOCK:
+            hit = _AWPACK_UI_CACHE.get(key)
+        if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            doc = dict(hit[2])
+        else:
+            parsed = json.loads(state_p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(parsed, dict):
+                doc = parsed
+            with _AWPACK_UI_CACHE_LOCK:
+                _AWPACK_UI_CACHE[key] = (st.st_mtime_ns, st.st_size, dict(doc))
+    except Exception:
+        doc = {}
+
+    updates = [u for u in (doc.get("updates") or []) if isinstance(u, dict)]
+    if eff_tier == "hearth":
+        updates = [u for u in updates if str(u.get("kind") or "").lower() in ("ui", "os-image", "bundle", "service")]
+    cnt = len(updates)
+    avail = bool(doc.get("awpack_available", False) or (h / ".local" / "bin" / "awpack").is_file() or shutil.which("awpack"))
+    verified = bool(doc.get("repo_signed_verified", False))
+    noun = "update" if cnt == 1 else "updates"
+    scope = "OS" if eff_tier == "hearth" else "Aither"
+    if not avail:
+        badge = {"state": "unavailable", "label": "Updates", "badge": "Offline", "detail": "Install awpack to check signed updates", "count": 0, "actionable": False}
+    elif cnt > 0:
+        badge = {"state": "updates", "label": f"{cnt} {scope} {noun}", "badge": f"{cnt} ready", "detail": "Ed25519-verified signed packages ready", "count": cnt, "actionable": True}
+    else:
+        badge = {"state": "ok", "label": "Up to Date", "badge": "Verified" if verified else "Ready", "detail": "Signed Aither repositories are up to date", "count": 0, "actionable": False}
+    return {
+        "awpack_available": avail,
+        "repo_signed_verified": verified,
+        "updates_count": cnt,
+        "yanked_count": int(doc.get("yanked_count") or 0),
+        "total_packages": int(doc.get("total_packages") or 0),
+        "installed_count": int(doc.get("installed_count") or 0),
+        "tier": eff_tier,
+        "badge": badge,
+        "updates": updates[:6],
+        "updated_at": float(doc.get("updated_at") or 0.0),
+    }
+
+
+def resolve_awpack_updates_action_cmd(action: str = "settings") -> List[str]:
+    """Return detached command for opening Settings Updates or applying signed updates."""
+    act = str(action or "settings").strip().lower()
+    if act == "apply":
+        return [_resolve_bin("awnix-awpack-sync"), "apply"]
+    return [_resolve_bin("awnix-settings"), "--tab", "updates"]
+
+_CC_TIER_ALIASES: Dict[str, str] = {
+    "hearth": "hearth",
+    "homeos": "hearth",
+    "home": "hearth",
+    "family": "hearth",
+    "seed": "hearth",
+    "aither-hearth": "hearth",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "aitherium": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "hpc": "fairies",
+}
+
+
+def resolve_control_center_tier(theme_tenant: Optional[str] = None, *, home: Optional[Path] = None) -> str:
+    """Normalize active Control Center OS tier into hearth | aitheros | uprizeos | fairies."""
+    raw = str(theme_tenant or "").strip().lower()
+    if raw in _CC_TIER_ALIASES:
+        return _CC_TIER_ALIASES[raw]
+    env_tier = (os.environ.get("AWNIX_OS_TIER") or os.environ.get("AITHER_OS_TIER") or "").strip().lower()
+    if env_tier in _CC_TIER_ALIASES:
+        return _CC_TIER_ALIASES[env_tier]
+    h = (home or Path.home()).expanduser()
+    for p in (
+        h / ".config" / "awnix" / "theme" / "darkglass-live.json",
+        h / ".config" / "awnix" / "desktop.json",
+    ):
+        doc = _read_json_dict(p)
+        for key in ("ui_shell", "tier", "preset"):
+            val = str(doc.get(key) or "").strip().lower()
+            if val in _CC_TIER_ALIASES:
+                return _CC_TIER_ALIASES[val]
+    return "aitheros"
+
+
+def visible_sovereign_engine_ids(tier: str) -> List[str]:
+    """Canonical 4-tier progressive engine visibility for the Control Center strip."""
+    t = resolve_control_center_tier(tier)
+    if t == "hearth":
+        return ["openaw", "a30"]
+    return ["openaw", "opencopilot", "a30"]
+
+
+def _default_sovereign_engines(tier: Optional[str] = None) -> Dict[str, Any]:
+    t = resolve_control_center_tier(tier)
+    a30_name = "a30.sh / Search" if t in ("uprizeos", "fairies") else "AitherSearch"
+    a30_tip = (
+        "Open local AitherSearch & a30.sh 5-specialist engine"
+        if t in ("uprizeos", "fairies")
+        else "Open calm local AitherSearch web answers"
+    )
+    items: Dict[str, Dict[str, Any]] = {
+        "openaw": {
+            "id": "openaw",
+            "name": "openAW",
+            "status": "ready",
+            "state_label": "Ready",
+            "tooltip": "Open openAW Commons workspace, App Store & AitherOne",
+        },
+        "opencopilot": {
+            "id": "opencopilot",
+            "name": "openCopilot",
+            "status": "ready",
+            "state_label": "Ready",
+            "tooltip": "Open openCopilot sovereign coding & PR verification",
+        },
+        "a30": {
+            "id": "a30",
+            "name": a30_name,
+            "status": "ready",
+            "state_label": "Ready",
+            "tooltip": a30_tip,
+        },
+    }
+    vis = visible_sovereign_engine_ids(t)
+    return {
+        "ok": True,
+        "tier": t,
+        "visible_ids": vis,
+        "engines": items,
+    }
+
+
+def collect_sovereign_engines_status(
+    *,
+    tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    bridge_mod: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Collect compact Sovereign Engines status inside TelemetryCache (zero hidden CPU)."""
+    t = resolve_control_center_tier(tier, home=home)
+    base = _default_sovereign_engines(t)
+    try:
+        mod = bridge_mod
+        if mod is None:
+            _cc_dir = str(Path(__file__).resolve().parent)
+            if _cc_dir not in sys.path:
+                sys.path.insert(0, _cc_dir)
+            import awnix_platform_bridge as _pb  # type: ignore
+            mod = _pb
+        snap = mod.get_sovereign_trinity_status(tier=t, home=home)
+        pillars = snap.get("pillars") if isinstance(snap, dict) else {}
+        if isinstance(pillars, dict):
+            for eid in SOVEREIGN_ENGINE_IDS:
+                pdoc = pillars.get(eid)
+                if not isinstance(pdoc, dict):
+                    continue
+                st = str(pdoc.get("status") or "ready").strip().lower()
+                if st not in ("live", "ready", "offline"):
+                    st = "ready"
+                state_lbl = "Live" if st == "live" else ("Ready" if st == "ready" else "Idle")
+                if eid == "a30" and pdoc.get("local_online"):
+                    state_lbl = "Local"
+                base["engines"][eid]["status"] = st
+                base["engines"][eid]["state_label"] = state_lbl
+                detail = str(pdoc.get("detail") or "").strip()
+                if detail:
+                    base["engines"][eid]["tooltip"] = detail
+    except Exception:
+        pass
+    return base
+
+
+def resolve_sovereign_engine_launch_cmd(
+    engine_id: str,
+    *,
+    tier: Optional[str] = None,
+    home: Optional[Path] = None,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+) -> List[str]:
+    """Resolve 1-click launch command for openAW, openCopilot, or a30.sh / AitherSearch."""
+    eid = str(engine_id or "").strip().lower()
+    h = (home or Path.home()).expanduser()
+    lbin = h / ".local" / "bin"
+
+    def _find_local(name: str) -> Optional[str]:
+        cand = lbin / name
+        if cand.is_file():
+            return str(cand)
+        return which_fn(name)
+
+    if eid == "a30":
+        search_bin = _find_local("awnix-aithersearch")
+        if search_bin:
+            return [search_bin]
+        palette_bin = _find_local("awnix-palette")
+        if palette_bin:
+            return [palette_bin, "--search"]
+        t = resolve_control_center_tier(tier, home=h)
+        if t in ("uprizeos", "fairies"):
+            return ["xdg-open", "https://a30.sh"]
+        return ["xdg-open", "https://www.openaw.org"]
+
+    if eid == "opencopilot":
+        t = resolve_control_center_tier(tier, home=h)
+        if t == "hearth":
+            return ["xdg-open", "https://www.openaw.org"]
+        return ["xdg-open", "https://opencopilot.dev"]
+
+    # Default: openAW Commons
+    ws_slug = ""
+    for cand in (h / ".config" / "awnix" / "workspace.json", h / ".aither" / "workspace.json"):
+        doc = _read_json_dict(cand)
+        val = str(doc.get("slug") or doc.get("workspace") or "").strip().lower()
+        if val and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", val):
+            ws_slug = val
+            break
+    url = f"https://www.openaw.org/s/{ws_slug}" if ws_slug else "https://www.openaw.org"
+    return ["xdg-open", url]
+
+
 def collect_live_telemetry() -> Dict[str, Any]:
     """Collect full control-center telemetry snapshot (runs ONLY in background thread)."""
     _ensure_wayland_hypr_env()
@@ -3746,6 +4020,8 @@ def collect_live_telemetry() -> Dict[str, Any]:
         "calm": read_calm_mode_state(),
         "dnd": read_dnd_state(),
         "backends": detect_control_backends(),
+        "sovereign_engines": collect_sovereign_engines_status(),
+        "awpack": read_awpack_updates_fast(),
     }
 
 
@@ -3807,6 +4083,8 @@ def _default_telemetry() -> Dict[str, Any]:
             "display": True,
             "power": True,
         },
+        "sovereign_engines": _default_sovereign_engines(),
+        "awpack": read_awpack_updates_fast(),
     }
 
 
@@ -4996,6 +5274,138 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     .cc-slider-val.muted {{
         color: {muted};
     }}
+    .cc-engines-strip {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 6px 8px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }}
+    .cc-engines-hdr {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 1px;
+    }}
+    button.cc-engine-pill {{
+        background-color: rgba(255, 255, 255, 0.03);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
+        padding: 5px 8px;
+        color: {fg};
+    }}
+    button.cc-engine-pill:hover {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba(255, 255, 255, 0.18);
+    }}
+    button.cc-engine-pill.live {{
+        background-color: rgba({gr}, {gg}, {gb}, 0.11);
+        border-color: rgba({gr}, {gg}, {gb}, 0.36);
+    }}
+    button.cc-engine-pill.ready {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.08);
+        border-color: rgba({ar}, {ag}, {ab}, 0.28);
+    }}
+    .cc-engine-dot {{
+        min-width: 6px;
+        min-height: 6px;
+        border-radius: 999px;
+        background-color: {muted};
+    }}
+    .cc-engine-dot.live {{
+        background-color: {good};
+    }}
+    .cc-engine-dot.ready {{
+        background-color: {accent};
+    }}
+    .cc-engine-name {{
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 10.5px;
+        font-weight: 600;
+    }}
+    .cc-engine-state {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9px;
+    }}
+    button.cc-engine-pill.live .cc-engine-state {{
+        color: {good};
+    }}
+    button.cc-engine-pill.ready .cc-engine-state {{
+        color: {accent};
+    }}
+    .cc-updates-bar {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 5px 8px;
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    }}
+    button.cc-updates-pill {{
+        background-color: transparent;
+        background-image: none;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 3px 6px;
+        color: {fg};
+    }}
+    button.cc-updates-pill:hover {{
+        background-color: rgba({er}, {eg}, {eb}, 0.92);
+        border-color: rgba(255, 255, 255, 0.16);
+    }}
+    button.cc-updates-pill.updates {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.10);
+        border-color: rgba({ar}, {ag}, {ab}, 0.30);
+    }}
+    button.cc-updates-pill.warn {{
+        background-color: rgba({wr}, {wg}, {wb}, 0.12);
+        border-color: rgba({wr}, {wg}, {wb}, 0.38);
+    }}
+    .cc-updates-dot {{
+        min-width: 6px;
+        min-height: 6px;
+        border-radius: 999px;
+        background-color: {muted};
+    }}
+    .cc-updates-dot.ok {{
+        background-color: {good};
+    }}
+    .cc-updates-dot.updates {{
+        background-color: {accent};
+    }}
+    .cc-updates-dot.warn {{
+        background-color: {warn};
+    }}
+    .cc-updates-title {{
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 10.5px;
+        font-weight: 600;
+    }}
+    .cc-updates-sub {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9px;
+    }}
+    button.cc-updates-apply {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.18);
+        background-image: none;
+        border: 1px solid rgba({ar}, {ag}, {ab}, 0.48);
+        border-radius: 6px;
+        padding: 4px 9px;
+        color: {accent};
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 10.5px;
+        font-weight: 700;
+    }}
+    button.cc-updates-apply:hover {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.28);
+        border-color: {accent};
+        color: #FFFFFF;
+    }}
     .cc-toast {{
         background-color: rgba({ar}, {ag}, {ab}, 0.12);
         border: 1px solid rgba({ar}, {ag}, {ab}, 0.40);
@@ -5936,6 +6346,137 @@ def run_control_center(
         q_slider_card.append(q_vol_row)
         q_slider_card.append(q_bri_row)
         card.append(q_slider_card)
+
+        # Compact Sovereign Engines Status Strip (tier-aware: openAW · openCopilot · a30.sh / Search)
+        cc_active_tier = resolve_control_center_tier(theme.get("tenant"))
+        state["live_tier"] = cc_active_tier
+        engines_strip = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        engines_strip.add_css_class("cc-engines-strip")
+        engines_hdr = Gtk.Label(
+            label="HOME ENGINES" if cc_active_tier == "hearth" else "SOVEREIGN ENGINES"
+        )
+        engines_hdr.add_css_class("cc-engines-hdr")
+        engines_hdr.set_xalign(0.0)
+        engines_strip.append(engines_hdr)
+
+        engines_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        engines_row.set_homogeneous(True)
+        engine_widgets: Dict[str, Tuple[Gtk.Button, Gtk.Box, Gtk.Label, Gtk.Label]] = {}
+        init_eng_vis = visible_sovereign_engine_ids(cc_active_tier)
+        init_eng_map = _default_sovereign_engines(cc_active_tier)["engines"]
+
+        def _on_open_sovereign_engine(_b: Any, eid: str) -> None:
+            cur_tier = str(state.get("live_tier") or cc_active_tier)
+            cmd = resolve_sovereign_engine_launch_cmd(eid, tier=cur_tier)
+            _launch_detached(cmd)
+            lbl_name = engine_widgets[eid][2].get_text() if eid in engine_widgets else eid
+            _flash_toast(f"Opening {lbl_name}…", "good")
+
+        for eid in SOVEREIGN_ENGINE_IDS:
+            meta = init_eng_map[eid]
+            ebtn = Gtk.Button()
+            ebtn.add_css_class("cc-engine-pill")
+            ebtn.add_css_class("ready")
+            ebtn.set_tooltip_text(str(meta["tooltip"]))
+            ebtn.connect("clicked", _on_open_sovereign_engine, eid)
+            erow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            erow.set_valign(Gtk.Align.CENTER)
+            edot = Gtk.Box()
+            edot.add_css_class("cc-engine-dot")
+            edot.add_css_class("ready")
+            edot.set_valign(Gtk.Align.CENTER)
+            evb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            ename = Gtk.Label(label=str(meta["name"]))
+            ename.add_css_class("cc-engine-name")
+            ename.set_xalign(0.0)
+            ename.set_ellipsize(Pango.EllipsizeMode.END)
+            estate = Gtk.Label(label=str(meta["state_label"]))
+            estate.add_css_class("cc-engine-state")
+            estate.set_xalign(0.0)
+            evb.append(ename)
+            evb.append(estate)
+            erow.append(edot)
+            erow.append(evb)
+            ebtn.set_child(erow)
+            ebtn.set_visible(eid in init_eng_vis)
+            engines_row.append(ebtn)
+            engine_widgets[eid] = (ebtn, edot, ename, estate)
+
+        engines_strip.append(engines_row)
+        card.append(engines_strip)
+
+        # Calm, zero-hidden-CPU Signed Updates Action Pill (reads mtime-cached awpack-updates.json)
+        updates_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        updates_bar.add_css_class("cc-updates-bar")
+        updates_pill = Gtk.Button()
+        updates_pill.add_css_class("cc-updates-pill")
+        updates_pill.set_hexpand(True)
+        upd_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        upd_inner.set_valign(Gtk.Align.CENTER)
+        updates_dot = Gtk.Box()
+        updates_dot.add_css_class("cc-updates-dot")
+        updates_dot.add_css_class("ok")
+        updates_dot.set_valign(Gtk.Align.CENTER)
+        upd_txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        upd_txt.set_hexpand(True)
+        updates_title = Gtk.Label(label="Up to Date")
+        updates_title.add_css_class("cc-updates-title")
+        updates_title.set_xalign(0.0)
+        updates_title.set_ellipsize(Pango.EllipsizeMode.END)
+        updates_sub = Gtk.Label(label="Signed Aither updates")
+        updates_sub.add_css_class("cc-updates-sub")
+        updates_sub.set_xalign(0.0)
+        updates_sub.set_ellipsize(Pango.EllipsizeMode.END)
+        upd_txt.append(updates_title)
+        upd_txt.append(updates_sub)
+        upd_inner.append(updates_dot)
+        upd_inner.append(upd_txt)
+        updates_pill.set_child(upd_inner)
+        updates_pill.set_tooltip_text("Open Settings → Updates & Stack to review signed Aither packages")
+
+        def _on_open_updates_settings(_b: Any) -> None:
+            _launch_detached(resolve_awpack_updates_action_cmd("settings"))
+            _flash_toast("Opening Updates & Stack…", "good")
+
+        updates_pill.connect("clicked", _on_open_updates_settings)
+
+        updates_apply_btn = Gtk.Button(label="Apply")
+        updates_apply_btn.add_css_class("cc-updates-apply")
+        updates_apply_btn.set_valign(Gtk.Align.CENTER)
+        updates_apply_btn.set_visible(False)
+        updates_apply_btn.set_tooltip_text("Apply ready Ed25519-verified Aither updates now")
+
+        def _on_quick_apply_updates(_b: Any) -> None:
+            updates_apply_btn.set_sensitive(False)
+            _flash_toast("Applying signed Aither updates…", "good")
+
+            def _bg() -> None:
+                awm = _load_awpack_mgr_module()
+                if awm is not None:
+                    res = awm.upgrade_packages(apply=True, execute=True)
+                    ok = bool(res.get("ok"))
+                    cnt = int(res.get("applied_count") or 0)
+                    msg = f"✓ Applied {cnt} signed update(s)" if ok else f"⚠ {res.get('error') or 'Update failed'}"
+                else:
+                    _launch_detached(resolve_awpack_updates_action_cmd("apply"))
+                    ok = True
+                    msg = "Started signed update apply"
+                cache.refresh_async()
+
+                def _done() -> bool:
+                    updates_apply_btn.set_sensitive(True)
+                    _flash_toast(msg, "good" if ok else "warn")
+                    _render_tab()
+                    return False
+
+                GLib.idle_add(_done)
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        updates_apply_btn.connect("clicked", _on_quick_apply_updates)
+        updates_bar.append(updates_pill)
+        updates_bar.append(updates_apply_btn)
+        card.append(updates_bar)
         card.append(toast_lbl)
 
         slider_dispatch: CoalescedActionDispatcher = state["slider_dispatch"]
@@ -6096,6 +6637,46 @@ def run_control_center(
                     q_bri_val.set_text(f"{bri}%")
                 finally:
                     state["syncing_sliders"] = False
+
+            # Sovereign Engines status strip (tier-gated, live daemon tier sync, zero extra subprocesses)
+            se_snap = snap_now.get("sovereign_engines") or _default_sovereign_engines(cc_active_tier)
+            live_tier = resolve_control_center_tier(str(se_snap.get("tier") or cc_active_tier))
+            state["live_tier"] = live_tier
+            engines_hdr.set_text("HOME ENGINES" if live_tier == "hearth" else "SOVEREIGN ENGINES")
+            se_map = se_snap.get("engines") if isinstance(se_snap.get("engines"), dict) else {}
+            se_vis = visible_sovereign_engine_ids(live_tier)
+            for eid, (ebtn, edot, ename, estate) in engine_widgets.items():
+                ebtn.set_visible(eid in se_vis)
+                info = se_map.get(eid) if isinstance(se_map.get(eid), dict) else {}
+                st = str(info.get("status") or "ready").strip().lower()
+                for cls in ("live", "ready", "offline"):
+                    ebtn.remove_css_class(cls)
+                    edot.remove_css_class(cls)
+                if st in ("live", "ready", "offline"):
+                    ebtn.add_css_class(st)
+                    edot.add_css_class(st)
+                if info.get("name"):
+                    ename.set_text(str(info["name"]))
+                if info.get("state_label"):
+                    estate.set_text(str(info["state_label"]))
+                if info.get("tooltip"):
+                    ebtn.set_tooltip_text(str(info["tooltip"]))
+
+            # Signed Updates Pill (mtime-cached snapshot, live tier-aware, zero subprocesses)
+            awp_snap = read_awpack_updates_fast(tier=live_tier)
+            awp_badge = awp_snap.get("badge") if isinstance(awp_snap.get("badge"), dict) else {}
+            awp_state = str(awp_badge.get("state") or "ok")
+            awp_cnt = int(awp_snap.get("updates_count") or 0)
+            for cls in ("updates", "ok", "warn"):
+                updates_pill.remove_css_class(cls)
+                updates_dot.remove_css_class(cls)
+            if awp_state in ("updates", "ok", "warn"):
+                updates_pill.add_css_class(awp_state)
+                updates_dot.add_css_class(awp_state)
+            updates_title.set_text(str(awp_badge.get("label") or "Up to Date"))
+            updates_sub.set_text(str(awp_badge.get("badge") or "Ready"))
+            updates_pill.set_tooltip_text(str(awp_badge.get("detail") or "Review signed Aither updates"))
+            updates_apply_btn.set_visible(awp_cnt > 0 and bool(awp_snap.get("awpack_available", False)) and not child_res)
 
         def _on_quick_wifi(_b: Any) -> None:
             snap_c = cache.get()
@@ -9634,6 +10215,11 @@ def run_self_test() -> int:
         ms_ok = read_microsec_shield_fast(rules_dir=rdir, mode_file=mfile, boot_status_file=h / "none.json", bin_path=h / "nobin")
         dt_ms = (time.monotonic() - t0) * 1000.0
         assert ms_ok["verified"] is True and ms_ok["label"] == "awseal Verified · 10 rules · Enforce" and dt_ms < 200.0
+        assert visible_sovereign_engine_ids("hearth") == ["openaw", "a30"]
+        assert visible_sovereign_engine_ids("aitheros") == ["openaw", "opencopilot", "a30"]
+        assert visible_sovereign_engine_ids("uprizeos") == ["openaw", "opencopilot", "a30"]
+        assert visible_sovereign_engine_ids("fairies") == ["openaw", "opencopilot", "a30"]
+        assert resolve_sovereign_engine_launch_cmd("openaw", home=h, which_fn=lambda _: None)[-1].startswith("https://www.openaw.org")
     print("awnix-control-center --self-test: PASS")
     return 0
 
