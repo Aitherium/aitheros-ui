@@ -1458,6 +1458,7 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     let port = handle.port;
     let owns_47931 = handle.owns_47931;
     let state_arc = handle.state.clone();
+    let decisions_ui = handle.decisions.clone();
     let browser_arc = handle.browser_state.clone();
     let cp_bus = handle.control_plane.clone();
     let page_ctx_arc = handle.page_context.clone();
@@ -1556,9 +1557,9 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                     + if ws_vis { winstrip_h_phys } else { 0 }
                     + (12.0 * scale).round() as i32;
                 b.window.set_outer_position(PhysicalPosition::new(bx, by));
+                b.set_visible(true);
                 #[cfg(windows)]
                 win32_ops::appbar::set_exact_bounds(b.window.hwnd(), bx, by, bub_w, bub_h);
-                b.set_visible(true);
                 b.dispatch_js("bubble", &payload);
             }
         };
@@ -3606,20 +3607,59 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         840.0,
                     ),
                     "bubble.open" | "bubble.toggle" => {
+                        let req_card = arg
+                            .and_then(|a| {
+                                a.get("card")
+                                    .or_else(|| a.get("cardId"))
+                                    .or_else(|| a.get("card_id"))
+                                    .or_else(|| a.get("id"))
+                                    .and_then(|x| x.as_str())
+                                    .or_else(|| a.as_str())
+                            })
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let force_open = arg
+                            .and_then(|a| a.get("force").and_then(|x| x.as_bool()))
+                            .unwrap_or(false)
+                            || !req_card.is_empty();
                         let currently_vis = surfaces
                             .get("bubble")
                             .map(|b| b.window.is_visible())
                             .unwrap_or(false);
-                        if cmd == "bubble.toggle" && currently_vis {
+                        if cmd == "bubble.toggle" && currently_vis && !force_open {
                             if let Some(b) = surfaces.get("bubble") {
                                 b.set_visible(false);
                             }
                         } else {
-                            let payload = if let Some(card) = latest_inbox.first() {
+                            if force_open {
+                                bubble_snoozed_until = None;
+                            }
+                            if !req_card.is_empty()
+                                && !latest_inbox
+                                    .iter()
+                                    .any(|c| c.get("id").and_then(|x| x.as_str()) == Some(req_card))
+                            {
+                                latest_inbox = fetch_waiting_inbox(owns_47931, &decisions_ui);
+                            } else if latest_inbox.is_empty() {
+                                latest_inbox = fetch_waiting_inbox(owns_47931, &decisions_ui);
+                            }
+                            let selected_card = if !req_card.is_empty() {
+                                latest_inbox
+                                    .iter()
+                                    .find(|c| c.get("id").and_then(|x| x.as_str()) == Some(req_card))
+                                    .or_else(|| latest_inbox.first())
+                            } else {
+                                latest_inbox.first()
+                            };
+                            let payload = if let Some(card) = selected_card {
+                                let cid = card.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                if !cid.is_empty() {
+                                    seen_decision_ids.insert(cid.to_string());
+                                }
                                 let title = card.get("title").and_then(|x| x.as_str()).unwrap_or("Decision Waiting");
                                 let summary = card.get("summary").and_then(|x| x.as_str()).unwrap_or(title);
                                 json!({
-                                    "cardId": card.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                                    "cardId": cid,
                                     "title": title,
                                     "text": if summary.trim().is_empty() { title } else { summary },
                                     "summary": summary,

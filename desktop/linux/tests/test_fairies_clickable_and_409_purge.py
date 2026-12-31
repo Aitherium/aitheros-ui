@@ -125,3 +125,59 @@ def test_decision_mesh_sync_reconciles_unlinked_hub_mirror_404(tmp_path):
     assert any("d-gone" in item for item in res["pulled_answers"])
     updated = json.loads(mirror_p.read_text(encoding="utf-8"))
     assert updated["status"] == "cancelled"
+
+
+def test_fairy_voice_unblocks_stale_engaged_dead_card_and_drains_queue(tmp_path):
+    fv = _load_script("awnix_fairy_voice_queue_test", LINUX_DIR / "awnix-fairy-voice")
+    state_file = tmp_path / "bubble-state.json"
+    pid_file = tmp_path / "bubble.pid"
+    queue_file = tmp_path / "bubble-queue.json"
+
+    # 1. Foreign tenant peers (garg-*) must never hijack Aitherium owner laptops
+    assert fv._is_foreign_tenant_peer("awnix0", "garg-desktop") is True
+    assert fv._is_foreign_tenant_peer("awnix0", "awnix-garg") is True
+    assert fv._is_foreign_tenant_peer("awnix0", "desktop-wsl") is False
+    assert fv._is_foreign_tenant_peer("garg-jason", "garg-desktop") is False
+
+    # 2. A confirmed-cancelled card with stale engaged=True (not hovered) MUST auto-dismiss
+    killed = []
+    state_file.write_text(json.dumps({
+        "pid": 99999,
+        "card_id": "d-dead",
+        "shown_at": 1000.0,
+        "hovered": False,
+        "engaged": True,
+        "browsing_history": False,
+    }), encoding="utf-8")
+    misses = {}
+    for _ in range(3):
+        assert fv._reconcile_live_bubble([], True, misses, now=1200.0, state_file=state_file, kill_fn=lambda p, s: killed.append((p, s))) is None
+    assert fv._reconcile_live_bubble([], True, misses, now=1200.0, state_file=state_file, kill_fn=lambda p, s: killed.append((p, s))) == "d-dead"
+    assert killed and killed[0][0] == 99999
+
+    # 3. Stale engaged=True older than 120s must not defer new approval cards
+    assert fv._should_defer_bubble_preemption(
+        {"card_id": "d-new", "kind": "decision_card"},
+        now=1200.0,
+        state_file=state_file,
+        pid_alive_fn=lambda _p: True,
+    ) is False
+
+    # 4. Main-loop queue drainer prunes closed cards and surfaces the newest open approval card
+    state_file.unlink()
+    queue_file.write_text(json.dumps([
+        {"card_id": "d-closed", "title": "Already closed"},
+        {"card_id": "d-open-old", "title": "Older open"},
+        {"card_id": "d-open-new", "title": "Newest G5 approval"},
+    ]), encoding="utf-8")
+    nxt = fv._pop_next_open_deferred_bubble(
+        [{"id": "d-open-old"}, {"id": "d-open-new"}],
+        True,
+        queue_file=queue_file,
+        state_file=state_file,
+        pid_file=pid_file,
+        pid_alive_fn=lambda _p: False,
+    )
+    assert nxt is not None and nxt["card_id"] == "d-open-new"
+    rem = json.loads(queue_file.read_text(encoding="utf-8"))
+    assert [x["card_id"] for x in rem] == ["d-open-old"]

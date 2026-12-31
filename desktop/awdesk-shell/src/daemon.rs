@@ -3033,6 +3033,8 @@ fn is_sensitive_local_route(path: &str) -> bool {
         || path == "/terminal/open"
         || path == "/commands/run"
         || path == "/cmd"
+        || path == "/console/open"
+        || path == "/decisions/show"
         || path == "/os/control"
         || path == "/mcp"
         || path == "/api/awconnect/local-session"
@@ -3508,6 +3510,8 @@ fn is_fast_lane_route(method: &Method, path_only: &str) -> bool {
     matches!(
         (method, path_only),
         (&Method::Get, "/health")
+            | (&Method::Post, "/console/open")
+            | (&Method::Post, "/decisions/show")
             | (&Method::Get, "/api/debug/webview-metrics")
             | (&Method::Post, "/api/debug/webview-metrics")
             | (&Method::Get, "/api/awconnect/local-session")
@@ -3720,7 +3724,38 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                         list.push(card);
                     }
                     cp_clone.push_event("decision", json!({ "action": "created", "id": id }));
+                    cp_clone.enqueue_cmd("bubble.open", json!({ "card": id, "pane": "inbox", "force": true }));
                     json_resp(200, &json!({ "ok": true, "id": id }))
+                }
+                (Method::Post, "/console/open") | (Method::Post, "/decisions/show") => {
+                    let body = read_body_json(&mut req);
+                    let pane = body
+                        .get("pane")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("inbox");
+                    let card_id = body
+                        .get("card")
+                        .or_else(|| body.get("cardId"))
+                        .or_else(|| body.get("card_id"))
+                        .or_else(|| body.get("id"))
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    invalidate_disk_decisions_cache();
+                    cp_clone.enqueue_cmd(
+                        "bubble.open",
+                        json!({ "pane": pane, "card": card_id, "force": true }),
+                    );
+                    cp_clone.push_event(
+                        "decision",
+                        json!({ "action": "summon", "pane": pane, "id": card_id }),
+                    );
+                    json_resp(
+                        200,
+                        &json!({ "ok": true, "opened": "bubble", "pane": pane, "card": card_id }),
+                    )
                 }
                 (Method::Post, p) if p.starts_with("/decisions/") && p.ends_with("/answer") => {
                     let id = p.trim_start_matches("/decisions/").trim_end_matches("/answer");
@@ -5625,6 +5660,21 @@ mod tests {
         // /api/mc/snapshot + /api/mc/exec fallbacks
         let snap: Value = ureq::get(&format!("{base}/api/mc/snapshot")).call().unwrap().into_json().unwrap();
         assert_eq!(snap["ok"], true);
+
+        // /console/open summons the Decision Card bubble for awask-fanout / raise_desk_inbox
+        let summon: Value = ureq::post(&format!("{base}/console/open"))
+            .send_json(json!({ "pane": "inbox", "card": "d-test99" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(summon["ok"], true);
+        assert_eq!(summon["opened"], "bubble");
+        assert_eq!(summon["card"], "d-test99");
+        let cmds = handle.control_plane.drain_cmds();
+        assert!(
+            cmds.iter().any(|c| c["cmd"] == "bubble.open" && c["arg"]["card"] == "d-test99"),
+            "expected bubble.open command in control_plane queue, got {cmds:?}"
+        );
         assert!(snap["decisions"].is_array());
         assert!(snap["servicesTotal"].as_u64().unwrap_or(0) >= 1);
 

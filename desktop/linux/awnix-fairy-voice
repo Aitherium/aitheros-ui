@@ -1605,6 +1605,17 @@ _LAST_ACOUSTIC: Dict[str, Any] = {
 }
 
 
+def _is_foreign_tenant_peer(local_node: str, peer_node: str) -> bool:
+    """Keep room-ear arbitration within the same household/tenant group (never yield Aitherium laptops to Garg lab nodes)."""
+    me = str(local_node or "").strip().lower()
+    peer = str(peer_node or "").strip().lower()
+    if not me or not peer or me == peer:
+        return False
+    me_garg = ("garg" in me)
+    peer_garg = ("garg" in peer)
+    return me_garg != peer_garg
+
+
 class _RoomEarArbiter:
     """Hearth World Model LAN UDP room-ear election (port 47942): elects the physically closest device."""
 
@@ -1662,7 +1673,7 @@ class _RoomEarArbiter:
                 data, _ = sock.recvfrom(1024)
                 msg = json.loads(data.decode("utf-8", errors="replace"))
                 peer = str(msg.get("node") or "")
-                if not peer or peer == self.node:
+                if not peer or peer == self.node or _is_foreign_tenant_peer(self.node, peer):
                     continue
                 prms = float(msg.get("rms_db", msg.get("rms", -60.0)))
                 pfloor = float(msg.get("noise_floor_db", -55.0))
@@ -5186,8 +5197,9 @@ def _reconcile_live_bubble(
         return None
     if not isinstance(st, dict):
         return None
-    # Never auto-dismiss while the user is actively reading / hovering / browsing history!
-    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
+    # Protect active hover or history browsing; NEVER let a stale `engaged` flag
+    # pin a confirmed-cancelled/answered card on screen forever and starve new approvals.
+    if st.get("hovered") or st.get("browsing_history"):
         return None
     cid = str(st.get("card_id") or "").strip()
     pid = int(st.get("pid") or 0)
@@ -5240,6 +5252,7 @@ def _should_defer_bubble_preemption(
     state_file: Path = BUBBLE_STATE_FILE,
     pid_alive_fn=_pid_is_alive,
     min_reading_s: float = 25.0,
+    max_engaged_lock_s: float = 120.0,
 ) -> bool:
     """Return True if an active decision-card bubble is being read and must NOT be killed by a burst arrival."""
     inc_kind = str((incoming_payload or {}).get("kind") or "").strip().lower()
@@ -5261,13 +5274,90 @@ def _should_defer_bubble_preemption(
     inc_cid = str((incoming_payload or {}).get("card_id") or "").strip()
     if inc_cid and inc_cid == cur_cid:
         return False
-    if st.get("hovered") or st.get("engaged") or st.get("browsing_history"):
-        return True
     shown_at = float(st.get("shown_at") or 0.0)
     ts = time.time() if now is None else float(now)
+    if st.get("hovered") or st.get("browsing_history"):
+        return True
+    if st.get("engaged"):
+        if not shown_at or (ts - shown_at) < max_engaged_lock_s:
+            return True
+        return False
     if shown_at and (ts - shown_at) < min_reading_s:
         return True
     return False
+
+
+def _live_bubble_running(
+    state_file: Path = BUBBLE_STATE_FILE,
+    pid_file: Path = BUBBLE_PID_FILE,
+    pid_alive_fn=_pid_is_alive,
+) -> bool:
+    for p in (state_file, pid_file):
+        try:
+            if not p.is_file():
+                continue
+            raw = p.read_text(encoding="utf-8").strip()
+            if not raw:
+                continue
+            pid = int(json.loads(raw).get("pid") or 0) if raw.startswith("{") else int(raw)
+            if pid > 1 and pid_alive_fn(pid):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _pop_next_open_deferred_bubble(
+    raw_cards: List[Dict[str, Any]],
+    fetch_ok: bool,
+    *,
+    queue_file: Path = BUBBLE_QUEUE_FILE,
+    state_file: Path = BUBBLE_STATE_FILE,
+    pid_file: Path = BUBBLE_PID_FILE,
+    pid_alive_fn=_pid_is_alive,
+) -> Optional[Dict[str, Any]]:
+    """Drain queued deferred decision bubbles when no live bubble is on screen, pruning settled cards."""
+    if _live_bubble_running(state_file=state_file, pid_file=pid_file, pid_alive_fn=pid_alive_fn):
+        return None
+    if not queue_file.is_file():
+        return None
+    try:
+        raw = json.loads(queue_file.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, list) or not raw:
+        try:
+            queue_file.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return None
+    open_ids = {
+        str(c.get("id") or "").strip()
+        for c in (raw_cards or [])
+        if isinstance(c, dict) and c.get("id")
+    }
+    remaining: List[Dict[str, Any]] = []
+    chosen: Optional[Dict[str, Any]] = None
+    # Prefer newest still-open decision card so approval prompts surface first; keep other open cards queued.
+    for item in reversed(raw):
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("card_id") or "").strip()
+        if fetch_ok and cid and cid not in open_ids:
+            continue
+        if chosen is None:
+            chosen = item
+        else:
+            remaining.append(item)
+    remaining.reverse()
+    try:
+        if remaining:
+            queue_file.write_text(json.dumps(remaining[-12:]), encoding="utf-8")
+        else:
+            queue_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return chosen
 
 
 def _enqueue_deferred_bubble(payload: Dict[str, Any], queue_file: Path = BUBBLE_QUEUE_FILE) -> None:
@@ -6281,6 +6371,12 @@ def _run_streaming_bubble(
                                 pin_btn.set_label("Pin")
                                 _schedule_close(2200, after_answer=True)
                             else:
+                                st["engaged"] = False
+                                _write_bubble_state(
+                                    hovered=st["hovered"],
+                                    engaged=False,
+                                    browsing_history=st["hist_pos"] >= 0,
+                                )
                                 reason = f" ({err_msg})" if err_msg else ""
                                 ack_l.set_text(f"{sp_lbl}: Couldn't submit '{opt_lbl}'{reason} — retry, click Fix with Aither, or reply below.")
                                 status_l.set_text(f"! Submit failed{reason}")
@@ -6431,6 +6527,27 @@ def _run_streaming_bubble(
             ftr.append(open_thread_btn)
 
         if card_id:
+            passkey_hay = " ".join([str(title or ""), str(summary or ""), " ".join(str(f) for f in (facts or []))]).lower()
+            if "(g5)" in passkey_hay or "passkey" in passkey_hay or "app.aitherium.com/decide" in passkey_hay:
+                pk_btn = Gtk.Button(label="Passkey ↗")
+                pk_btn.add_css_class("fb-hbtn")
+                pk_btn.add_css_class("accent")
+                pk_btn.set_tooltip_text("Open passkey-attested G5 approval page in browser")
+                def _on_passkey_approve(*_):
+                    ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
+                    url = f"https://app.aitherium.com/decide?card={urllib.parse.quote(ap_cid, safe='')}"
+                    open_bin = _resolve_bin("awnix-open-app")
+                    if Path(open_bin).is_file() or shutil.which(open_bin):
+                        subprocess.Popen(
+                            [open_bin, url],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                        )
+                        status_l.set_text("✓ opened Passkey Approval")
+                    else:
+                        status_l.set_text("! awnix-open-app unavailable")
+                pk_btn.connect("clicked", _on_passkey_approve)
+                ftr.append(pk_btn)
+
             snooze_btn = Gtk.Button(label="Snooze")
             snooze_btn.add_css_class("fb-hbtn")
             snooze_btn.set_tooltip_text("Snooze this card for 15 minutes")
@@ -9851,6 +9968,20 @@ def main(argv: List[str]) -> int:
             dismissed_cid = _reconcile_live_bubble(raw_cards, fetch_ok, bubble_miss_counts)
             if dismissed_cid:
                 print(f"[awnix-fairy-voice] auto-dismissed resolved card {dismissed_cid} (answered on another device)", flush=True)
+            if cur_enabled and not ext_busy:
+                queued_nxt = _pop_next_open_deferred_bubble(raw_cards, fetch_ok)
+                if queued_nxt:
+                    q_cid = str(queued_nxt.get("card_id") or "")
+                    q_ag = str(queued_nxt.get("agent") or "aither")
+                    q_txt = str(queued_nxt.get("text") or queued_nxt.get("title") or "")
+                    print(f"[awnix-fairy-voice] draining deferred card {q_cid or 'nudge'} onto screen", flush=True)
+                    _surface_visual_fairy_bubble(
+                        q_txt,
+                        agent=q_ag,
+                        card_id=q_cid,
+                        duration_s=float(queued_nxt.get("duration_s") or 12.0),
+                        meta=queued_nxt,
+                    )
         else:
             raw_cards, fetch_ok = cached_raw_cards, cached_fetch_ok
 
