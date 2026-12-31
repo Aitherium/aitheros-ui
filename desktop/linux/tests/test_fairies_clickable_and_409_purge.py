@@ -1,0 +1,127 @@
+"""Regression tests for Linux fairy clickability, duplicate card suppression & HTTP 409 ghost purge."""
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+
+LINUX_DIR = Path(__file__).resolve().parent.parent
+REPO_ROOT = LINUX_DIR.parent.parent
+
+
+def _load_script(mod_name: str, script_path: Path):
+    loader = importlib.machinery.SourceFileLoader(mod_name, str(script_path))
+    spec = importlib.util.spec_from_loader(mod_name, loader)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_orb_window_linux_clickthrough_and_hypr_swarm_watcher():
+    src = (REPO_ROOT / "apps" / "desk" / "electron" / "orb-window.cjs").read_text(encoding="utf-8")
+    assert "function setFairyPassThrough(" in src
+    assert "function startLinuxSwarmHitWatcher(" in src
+    # Never leave raw setIgnoreMouseEvents(true, { forward: true }) on orbWindow/swarmWindow creation
+    assert "orbWindow.setIgnoreMouseEvents(true, { forward: true })" not in src
+    assert "swarmWindow.setIgnoreMouseEvents(true, { forward: true })" not in src
+    assert 'setFairyPassThrough(orbWindow, "orb", true)' in src
+    assert 'setFairyPassThrough(swarmWindow, "swarm", true)' in src
+
+
+def test_encasing_shell_delegates_bubble_on_linux_hyprland_and_hypr_rule_mutes_dup():
+    es_src = (REPO_ROOT / "apps" / "desk" / "electron" / "encasing-shell.cjs").read_text(encoding="utf-8")
+    assert 'delegated: "awnix-fairy-voice"' in es_src
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "special:desk-nudge-muted silent, class:^(desk|Desk)$, title:^(Aither Fairy Action Card)$" in uconf
+
+
+def test_encasing_shell_bubble_all_four_copies_synced_and_handle_409():
+    paths = [
+        REPO_ROOT / "packages" / "awkit-shell" / "surfaces" / "encasing-shell-bubble.html",
+        REPO_ROOT / "apps" / "desk" / "electron" / "encasing-shell-bubble.html",
+        REPO_ROOT / "apps" / "desk" / "vendor" / "awkit-shell" / "surfaces" / "encasing-shell-bubble.html",
+        REPO_ROOT / "desktop" / "windows" / "encasing-shell-bubble.html",
+    ]
+    hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    assert len(hashes) == 1, f"encasing-shell-bubble.html copies drifted: {hashes}"
+    txt = paths[0].read_text(encoding="utf-8")
+    assert 'String(c.status || "open").toLowerCase() === "open"' in txt
+    assert "function isTerminalCardConflict(" in txt
+    assert 'String(c.status).trim().toLowerCase() !== "open"' in txt
+
+
+def test_fairy_voice_409_already_cancelled_clears_local_mirror(tmp_path, monkeypatch):
+    fv = _load_script("awnix_fairy_voice_409_test", LINUX_DIR / "awnix-fairy-voice")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    ddir = tmp_path / ".aither" / "decisions"
+    ddir.mkdir(parents=True, exist_ok=True)
+    card_path = ddir / "d-canc.json"
+    card_path.write_text(json.dumps({"id": "d-canc", "status": "open", "title": "Stale"}), encoding="utf-8")
+
+    err_body = json.dumps({"detail": "card is already cancelled"}).encode("utf-8")
+    http_409 = urllib.error.HTTPError(
+        url="https://app.aitherium.com/api/decisions/d-canc/answer",
+        code=409,
+        msg="Conflict",
+        hdrs={},
+        fp=io.BytesIO(err_body),
+    )
+
+    with (
+        mock.patch.object(fv, "_read_token", return_value=""),
+        mock.patch.object(fv, "_read_cloud_tokens", return_value=["tok-1"]),
+        mock.patch.object(fv.urllib.request, "urlopen", side_effect=http_409),
+        mock.patch.object(fv, "_mark_cards_announced") as mark_mock,
+    ):
+        ok, detail = fv._submit_answer_detailed("d-canc", "approve", "approve this one")
+
+    assert ok is True
+    assert "cancelled" in detail.lower()
+    updated = json.loads(card_path.read_text(encoding="utf-8"))
+    assert updated["status"] == "cancelled"
+    mark_mock.assert_called_with(["d-canc"])
+
+
+def test_decision_mesh_sync_reconciles_unlinked_hub_mirror_404(tmp_path):
+    ms = _load_script("awnix_mesh_sync_404_test", LINUX_DIR / "awnix-decision-mesh-sync")
+    ddir = tmp_path / ".aither" / "decisions"
+    ddir.mkdir(parents=True, exist_ok=True)
+    mirror_p = ddir / "d-gone.json"
+    mirror_p.write_text(
+        json.dumps({
+            "id": "d-gone",
+            "status": "open",
+            "title": "Swept on hub",
+            "dedupe_key": "hub-mirror:d-gone",
+            "options": [{"key": "approve", "label": "Approve"}],
+        }),
+        encoding="utf-8",
+    )
+
+    def fake_opener(req, _timeout):
+        url = req.full_url
+        if "status=open" in url or "status=all" in url:
+            return 200, json.dumps({"decisions": []})
+        if url.endswith("/d-gone"):
+            return 404, json.dumps({"detail": "not found"})
+        return 200, json.dumps({})
+
+    res = ms.sync_once(
+        home=tmp_path,
+        hub_url="https://hub.example/api/decisions",
+        token="tok-test",
+        opener=fake_opener,
+        skip_wsl=False,
+    )
+    assert res["ok"] is True
+    assert any("d-gone" in item for item in res["pulled_answers"])
+    updated = json.loads(mirror_p.read_text(encoding="utf-8"))
+    assert updated["status"] == "cancelled"

@@ -442,7 +442,18 @@ def answer_local_decision(
     }
     _write_json_atomic(resolved_file, resolved)
 
-    # Also mark status="answered" in local store files if present
+    # Also mark status="answered" in local store files AND per-card JSON (~/.aither/decisions/<id>.json)
+    try:
+        per_card = ((home or Path.home()) / ".aither" / "decisions" / f"{cid}.json")
+        if per_card.is_file() and "/" not in cid and ".." not in cid:
+            cdoc = _read_json_safe(per_card, None)
+            if isinstance(cdoc, dict) and str(cdoc.get("status") or "open").lower() == "open":
+                cdoc["status"] = "answered"
+                cdoc["answer"] = ans
+                cdoc["answered_at"] = cdoc.get("answered_at") or time.time()
+                _write_json_atomic(per_card, cdoc)
+    except Exception:
+        pass
     for store_path in (primary_file, state_file):
         raw_store = _read_json_safe(store_path, None)
         if raw_store is None:

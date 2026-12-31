@@ -318,7 +318,10 @@ def sync_once(
         if hcard is None and lstatus == "open":
             try:
                 st_one, one = _http_json("GET", f"{base}/{urllib.parse.quote(hub_id, safe='')}", token=bearer, opener=opener)
-                if st_one < 400 and isinstance(one, dict):
+                if st_one == 404:
+                    # Card was swept/cancelled on the hub and no longer exists there.
+                    hcard = {"id": hub_id, "status": "cancelled", "answer_note": "removed on hub (404)"}
+                elif st_one < 400 and isinstance(one, dict):
                     hcard = one.get("decision") if isinstance(one.get("decision"), dict) else one
             except Exception:
                 continue
@@ -353,6 +356,39 @@ def sync_once(
                         pushed_answers.append(f"{local_id}->{hub_id}:cancelled")
             except Exception as exc:
                 errors.append(f"push_ans:{hub_id}:{exc}")
+
+    # 3b. Reconcile any unlinked local hub-mirror:<id> cards that vanished from hub_open
+    # (prevents HTTP 409 "card is already cancelled" ghosts when >100 cards exist on hub
+    # or when .mesh-links.json lost an entry).
+    hub_open_ids = {str(c.get("id") or "") for c in hub_open}
+    for local_id, lcard in list(local_cards.items()):
+        if str(lcard.get("status") or "").lower() != "open":
+            continue
+        dkey = str(lcard.get("dedupe_key") or "")
+        if not dkey.startswith(HUB_MIRROR_PREFIX):
+            continue
+        hub_id = dkey[len(HUB_MIRROR_PREFIX):].strip() or local_id
+        if hub_id in hub_open_ids:
+            continue
+        hcard = hub_by_id.get(hub_id)
+        if hcard is None:
+            try:
+                st_one, one = _http_json(
+                    "GET",
+                    f"{base}/{urllib.parse.quote(hub_id, safe='')}",
+                    token=bearer,
+                    opener=opener,
+                )
+                if st_one == 404:
+                    hcard = {"id": hub_id, "status": "cancelled", "answer_note": "removed on hub (404)"}
+                elif st_one < 400 and isinstance(one, dict):
+                    hcard = one.get("decision") if isinstance(one.get("decision"), dict) else one
+            except Exception:
+                continue
+        if isinstance(hcard, dict) and str(hcard.get("status") or "").lower() != "open":
+            res_str = _apply_local_answer(ddir, local_id, hcard)
+            if res_str:
+                pulled_answers.append(res_str)
 
     # 4. Pull hub-originated open cards DOWN so local awdesk shows hub/other-node cards too
     if pull_mirrors:

@@ -6817,6 +6817,20 @@ function createEncasingShell({
     if (isEphemeralOsdMeta(cleanText, durationMs, m)) {
       return showOsd(cleanText, durationMs || 1600, m);
     }
+    // On awnix Linux Hyprland (real Electron runtime), native GTK4 LayerShell `awnix-fairy-voice`
+    // owns interactive fairy action cards. Opening a second XWayland "Aither Fairy Action Card"
+    // stacks directly underneath Layer 3 (`awnix-fairy-bubble`), swallowing clicks and duplicating cards.
+    const nativeFairyBubbleActive = (
+      process.platform === "linux"
+      && Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE)
+      && process.env.AWNIX_NATIVE_FAIRY_BUBBLE !== "0"
+      && (Boolean(process.versions && process.versions.electron) || process.env.AWNIX_NATIVE_FAIRY_BUBBLE === "1")
+    );
+    if (nativeFairyBubbleActive && m.forceElectronBubble !== true) {
+      wireIpc();
+      try { closeBubble(); } catch { /* ignore */ }
+      return { ok: true, delegated: "awnix-fairy-voice", cardId: String(m.cardId || m.card_id || "").trim() };
+    }
     const options = Array.isArray(m.options) ? m.options.slice(0, 6) : [];
     const facts = Array.isArray(m.facts) ? m.facts.slice(0, 8) : [];
     const links = Array.isArray(m.links) ? m.links.slice(0, 4) : [];
