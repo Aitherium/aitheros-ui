@@ -1,0 +1,20 @@
+[Unit]
+Description=AitherOS Dark Glass Live Desktop Scrubber Overlay (awnix-desktop-scrubber)
+ConditionUser=!root
+After=graphical-session.target
+
+[Service]
+Type=simple
+KillMode=process
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 50); do [ -S "%t/wayland-1" ] && exit 0; for s in %t/wayland-*; do [ -S "$$s" ] && exit 0; done; sleep 0.2; done; exit 77'
+ExecStart=%h/.local/bin/awnix-desktop-scrubber daemon
+Restart=always
+RestartPreventExitStatus=77
+RestartSec=2
+Environment=MALLOC_ARENA_MAX=2
+Environment=PYTHONUNBUFFERED=1
+Environment=GDK_DISABLE=vulkan
+Environment=GSK_RENDERER=cairo
+
+[Install]
+WantedBy=default.target

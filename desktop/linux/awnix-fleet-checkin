@@ -274,6 +274,7 @@ SYSTEMD_USER_FILES: Tuple[str, ...] = (
     "awnix-control-center.service",
     "awnix-decision-mesh-sync.service",
     "awnix-decision-mesh-sync.timer",
+    "awnix-desktop-scrubber.service",
     "awnix-fleet-checkin-wake.service",
     "awnix-fleet-checkin.service",
     "awnix-fleet-checkin.timer",
@@ -1114,6 +1115,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         ),
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
+    ("awnix-desktop-scrubber.service", frozenset({"awnix-desktop-scrubber", "awnix-desktop-scrubber.service", "awnix_wm.py", "awnix_theme_loader.py", "shell-contract"})),
     ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service", "awnix_hearth_telemetry.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "hearth-web"})),
     ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_a30_search_bridge.py", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_workos_bridge.py", "awnix_occupysaas_suite.py", "awnix_server_manager.py", "awnix_hydra_a2a.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service", "awnix_enterprise_stack.py", "awnix_context_envelope.py", "awnix_model_router.py"})),
@@ -6830,6 +6832,7 @@ COMPUTE_EXCLUDED_USER_UNITS: Tuple[str, ...] = (
     "awnix-mmo-hotbar.service",
     "awnix-right-handle.service",
     "awnix-stage.service",
+    "awnix-desktop-scrubber.service",
     "awnix-window-fx.service",
     "awnix-radial.service",
     "awnix-palette.service",
@@ -7135,29 +7138,33 @@ def reconcile_memory_diet(
                 if not dry_run:
                     run_cmd(["systemctl", "--user", "disable", "--now", unit], timeout=12, env=env)
                 disabled_units.append(unit)
-        # On desktop nodes, native touchpad gestures are core laptop input infrastructure:
-        # keep awnix-gestures.service enabled (and active when Wayland is up) unless the user
-        # explicitly set gestures_user_disabled=True in desktop.json.
-        if eff_role == "desktop":
+        # On desktop nodes, native touchpad gestures & live desktop scrubber are core laptop input infrastructure:
+        # keep awnix-gestures.service & awnix-desktop-scrubber.service enabled (and active when Wayland is up)
+        # on Linux non-WSL non-root desktop hosts unless gestures_user_disabled=True.
+        if eff_role == "desktop" and os.geteuid() != 0 and not _is_wsl_kernel():
             dcfg_desk = _read_json_dict(desktop_config_path(h))
             gestures_opted_out = bool(dcfg_desk.get("gestures_user_disabled", False))
-            gestures_unit = "awnix-gestures.service"
-            if (not gestures_opted_out) and (user_unit_dir / gestures_unit).is_file():
-                rc_ge, out_ge, err_ge = run_cmd(["systemctl", "--user", "is-enabled", gestures_unit], timeout=8, env=env)
-                if not _is_systemd_bus_error(f"{err_ge}\n{out_ge}"):
-                    rc_ga, out_ga, _ = run_cmd(["systemctl", "--user", "is-active", gestures_unit], timeout=8, env=env)
-                    g_en = rc_ge == 0 and out_ge.strip() == "enabled"
-                    g_ac = rc_ga == 0 and out_ga.strip() in ("active", "activating")
-                    rt_dir = Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
-                    has_wl = bool(str(env.get("WAYLAND_DISPLAY") or "").strip()) or any(rt_dir.glob("wayland-*"))
-                    if (not g_en) or (has_wl and not g_ac):
-                        if not dry_run:
-                            run_cmd(["systemctl", "--user", "reset-failed", gestures_unit], timeout=8, env=env)
-                            if has_wl:
-                                run_cmd(["systemctl", "--user", "enable", "--now", gestures_unit], timeout=12, env=env)
-                            else:
-                                run_cmd(["systemctl", "--user", "enable", gestures_unit], timeout=12, env=env)
-                        enabled_desktop_units.append(gestures_unit)
+            rt_dir = Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+            has_wl = bool(str(env.get("WAYLAND_DISPLAY") or "").strip()) or any(rt_dir.glob("wayland-*"))
+            for desktop_unit in ("awnix-gestures.service", "awnix-desktop-scrubber.service"):
+                if gestures_opted_out and desktop_unit == "awnix-gestures.service":
+                    continue
+                if not (user_unit_dir / desktop_unit).is_file():
+                    continue
+                rc_ge, out_ge, err_ge = run_cmd(["systemctl", "--user", "is-enabled", desktop_unit], timeout=8, env=env)
+                if _is_systemd_bus_error(f"{err_ge}\n{out_ge}"):
+                    break
+                rc_ga, out_ga, _ = run_cmd(["systemctl", "--user", "is-active", desktop_unit], timeout=8, env=env)
+                g_en = rc_ge == 0 and out_ge.strip() == "enabled"
+                g_ac = rc_ga == 0 and out_ga.strip() in ("active", "activating")
+                if (not g_en) or (has_wl and not g_ac):
+                    if not dry_run:
+                        run_cmd(["systemctl", "--user", "reset-failed", desktop_unit], timeout=8, env=env)
+                        if has_wl:
+                            run_cmd(["systemctl", "--user", "enable", "--now", desktop_unit], timeout=12, env=env)
+                        else:
+                            run_cmd(["systemctl", "--user", "enable", desktop_unit], timeout=12, env=env)
+                    enabled_desktop_units.append(desktop_unit)
 
     system_cfg = (
         _sync_system_memory_configs(eff_role, dry_run=dry_run, etc_root=etc_root, run_cmd=run_cmd)
@@ -7175,6 +7182,90 @@ def reconcile_memory_diet(
         "enabled_desktop_units": enabled_desktop_units,
         "system_configs": system_cfg,
     }
+
+
+HYPR_SMOOTH_GESTURE_KEYWORDS: Tuple[str, ...] = (
+    "keyword gestures:workspace_swipe true",
+    "keyword gestures:workspace_swipe_fingers 3",
+    "keyword gestures:workspace_swipe_distance 240",
+    "keyword gestures:workspace_swipe_invert false",
+    "keyword gestures:workspace_swipe_min_speed_to_force 12",
+    "keyword gestures:workspace_swipe_cancel_ratio 0.25",
+    "keyword gestures:workspace_swipe_create_new true",
+    "keyword gestures:workspace_swipe_forever true",
+    "keyword gestures:workspace_swipe_use_r true",
+)
+
+
+def apply_hypr_gesture_keywords(
+    env: Optional[Dict[str, str]] = None,
+    *,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    dry_run: bool = False,
+) -> bool:
+    """Best-effort live-apply smooth 3F swipe keywords to an active Hyprland session (headless-safe)."""
+    if dry_run:
+        return False
+    if run_cmd is _default_run_cmd and (
+        os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1"
+        or os.environ.get("AITHER_TEST_OFFLINE") == "1"
+    ):
+        return False
+    h_env = dict(env or {})
+    if not str(h_env.get("HYPRLAND_INSTANCE_SIGNATURE") or "").strip():
+        return False
+    if run_cmd is _default_run_cmd and not shutil.which("hyprctl"):
+        return False
+    rc, _, _ = run_cmd(
+        ["hyprctl", "--batch", " ; ".join(HYPR_SMOOTH_GESTURE_KEYWORDS)],
+        timeout=8,
+        env=h_env,
+    )
+    return rc == 0
+
+
+def ensure_desktop_scrubber_service(
+    home: Optional[Path] = None,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    role: Optional[str] = None,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Ensure awnix-desktop-scrubber.service is enabled & started on Linux non-WSL non-root Wayland desktops."""
+    h = home or Path.home()
+    unit = "awnix-desktop-scrubber.service"
+    unit_file = h / ".config" / "systemd" / "user" / unit
+    if os.geteuid() == 0 or _is_wsl_kernel():
+        return {"ok": True, "changed": False, "status": "skipped_non_desktop_host", "unit": unit}
+    eff_role = _normalize_node_role(role or "") or detect_node_role(home=h)
+    if eff_role != "desktop":
+        return {"ok": True, "changed": False, "status": "skipped_compute_role", "unit": unit}
+    if not manage_services or (run_cmd is _default_run_cmd and not shutil.which("systemctl")):
+        return {"ok": True, "changed": False, "status": "skipped_no_systemctl", "unit": unit}
+    if not unit_file.is_file():
+        return {"ok": True, "changed": False, "status": "unit_missing", "unit": unit}
+
+    env = dict(systemd_env if systemd_env is not None else _systemd_env())
+    rc_e, out_e, err_e = run_cmd(["systemctl", "--user", "is-enabled", unit], timeout=8, env=env)
+    if _is_systemd_bus_error(f"{err_e}\n{out_e}"):
+        return {"ok": True, "changed": False, "status": "skipped_no_user_bus", "unit": unit}
+    rc_a, out_a, _ = run_cmd(["systemctl", "--user", "is-active", unit], timeout=8, env=env)
+    is_en = rc_e == 0 and out_e.strip() == "enabled"
+    is_ac = rc_a == 0 and out_a.strip() in ("active", "activating")
+    rt_dir = Path(str(env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+    has_wl = bool(str(env.get("WAYLAND_DISPLAY") or "").strip()) or any(rt_dir.glob("wayland-*"))
+    if is_en and (is_ac or not has_wl):
+        return {"ok": True, "changed": False, "status": "active" if is_ac else "enabled", "unit": unit}
+    if dry_run:
+        return {"ok": True, "changed": True, "status": "would_enable_now" if has_wl else "would_enable", "unit": unit}
+    run_cmd(["systemctl", "--user", "reset-failed", unit], timeout=8, env=env)
+    cmd = ["systemctl", "--user", "enable", "--now", unit] if has_wl else ["systemctl", "--user", "enable", unit]
+    rc_en, _, err_en = run_cmd(cmd, timeout=12, env=env)
+    if rc_en != 0:
+        return {"ok": True, "changed": False, "status": "deferred_headless", "detail": (err_en or "").strip()[:160], "unit": unit}
+    return {"ok": True, "changed": True, "status": "started" if has_wl else "enabled", "unit": unit}
 
 
 def _heal_stale_llm_dropins_and_cpu_voice_lease(home_dir: Path) -> Dict[str, bool]:
@@ -8412,6 +8503,18 @@ def run_checkin(
         if awpack_timer_res.get("changed"):
             reloaded_units.append(f"{AWPACK_SYNC_TIMER_UNIT}({awpack_timer_res.get('status')})")
 
+        # Auto-enable & start awnix-desktop-scrubber.service on non-WSL non-root Wayland desktop hosts
+        scrubber_svc_res = ensure_desktop_scrubber_service(
+            h,
+            dry_run=dry_run,
+            manage_services=True,
+            role=node_role,
+            run_cmd=run_cmd,
+            systemd_env=s_env,
+        )
+        if scrubber_svc_res.get("changed"):
+            reloaded_units.append(f"awnix-desktop-scrubber.service({scrubber_svc_res.get('status')})")
+
         # Auto-enable awnix-decision-mesh-sync.timer so spoke nodes mirror cards <-> hub every 20s
         if (
             not _is_wsl_kernel()
@@ -8530,16 +8633,25 @@ def run_checkin(
                 rc_hy, _, _ = run_cmd(["hyprctl", "reload"], timeout=8, env=h_env)
                 if rc_hy == 0:
                     reloaded_units.append("hyprctl-reload")
+                if "awnix-user.conf" in changed_names and apply_hypr_gesture_keywords(
+                    h_env, run_cmd=run_cmd, dry_run=dry_run
+                ):
+                    reloaded_units.append("hyprctl-gestures-apply")
 
         # Restart detached long-running daemons (spawned via start_new_session or Hyprland exec-once)
         # so updated code on disk actually replaces old processes in RAM.
-        detached_restarts = (
+        scrubber_systemd_managed = (
+            "awnix-desktop-scrubber.service" in reloaded_units
+            or (h / ".config" / "systemd" / "user" / "awnix-desktop-scrubber.service").is_file()
+        )
+        detached_restarts = [
             ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
             ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
             ("awnix_activity_rings.py", r"awnix-mmo-hotbar($| )"),
             ("awnix-layout-mode", r"awnix-layout-mode watch"),
-            ("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"),
-        )
+        ]
+        if not scrubber_systemd_managed:
+            detached_restarts.append(("awnix-desktop-scrubber", r"awnix-desktop-scrubber daemon"))
         killed_detached = False
         for bin_name, pat in detached_restarts:
             if bin_name in changed_names:
@@ -8593,7 +8705,11 @@ def run_checkin(
                         stderr=subprocess.DEVNULL,
                         start_new_session=True,
                     )
-                if "awnix-desktop-scrubber" in changed_names and (h / ".local" / "bin" / "awnix-desktop-scrubber").is_file():
+                if (
+                    not scrubber_systemd_managed
+                    and "awnix-desktop-scrubber" in changed_names
+                    and (h / ".local" / "bin" / "awnix-desktop-scrubber").is_file()
+                ):
                     subprocess.Popen(
                         [str(h / ".local" / "bin" / "awnix-desktop-scrubber"), "daemon"],
                         env=s_env,

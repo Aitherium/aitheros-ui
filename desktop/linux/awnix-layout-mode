@@ -234,6 +234,20 @@ def _save_mode(mode: str) -> None:
     tmp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
 
+    # Keep ~/.config/awnix/desktop.json `layout_mode` in sync with layout-mode.json (preserving tmp_path isolation).
+    if STATE_FILE == _DEFAULT_STATE_FILE:
+        desktop_cfg = STATE_FILE.parent / "desktop.json"
+        if desktop_cfg.is_file():
+            try:
+                raw_dc = json.loads(desktop_cfg.read_text(encoding="utf-8"))
+                if isinstance(raw_dc, dict) and raw_dc.get("layout_mode") != mode:
+                    raw_dc["layout_mode"] = mode
+                    dtmp = desktop_cfg.with_name(f".{desktop_cfg.name}.tmp.{os.getpid()}")
+                    dtmp.write_text(json.dumps(raw_dc, indent=2) + "\n", encoding="utf-8")
+                    os.replace(dtmp, desktop_cfg)
+            except Exception:
+                pass
+
 
 def _snap_scale(scale: float) -> float:
     sc = float(scale or 1.0)
@@ -974,11 +988,16 @@ def plan_fullscreen_isolate(
     cmds.append(f"dispatch focuswindow address:{addr}")
     cmds.append("dispatch fullscreen 1")
 
+    # On a single already-tiled window, `fullscreenstate 1 0` is visually identical to the lone tile
+    # (same Waybar + gaps) and traps the subsequent 3F Down; promote lone tiled windows to true edge-to-edge (mode 2).
+    fs_mode = 2 if (not moved and not active_win.get("floating")) else 1
+
     return {
         "action": "fullscreen_isolate",
         "cmds": cmds,
         "moved": moved,
         "target_ws": target_ws,
+        "fullscreen_mode": fs_mode,
     }
 
 
@@ -987,7 +1006,7 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
 
     Uses two-phase dispatch when transitioning a floating (e.g. Stage Manager) window to
     tiled + maximized fullscreen because Hyprland 0.45+ drops `fullscreen` sent in the same
-    `[[BATCH]]` frame as `settiled`, and uses deterministic `fullscreenstate 1 0` with a
+    `[[BATCH]]` frame as `settiled`, and uses deterministic `fullscreenstate <mode> 0` with a
     live post-dispatch verification retry so 3F Swipe Up never silently leaves `fullscreen=0`.
     """
     _touch_self()
@@ -999,6 +1018,7 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
     target = _resolve_target_client(target_addr, aw, clients, active_ws_id=ws_id or None)
     homes = _awnix_wm.load_minimized_homes() if _awnix_wm is not None else None
     plan = plan_fullscreen_isolate(target, clients, workspaces, minimized_homes=homes)
+    fs_mode = int(plan.get("fullscreen_mode") or 1)
     if plan["action"] == "fullscreen_isolate" and isinstance(target, dict) and target.get("address"):
         taddr = str(target["address"])
         move_cmds = [c for c in plan["cmds"] if c.startswith("dispatch movetoworkspacesilent ")]
@@ -1012,13 +1032,13 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
             time.sleep(0.035)
             hypr_batch([
                 f"dispatch focuswindow address:{taddr}",
-                "dispatch fullscreenstate 1 0",
+                f"dispatch fullscreenstate {fs_mode} 0",
             ])
             _touch_self()
         else:
             hypr_batch(list(move_cmds) + [
                 f"dispatch focuswindow address:{taddr}",
-                "dispatch fullscreenstate 1 0",
+                f"dispatch fullscreenstate {fs_mode} 0",
             ])
             _touch_self()
         # Verify 60ms later: if Hyprland dropped fullscreen during re-tiling or focus race, retry once.
@@ -1031,7 +1051,7 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
         if cur is not None and not _is_fullscreen_win(cur):
             hypr_batch([
                 f"dispatch focuswindow address:{taddr}",
-                "dispatch fullscreenstate 1 0",
+                f"dispatch fullscreenstate {fs_mode} 0",
             ])
             _touch_self()
     elif plan["cmds"]:
@@ -1047,6 +1067,8 @@ def apply_fullscreen_isolate(target_addr: str = "") -> Dict[str, Any]:
                 "⤢ Full Screen (Isolated)",
                 f"Moved {n_moved} {app_word} to Desktop {plan['target_ws']}",
             )
+        elif fs_mode == 2:
+            _osd("⤢ Full Screen (Edge-to-Edge)")
         else:
             _osd("⤢ Full Screen")
     return plan
