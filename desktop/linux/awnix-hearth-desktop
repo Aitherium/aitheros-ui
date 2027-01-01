@@ -6526,7 +6526,7 @@ class HearthLocalWebServer:
                 is_parity = is_hearth_parity_api_path(path_clean)
                 body = self._read_json_body(
                     max_bytes=HEARTH_PARITY_MAX_BODY if is_parity else 262144,
-                    require_json_ct=True,
+                    require_json_ct=is_parity,
                 )
                 if body is None:
                     return
@@ -6964,7 +6964,7 @@ class HearthLocalWebServer:
                 if not cid:
                     self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
                     return
-                body = self._read_json_body(require_json_ct=True)
+                body = self._read_json_body()
                 if body is None:
                     return
 
