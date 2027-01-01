@@ -32,14 +32,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 LINUX_DIR = Path(__file__).resolve().parent.parent
 TIER_PROFILES_PY = LINUX_DIR / "awnix_tier_profiles.py"
@@ -64,24 +63,69 @@ def _b64url(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _make_keypair(tmp_path: Path, name: str = "license-pubkey.pem") -> Tuple[Ed25519PrivateKey, Path, bytes]:
-    priv = Ed25519PrivateKey.generate()
-    pub_pem = priv.public_key().public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
+class _TestEd25519Signer:
+    """In-test Ed25519 keygen/signer using cryptography when installed, or OpenSSL 3 CLI fallback."""
+
+    def __init__(self, workdir: Path, stem: str = "ed25519") -> None:
+        self._crypto_key: Any = None
+        self._priv_pem_path: Optional[Path] = None
+        self.pub_pem: bytes = b""
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            key = Ed25519PrivateKey.generate()
+            self._crypto_key = key
+            self.pub_pem = key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            return
+        except ImportError:
+            pass
+
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin, "Neither cryptography nor openssl CLI is available for Ed25519 test keygen"
+        priv_p = workdir / f"{stem}-priv.pem"
+        pub_p = workdir / f"{stem}-pub.pem"
+        subprocess.run([openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", str(priv_p)], check=True, capture_output=True)
+        subprocess.run([openssl_bin, "pkey", "-in", str(priv_p), "-pubout", "-out", str(pub_p)], check=True, capture_output=True)
+        self._priv_pem_path = priv_p
+        self.pub_pem = pub_p.read_bytes()
+
+    def sign(self, data: bytes) -> bytes:
+        if self._crypto_key is not None:
+            return bytes(self._crypto_key.sign(data))
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin and self._priv_pem_path is not None
+        with tempfile.TemporaryDirectory(prefix="test-ed25519-sign-") as td:
+            td_p = Path(td)
+            in_p = td_p / "in.bin"
+            sig_p = td_p / "sig.bin"
+            in_p.write_bytes(data)
+            subprocess.run(
+                [openssl_bin, "pkeyutl", "-sign", "-inkey", str(self._priv_pem_path), "-rawin", "-in", str(in_p), "-out", str(sig_p)],
+                check=True,
+                capture_output=True,
+            )
+            return sig_p.read_bytes()
+
+
+def _make_keypair(tmp_path: Path, name: str = "license-pubkey.pem") -> Tuple[_TestEd25519Signer, Path, bytes]:
+    stem = Path(name).stem
+    priv = _TestEd25519Signer(tmp_path, stem=stem)
     pub_p = tmp_path / name
-    pub_p.write_bytes(pub_pem)
-    return priv, pub_p, pub_pem
+    pub_p.write_bytes(priv.pub_pem)
+    return priv, pub_p, priv.pub_pem
 
 
-def _sign_aither1(priv: Ed25519PrivateKey, payload: Dict[str, Any]) -> str:
+def _sign_aither1(priv: _TestEd25519Signer, payload: Dict[str, Any]) -> str:
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = priv.sign(raw)
     return f"AITHER1.{_b64url(raw)}.{_b64url(sig)}"
 
 
-def _sign_adk_json(priv: Ed25519PrivateKey, payload: Dict[str, Any], *, sig_fmt: str = "hex") -> Dict[str, str]:
+def _sign_adk_json(priv: _TestEd25519Signer, payload: Dict[str, Any], *, sig_fmt: str = "hex") -> Dict[str, str]:
     raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     sig = priv.sign(raw)
     if sig_fmt == "b64":

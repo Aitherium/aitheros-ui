@@ -30,6 +30,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -37,8 +38,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 LINUX_DIR = Path(__file__).resolve().parent.parent
 TIER_PROFILES_PY = LINUX_DIR / "awnix_tier_profiles.py"
@@ -86,21 +85,65 @@ def _write_pure_homeos_edition(path: Path, **overrides: Any) -> Path:
     return path
 
 
+class _TestEd25519Signer:
+    """In-test Ed25519 signer supporting cryptography with stdlib + OpenSSL CLI fallback."""
+
+    def __init__(self, workdir: Path, name: str = "test-ed25519") -> None:
+        self._crypto_key: Any = None
+        self._priv_pem_path: Optional[Path] = None
+        self.pub_pem: bytes = b""
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            key = Ed25519PrivateKey.generate()
+            self._crypto_key = key
+            self.pub_pem = key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            return
+        except ImportError:
+            pass
+
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin, "Neither cryptography nor openssl CLI is available for Ed25519 test keygen"
+        priv_p = workdir / f"{name}-priv.pem"
+        pub_p = workdir / f"{name}-pub.pem"
+        subprocess.run([openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", str(priv_p)], check=True, capture_output=True)
+        subprocess.run([openssl_bin, "pkey", "-in", str(priv_p), "-pubout", "-out", str(pub_p)], check=True, capture_output=True)
+        self._priv_pem_path = priv_p
+        self.pub_pem = pub_p.read_bytes()
+
+    def sign(self, data: bytes) -> bytes:
+        if self._crypto_key is not None:
+            return bytes(self._crypto_key.sign(data))
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin and self._priv_pem_path is not None
+        with tempfile.TemporaryDirectory(prefix="test-ed25519-sign-") as td:
+            td_p = Path(td)
+            in_p = td_p / "in.bin"
+            sig_p = td_p / "sig.bin"
+            in_p.write_bytes(data)
+            subprocess.run(
+                [openssl_bin, "pkeyutl", "-sign", "-inkey", str(self._priv_pem_path), "-rawin", "-in", str(in_p), "-out", str(sig_p)],
+                check=True,
+                capture_output=True,
+            )
+            return sig_p.read_bytes()
+
+
 def _isolate_and_optionally_sign_license(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     home: Optional[Path] = None,
     *,
     tier: Optional[str] = "sovereign",
-) -> Tuple[Path, Ed25519PrivateKey]:
+) -> Tuple[Path, _TestEd25519Signer]:
     """Isolate license paths in tmp_path and optionally install a real test-signed Ed25519 license."""
-    priv = Ed25519PrivateKey.generate()
-    pub_pem = priv.public_key().public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    )
+    priv = _TestEd25519Signer(tmp_path, "test-license")
     pub_p = tmp_path / "test-license-pubkey.pem"
-    pub_p.write_bytes(pub_pem)
+    pub_p.write_bytes(priv.pub_pem)
     monkeypatch.setenv("AITHER_LICENSE_PUBKEY_PATH", str(pub_p))
     monkeypatch.setenv("AITHER_LICENSE_STATUS_PATH", str(tmp_path / "missing-status.json"))
     monkeypatch.setenv("AITHER_APPLIANCE_LICENSE_PATH", str(tmp_path / "missing-appliance.lic"))
