@@ -25,7 +25,11 @@ from typing import Any, Dict, List, Optional, Tuple
 
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
-for _cand_dir in (Path.home() / ".local" / "bin", Path(__file__).resolve().parent):
+for _cand_dir in (
+    Path.home() / ".local" / "share" / "awnix",
+    Path.home() / ".local" / "bin",
+    Path(__file__).resolve().parent,
+):
     _s = str(_cand_dir)
     if _cand_dir.is_dir() and _s not in sys.path:
         sys.path.insert(0, _s)
@@ -152,8 +156,40 @@ def run_self_test() -> int:
         )
         assert plan["ok"] is True and plan["mode"] == "plan"
 
-    print("awnix-awpack-sync --self-test: PASS (seed, sync, cache 0o600, notif dedup, tier filter, plan)")
+    # Global flags must parse cleanly both before and after subcommands
+    ap = build_parser()
+    for argv, want_cmd, want_quiet, want_json in (
+        (["sync", "--quiet"], "sync", True, False),
+        (["--quiet", "sync"], "sync", True, False),
+        (["check", "--json"], "check", False, True),
+        (["--json", "check"], "check", False, True),
+        (["status", "--json"], "status", False, True),
+        (["--json", "status"], "status", False, True),
+        (["apply", "--dry-run", "--json"], "apply", False, True),
+    ):
+        parsed = ap.parse_args(argv)
+        assert parsed.subcommand == want_cmd
+        assert parsed.quiet is want_quiet
+        assert parsed.as_json is want_json
+
+    print("awnix-awpack-sync --self-test: PASS (seed, sync, cache 0o600, notif dedup, tier filter, plan, cli flags)")
     return 0
+
+
+def _add_global_flags(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    """Register global flags on root and subparsers without subparser defaults clobbering root flags."""
+    if suppress_defaults:
+        parser.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS, help="Emit JSON output")
+        parser.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS, help="Suppress routine stdout output")
+        parser.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Override awpack.yaml path")
+        parser.add_argument("--state-dir", type=Path, default=argparse.SUPPRESS, help="Override awpack state directory")
+        parser.add_argument("--tier", default=argparse.SUPPRESS, help="Filter status output by OS tier")
+    else:
+        parser.add_argument("--json", action="store_true", dest="as_json", default=False, help="Emit JSON output")
+        parser.add_argument("--quiet", action="store_true", default=False, help="Suppress routine stdout output")
+        parser.add_argument("--config", type=Path, default=None, help="Override awpack.yaml path")
+        parser.add_argument("--state-dir", type=Path, default=None, help="Override awpack state directory")
+        parser.add_argument("--tier", default=None, help="Filter status output by OS tier")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -161,28 +197,27 @@ def build_parser() -> argparse.ArgumentParser:
         prog="awnix-awpack-sync",
         description="AitherOS native awpack sync, update check, and apply utility",
     )
-    ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
-    ap.add_argument("--quiet", action="store_true", help="Suppress routine stdout output")
+    _add_global_flags(ap, suppress_defaults=False)
     ap.add_argument("--self-test", action="store_true", help="Run built-in offline verification")
-    ap.add_argument("--config", type=Path, default=None, help="Override awpack.yaml path")
-    ap.add_argument("--state-dir", type=Path, default=None, help="Override awpack state directory")
-    ap.add_argument("--tier", default=None, help="Filter status output by OS tier")
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    _add_global_flags(sub_common, suppress_defaults=True)
 
     sub = ap.add_subparsers(dest="subcommand")
 
-    p_sync = sub.add_parser("sync", help="Sync signed repos, check updates, update cache & alerts")
+    p_sync = sub.add_parser("sync", parents=[sub_common], help="Sync signed repos, check updates, update cache & alerts")
     p_sync.add_argument("--no-notify", action="store_true", help="Skip Notification Center alert")
 
-    p_chk = sub.add_parser("check", help="Check available updates (use --sync to refresh repos first)")
+    p_chk = sub.add_parser("check", parents=[sub_common], help="Check available updates (use --sync to refresh repos first)")
     p_chk.add_argument("--sync", action="store_true", help="Run repo sync before checking")
     p_chk.add_argument("--package", default=None, help="Filter by package name")
     p_chk.add_argument("--kind", default=None, help="Filter by package kind")
     p_chk.add_argument("--no-notify", action="store_true", help="Skip Notification Center alert")
 
-    p_st = sub.add_parser("status", help="Show cached update snapshot (zero subprocesses)")
+    p_st = sub.add_parser("status", parents=[sub_common], help="Show cached update snapshot (zero subprocesses)")
     p_st.add_argument("--live", action="store_true", help="Run a live awpack check instead of cached read")
 
-    p_ap = sub.add_parser("apply", help="Apply (or --dry-run plan) signed updates")
+    p_ap = sub.add_parser("apply", parents=[sub_common], help="Apply (or --dry-run plan) signed updates")
     p_ap.add_argument("packages", nargs="*", help="Optional specific package names to apply")
     p_ap.add_argument("--kind", default=None, help="Optional package kind filter")
     p_ap.add_argument("--dry-run", action="store_true", help="Print upgrade plan without mutating")
