@@ -6025,7 +6025,9 @@ def _run_streaming_bubble(
         win.set_title("Aither Fairy Action Card")
         win.set_decorated(False)
         win.set_resizable(False)
-        win.set_default_size(476, -1)
+        _total_chars = len(title or "") + len(text or "") + len(summary or "") + sum(len(str(f)) for f in facts[:10])
+        _win_w = 540 if _total_chars > 420 else (504 if _total_chars > 220 else 476)
+        win.set_default_size(_win_w, -1)
         if ls is not None and ls.is_supported():
             ls.init_for_window(win)
             ls.set_namespace(win, "awnix-fairy-bubble")
@@ -6069,7 +6071,7 @@ def _run_streaming_bubble(
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         box.add_css_class("fairy-bubble")
-        box.set_size_request(456, -1)
+        box.set_size_request(_win_w - 20, -1)
         box.set_valign(Gtk.Align.START)
 
         bubble_started_mono = time.monotonic()
@@ -6288,7 +6290,7 @@ def _run_streaming_bubble(
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         scroll.set_propagate_natural_height(True)
         scroll.set_min_content_height(1)
-        scroll.set_max_content_height(220)
+        scroll.set_max_content_height(480)
         scroll.set_vexpand(False)
         scroll.set_child(thread_box)
         box.append(scroll)
@@ -6299,7 +6301,7 @@ def _run_streaming_bubble(
                 ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
                 ctx_scroll.set_propagate_natural_height(True)
                 ctx_scroll.set_min_content_height(1)
-                ctx_scroll.set_max_content_height(180)
+                ctx_scroll.set_max_content_height(320)
                 ctx_scroll.set_vexpand(False)
                 ctx_scroll.set_child(ctx_box)
                 box.append(ctx_scroll)

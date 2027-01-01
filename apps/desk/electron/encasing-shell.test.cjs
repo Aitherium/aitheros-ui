@@ -756,6 +756,74 @@ test("aither-shell:mc-snapshot works without injected readTelemetry and snoozedC
   }
 });
 
+test("showBubble adapts initial width/height to long content and bubble.resize clamps cleanly to workArea", async () => {
+  const { EventEmitter } = require("node:events");
+  const tmpState = path.join(os.tmpdir(), `encasing-bubble-adapt-${process.pid}-${Date.now()}.json`);
+  const created = [];
+  class FakeBrowserWindow extends EventEmitter {
+    constructor(opts) {
+      super();
+      this.bounds = { x: opts.x || 0, y: opts.y || 0, width: opts.width || 420, height: opts.height || 270 };
+      this.destroyed = false;
+      this.webContents = {
+        once: (ev, fn) => { if (ev === "did-finish-load") fn(); },
+        send: () => {},
+      };
+      created.push(this);
+    }
+    setAlwaysOnTop() {}
+    loadFile() {}
+    showInactive() {}
+    getBounds() { return { ...this.bounds }; }
+    setBounds(b) { this.bounds = { ...this.bounds, ...b }; }
+    isDestroyed() { return this.destroyed; }
+    close() { this.destroyed = true; this.emit("closed"); }
+  }
+  const fakeScreen = {
+    getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+    getDisplayMatching: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+  };
+  const fakeIpc = { on: () => {}, handle: () => {}, removeHandler: () => {}, removeAllListeners: () => {} };
+  const sh = createEncasingShell({
+    platform: "win32",
+    electron: {
+      BrowserWindow: FakeBrowserWindow,
+      screen: fakeScreen,
+      ipcMain: fakeIpc,
+      shell: { openExternal() {} },
+    },
+    statePath: tmpState,
+  });
+  try {
+    const longMsg = "No connection could be made because the target machine actively refused it; container aitheros-discordrelaybridge: not running; every unit that ran before runs again: 3 missing: aither-aither-directory.service, aither-retrieval.service, aither-workflowhub.service. The memory cap was already reverted and WSL restarted twice. Failing checks are listed; evidence in ~/.aither/maintenance-window/runs/boot-20270101-0526.json.";
+    sh.showBubble(longMsg, 0, {
+      cardId: "d-wptq",
+      title: "MAINTENANCE-WINDOW",
+      priority: "critical",
+      options: [{ key: "fix", label: "Send an agent to fix it now" }, { key: "look", label: "I will look" }],
+    });
+    assert.equal(created.length, 1);
+    const b0 = created[0].getBounds();
+    assert.ok(b0.width >= 500, `expected adaptive width >= 500 for long card, got ${b0.width}`);
+    assert.ok(b0.height >= 360, `expected adaptive height >= 360 for long card, got ${b0.height}`);
+
+    sh.dispatchAction("bubble.resize", { width: 540, height: 620 });
+    const b1 = created[0].getBounds();
+    assert.equal(b1.width, 540);
+    assert.equal(b1.height, 620);
+    assert.ok(b1.x + b1.width <= 1920, "must stay within right display edge");
+    assert.ok(b1.y + b1.height <= 1040, "must stay within bottom workArea edge");
+
+    // Excessive height must clamp cleanly to 80% of workArea height (832)
+    sh.dispatchAction("bubble.resize", { width: 540, height: 2400 });
+    const b2 = created[0].getBounds();
+    assert.equal(b2.height, Math.floor(1040 * 0.80));
+  } finally {
+    await sh.shutdown();
+    try { fs.unlinkSync(tmpState); } catch { /* ignore */ }
+  }
+});
+
 test("openNativeAppWindow routes *.aitherium.com apps onto signed-in persist:living-desktop, awaits session sync before loadURL, and self-heals login bounce once", async () => {
   const { EventEmitter } = require("node:events");
   assert.equal(HOSTED_APP_PARTITION, "persist:living-desktop");

@@ -3758,6 +3758,7 @@ function createEncasingShell({
     if (cmd === "input.dictate-close") { closeDictate(); return; }
     if (cmd === "input.qwerty") { void toggleQwerty(); return; }
     if (cmd === "bubble.close") { closeBubble(); return; }
+    if (cmd === "bubble.resize") { resizeBubbleWindow(arg || {}); return; }
     if (cmd === "bubble.snooze") {
       const cid = (arg && typeof arg === "object" && arg.cardId) ? String(arg.cardId).trim() : "";
       const mins = Math.max(1, Number(arg && typeof arg === "object" ? arg.minutes : 15) || 15);
@@ -6739,6 +6740,36 @@ function createEncasingShell({
     return { ok: true, surface: "osd" };
   }
 
+  function resizeBubbleWindow(dims = {}) {
+    if (!bubbleWin || bubbleWin.isDestroyed() || !screen) return;
+    try {
+      const b = bubbleWin.getBounds();
+      const disp = (typeof screen.getDisplayMatching === "function" ? screen.getDisplayMatching(b) : null) || screen.getPrimaryDisplay();
+      const wa = disp.workArea || disp.bounds;
+      const maxW = Math.min(600, Math.max(440, Math.floor(wa.width * 0.46)));
+      const maxH = Math.max(460, Math.floor(wa.height * 0.80));
+      const reqW = Number(dims?.width);
+      const reqH = Number(dims?.height);
+      const targetW = Number.isFinite(reqW) && reqW > 0
+        ? Math.round(Math.min(maxW, Math.max(420, reqW)))
+        : b.width;
+      const targetH = Number.isFinite(reqH) && reqH > 0
+        ? Math.round(Math.min(maxH, Math.max(BUBBLE_HEIGHT, reqH)))
+        : b.height;
+      const rightEdge = Math.min(wa.x + wa.width - 16, b.x + b.width);
+      const newX = Math.round(Math.max(wa.x + 12, rightEdge - targetW));
+      const newY = Math.round(Math.max(wa.y + 12, Math.min(b.y, wa.y + wa.height - targetH - 12)));
+      if (
+        Math.abs(targetW - b.width) >= 4
+        || Math.abs(targetH - b.height) >= 4
+        || Math.abs(newX - b.x) >= 4
+        || Math.abs(newY - b.y) >= 4
+      ) {
+        bubbleWin.setBounds({ x: newX, y: newY, width: targetW, height: targetH }, false);
+      }
+    } catch { /* ignore */ }
+  }
+
   function closeBubble() {
     clearBubbleAutoClose();
     clearBubbleReconcile();
@@ -6900,27 +6931,52 @@ function createEncasingShell({
       }, fallbackMs);
       if (bubbleAutoCloseTimer.unref) bubbleAutoCloseTimer.unref();
     };
-    const needHeight = Math.min(540, Math.max(BUBBLE_HEIGHT, 210 + (payload.title || facts.length ? 86 : 0) + (options.length ? 46 : 0)));
+    const computeAdaptiveBubbleSize = (p, workArea) => {
+      const waW = Number(workArea?.width) || 1920;
+      const waH = Number(workArea?.height) || 1080;
+      const maxW = Math.min(600, Math.max(440, Math.floor(waW * 0.46)));
+      const maxH = Math.max(460, Math.floor(waH * 0.78));
+      const tLen = String(p.title || "").length;
+      const bodyLen = String(p.text || "").length;
+      const sumLen = (p.summary && p.summary !== p.text) ? String(p.summary).length : 0;
+      const fList = Array.isArray(p.facts) ? p.facts : [];
+      const lList = Array.isArray(p.links) ? p.links : [];
+      const oList = Array.isArray(p.options) ? p.options : [];
+      const factsChars = fList.reduce((acc, f) => acc + String(f || "").length + 18, 0);
+      const totalChars = tLen + bodyLen + sumLen + factsChars;
+      const wantW = totalChars > 420 ? 540 : totalChars > 220 ? 500 : totalChars > 120 ? 460 : Math.max(BUBBLE_WIDTH, 430);
+      const width = Math.min(maxW, Math.max(420, wantW));
+      const charsPerLine = Math.max(44, Math.floor((width - 68) / 7.2));
+      const bodyLines = Math.max(1, Math.ceil(bodyLen / charsPerLine)) + (String(p.text || "").match(/\n/g) || []).length;
+      const sumLines = sumLen ? Math.ceil(sumLen / charsPerLine) : 0;
+      const factLines = fList.reduce((acc, f) => acc + Math.max(1, Math.ceil(String(f || "").length / charsPerLine)), 0);
+      const optRows = oList.length ? Math.ceil(oList.length / 2) : 0;
+      const estH = 215
+        + (tLen ? 28 : 0)
+        + bodyLines * 20
+        + (sumLines + factLines + lList.length) * 18
+        + (optRows ? optRows * 36 + 10 : 0);
+      const height = Math.min(maxH, Math.max(BUBBLE_HEIGHT, estH));
+      return { width, height };
+    };
+    const disp = screen.getPrimaryDisplay();
+    const wa = disp.workArea || disp.bounds;
+    const { width: needWidth, height: needHeight } = computeAdaptiveBubbleSize(payload, wa);
     if (bubbleWin && !bubbleWin.isDestroyed()) {
-      try {
-        const b = bubbleWin.getBounds();
-        if (b.height < needHeight) bubbleWin.setBounds({ ...b, height: needHeight }, false);
-      } catch { /* ignore */ }
+      resizeBubbleWindow({ width: needWidth, height: needHeight });
       bubbleWin.showInactive?.();
       bubbleWin.webContents.send("aither-shell:bubble", payload);
       armFallbackClose();
       ensureBubbleReconcileLoop();
       return;
     }
-    const disp = screen.getPrimaryDisplay();
-    const wa = disp.workArea || disp.bounds;
     const band = railVerticalBand(disp);
-    const x = wa.x + wa.width - Math.max(BUBBLE_WIDTH, 430) - 20;
-    const y = Math.max(wa.y + 18, band.top + 12);
+    const x = Math.max(wa.x + 12, wa.x + wa.width - needWidth - 20);
+    const y = Math.max(wa.y + 18, Math.min(band.top + 12, wa.y + wa.height - needHeight - 12));
     bubbleWin = new BrowserWindow({
       x,
       y,
-      width: Math.max(BUBBLE_WIDTH, 430),
+      width: needWidth,
       height: needHeight,
       show: false,
       frame: false,

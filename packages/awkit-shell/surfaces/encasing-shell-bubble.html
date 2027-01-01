@@ -121,7 +121,7 @@
   .hbtn.close:hover { border-color: #FB7185; color: #FB7185; background: rgba(251, 113, 133, 0.12); }
 
   .card-body {
-    flex: 1; min-height: 0; max-height: 220px; overflow-y: auto;
+    flex: 1; min-height: 0; overflow-y: auto;
     display: flex; flex-direction: column; gap: 7px; padding-right: 3px;
     scrollbar-width: thin; scrollbar-color: #263148 #07080B;
   }
@@ -598,12 +598,69 @@
     subEl.textContent = `↺ history ${logPos + 1}/${bubbleLog.length} · pinned`;
   });
 
-  function appendMsg(role, text, extraCls = "") {
+  let fitRaf = 0;
+  let lastFitW = 0;
+  let lastFitH = 0;
+  function computeTargetWidth() {
+    const p = activePayload || {};
+    const tLen = String(p.title || "").length;
+    const bodyLen = String(p.text || "").length;
+    const sumLen = (p.summary && p.summary !== p.text) ? String(p.summary).length : 0;
+    const factsChars = Array.isArray(p.facts) ? p.facts.reduce((acc, f) => acc + String(f || "").length + 18, 0) : 0;
+    const total = tLen + bodyLen + sumLen + factsChars;
+    if (total > 420) return 540;
+    if (total > 220) return 500;
+    if (total > 120) return 460;
+    return 430;
+  }
+  function scheduleAutoFit({ scrollToTop = false, force = false } = {}) {
+    if (typeof requestAnimationFrame !== "function" || typeof getComputedStyle !== "function") {
+      if (scrollToTop && cardBody) cardBody.scrollTop = 0;
+      return;
+    }
+    if (fitRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(fitRaf);
+    fitRaf = requestAnimationFrame(() => {
+      fitRaf = 0;
+      const targetW = computeTargetWidth();
+      // Measure natural height of all visible children (including full cardBody content without clipping)
+      const style = getComputedStyle(bubble);
+      const padV = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+      const gap = parseFloat(style.rowGap || style.gap) || 8;
+      let visibleChildren = 0;
+      let contentH = padV + 4; // +4 for borders/rounding breathing room
+      for (const child of (bubble.children || [])) {
+        if (getComputedStyle(child).display === "none") continue;
+        visibleChildren += 1;
+        if (child === cardBody) {
+          contentH += Math.max(child.scrollHeight || 0, 44);
+        } else {
+          contentH += Math.ceil((child.getBoundingClientRect?.().height) || 0);
+        }
+      }
+      if (visibleChildren > 1) contentH += gap * (visibleChildren - 1);
+      const targetH = Math.ceil(Math.max(270, contentH));
+      if (force || Math.abs(targetW - lastFitW) >= 4 || Math.abs(targetH - lastFitH) >= 4) {
+        lastFitW = targetW;
+        lastFitH = targetH;
+        api.run?.("bubble.resize", { width: targetW, height: targetH });
+        // Second pass after width change settles line wrapping
+        if (typeof window !== "undefined" && Math.abs(targetW - (window.innerWidth || targetW)) >= 8) {
+          setTimeout(() => scheduleAutoFit({ scrollToTop }), 60);
+        }
+      }
+      if (scrollToTop) {
+        cardBody.scrollTop = 0;
+      }
+    });
+  }
+
+  function appendMsg(role, text, extraCls = "", { autoScroll = true } = {}) {
     const div = document.createElement("div");
     div.className = `msg ${role}` + (extraCls ? ` ${extraCls}` : "");
     div.textContent = text;
     threadEl.appendChild(div);
-    cardBody.scrollTop = cardBody.scrollHeight;
+    if (autoScroll) cardBody.scrollTop = cardBody.scrollHeight;
+    scheduleAutoFit({ scrollToTop: !autoScroll });
     return div;
   }
 
@@ -739,8 +796,12 @@
     if (!instant && last && last.role === "assistant" && last.text === full) return;
     if (instant) threadEl.innerHTML = "";
     history.push({ role: "assistant", text: full });
-    const node = appendMsg("ai", instant ? full : "");
-    if (instant) return;
+    const node = appendMsg("ai", instant ? full : "", "", { autoScroll: false });
+    if (instant) {
+      cardBody.scrollTop = 0;
+      scheduleAutoFit({ scrollToTop: true, force: true });
+      return;
+    }
 
     const durationMs = Math.max(800, Number(payload.durationMs || Math.max(1200, full.split(/\s+/).length * 260)));
     const words = full.split(/\s+/);
@@ -750,10 +811,13 @@
     stepTimer = setInterval(() => {
       idx += 1;
       node.textContent = words.slice(0, idx).join(" ");
-      cardBody.scrollTop = cardBody.scrollHeight;
+      if (idx === 1 || idx % 6 === 0 || idx >= words.length) {
+        scheduleAutoFit({ scrollToTop: true });
+      }
       if (idx >= words.length) {
         clearInterval(stepTimer);
         stepTimer = null;
+        scheduleAutoFit({ scrollToTop: true, force: true });
         if (pinned) {
           subEl.textContent = "● waiting on you · pinned (× to close)";
         } else {
@@ -1023,6 +1087,7 @@
         });
       }
     }
+    scheduleAutoFit();
   }
 
   function showInboxCardAt(idx) {
