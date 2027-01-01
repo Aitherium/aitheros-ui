@@ -664,6 +664,7 @@ pub fn handle_command_run(
         | "calendar.close"
         | "bubble.close"
         | "bubble.dismiss"
+        | "bubble.resize"
         | "bubble.snooze"
         | "expedition.open"
         | "expedition.close"

@@ -1525,41 +1525,90 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
             }
         };
 
-        let show_bubble = |surfs: &HashMap<String, ManagedSurface>,
-                           last_slot: &mut Option<Value>,
-                           r_vis: bool,
-                           ws_vis: bool,
-                           payload: Value| {
-            let has_title = payload
-                .get("title")
-                .and_then(|x| x.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            let has_text = payload
-                .get("text")
-                .and_then(|x| x.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if !has_title && !has_text {
-                return;
-            }
-            *last_slot = Some(payload.clone());
+        let resize_bubble = |surfs: &HashMap<String, ManagedSurface>,
+                             r_vis: bool,
+                             ws_vis: bool,
+                             req_w_dip: f64,
+                             req_h_dip: f64| {
             if let Some(b) = surfs.get("bubble") {
-                let bub_w = (440.0 * scale).round() as i32;
-                let bub_h = (320.0 * scale).round() as i32;
+                let mon_w_dip = (mon_w_phys as f64) / scale.max(0.5);
+                let mon_h_dip = (mon_h_phys as f64) / scale.max(0.5);
+                let top_y_phys = rail_y_phys.get()
+                    + if ws_vis { winstrip_h_phys } else { 0 }
+                    + (12.0 * scale).round() as i32;
+                let avail_h_dip = ((work_bottom_phys.get() - top_y_phys).max(320) as f64 / scale.max(0.5)) - 16.0;
+                let max_w_dip = (mon_w_dip * 0.46).clamp(440.0, 600.0);
+                let max_h_dip = avail_h_dip.min(mon_h_dip * 0.80).max(360.0);
+                let w_dip = req_w_dip.clamp(420.0, max_w_dip);
+                let h_dip = req_h_dip.clamp(270.0, max_h_dip);
+                let bub_w = (w_dip * scale).round() as i32;
+                let bub_h = (h_dip * scale).round() as i32;
                 let vis_right = if r_vis && !right_dragged.get() {
                     mon_x_phys + mon_w_phys - right_w_phys
                 } else {
                     mon_x_phys + mon_w_phys
                 };
                 let bx = (vis_right - bub_w - (14.0 * scale).round() as i32).max(mon_x_phys + 8);
-                let by = rail_y_phys.get()
-                    + if ws_vis { winstrip_h_phys } else { 0 }
-                    + (12.0 * scale).round() as i32;
+                let max_y_phys = (work_bottom_phys.get() - bub_h - (12.0 * scale).round() as i32).max(mon_y_phys + top_h_phys + 8);
+                let by = top_y_phys.min(max_y_phys);
                 b.window.set_outer_position(PhysicalPosition::new(bx, by));
-                b.set_visible(true);
+                b.window.set_inner_size(PhysicalSize::new(bub_w.max(1) as u32, bub_h.max(1) as u32));
                 #[cfg(windows)]
                 win32_ops::appbar::set_exact_bounds(b.window.hwnd(), bx, by, bub_w, bub_h);
+            }
+        };
+
+        let show_bubble = |surfs: &HashMap<String, ManagedSurface>,
+                           last_slot: &mut Option<Value>,
+                           r_vis: bool,
+                           ws_vis: bool,
+                           payload: Value| {
+            let title_s = payload.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let text_s = payload.get("text").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let sum_s = payload.get("summary").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if title_s.is_empty() && text_s.is_empty() {
+                return;
+            }
+            *last_slot = Some(payload.clone());
+            if let Some(b) = surfs.get("bubble") {
+                let facts_len = payload
+                    .get("facts")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().map(|v| v.as_str().unwrap_or("").len() + 18).sum::<usize>())
+                    .unwrap_or(0);
+                let facts_cnt = payload
+                    .get("facts")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let opts_cnt = payload
+                    .get("options")
+                    .and_then(|x| x.as_array())
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let sum_extra = if !sum_s.is_empty() && sum_s != text_s { sum_s.len() } else { 0 };
+                let total_chars = title_s.len() + text_s.len() + sum_extra + facts_len;
+                let want_w: f64 = if total_chars > 420 {
+                    540.0
+                } else if total_chars > 220 {
+                    500.0
+                } else if total_chars > 120 {
+                    460.0
+                } else {
+                    440.0
+                };
+                let chars_per_line = ((want_w - 68.0) / 7.2).max(44.0);
+                let body_lines = ((text_s.len() as f64) / chars_per_line).ceil().max(1.0)
+                    + (text_s.matches('\n').count() as f64);
+                let sum_lines = if sum_extra > 0 { ((sum_extra as f64) / chars_per_line).ceil() } else { 0.0 };
+                let opt_rows = if opts_cnt > 0 { ((opts_cnt + 1) / 2) as f64 } else { 0.0 };
+                let want_h = 225.0
+                    + if !title_s.is_empty() { 28.0 } else { 0.0 }
+                    + body_lines * 20.0
+                    + (sum_lines + facts_cnt as f64) * 18.0
+                    + if opt_rows > 0.0 { opt_rows * 36.0 + 10.0 } else { 0.0 };
+                resize_bubble(surfs, r_vis, ws_vis, want_w, want_h);
+                b.set_visible(true);
                 b.dispatch_js("bubble", &payload);
             }
         };
@@ -3697,6 +3746,15 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
                         if let Some(b) = surfaces.get("bubble") {
                             b.set_visible(false);
                         }
+                    }
+                    "bubble.resize" => {
+                        let req_w = arg
+                            .and_then(|a| a.get("width").and_then(|x| x.as_f64()))
+                            .unwrap_or(460.0);
+                        let req_h = arg
+                            .and_then(|a| a.get("height").and_then(|x| x.as_f64()))
+                            .unwrap_or(360.0);
+                        resize_bubble(&surfaces, right_visible, winstrip_visible, req_w, req_h);
                     }
                     "bubble.snooze" => {
                         let mins = arg
