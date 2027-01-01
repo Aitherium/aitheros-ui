@@ -61,8 +61,14 @@ _TRIVIAL_RE = re.compile(
 _CORE_TOOL_PREFIX_ORDER = (
     "shell_exec",
     "read_file",
+    "search_tools",
+    "call_tool",
     "aither_find_tools",
     "aither_call",
+    "awdive_observe",
+    "awdive_instant",
+    "awdive_run",
+    "awdive_guide",
     "web_search",
     "recall",
     "decide",
@@ -70,7 +76,9 @@ _CORE_TOOL_PREFIX_ORDER = (
 )
 _CORE_TOOLS = {
     "run_command", "shell", "shell_exec", "bash", "exec", "execute_command", "terminal",
-    "platform_tool_search", "platform_tool_call", "tool_search", "tool_call", "delegate", "ask_owner",
+    "search_tools", "call_tool", "platform_tool_search", "platform_tool_call", "tool_search", "tool_call",
+    "awdive_observe", "awdive_instant", "awdive_run", "awdive_guide", "awdive_stop",
+    "delegate", "ask_owner",
     "read_file", "write_file", "edit_file", "list_files", "list_dir", "search",
     "grep", "glob", "web_search", "fetch_url", "aither_find_tools", "aither_call",
     "recall", "remember", "get_time", "system_info", "health", "decide",
@@ -90,15 +98,28 @@ _FAST_SYSTEM_PROMPT = (
 
 # 100% STATIC compact system prompt for interactive voice turns: shrinks prompt from ~2,600
 # tokens (12s cold prefill on laptop GPU) down to ~450 tokens with near-100% Prefix-KV hits
-# while keeping full access to all 2,000+ tools via the 6-tool Progressive Discovery Spine!
+# while keeping full access to all 2,000+ tools via the Progressive Discovery + awdive Spine!
 _VOICE_COMPACT_SYSTEM_PROMPT = (
     "You are Aither (Prime Spirit of AitherOS), a sharp, direct, local-first desktop AI companion on awnix. "
     "Voice rules: reply in 1-3 crisp spoken sentences, zero markdown, zero filler, zero internal [INTENT]/[PLAN]/[CREATE] headers. "
-    "Sight rule: NEVER claim you see the user, a gesture, or their screen unless a [VISUAL & SCREEN CONTEXT] or [LIVE CAMERA/SCREEN VIEW] block is present, or you just called awdive_observe. "
-    "Tool rule: ONLY call tools when asked to check, inspect, run, search, or modify live system state; answer general, math, or conversational questions directly. "
-    "Order when tools ARE needed: (1) for desktop screen inspection or GUI computer use, call awdive_observe / awdive_instant / awdive_run / awdive_guide directly; (2) shell_exec / recall (for apps, awnix-apps; CLI binaries on PATH like awgit, git, gh, adk, awsh, awm, awrise, systemctl, podman MUST be run via shell_exec, NEVER called directly as tool names); (3) aither_find_tools + aither_call; (4) web_search / decide."
+    "Sight & live desktop rule: NEVER guess or cite historical memory for what is on screen or which window is open — immediately call awdive_observe(include_screenshot=false) to inspect the active window/UI, or awdive_observe(include_screenshot=true) when asked to visually look at the screen. "
+    "Tool rule: call tools whenever asked to check, inspect, see, run, search, control, or modify live OS/desktop state; answer pure general, math, or conversational questions directly. "
+    "Order when tools ARE needed: (1) for live screen/window inspection or GUI computer use, call awdive_observe / awdive_instant / awdive_run / awdive_guide directly; (2) shell_exec / recall (for apps, awnix-apps; CLI binaries on PATH like awgit, git, gh, adk, awsh, awm, awrise, systemctl, podman MUST be run via shell_exec, NEVER called directly as tool names); (3) search_tools + call_tool; (4) web_search / decide."
 )
-_VOICE_SPINE_TOOLS = ("shell_exec", "aither_find_tools", "aither_call", "web_search", "recall", "decide")
+_VOICE_SPINE_TOOLS = (
+    "shell_exec",
+    "search_tools",
+    "call_tool",
+    "aither_find_tools",
+    "aither_call",
+    "awdive_observe",
+    "awdive_instant",
+    "awdive_run",
+    "awdive_guide",
+    "web_search",
+    "recall",
+    "decide",
+)
 _CLI_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 
 
@@ -118,15 +139,31 @@ def _unknown_tool_cli_hint(name: str) -> str | None:
 _N_CTX_CACHE: dict = {"n_ctx": 32768, "ts": 0.0, "model": _REAL_MODEL_NAME}
 
 
+_LIVE_DESKTOP_QUERY_RE = re.compile(
+    r"(?i)\b(?:screen|window|focused|active\s+app|desktop|monitor|cursor|awdive|what(?:'s|s|\s+is)\s+(?:open|on\s+my\s+screen|focused)|click\s+on|scroll\s+(?:up|down)|type\s+into)\b"
+)
+_CLOCK_PREFIX_RE = re.compile(r"^\[Current local time:[^\]]*\]\s*\n?", re.I)
+_INJECTED_CTX_SPLIT_RE = re.compile(
+    r"\n\n\[(?:MEMORY GRAPH|KNOWLEDGE GRAPH|SKILLS|WORLD MODEL|CRYSTAL|NEURON|LIVE CAMERA|VISUAL & SCREEN)",
+    re.I,
+)
+
+
+def _strip_voice_context_wrappers(text: str) -> str:
+    s = _CLOCK_PREFIX_RE.sub("", (text or "").lstrip())
+    s = _INJECTED_CTX_SPLIT_RE.split(s, maxsplit=1)[0]
+    return s.strip()
+
+
 def _extract_voice_utterance(message: str) -> str:
     """Extract the user's actual spoken final line from a [Voice mode on ...] wrapped prompt."""
-    s = (message or "").strip()
+    s = _strip_voice_context_wrappers(message)
     if not s.startswith("[Voice mode on "):
         return s
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
     if not lines:
         return s
-    # The fairy appends the raw spoken user_text as the final line
+    # The fairy/HomeOS appends the raw spoken user_text as the final line before any [MEMORY GRAPH] block
     last = lines[-1]
     for prefix in ("User reply to this notification:", "User reply:"):
         if last.lower().startswith(prefix.lower()):
@@ -169,17 +206,20 @@ def _content_to_text_and_audio_flag(content) -> tuple[str, bool]:
 
 
 def _is_voice_turn(messages: list) -> tuple[bool, str]:
+    fallback_text = ""
     for m in reversed(messages or []):
         role = getattr(m, "role", None) if not isinstance(m, dict) else m.get("role")
         if role == "user":
             content = getattr(m, "content", "") if not isinstance(m, dict) else m.get("content", "")
             text, has_audio = _content_to_text_and_audio_flag(content)
-            if text.lstrip().startswith("[Voice mode on "):
-                return True, _extract_voice_utterance(text)
+            stripped = _strip_voice_context_wrappers(text)
+            if stripped.startswith("[Voice mode on "):
+                return True, _extract_voice_utterance(stripped)
             if has_audio:
-                return True, text.strip()
-            return False, text
-    return False, ""
+                return True, stripped
+            if not fallback_text:
+                fallback_text = stripped
+    return False, fallback_text
 
 
 def _is_trivial_turn(message: str) -> bool:
@@ -308,8 +348,12 @@ def _filter_tools_for_budget(tools: list[dict] | None, messages: list, char_budg
         kept.append(ct)
         used += sz
     logger.info(
-        "[awsh-fastpath] surgical tool trim (prefix-stable): %d (%dch) -> %d (%dch)",
-        len(tools), raw_len, len(kept), used,
+        "[awsh-fastpath] surgical tool trim (prefix-stable): %d (%dch) -> %d (%dch) kept=%s",
+        len(tools),
+        raw_len,
+        len(kept),
+        used,
+        [str((t.get("function") or {}).get("name") or "") for t in kept],
     )
     return kept or None
 
@@ -332,7 +376,7 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
     total_char_budget = max(6000, int((n_ctx - capped_max_tokens - 384) * 2.8))
 
     # 1. Trim huge MCP tool catalogues down to prefix-stable compact tools
-    tool_budget = min(4400, total_char_budget // 3)
+    tool_budget = min(7200, total_char_budget // 3)
     fitted_tools = _filter_tools_for_budget(tools, messages, char_budget=tool_budget)
     tools_chars = len(json.dumps(fitted_tools, ensure_ascii=False)) if fitted_tools else 0
     msg_budget = max(3500, total_char_budget - tools_chars)
@@ -383,9 +427,9 @@ def _fit_messages_and_tools(messages: list, tools: list[dict] | None, max_tokens
                 if "SOLVER DOCTRINE:" not in text:
                     text = text.rstrip() + (
                         "\nSOLVER DOCTRINE: Local-first progressive discovery. NEVER claim no visibility, "
-                        "no access, or no memory without calling a tool first. Order: (1) shell_exec/read_file/recall "
-                        "(for desktop apps use `awnix-apps`; CLI binaries on PATH like `awgit`, `git`, `gh`, `adk`, `awsh`, `awm`, `awrise` MUST be run via `shell_exec`, never as standalone tool names; for live camera/screen look use `curl -s http://127.0.0.1:9447/vision/look -H 'Content-Type: application/json' -d '{\"source\":\"camera\",\"prompt\":\"...\"}'`), "
-                        "(2) aither_find_tools + aither_call across 2,000+ platform tools, (3) web_search/delegate. "
+                        "no access, or no memory without calling a tool first. Order: (1) for live desktop screen inspection or GUI computer use, call awdive_observe / awdive_instant / awdive_run / awdive_guide directly (or via call_tool); "
+                        "(2) shell_exec/read_file/recall (for desktop apps use `awnix-apps`; CLI binaries on PATH like `awgit`, `git`, `gh`, `adk`, `awsh`, `awm`, `awrise` MUST be run via `shell_exec`, never as standalone tool names); "
+                        "(3) search_tools + call_tool across local & platform MCP tools; (4) web_search/delegate. "
                         "Verify live facts and answer concisely."
                     )
             if isinstance(m, dict):
@@ -608,12 +652,55 @@ def _display_model(raw: str | None) -> str:
     return m
 
 
+def _desktop_prioritise_mcp_specs(specs: list, orig_fn=None) -> list:
+    """Pin desktop computer-use awdive_* tools into the eager MCP registration slice."""
+    ordered = list(orig_fn(specs)) if callable(orig_fn) else list(specs or [])
+    desktop_eager = (
+        "awdive_observe",
+        "awdive_instant",
+        "awdive_run",
+        "awdive_guide",
+        "awdive_stop",
+    )
+    by_name = {
+        str(s.get("name", "")).lower(): s
+        for s in ordered
+        if isinstance(s, dict) and s.get("name")
+    }
+    pinned = [by_name[n] for n in desktop_eager if n in by_name]
+    if not pinned:
+        return ordered
+    pinned_set = set(desktop_eager)
+    delegation = {"ask_agent", "forge_subagent", "relay_a2a_delegate", "delegate_to_agent"}
+    rest = [
+        s for s in ordered
+        if not (isinstance(s, dict) and str(s.get("name", "")).lower() in pinned_set)
+    ]
+    first = [s for s in rest if isinstance(s, dict) and str(s.get("name", "")).lower() in delegation]
+    tail = [s for s in rest if not (isinstance(s, dict) and str(s.get("name", "")).lower() in delegation)]
+    return first + pinned + tail
+
+
 def _install_patches() -> None:
     import adk.agent as _adk_agent
+    import adk.server as _adk_server
     from adk.agent import AitherAgent, AgentResponse
     from adk.intent import IntentDecision
     from adk.llm.base import Message
     from adk.llm.openai_compat import OpenAIProvider
+
+    # Ensure awdive_* desktop computer-use tools make the eager MCP registration cap and
+    # are tagged for command/analysis/code/question intents so agents can see & drive the OS on Turn 1.
+    _orig_prioritise_mcp = getattr(_adk_server, "_prioritise_mcp_specs", None)
+    if callable(_orig_prioritise_mcp):
+        _adk_server._prioritise_mcp_specs = lambda specs, _orig=_orig_prioritise_mcp: _desktop_prioritise_mcp_specs(specs, _orig)
+    _orig_mcp_intents = getattr(_adk_server, "_mcp_intent_categories", None)
+    if callable(_orig_mcp_intents):
+        def _desktop_mcp_intents(name: str, _orig=_orig_mcp_intents) -> list:
+            if str(name or "").lower().startswith("awdive_"):
+                return ["command", "analysis", "code", "question"]
+            return _orig(name)
+        _adk_server._mcp_intent_categories = _desktop_mcp_intents
 
     _orig_classify = AitherAgent.classify_intent
     _orig_stream_react = AitherAgent.stream_react
@@ -958,7 +1045,7 @@ def _install_patches() -> None:
         if callable(_orig_gm_search) and not getattr(_orig_gm_search, "_awnix_voice_clean", False):
             async def _clean_gm_search(self, query: str, *args, **kwargs):
                 clean_q = _extract_voice_utterance(query)
-                if not clean_q or _is_trivial_turn(clean_q):
+                if not clean_q or _is_trivial_turn(clean_q) or _LIVE_DESKTOP_QUERY_RE.search(clean_q):
                     return []
                 return await _orig_gm_search(self, clean_q, *args, **kwargs)
             setattr(_clean_gm_search, "_awnix_voice_clean", True)
@@ -967,7 +1054,7 @@ def _install_patches() -> None:
         if callable(_orig_gm_rwa) and not getattr(_orig_gm_rwa, "_awnix_voice_clean", False):
             async def _clean_gm_rwa(self, query: str, *args, **kwargs):
                 clean_q = _extract_voice_utterance(query)
-                if not clean_q or _is_trivial_turn(clean_q):
+                if not clean_q or _is_trivial_turn(clean_q) or _LIVE_DESKTOP_QUERY_RE.search(clean_q):
                     return []
                 return await _orig_gm_rwa(self, clean_q, *args, **kwargs)
             setattr(_clean_gm_rwa, "_awnix_voice_clean", True)
@@ -1012,7 +1099,7 @@ def _install_patches() -> None:
         if callable(_orig_graph_block) and not getattr(_orig_graph_block, "_awnix_voice_clean", False):
             async def _clean_graph_block(agent, message: str, limit: int = 5) -> str:
                 clean_msg = _extract_voice_utterance(message)
-                if not clean_msg or _is_trivial_turn(clean_msg):
+                if not clean_msg or _is_trivial_turn(clean_msg) or _LIVE_DESKTOP_QUERY_RE.search(clean_msg):
                     return ""
                 return await _orig_graph_block(agent, clean_msg, limit=limit)
             _clean_graph_block._awnix_voice_clean = True  # type: ignore[attr-defined]
@@ -1195,5 +1282,9 @@ def _install_patches() -> None:
 
 if __name__ == "__main__":
     _install_patches()
+    import adk.server as _adk_server
     sys.argv[0] = "adk.server"
-    runpy.run_module("adk.server", run_name="__main__")
+    if callable(getattr(_adk_server, "main", None)):
+        _adk_server.main()
+    else:
+        runpy.run_module("adk.server", run_name="__main__")
