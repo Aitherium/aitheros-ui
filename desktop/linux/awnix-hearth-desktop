@@ -6937,20 +6937,45 @@ class HearthLocalWebServer:
                     if not text:
                         self._send_json({"ok": False, "error": "text is required"}, code=400)
                         return
-                    try:
-                        lbin = str(outer.home / ".local" / "bin")
-                        if lbin not in sys.path:
-                            sys.path.insert(0, lbin)
-                        import awnix_os_control as _aoc  # type: ignore
-                        eng = _aoc.get_engine() if hasattr(_aoc, "get_engine") else None
-                        if eng is not None:
-                            res = eng.dispatch_utterance(text, source="homeos_voice", capture="wake", speaker_verified=True)
-                            if isinstance(res, dict) and res.get("matched"):
-                                reply = str(res.get("spoken") or res.get("message") or res.get("label") or "Done.").strip()
-                                self._send_json({"ok": bool(res.get("ok", True)), "command": text, "intent": "os_control", "reply": reply, "result": res}, code=200)
-                                return
-                    except Exception:
-                        pass
+                    low = text.lower()
+                    # 1. Explicit awdive / desktop computer-use intent
+                    m_dive = re.match(
+                        r"^(?:(?:hey|hi|ok|okay)\s+aither[,\s]+)?(?:use\s+awdive\s+to\s+|awdive\s+|drive(?:\s+my\s+screen)?(?:\s+to)?\s+|guide\s+(?:me\s+)?(?:to\s+)?)(.+)$",
+                        text,
+                        re.I,
+                    )
+                    if m_dive:
+                        goal = m_dive.group(1).strip()
+                        act = "guide" if re.search(r"\bguide\b", low[:24]) else "drive"
+                        res = dispatch_hearth_drive(act, goal, home=outer.home, on_spawn=outer._on_action)
+                        self._send_json(
+                            {
+                                "ok": bool(res.get("ok")),
+                                "command": text,
+                                "intent": f"awdive_{act}",
+                                "reply": f"Starting {act}: {goal}",
+                                **res,
+                            },
+                            code=200 if res.get("ok") else 503,
+                        )
+                        return
+                    # 2. Tier-0 deterministic local OS control (<15 ms via awnix_os_control.py)
+                    if not bool(body.get("skip_os_control", False)):
+                        try:
+                            lbin = str(outer.home / ".local" / "bin")
+                            if lbin not in sys.path:
+                                sys.path.insert(0, lbin)
+                            import awnix_os_control as _aoc  # type: ignore
+                            eng = _aoc.get_engine() if hasattr(_aoc, "get_engine") else None
+                            if eng is not None:
+                                res = eng.dispatch_utterance(text, source="homeos_voice", capture="wake", speaker_verified=True)
+                                if isinstance(res, dict) and res.get("matched"):
+                                    reply = str(res.get("spoken") or res.get("message") or res.get("label") or "Done.").strip()
+                                    self._send_json({"ok": bool(res.get("ok", True)), "command": text, "intent": "os_control", "reply": reply, "result": res}, code=200)
+                                    return
+                        except Exception:
+                            pass
+                    # 3. Conversational / multi-tool agent turn via :10001/chat
                     tok = ""
                     for tp in (outer.home / ".aither" / "daemon-token", Path(f"/run/user/{os.getuid()}/aither/daemon-token")):
                         try:

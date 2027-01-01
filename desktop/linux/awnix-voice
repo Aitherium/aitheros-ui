@@ -2497,8 +2497,12 @@ def _audio_bytes_to_f32_16k(audio_bytes: bytes):
 
 _AITHER_PHONETIC_RULES = (
     (re.compile(r"\b(hey|hi|ok|okay|yo|hello)\s*,?\s*(?:either|ether|a[e]ther|ayther|eyther|aithor)\b", re.I), r"\1 Aither"),
-    (re.compile(r"\b(?:audive|(?:al|all|our|odd|a\.?\s*w\.?|aw)\s+dive)\b", re.I), "awdive"),
-    (re.compile(r"\b(?:demirg(?:e)?|demiard)\b", re.I), "Demiurge"),
+    (re.compile(r"\b(use)\s+(?:a|an|aw|al|all|our|odd|a\.?\s*w\.?|uzo)\s+dive\b", re.I), r"\1 awdive"),
+    (re.compile(r"\buzo\s+dive\b", re.I), lambda m: ("Use awdive" if m.start() == 0 and m.group(0)[0].isupper() else "use awdive")),
+    (re.compile(r"\b(?:audive|owdive|(?:al|all|our|odd|a\.?\s*w\.?|aw)\s+dive)\b", re.I), "awdive"),
+    (re.compile(r"\b(?:demurg(?:e)?|demirg(?:e)?|demiard|demiurg)\b", re.I), "Demiurge"),
+    (re.compile(r"\bdpu\b(?=(?:\s+\w+){0,2}\s+(?:temperature|temp|vram|utilization|load|memory|fan|clock|rtx|nvidia)\b)", re.I), "GPU"),
+    (re.compile(r"\b((?:temperature|temp|vram|utilization|load|memory|fan|clock|rtx|nvidia)(?:\s+\w+){0,2}\s+)dpu\b", re.I), r"\1GPU"),
     (re.compile(r"\bhome\s+os\b", re.I), "HomeOS"),
     (re.compile(r"\bup\s+rise\s+os\b", re.I), "UprizeOS"),
 )
