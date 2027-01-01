@@ -252,6 +252,27 @@ def test_pinned_fairy_activewindow_falls_back_to_real_window_and_never_hijacks_o
     assert g._has_workspace_fullscreen() is False
     assert g._resolve_active_user_window(prefer_cursor=True) is None
 
+    # Case C: When activeworkspace is unknown/empty (e.g. stub returning []), valid manageable
+    # activewindow on WS 2 must NOT be rejected as stale!
+    ws2_app = {
+        "address": "0xws2",
+        "class": "antigravity",
+        "title": "Antigravity",
+        "pinned": False,
+        "floating": False,
+        "mapped": True,
+        "workspace": {"id": 2, "name": "2"},
+        "at": [19, 43],
+        "size": [1890, 1090],
+    }
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda args: ws2_app if args == ["activewindow"] else [],
+    )
+    resolved_unknown_ws = g._resolve_active_user_window(prefer_cursor=True)
+    assert resolved_unknown_ws is not None and resolved_unknown_ws["address"] == "0xws2"
+
 
 # ── 3. Control Socket Protocol & End-to-End Surface Gesture Forwarding ──────
 

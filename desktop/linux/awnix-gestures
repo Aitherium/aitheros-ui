@@ -1231,7 +1231,8 @@ def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any]
     """
     clients = _hypr_json(["clients"]) or []
     active_ws_obj = _hypr_json(["activeworkspace"]) or {}
-    ws_id = int((active_ws_obj.get("id") if isinstance(active_ws_obj, dict) else 0) or 1)
+    active_ws_known_id = int((active_ws_obj.get("id") if isinstance(active_ws_obj, dict) else 0) or 0)
+    ws_id = active_ws_known_id or 1
     if prefer_cursor and clients:
         hovered = _window_under_cursor(clients, ws_id)
         if hovered is not None:
@@ -1239,7 +1240,7 @@ def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any]
     aw = _hypr_json(["activewindow"]) or {}
     addr = str(aw.get("address") or "") if isinstance(aw, dict) else ""
     aw_ws_id = int(((aw.get("workspace") or {}).get("id") or 0)) if isinstance(aw, dict) else 0
-    aw_on_active_ws = (aw_ws_id <= 0) or (ws_id <= 0) or (aw_ws_id == ws_id)
+    aw_on_active_ws = (aw_ws_id <= 0) or (active_ws_known_id <= 0) or (aw_ws_id == active_ws_known_id)
     if (
         addr
         and aw_on_active_ws
