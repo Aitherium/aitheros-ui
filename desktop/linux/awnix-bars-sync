@@ -816,6 +816,8 @@ def sync_boot_surfaces(
         stray_patterns.append("awnix-stage")
     if is_uprize or is_zen or not use_living_seed:
         stray_patterns.append("awnix-hearth-desktop")
+    if is_zen or not use_spatial_desktop:
+        stray_patterns.append("awnix-uprize-desktop")
     if stray_patterns:
         actions["killed_pids"] = _terminate_stray_processes(stray_patterns)
 
@@ -839,6 +841,12 @@ def sync_boot_surfaces(
             start_batch.append("awnix-uprize-desktop.service")
 
     if has_systemctl and start_batch:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", *start_batch],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
         subprocess.run(
             ["systemctl", "--user", "start", "--no-block", *start_batch],
             stdout=subprocess.DEVNULL,

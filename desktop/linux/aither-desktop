@@ -3605,6 +3605,40 @@ def _unit_active(unit: str) -> bool:
     return r.returncode == 0
 
 
+def _unit_is_activating(unit: str) -> bool:
+    """Return True when a user unit is in 'activating' (including auto-restart loops) or 'reloading'."""
+    if not shutil.which("systemctl"):
+        return False
+    try:
+        r = subprocess.run(
+            ["systemctl", "--user", "is-active", unit],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        return (r.stdout or "").strip() in ("activating", "reloading")
+    except Exception:
+        return False
+
+
+def _systemctl_reset_failed(units: Sequence[str]) -> None:
+    """Clear systemd start-limit-hit / failed state before starting desktop surface units."""
+    unit_list = list(dict.fromkeys(str(u) for u in units if u))
+    if not unit_list or not shutil.which("systemctl"):
+        return
+    try:
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", *unit_list],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
 _DEFAULT_UNIT_ACTIVE = _unit_active
 
 
@@ -3693,15 +3727,15 @@ def _migrate_loaded_config(
     return dirty
 
 
-def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
-    """Query active states for multiple systemd user units in ONE `systemctl --user is-active` call."""
+def _batch_units_states(units: Sequence[str]) -> Dict[str, str]:
+    """Query raw systemd active states for multiple user units in ONE `systemctl --user is-active` call."""
     unit_list = list(dict.fromkeys(str(u) for u in units if u))
     if not unit_list:
         return {}
     if _unit_active is not _DEFAULT_UNIT_ACTIVE:
-        return {u: bool(_unit_active(u)) for u in unit_list}
+        return {u: ("active" if _unit_active(u) else "inactive") for u in unit_list}
     if not shutil.which("systemctl"):
-        return {u: False for u in unit_list}
+        return {u: "inactive" for u in unit_list}
     try:
         res = subprocess.run(
             ["systemctl", "--user", "is-active", *unit_list],
@@ -3711,14 +3745,17 @@ def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
             check=False,
         )
         lines = [ln.strip() for ln in (getattr(res, "stdout", "") or "").splitlines()]
-        if len(lines) == len(unit_list):
-            return {u: (st == "active") for u, st in zip(unit_list, lines)}
-        out: Dict[str, bool] = {}
+        out: Dict[str, str] = {}
         for idx, u in enumerate(unit_list):
-            out[u] = (lines[idx] == "active") if idx < len(lines) else False
+            out[u] = lines[idx] if idx < len(lines) else "inactive"
         return out
     except Exception:
-        return {u: False for u in unit_list}
+        return {u: "inactive" for u in unit_list}
+
+
+def _batch_units_active(units: Sequence[str]) -> Dict[str, bool]:
+    """Query active states for multiple systemd user units in ONE `systemctl --user is-active` call."""
+    return {u: (st == "active") for u, st in _batch_units_states(units).items()}
 
 
 def _systemctl_batch(action: str, units: Sequence[str], *, no_block: bool = True) -> List[str]:
@@ -5279,7 +5316,13 @@ def reconcile_modules(
         *installed_home,
         *installed_spatial,
     ]
-    active_map = dict(unit_states) if unit_states is not None else _batch_units_active(managed_units)
+    if unit_states is not None:
+        active_map = dict(unit_states)
+        activating_map: Dict[str, bool] = {}
+    else:
+        raw_states = _batch_units_states(managed_units)
+        active_map = {u: (st == "active") for u, st in raw_states.items()}
+        activating_map = {u: (st in ("activating", "reloading")) for u, st in raw_states.items()}
     aitherd_agent_owns_9001 = (
         bool(unit_states.get("system:aitherd-agent.service", False))
         if unit_states is not None
@@ -5353,32 +5396,44 @@ def reconcile_modules(
 
     if want_uprize_bg and has_uprize_bin:
         if not active_map.get("awnix-uprize-desktop.service"):
+            if unit_states is None:
+                _systemctl_reset_failed(["awnix-uprize-desktop.service"])
             units_to_start.append("awnix-uprize-desktop.service")
         st["uprize_desktop"] = True
         if not want_canvas:
             st["canvas"] = True
     else:
-        if active_map.get("awnix-uprize-desktop.service"):
+        uprize_active = bool(active_map.get("awnix-uprize-desktop.service"))
+        uprize_activating = bool(activating_map.get("awnix-uprize-desktop.service"))
+        if uprize_active:
             if keep_warm_standby and (not zen) and bool(mods.get("canvas", True)):
                 _poke_uprize_desktop("hide")
             else:
                 units_to_stop.append("awnix-uprize-desktop.service")
+        elif uprize_activating:
+            units_to_stop.append("awnix-uprize-desktop.service")
         elif not (keep_warm_standby and (not zen) and bool(mods.get("canvas", True))):
             _kill_matching_procs(r"awnix-uprize-desktop(?:\s|$)")
         st["uprize_desktop"] = False
 
     if want_hearth_bg and has_hearth_bin:
         if not active_map.get("awnix-hearth-desktop.service"):
+            if unit_states is None:
+                _systemctl_reset_failed(["awnix-hearth-desktop.service"])
             units_to_start.append("awnix-hearth-desktop.service")
         st["hearth_desktop"] = True
         if not want_canvas:
             st["canvas"] = True
     else:
-        if active_map.get("awnix-hearth-desktop.service"):
+        hearth_active = bool(active_map.get("awnix-hearth-desktop.service"))
+        hearth_activating = bool(activating_map.get("awnix-hearth-desktop.service"))
+        if hearth_active:
             if keep_warm_standby and (not zen) and bool(mods.get("canvas", True)):
                 _poke_hearth_desktop("hide")
             else:
                 units_to_stop.append("awnix-hearth-desktop.service")
+        elif hearth_activating:
+            units_to_stop.append("awnix-hearth-desktop.service")
         elif not (keep_warm_standby and (not zen) and bool(mods.get("canvas", True))):
             _kill_matching_procs(r"awnix-hearth-desktop(?:\s|$)")
         st["hearth_desktop"] = False
@@ -5788,7 +5843,7 @@ def create_daemon_server(
                 has_hearth_bin=(HOME / ".local/bin/awnix-hearth-desktop").exists(),
                 has_uprize_bin=(HOME / ".local/bin/awnix-uprize-desktop").exists(),
                 color_scheme=cur_scheme,
-                warm_standby=True,
+                warm_standby=bool(job_cfg.get("keep_warm_standby", False)),
             )
         elif flags.get("poke_appearance") and (not is_zen):
             _poke_uprize_desktop(f"appearance {cur_scheme}")
@@ -5883,10 +5938,10 @@ def create_daemon_server(
         if _is_stale():
             return new_mods
 
-        if flags.get("poke_uprize") and (not is_zen) and cur_shell in ("uprizeos", "aitheros") and not flags.get("surface_transition"):
+        if flags.get("poke_uprize") and (not is_zen) and cur_shell in ("uprizeos", "fairies") and not flags.get("surface_transition"):
             _poke_uprize_desktop(f"tier {cur_shell}")
 
-        if flags.get("poke_hearth") and (not is_zen) and cur_shell in ("hearth", "fairies") and not flags.get("surface_transition"):
+        if flags.get("poke_hearth") and (not is_zen) and cur_shell in ("hearth", "aitheros") and not flags.get("surface_transition"):
             _poke_hearth_desktop(f"show {cur_shell}")
 
         if flags.get("sync_awdive"):
@@ -6948,13 +7003,22 @@ def _sync_desktop_surface_transition(
         tier_arg = "fairies" if t in fairies_aliases else "uprizeos"
         if _unit_active("awnix-uprize-desktop.service"):
             _poke_uprize_desktop(f"appearance {scheme}")
-            _poke_uprize_desktop(f"tier {tier_arg}")
+            if _poke_uprize_desktop(f"tier {tier_arg}") is None:
+                _systemctl_reset_failed(["awnix-uprize-desktop.service"])
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "awnix-uprize-desktop.service"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=2.5, settle_s=0.08)
+                _poke_uprize_desktop(f"appearance {scheme}")
+                _poke_uprize_desktop(f"tier {tier_arg}")
         else:
+            _systemctl_reset_failed(["awnix-uprize-desktop.service"])
             subprocess.run(
                 ["systemctl", "--user", "start", "awnix-uprize-desktop.service"],
                 check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=2.0, settle_s=0.08)
+            _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=2.5, settle_s=0.08)
             _poke_uprize_desktop(f"appearance {scheme}")
             _poke_uprize_desktop(f"tier {tier_arg}")
         if _unit_active("awnix-hearth-desktop.service"):
@@ -6965,6 +7029,11 @@ def _sync_desktop_surface_transition(
                     ["systemctl", "--user", "stop", "--no-block", "awnix-hearth-desktop.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
+        elif _unit_is_activating("awnix-hearth-desktop.service"):
+            subprocess.run(
+                ["systemctl", "--user", "stop", "--no-block", "awnix-hearth-desktop.service"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         if _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(
                 ["systemctl", "--user", "stop", "--no-block", "awnix-desktop-canvas.service"],
@@ -6977,13 +7046,22 @@ def _sync_desktop_surface_transition(
         stage_arg = "fairies" if t in fairies_aliases else ("aitheros" if t in ("aitheros", "pro", "command", "expanded", "classic", "power") else "hearth")
         if _unit_active("awnix-hearth-desktop.service"):
             _poke_hearth_desktop(f"appearance {scheme}")
-            _poke_hearth_desktop(f"show {stage_arg}")
+            if _poke_hearth_desktop(f"show {stage_arg}") is None:
+                _systemctl_reset_failed(["awnix-hearth-desktop.service"])
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "awnix-hearth-desktop.service"],
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.08)
+                _poke_hearth_desktop(f"appearance {scheme}")
+                _poke_hearth_desktop(f"show {stage_arg}")
         else:
+            _systemctl_reset_failed(["awnix-hearth-desktop.service"])
             subprocess.run(
                 ["systemctl", "--user", "start", "awnix-hearth-desktop.service"],
                 check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
-            _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=1.8, settle_s=0.08)
+            _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.0, settle_s=0.08)
             _poke_hearth_desktop(f"appearance {scheme}")
             _poke_hearth_desktop(f"show {stage_arg}")
         if _unit_active("awnix-uprize-desktop.service"):
@@ -6994,6 +7072,11 @@ def _sync_desktop_surface_transition(
                     ["systemctl", "--user", "stop", "--no-block", "awnix-uprize-desktop.service"],
                     check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
+        elif _unit_is_activating("awnix-uprize-desktop.service"):
+            subprocess.run(
+                ["systemctl", "--user", "stop", "--no-block", "awnix-uprize-desktop.service"],
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
         if _unit_active("awnix-desktop-canvas.service"):
             subprocess.run(
                 ["systemctl", "--user", "stop", "--no-block", "awnix-desktop-canvas.service"],
@@ -8324,10 +8407,16 @@ def apply_ui_shell(
             if shutil.which("systemctl"):
                 if not use_legacy_cairo and hearth_bg_bin.exists():
                     if _unit_active("awnix-hearth-desktop.service"):
-                        _poke_hearth_desktop("reload")
+                        if _poke_hearth_desktop("show aitheros") is None:
+                            _systemctl_reset_failed(["awnix-hearth-desktop.service"])
+                            _systemctl_batch("restart", ["awnix-hearth-desktop.service"], no_block=True)
+                            _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.5, settle_s=0.10)
+                            _poke_hearth_desktop("show aitheros")
                     else:
+                        _systemctl_reset_failed(["awnix-hearth-desktop.service"])
                         _systemctl_batch("start", ["awnix-hearth-desktop.service"], no_block=True)
                         _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=2.5, settle_s=0.10)
+                        _poke_hearth_desktop("show aitheros")
                     _systemctl_batch("stop", ["awnix-uprize-desktop.service", "awnix-desktop-canvas.service"], no_block=True)
                 else:
                     _systemctl_batch("start", ["awnix-desktop-canvas.service"], no_block=True)
@@ -8358,12 +8447,14 @@ def apply_ui_shell(
             if hearth_bg_bin.exists():
                 if shutil.which("systemctl") and (h / ".config/systemd/user/awnix-hearth-desktop.service").is_file():
                     if _unit_active("awnix-hearth-desktop.service"):
-                        if _poke_hearth_desktop("reload") is None:
+                        if _poke_hearth_desktop("show hearth") is None:
+                            _systemctl_reset_failed(["awnix-hearth-desktop.service"])
                             _systemctl_batch("restart", ["awnix-hearth-desktop.service"], no_block=True)
                     else:
+                        _systemctl_reset_failed(["awnix-hearth-desktop.service"])
                         _systemctl_batch("start", ["awnix-hearth-desktop.service"], no_block=True)
                     _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.15)
-                    _poke_hearth_desktop("reload")
+                    _poke_hearth_desktop("show hearth")
                 else:
                     subprocess.Popen(
                         [str(hearth_bg_bin)],
@@ -8407,8 +8498,13 @@ def apply_ui_shell(
             if uprize_bg_bin.exists():
                 if shutil.which("systemctl"):
                     if _unit_active("awnix-uprize-desktop.service"):
-                        _poke_uprize_desktop(f"tier {target}")
+                        if _poke_uprize_desktop(f"tier {target}") is None:
+                            _systemctl_reset_failed(["awnix-uprize-desktop.service"])
+                            _systemctl_batch("restart", ["awnix-uprize-desktop.service"], no_block=True)
+                            _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=3.5, settle_s=0.15)
+                            _poke_uprize_desktop(f"tier {target}")
                     else:
+                        _systemctl_reset_failed(["awnix-uprize-desktop.service"])
                         _systemctl_batch("start", ["awnix-uprize-desktop.service"], no_block=True)
                         _wait_surface_ready("http://127.0.0.1:47940/health", "awnix-uprize-desktop", timeout_s=3.5, settle_s=0.15)
                         _poke_uprize_desktop(f"tier {target}")
