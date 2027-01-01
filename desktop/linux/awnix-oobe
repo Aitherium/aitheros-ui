@@ -3744,9 +3744,14 @@ def _self_test() -> int:
 
     with tempfile.TemporaryDirectory(prefix="awnix-oobe-test-") as td:
         d = Path(td)
-        # 1. Clean stranger default (missing desktop.json -> standalone, zero forced tenant)
-        st_brand = detect_tenant_brand(d / "missing-desktop.json")
+        # 1. Clean stranger default (missing desktop.json + missing edition.json -> standalone AitherOS;
+        #    explicit HomeOS edition.json -> standalone Pure HomeOS even inside Containerfile.awnix-homeos builds)
+        st_brand = detect_tenant_brand(d / "missing-desktop.json", edition_path=d / "missing-edition.json")
         assert st_brand["standalone"] is True and st_brand["tenant"] == "" and st_brand["brand"] == "AitherOS"
+        homeos_ed = d / "homeos-edition.json"
+        homeos_ed.write_text(json.dumps({"schema": 1, "edition": "homeos", "os_tier": "homeos", "ui_shell": "hearth", "label": "HomeOS"}), encoding="utf-8")
+        hm_brand = detect_tenant_brand(d / "missing-desktop.json", edition_path=homeos_ed)
+        assert hm_brand["standalone"] is True and hm_brand["is_pure_homeos"] is True and hm_brand["brand"] == "HomeOS"
         assert should_run_oobe(d / "oobe-state.json") is True
 
         # 2. Multi-profile auth.json detection (adk login schema)
