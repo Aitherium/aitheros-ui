@@ -18,6 +18,7 @@ Covers:
 """
 from __future__ import annotations
 
+import base64
 import http.client
 import importlib.machinery
 import importlib.util
@@ -29,6 +30,8 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -80,6 +83,90 @@ def _write_pure_homeos_edition(path: Path, **overrides: Any) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
     return path
+
+
+class _TestEd25519Signer:
+    """In-test Ed25519 signer supporting cryptography with stdlib + OpenSSL CLI fallback."""
+
+    def __init__(self, workdir: Path, name: str = "test-ed25519") -> None:
+        self._crypto_key: Any = None
+        self._priv_pem_path: Optional[Path] = None
+        self.pub_pem: bytes = b""
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+            key = Ed25519PrivateKey.generate()
+            self._crypto_key = key
+            self.pub_pem = key.public_key().public_bytes(
+                serialization.Encoding.PEM,
+                serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            return
+        except ImportError:
+            pass
+
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin, "Neither cryptography nor openssl CLI is available for Ed25519 test keygen"
+        priv_p = workdir / f"{name}-priv.pem"
+        pub_p = workdir / f"{name}-pub.pem"
+        subprocess.run([openssl_bin, "genpkey", "-algorithm", "ED25519", "-out", str(priv_p)], check=True, capture_output=True)
+        subprocess.run([openssl_bin, "pkey", "-in", str(priv_p), "-pubout", "-out", str(pub_p)], check=True, capture_output=True)
+        self._priv_pem_path = priv_p
+        self.pub_pem = pub_p.read_bytes()
+
+    def sign(self, data: bytes) -> bytes:
+        if self._crypto_key is not None:
+            return bytes(self._crypto_key.sign(data))
+        openssl_bin = shutil.which("openssl")
+        assert openssl_bin and self._priv_pem_path is not None
+        with tempfile.TemporaryDirectory(prefix="test-ed25519-sign-") as td:
+            td_p = Path(td)
+            in_p = td_p / "in.bin"
+            sig_p = td_p / "sig.bin"
+            in_p.write_bytes(data)
+            subprocess.run(
+                [openssl_bin, "pkeyutl", "-sign", "-inkey", str(self._priv_pem_path), "-rawin", "-in", str(in_p), "-out", str(sig_p)],
+                check=True,
+                capture_output=True,
+            )
+            return sig_p.read_bytes()
+
+
+def _isolate_and_optionally_sign_license(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    home: Optional[Path] = None,
+    *,
+    tier: Optional[str] = "sovereign",
+) -> Tuple[Path, _TestEd25519Signer]:
+    """Isolate license paths in tmp_path and optionally install a real test-signed Ed25519 license."""
+    priv = _TestEd25519Signer(tmp_path, "test-license")
+    pub_p = tmp_path / "test-license-pubkey.pem"
+    pub_p.write_bytes(priv.pub_pem)
+    monkeypatch.setenv("AITHER_LICENSE_PUBKEY_PATH", str(pub_p))
+    monkeypatch.setenv("AITHER_LICENSE_STATUS_PATH", str(tmp_path / "missing-status.json"))
+    monkeypatch.setenv("AITHER_APPLIANCE_LICENSE_PATH", str(tmp_path / "missing-appliance.lic"))
+
+    if home is not None and tier:
+        payload_bytes = json.dumps(
+            {
+                "lic_id": f"test-lic-{tier}",
+                "tier": tier,
+                "entitlements": {"appliance_tier": tier},
+                "exp": int(time.time()) + 86400,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        sig = priv.sign(payload_bytes)
+        env_doc = {
+            "payload": base64.b64encode(payload_bytes).decode("ascii"),
+            "signature": sig.hex(),
+        }
+        lic_p = home / ".aither" / "license.json"
+        lic_p.parent.mkdir(parents=True, exist_ok=True)
+        lic_p.write_text(json.dumps(env_doc, indent=2) + "\n", encoding="utf-8")
+    return pub_p, priv
 
 
 def _http_req(
@@ -163,11 +250,14 @@ def test_pure_homeos_edition_detection_and_active_tier_fallback(tmp_path: Path, 
     assert atp.read_active_tier(home=home)["tier"] == "hearth"
 
 
-def test_full_four_tier_upgrade_ladder_data_preservation_and_rollback(tmp_path: Path) -> None:
+def test_full_four_tier_upgrade_ladder_data_preservation_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     atp = _load_script_module("atp_pure_homeos_t2", TIER_PROFILES_PY)
     ed_p = _write_pure_homeos_edition(tmp_path / "etc" / "awnix" / "edition.json")
     home = tmp_path / "home"
     (home / "Documents").mkdir(parents=True)
+    _isolate_and_optionally_sign_license(tmp_path, monkeypatch, home, tier="sovereign")
     user_note = home / "Documents" / "family-recipes.md"
     user_note.write_text("# Grandma's Pasta\n", encoding="utf-8")
 
@@ -327,7 +417,9 @@ def test_full_four_tier_upgrade_ladder_data_preservation_and_rollback(tmp_path: 
     assert shells_applied == ["aitheros", "uprizeos", "fairies", "hearth"]
 
 
-def test_upgrade_falls_back_to_bootc_switch_and_graceful_unprivileged_mode(tmp_path: Path) -> None:
+def test_upgrade_falls_back_to_bootc_switch_and_graceful_unprivileged_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     atp = _load_script_module("atp_pure_homeos_t3", TIER_PROFILES_PY)
     ed_p = _write_pure_homeos_edition(
         tmp_path / "etc" / "awnix" / "edition.json",
@@ -335,6 +427,7 @@ def test_upgrade_falls_back_to_bootc_switch_and_graceful_unprivileged_mode(tmp_p
     )
     home = tmp_path / "home"
     home.mkdir()
+    _, priv = _isolate_and_optionally_sign_license(tmp_path, monkeypatch, home, tier="sovereign")
 
     # Case A: direct bootc switch succeeds
     bootc_cmds: List[List[str]] = []
@@ -359,6 +452,15 @@ def test_upgrade_falls_back_to_bootc_switch_and_graceful_unprivileged_mode(tmp_p
     # Case B: bootc fails (e.g. unprivileged) -> shell STILL unlocks immediately with manual_command
     home2 = tmp_path / "home2"
     home2.mkdir()
+    payload_bytes = json.dumps(
+        {"lic_id": "test-lic-home2", "tier": "sovereign", "exp": int(time.time()) + 86400},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    (home2 / ".aither").mkdir(parents=True, exist_ok=True)
+    (home2 / ".aither" / "license.json").write_text(
+        json.dumps({"payload": base64.b64encode(payload_bytes).decode("ascii"), "signature": priv.sign(payload_bytes).hex()}) + "\n",
+        encoding="utf-8",
+    )
     res_unpriv = atp.execute_tier_upgrade(
         "fairies",
         home=home2,
@@ -553,6 +655,7 @@ def test_hearth_47942_tier_upgrade_and_rollback_api_with_security_guards(
     home = tmp_path / "home"
     (home / "Documents").mkdir(parents=True)
     (home / "Documents" / "budget.txt").write_text("groceries=120\n", encoding="utf-8")
+    _, priv = _isolate_and_optionally_sign_license(tmp_path, monkeypatch, home=None, tier=None)
 
     spawned_cmds: List[List[str]] = []
     srv = hd.HearthLocalWebServer(
@@ -605,6 +708,31 @@ def test_hearth_47942_tier_upgrade_and_rollback_api_with_security_guards(
         assert c_ct == 415
         c_mna, _, _ = _http_req(srv.port, "GET", "/api/tier/rollback")
         assert c_mna == 405
+
+        # 3b. Unlicensed paid upgrade fails closed with HTTP 402 Payment Required
+        c_unlic, d_unlic, _ = _http_req(
+            srv.port,
+            "POST",
+            "/api/tier/upgrade",
+            body={"target": "aitheros", "sync_packs": False, "rebase_os": True, "switch_shell": True},
+        )
+        assert c_unlic == 402 and d_unlic["ok"] is False
+        assert d_unlic["entitlement_required"] is True
+        assert d_unlic["required_tier"] == "standard"
+        assert d_unlic["pricing"]["monthly_usd"] == 29
+        assert d_unlic["pricing"]["outright_usd"] == 249
+        assert d_unlic["signin_cmd"] == "adk login"
+
+        # Install verified Ed25519 sovereign license for the remaining upgrade ladder checks
+        sov_payload = json.dumps(
+            {"lic_id": "test-47942-sov", "tier": "sovereign", "exp": int(time.time()) + 86400},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        (home / ".aither").mkdir(parents=True, exist_ok=True)
+        (home / ".aither" / "license.json").write_text(
+            json.dumps({"payload": base64.b64encode(sov_payload).decode("ascii"), "signature": priv.sign(sov_payload).hex()}) + "\n",
+            encoding="utf-8",
+        )
 
         # 4. POST /api/tier/upgrade -> unlocks AitherOS immediately & invokes aither-desktop set-ui aitheros
         c_up, d_up, _ = _http_req(

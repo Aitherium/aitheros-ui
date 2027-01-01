@@ -5173,6 +5173,9 @@ def _hearth_dispatch_parity_route(
                 edition_info = atp.read_system_edition() if hasattr(atp, "read_system_edition") else {}
                 up_state = atp.read_upgrade_state(home=home) if hasattr(atp, "read_upgrade_state") else {}
                 up_ladder = atp.build_upgrade_ladder(home=home, active_tier=active_tier) if hasattr(atp, "build_upgrade_ladder") else []
+                pricing_map = atp.get_tier_pricing() if hasattr(atp, "get_tier_pricing") else {}
+                ent_map = atp.get_all_tier_entitlements(home=home) if hasattr(atp, "get_all_tier_entitlements") else {}
+                lic_info = atp._collect_verified_license_summary(home=home) if hasattr(atp, "_collect_verified_license_summary") else {}
                 os_tier_str = atp.tier_to_os_tier(eff_tier) if hasattr(atp, "tier_to_os_tier") else ("homeos" if eff_tier == "hearth" else eff_tier)
                 return 200, {
                     "ok": True,
@@ -5183,6 +5186,11 @@ def _hearth_dispatch_parity_route(
                     "capabilities": caps,
                     "ladder": ladder,
                     "upgrade_ladder": up_ladder,
+                    "pricing": pricing_map,
+                    "entitlements": ent_map,
+                    "license": lic_info,
+                    "checkout_url": getattr(atp, "AITHERSHOP_URL", "https://aitherium.com/shop"),
+                    "signin_cmd": getattr(atp, "DEFAULT_SIGNIN_CMD", "adk login"),
                     "edition": edition_info,
                     "upgrade_state": up_state,
                     "order": order,
@@ -5223,6 +5231,11 @@ def _hearth_dispatch_parity_route(
                 "edition": atp.read_system_edition(),
                 "upgrade_state": atp.read_upgrade_state(home=home),
                 "upgrade_ladder": atp.build_upgrade_ladder(home=home, active_tier=active_tier, channel=req_channel),
+                "pricing": atp.get_tier_pricing() if hasattr(atp, "get_tier_pricing") else {},
+                "entitlements": atp.get_all_tier_entitlements(home=home) if hasattr(atp, "get_all_tier_entitlements") else {},
+                "license": atp._collect_verified_license_summary(home=home) if hasattr(atp, "_collect_verified_license_summary") else {},
+                "checkout_url": getattr(atp, "AITHERSHOP_URL", "https://aitherium.com/shop"),
+                "signin_cmd": getattr(atp, "DEFAULT_SIGNIN_CMD", "adk login"),
                 "capabilities": dict(atp.get_tier_capabilities(active_tier, home=home)),
                 "order": list(atp.CANONICAL_TIER_ORDER),
                 "reversible": True,
@@ -5286,6 +5299,8 @@ def _hearth_dispatch_parity_route(
                 apply_shell_fn=_apply_shell_via_spawner if (switch_shell and not dry_run) else None,
             )
             if not res_up.get("ok"):
+                if res_up.get("entitlement_required") or res_up.get("error") == "entitlement_required":
+                    return 402, res_up
                 return 400, res_up
             return 200, res_up
         return 405, {"ok": False, "error": "method_not_allowed"}
