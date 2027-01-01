@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import csv
 import ctypes
 import hashlib
@@ -6831,10 +6832,10 @@ def configure_lean_webkit(
             mps = mps_cls()
             if hasattr(mps, "set_memory_limit"):
                 mps.set_memory_limit(limit_mb)
-            if hasattr(mps, "set_conservative_threshold"):
-                mps.set_conservative_threshold(0.55)
             if hasattr(mps, "set_strict_threshold"):
                 mps.set_strict_threshold(0.80)
+            if hasattr(mps, "set_conservative_threshold"):
+                mps.set_conservative_threshold(0.55)
             if hasattr(mps, "set_poll_interval"):
                 mps.set_poll_interval(15.0)
             if hasattr(mps, "set_kill_threshold"):
@@ -8762,7 +8763,7 @@ if _WEBKIT_AVAILABLE:
             self._retry_source_id: int = 0
             self._fail_count: int = 0
             self.ctrl_srv: Optional[_ControlSocketServer] = None
-            self._monitor_size: Tuple[int, int] = _query_primary_monitor_size()
+            self._monitor_size: Tuple[int, int] = _detect_primary_monitor_logical_size()
             self._occluded: bool = False
             self._last_occ_ts: float = 0.0
             self._last_vis_hidden: Optional[bool] = None

@@ -47,7 +47,7 @@ import urllib.parse
 import urllib.request
 import wave
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 os.environ.setdefault("MALLOC_ARENA_MAX", "2")
 
@@ -3505,12 +3505,6 @@ def _post_ambient_telemetry(
     speech_detected: bool = False,
     duration_ms: int = 0,
 ) -> Optional[Dict[str, Any]]:
-    # Check local enrolled voice profile first (instant offline speaker verification)
-    vs_cfg = load_voice_sense_config()
-    if bool(vs_cfg.get("voice_profile_enforce", True)):
-        local_res = _verify_local_voiceprint(raw, threshold=float(vs_cfg.get("voice_profile_threshold", 0.78)))
-        if local_res is not None:
-            return local_res
     tok = _read_cloud_token()
     if not tok:
         return None

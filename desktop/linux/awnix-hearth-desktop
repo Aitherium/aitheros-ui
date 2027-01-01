@@ -6032,10 +6032,10 @@ def _configure_hearth_webkit(
             mps = mps_cls.new() if hasattr(mps_cls, "new") else mps_cls()
             if hasattr(mps, "set_memory_limit"):
                 mps.set_memory_limit(limit_mb)
-            if hasattr(mps, "set_conservative_threshold"):
-                mps.set_conservative_threshold(0.55)
             if hasattr(mps, "set_strict_threshold"):
                 mps.set_strict_threshold(0.80)
+            if hasattr(mps, "set_conservative_threshold"):
+                mps.set_conservative_threshold(0.55)
             if hasattr(mps, "set_poll_interval"):
                 mps.set_poll_interval(15.0)
             if hasattr(session, "set_memory_pressure_settings"):
@@ -6483,7 +6483,7 @@ if _WEBKIT_AVAILABLE:
                     return False
                 GLib.idle_add(_do_hide)
             elif cmd == "show":
-                prof = load_active_shell_profile(override_stage=(arg if arg in ("hearth", "fairies") else None))
+                prof = load_active_shell_profile(override_stage=(arg if arg in ("hearth", "aitheros", "fairies") else None))
                 def _do_show(p: Dict[str, Any] = prof) -> bool:
                     self._warm_hidden = False
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
