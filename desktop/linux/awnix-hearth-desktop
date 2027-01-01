@@ -450,13 +450,14 @@ def resolve_hearth_web_dir(
         candidates.append(Path(env_dir).expanduser())
     share_dir = h / ".local" / "share" / "awnix" / HEARTH_WEB_DIR_NAME
     sibling_dir = sdir / HEARTH_WEB_DIR_NAME
+    system_share_dir = Path("/usr/share/awnix") / HEARTH_WEB_DIR_NAME
     if sdir.name == "bin":
-        # Installed binary (e.g. ~/.local/bin/awnix-hearth-desktop):
-        # fleet-checkin syncs hearth-web/ into ~/.local/share/awnix/hearth-web,
-        # so always prefer it over any legacy ~/.local/bin/hearth-web copy.
-        candidates.extend([share_dir, sibling_dir])
+        # Installed binary (e.g. ~/.local/bin/awnix-hearth-desktop or /usr/bin/awnix-hearth-desktop):
+        # fleet-checkin syncs hearth-web/ into ~/.local/share/awnix/hearth-web; bootc graphical
+        # images also bake system-wide assets under /usr/share/awnix/hearth-web.
+        candidates.extend([share_dir, sibling_dir, system_share_dir])
     else:
-        candidates.extend([sibling_dir, share_dir])
+        candidates.extend([sibling_dir, share_dir, system_share_dir])
     for cand in candidates:
         try:
             if cand.is_dir() and (cand / "index.html").is_file():

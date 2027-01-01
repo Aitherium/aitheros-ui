@@ -9535,7 +9535,7 @@
             zero_bricking: true,
             monthly_label: "$0 Free Forever",
             outright_label: "$0 Free Forever",
-            outright_note: "Free forever · zero account required · always unlocked",
+            outright_note: "Free forever · source-available · zero account required · always unlocked",
             monthly_sku: "",
             outright_sku: "",
             checkout_url: "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
@@ -9556,8 +9556,8 @@
             "Keeps all your HomeOS spaces, files & settings intact",
           ],
           accent: "#38BDF8",
-          needs_bootc_rebase: true,
-          target_image: "ghcr.io/aitherium/awnix:stable",
+          needs_bootc_rebase: false,
+          target_image: "ghcr.io/aitherium/awnix-homeos:stable",
           required_tier: "standard",
           entitled: false,
           pricing: {
@@ -9591,12 +9591,12 @@
           summary: "Unlocks Hydra Business Suite, a30.sh 5-specialist workforce & Unified Server Manager.",
           highlights: [
             "10-Headed OccupySaaS Hydra Business Suite & A2A Ops",
-            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera)",
+            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera · Aitherium sign-in)",
             "ZeroAuthy Domain Controller, Caddy Ingress & Server Manager",
           ],
           accent: "#34D399",
-          needs_bootc_rebase: true,
-          target_image: "ghcr.io/aitherium/awnix:stable",
+          needs_bootc_rebase: false,
+          target_image: "ghcr.io/aitherium/awnix-homeos:stable",
           required_tier: "professional",
           entitled: false,
           pricing: {
@@ -9634,8 +9634,8 @@
             "awzeal-3fs tiered KV, MoLoRA training & Swarm100K",
           ],
           accent: "#E8B04A",
-          needs_bootc_rebase: true,
-          target_image: "ghcr.io/aitherium/awnix-ai:stable",
+          needs_bootc_rebase: false,
+          target_image: "ghcr.io/aitherium/awnix-homeos:stable",
           required_tier: "sovereign",
           entitled: false,
           pricing: {
@@ -9729,15 +9729,20 @@
           dom.ccEditionPill.textContent = `${activeEntry.glyph} ${activeEntry.label}`;
         }
 
-        const licState = String(licenseInfo.state || "unlicensed").toLowerCase();
-        const licTier = String(licenseInfo.active_tier || "free").toLowerCase();
+        const licState = String(licenseInfo.license_state || licenseInfo.state || "unlicensed").toLowerCase();
+        const licTier = String(licenseInfo.active_license_tier || licenseInfo.active_tier || "free").toLowerCase();
+        const graceDays = Number(licenseInfo.grace_days_remaining || 0);
+        const graceUntil = String(licenseInfo.grace_until || "");
         let licBadgeText = "HomeOS $0 Free Floor";
         let licBadgeClass = "";
         if (licState === "valid" && licTier !== "free") {
           licBadgeText = `✓ Licensed · ${licTier.toUpperCase()}`;
           licBadgeClass = " is-licensed";
-        } else if (licState === "expired") {
-          licBadgeText = "License Expired · HomeOS Floor Active";
+        } else if (licState === "grace") {
+          licBadgeText = `⚠ Grace Period · ${graceDays > 0 ? `${graceDays}d left` : "Renew soon"}`;
+          licBadgeClass = " is-grace";
+        } else if (licState === "lapsed" || licState === "expired") {
+          licBadgeText = "License Lapsed · HomeOS Floor Active";
           licBadgeClass = " is-warn";
         } else if (licState === "revoked") {
           licBadgeText = "License Revoked · HomeOS Floor Active";
@@ -9774,6 +9779,9 @@
           } else if (isFree) {
             statusLabel = "$0 Free Forever";
             stageCls = " is-licensed";
+          } else if (isEntitled && String(item.license_state || "").toLowerCase() === "grace") {
+            statusLabel = "⚠ Grace Period";
+            stageCls = " is-locked";
           } else if (isEntitled) {
             statusLabel = "✓ Licensed";
             stageCls = " is-licensed";
@@ -9852,6 +9860,19 @@
             </article>
           `;
         }).join("");
+
+        const graceBannerHtml = licState === "grace" ? `
+          <div class="edition-grace-banner" data-edition-grace-banner role="status" aria-live="polite">
+            <div>
+              <strong>30-Day Calendar Grace Period Active${graceDays > 0 ? ` · ${escapeHtml(String(graceDays))} day${graceDays === 1 ? "" : "s"} remaining` : ""}</strong>
+              <div class="dg-row-desc" style="margin-top:3px">Your ${escapeHtml(licTier.toUpperCase())} edition stays unlocked${graceUntil ? ` through ${escapeHtml(graceUntil)}` : ""}. Renew anytime — zero bricking, your files stay safe, and HomeOS ($0 Free Forever) always remains unlocked.</div>
+            </div>
+            <div class="edition-card-btns">
+              <button type="button" class="drawer-primary-btn edition-shop-link" data-edition-shop="${escapeHtml(SHOP_BASE_URL)}">Renew on AitherShop ↗</button>
+              <button type="button" class="win-btn" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh License</button>
+            </div>
+          </div>
+        ` : "";
 
         const signInPanelHtml = signInOpen ? `
           <div class="edition-signin-panel" data-edition-signin-panel>
@@ -9951,7 +9972,7 @@
             <div class="edition-hero-banner">
               <div>
                 <h2 class="edition-hero-title">Upgrade Edition &amp; Unlock OS</h2>
-                <p class="edition-hero-sub">HomeOS is $0 Free Forever. Unlock AitherOS, UprizeOS, or FAIRIES in-place with monthly or perpetual outright licensing — 100% step-up credit, zero bricking, and return to HomeOS anytime.</p>
+                <p class="edition-hero-sub">HomeOS is $0 Free Forever (source-available). Unlock AitherOS, UprizeOS, or FAIRIES in-place with monthly (30-day calendar grace) or perpetual outright licensing — 100% step-up credit, zero bricking, and return to HomeOS anytime.</p>
               </div>
               <div class="edition-hero-controls">
                 <div class="edition-billing-toggle" role="group" aria-label="Billing cycle">
@@ -9961,6 +9982,7 @@
                 <button type="button" class="dg-ghost-link" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh License</button>
               </div>
             </div>
+            ${graceBannerHtml}
             ${signInPanelHtml}
             <div class="edition-ladder-grid">${cardsHtml}</div>
             ${statusHtml}
