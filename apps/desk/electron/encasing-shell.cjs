@@ -917,7 +917,7 @@ function createEncasingShell({
   });
   const notesPath = path.join(homeDir || os.homedir(), ".aither", "notes.md");
   const rolodexPath = path.join(homeDir || os.homedir(), ".aither", "rolodex.json");
-  const ROLODEX_SCHEMA_VERSION = 15;
+  const ROLODEX_SCHEMA_VERSION = 16;
   const DEFAULT_DESK_ROLODEX = [
     { id: "darkmatters", title: "Dark Matters", subtitle: "The Lattice Realm — private RPG & 3D world (local :8799 or fleet)", kind: "app", target: "darkmatters", deck: "Play", favorite: true, openMode: "window", adminOnly: true, order: 0 },
     { id: "saga-studio", title: "Saga + World Studio", subtitle: "Worlds, Play, DarkMatter × Iris × Genie 4", kind: "app", target: "saga", deck: "Play", favorite: true, openMode: "window", order: 1 },
@@ -964,6 +964,7 @@ function createEncasingShell({
     { id: "agent-notebooks", title: "Agent Notebooks", subtitle: "Interactive executable notebooks & replay logs", kind: "url", target: "https://app.aitherium.com/workspace/notebooks", deck: "Create", favorite: false, openMode: "tab", order: 42 },
     { id: "share-vault", title: "Share Vault", subtitle: "Verifiable awshare bundles & encrypted mesh handoffs", kind: "url", target: "https://app.aitherium.com/workspace/share", deck: "Ops", favorite: false, openMode: "tab", order: 43 },
     { id: "support-bug-report", title: "Support & Bug Report", subtitle: "Capture live diagnostics & submit issue report", kind: "url", target: "https://app.aitherium.com/support", deck: "Ops", favorite: false, openMode: "tab", order: 44 },
+    { id: "sre-console", title: "SRE & Self-Maintenance", subtitle: "Local observability (awlog/awsvc/awcert/awdrift), awpatch & AitherZero playbooks (:9446/?view=sre)", kind: "app", target: "sre", deck: "Ops", favorite: true, openMode: "window", adminOnly: true, order: 45 },
   ];
 
   function migrateRolodexList(raw, ver = 1) {
@@ -3660,6 +3661,7 @@ function createEncasingShell({
       if (t === "gargtracker" || t === "certtracker") { dispatchAction("app.gargtracker"); return; }
       if (t === "obsidian") { dispatchAction("app.obsidian"); return; }
       if (t === "microsec") { dispatchAction("app.microsec"); return; }
+      if (t === "sre" || t === "sre-console") { dispatchAction("app.sre"); return; }
       if (t === "wallets" || t === "agent-wallets") { dispatchAction("app.wallets"); return; }
       if (t === "aither-studio") { dispatchAction("app.aither-studio"); return; }
       if (t === "aither-aac" || t === "aac") { dispatchAction("app.aither-aac"); return; }
@@ -3675,6 +3677,16 @@ function createEncasingShell({
         height: 860,
         title: "Aither MicroSec",
         key: "microsec",
+        standalone: true,
+      });
+      return;
+    }
+    if (cmd === "app.sre" || cmd === "app.sre-console") {
+      openLocalMissionControl("/?view=sre", /sre|observability|127\.0\.0\.1:9446/i, {
+        width: 1360,
+        height: 880,
+        title: "SRE & Self-Maintenance",
+        key: "sre",
         standalone: true,
       });
       return;

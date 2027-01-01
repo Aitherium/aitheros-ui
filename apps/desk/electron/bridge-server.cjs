@@ -812,6 +812,9 @@ function createBridgeServer({
   quotaHandler = null,
   edgeHandler = null,
   microSwarmHandler = null,
+  // Local Sovereign SRE observability & self-maintenance bridge (fairy-sre.cjs):
+  // GET /sre/status (read-only deskOrigin), POST /sre/self-heal (bearer + prod guard).
+  sreHandler = null,
   // undefined = resolve from env/file at start; null = none configured (mutators 503).
   bridgeToken = undefined,
   // "auto" binds Windows vEthernet (WSL) adapter(s) alongside 127.0.0.1 (never 0.0.0.0/LAN);
@@ -2567,6 +2570,8 @@ function createBridgeServer({
       || request.url === "/edge/triage" || request.url.startsWith("/edge/triage?")
       || request.url === "/swarms/telemetry" || request.url.startsWith("/swarms/telemetry?")
       || request.url === "/swarms/dispatch" || request.url.startsWith("/swarms/dispatch?")
+      || request.url === "/sre/status" || request.url.startsWith("/sre/status?")
+      || request.url === "/sre/self-heal" || request.url.startsWith("/sre/self-heal?")
     ) {
       if (!deskOriginAllowed(origin)) {
         response.writeHead(403);
@@ -2670,6 +2675,29 @@ function createBridgeServer({
         readJsonBody(request)
           .then((body) => microSwarmHandler("dispatch", body && typeof body === "object" ? body : {}))
           .then((r) => replyJson(r && r.ok === false && r.status === "invalid_request" ? 400 : 200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/sre/status") {
+        if (sreHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "GET") { response.writeHead(405, { ...cors, allow: "GET" }); response.end(); return; }
+        const fresh = url.searchParams.get("fresh") === "1";
+        Promise.resolve(sreHandler("status", { fresh })).then((r) => replyJson(200, r), replyErr);
+        return;
+      }
+
+      if (url.pathname === "/sre/self-heal") {
+        if (sreHandler == null) { response.writeHead(404, cors); response.end(); return; }
+        if (request.method !== "POST") { response.writeHead(405, { ...cors, allow: "POST" }); response.end(); return; }
+        if (denyUnlessBearer(request, response, token)) return;
+        readJsonBody(request)
+          .then((body) => sreHandler("self-heal", body && typeof body === "object" ? body : {}))
+          .then((r) => {
+            const st = r && r.ok === false
+              ? (r.status === "awaiting_prod_approval" ? 403 : r.status === "invalid_request" ? 400 : r.status === "offline" ? 503 : 200)
+              : 200;
+            replyJson(st, r);
+          }, replyErr);
         return;
       }
     }
