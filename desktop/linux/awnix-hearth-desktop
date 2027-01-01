@@ -7604,6 +7604,9 @@ def _configure_hearth_webkit(
     settings.set_enable_smooth_scrolling(True)
     settings.set_javascript_can_access_clipboard(True)
     for setter, val in (
+        ("set_enable_webaudio", True),
+        ("set_enable_media_stream", True),
+        ("set_enable_media_capabilities", True),
         ("set_enable_page_cache", False),
         ("set_enable_developer_extras", os.environ.get("AWNIX_HEARTH_DEVTOOLS") == "1"),
     ):
@@ -8167,6 +8170,19 @@ if _WEBKIT_AVAILABLE:
             webview.set_background_color(rgba)
             webview.set_hexpand(True)
             webview.set_vexpand(True)
+
+            def _on_permission(wv: Any, req: Any) -> bool:
+                uri = wv.get_uri() if hasattr(wv, "get_uri") else ""
+                if (
+                    hasattr(WebKit, "UserMediaPermissionRequest")
+                    and isinstance(req, WebKit.UserMediaPermissionRequest)
+                    and (not uri or is_trusted_hearth_origin(uri))
+                ):
+                    req.allow()
+                    return True
+                return False
+
+            webview.connect("permission-request", _on_permission)
 
             def _on_load_failed(_wv: Any, _event: Any, _uri: str, _err: Any) -> bool:
                 if not self._need_cairo_fallback:

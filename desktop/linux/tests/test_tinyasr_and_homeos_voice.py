@@ -57,6 +57,7 @@ def test_tinyasr_phonetic_normalization_and_multipart_audio_field():
     norm = ns["_normalize_aither_asr_text"]
     assert norm("Hey either, open the terminal") == "Hey Aither, open the terminal"
     assert norm("Use Al Dive to click search") == "Use awdive to click search"
+    assert norm("Use our dive to check Home OS") == "Use awdive to check HomeOS"
     assert norm("Ask Demirg to check Home Os") == "Ask Demiurge to check HomeOS"
     assert norm("Switch to Up Rise OS") == "Switch to UprizeOS"
     # General English "either" without greeting stays untouched
@@ -160,3 +161,58 @@ def test_hearth_desktop_parses_cleanly_with_voice_routes():
     assert '"/api/voice/hear"' in src
     assert '"/api/voice/synthesize"' in src
     assert '"/api/voice/command"' in src
+    assert '"set_enable_media_stream"' in src
+    assert '"set_enable_webaudio"' in src
+    assert "UserMediaPermissionRequest" in src
+
+
+def test_fast_runner_keeps_search_tools_call_tool_and_awdive_eager_on_voice_turns():
+    import sys
+
+    sys.path.insert(0, str(LINUX_DIR))
+    import awsh_fast_runner as fr
+
+    # 1. _desktop_prioritise_mcp_specs pins awdive_* into top 16 right after delegation
+    fake_specs = (
+        [{"name": "relay_a2a_delegate", "description": "delegate"}]
+        + [{"name": f"awm_tool_{i}", "description": "memory"} for i in range(25)]
+        + [
+            {"name": "awdive_observe", "description": "Observe desktop window and screen"},
+            {"name": "awdive_instant", "description": "Instant OS voice control"},
+            {"name": "awdive_run", "description": "Drive desktop GUI"},
+            {"name": "awdive_guide", "description": "Guide user on desktop"},
+        ]
+    )
+    ordered_names = [s["name"] for s in fr._desktop_prioritise_mcp_specs(fake_specs)[:16]]
+    assert ordered_names[0] == "relay_a2a_delegate"
+    for tool_name in ("awdive_observe", "awdive_instant", "awdive_run", "awdive_guide"):
+        assert tool_name in ordered_names
+
+    # 2. _filter_tools_for_budget keeps search_tools, call_tool, and awdive_observe on voice turns
+    big_tools = [
+        {"type": "function", "function": {"name": n, "description": f"Tool {n} " + ("x" * 120), "parameters": {"type": "object", "properties": {}}}}
+        for n in (
+            ["shell_exec", "search_tools", "call_tool", "awdive_observe", "awdive_instant", "awdive_run", "web_search", "recall"]
+            + [f"noise_tool_{i}" for i in range(40)]
+        )
+    ]
+    voice_msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "[Voice mode on awnix] What window is focused right now?"},
+    ]
+    kept = fr._filter_tools_for_budget(big_tools, voice_msgs, char_budget=7200)
+    kept_names = [t["function"]["name"] for t in (kept or [])]
+    for required in ("shell_exec", "search_tools", "call_tool", "awdive_observe"):
+        assert required in kept_names
+
+    # 3. _is_voice_turn and _extract_voice_utterance ignore leading clock + trailing [MEMORY GRAPH]
+    wrapped = (
+        "[Current local time: Friday, January 01, 2027 11:18 AM PST]\n"
+        "[Voice mode on HomeOS — reply in 1-3 concise spoken sentences.]\n"
+        "What window is open on my screen right now?\n\n"
+        "[MEMORY GRAPH] Facts you already know: audit old window Setup DeepSeek"
+    )
+    is_v, utt = fr._is_voice_turn([{"role": "user", "content": wrapped}])
+    assert is_v is True
+    assert utt == "What window is open on my screen right now?"
+    assert fr._LIVE_DESKTOP_QUERY_RE.search(utt) is not None
