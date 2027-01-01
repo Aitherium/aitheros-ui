@@ -108,6 +108,15 @@
     composerMode: "grow", // "grow" | "drive" | "guide"
     driveTarget: "awdive", // "awdive" | "skydive"
     driveOptimistic: null, // { state, label, expiresAt }
+    voiceSession: {
+      phase: "idle", // "idle" | "listening" | "thinking" | "speaking"
+      sessionId: "homeos-voice",
+      transcript: "",
+      reply: "",
+      intent: "",
+      level: 0,
+      turnGen: 0,
+    },
     focusedCardId: null,
     expandedCardId: null,
     busyGrowing: false,
@@ -2619,14 +2628,30 @@
 
   function renderDriveState() {
     const d = resolveDriveSnapshot();
+    const vs = state.voiceSession || { phase: "idle" };
+    const vPhase = String(vs.phase || "idle").toLowerCase();
+    const voiceActive = vPhase === "listening" || vPhase === "thinking" || vPhase === "speaking";
     const activeStates = new Set(["driving", "guiding", "listening", "paused", "running", "acting", "thinking"]);
-    const isActive = activeStates.has(d.state);
+    const isActive = voiceActive || activeStates.has(d.state);
 
     if (dom.driveReadyDot) {
       dom.driveReadyDot.classList.toggle("up", d.up || isActive);
     }
     if (dom.btnDriveVoice) {
-      dom.btnDriveVoice.classList.toggle("listening", d.state === "listening");
+      const isListening = vPhase === "listening" || (!voiceActive && d.state === "listening");
+      const isThinking = vPhase === "thinking";
+      const isSpeaking = vPhase === "speaking";
+      dom.btnDriveVoice.classList.toggle("listening", isListening);
+      dom.btnDriveVoice.classList.toggle("thinking", isThinking);
+      dom.btnDriveVoice.classList.toggle("speaking", isSpeaking);
+      dom.btnDriveVoice.setAttribute("aria-pressed", String(voiceActive || isListening));
+      dom.btnDriveVoice.title = isListening
+        ? "Listening… click to send now"
+        : isThinking
+          ? "Thinking… click to cancel"
+          : isSpeaking
+            ? "Speaking… click to interrupt and reply"
+            : "Talk to Aither (HomeOS Voice · Ctrl+Alt+Space)";
     }
     if (dom.popDriveStop) {
       dom.popDriveStop.hidden = !isActive;
@@ -2639,19 +2664,41 @@
         thinking: "Thinking",
         guiding: "Guiding",
         listening: "Listening",
+        speaking: "Speaking",
         paused: "Paused",
         ready: "Ready",
         idle: "Ready",
         offline: "Offline",
       };
-      dom.popDriveBadge.textContent = labelMap[d.state] || (d.up ? "Ready" : "Offline");
+      const effState = voiceActive ? vPhase : d.state;
+      dom.popDriveBadge.textContent = labelMap[effState] || (d.up ? "Ready" : "Offline");
       dom.popDriveBadge.classList.toggle("ready", d.up && !isActive);
       dom.popDriveBadge.classList.toggle("active", isActive);
     }
 
     if (dom.driveWhisper && dom.driveWhisperText) {
+      const dotEl = document.getElementById("drive-whisper-dot");
+      if (dotEl) {
+        dotEl.classList.toggle("thinking", vPhase === "thinking");
+        dotEl.classList.toggle("speaking", vPhase === "speaking");
+      }
       if (!isActive) {
         dom.driveWhisper.hidden = true;
+      } else if (voiceActive) {
+        const prefix =
+          vPhase === "listening"
+            ? "◎ Listening"
+            : vPhase === "thinking"
+              ? "◎ Thinking"
+              : "◎ Speaking";
+        const detail =
+          vPhase === "listening"
+            ? "Speak naturally · click mic to send"
+            : vPhase === "thinking"
+              ? (vs.transcript ? `“${vs.transcript.slice(0, 72)}”` : "Asking Aither…")
+              : (vs.reply ? vs.reply.slice(0, 84) : "Aither replying…");
+        dom.driveWhisperText.textContent = `${prefix} · ${detail}`;
+        dom.driveWhisper.hidden = false;
       } else {
         const prefix =
           d.state === "guiding" || d.mode === "guide"
@@ -2667,6 +2714,634 @@
       }
     }
   }
+
+  // --- HomeOS Unified Bidirectional Voice (/api/voice/hear -> /api/voice/command -> /api/voice/synthesize) ---
+  const _homeVoiceRt = {
+    stream: null,
+    audioCtx: null,
+    sourceNode: null,
+    processorNode: null,
+    mediaRecorder: null,
+    pcmChunks: [],
+    sampleRate: 16000,
+    recorderBlobs: [],
+    recorderMime: "audio/webm",
+    speechSeen: false,
+    speechFrames: 0,
+    lastVoiceTs: 0,
+    captureStartTs: 0,
+    maxTimer: null,
+    abortCtrl: null,
+    playCtx: null,
+    playSource: null,
+    playAudioEl: null,
+    playResolve: null,
+  };
+
+  function _uint8ToBase64(bytes) {
+    let bin = "";
+    const step = 0x8000;
+    for (let i = 0; i < bytes.length; i += step) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + step, bytes.length)));
+    }
+    return btoa(bin);
+  }
+
+  function _base64ToArrayBuffer(b64) {
+    const clean = String(b64 || "").replace(/^data:[^;]+;base64,/i, "").trim();
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out.buffer;
+  }
+
+  function _encodePcm16WavBase64(chunks, inputRate) {
+    const targetRate = 16000;
+    let totalLen = 0;
+    for (let i = 0; i < chunks.length; i++) totalLen += chunks[i].length;
+    if (totalLen <= 0) return "";
+    const merged = new Float32Array(totalLen);
+    let off = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      merged.set(chunks[i], off);
+      off += chunks[i].length;
+    }
+    const srcRate = Number(inputRate) > 0 ? Number(inputRate) : targetRate;
+    let samples = merged;
+    if (Math.abs(srcRate - targetRate) > 100) {
+      const ratio = srcRate / targetRate;
+      const outLen = Math.max(1, Math.round(merged.length / ratio));
+      const resampled = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const a = merged[idx] || 0;
+        const b = merged[Math.min(idx + 1, merged.length - 1)] || a;
+        resampled[i] = a + (b - a) * frac;
+      }
+      samples = resampled;
+    }
+    const dataBytes = samples.length * 2;
+    const buf = new ArrayBuffer(44 + dataBytes);
+    const view = new DataView(buf);
+    const writeStr = (p, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(p + i, s.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataBytes, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, targetRate, true);
+    view.setUint32(28, targetRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataBytes, true);
+    let pos = 44;
+    for (let i = 0; i < samples.length; i++, pos += 2) {
+      const cl = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(pos, cl < 0 ? cl * 0x8000 : cl * 0x7fff, true);
+    }
+    return _uint8ToBase64(new Uint8Array(buf));
+  }
+
+  function _resolveHomeVoiceId() {
+    const sh = String(state.activeTheme || "hearth").toLowerCase();
+    if (sh === "uprizeos") return "chatterbox:vera";
+    if (sh === "fairies") return "chatterbox:lyra";
+    if (sh === "aitheros") return "chatterbox:aither";
+    return "chatterbox:hearth";
+  }
+
+  function stopHomeVoicePlayback() {
+    if (_homeVoiceRt.playSource) {
+      try { _homeVoiceRt.playSource.onended = null; _homeVoiceRt.playSource.stop(); } catch (_) {}
+      _homeVoiceRt.playSource = null;
+    }
+    if (_homeVoiceRt.playAudioEl) {
+      try { _homeVoiceRt.playAudioEl.pause(); _homeVoiceRt.playAudioEl.src = ""; } catch (_) {}
+      _homeVoiceRt.playAudioEl = null;
+    }
+    if (typeof _homeVoiceRt.playResolve === "function") {
+      const done = _homeVoiceRt.playResolve;
+      _homeVoiceRt.playResolve = null;
+      done();
+    }
+  }
+
+  function _releaseHomeVoiceMic() {
+    if (_homeVoiceRt.maxTimer) {
+      clearTimeout(_homeVoiceRt.maxTimer);
+      _homeVoiceRt.maxTimer = null;
+    }
+    if (_homeVoiceRt.processorNode) {
+      try { _homeVoiceRt.processorNode.onaudioprocess = null; _homeVoiceRt.processorNode.disconnect(); } catch (_) {}
+      _homeVoiceRt.processorNode = null;
+    }
+    if (_homeVoiceRt.sourceNode) {
+      try { _homeVoiceRt.sourceNode.disconnect(); } catch (_) {}
+      _homeVoiceRt.sourceNode = null;
+    }
+    if (_homeVoiceRt.audioCtx) {
+      try { _homeVoiceRt.audioCtx.close(); } catch (_) {}
+      _homeVoiceRt.audioCtx = null;
+    }
+    if (_homeVoiceRt.mediaRecorder) {
+      try {
+        if (_homeVoiceRt.mediaRecorder.state !== "inactive") {
+          _homeVoiceRt.mediaRecorder.stop();
+        }
+      } catch (_) {}
+      _homeVoiceRt.mediaRecorder = null;
+    }
+    if (_homeVoiceRt.stream) {
+      try { _homeVoiceRt.stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      _homeVoiceRt.stream = null;
+    }
+  }
+
+  function renderVoiceTurnCard() {
+    if (!dom.skydivePlanCard) return;
+    const vs = state.voiceSession || {};
+    const phase = String(vs.phase || "idle").toLowerCase();
+    const transcript = String(vs.transcript || "").trim();
+    const reply = String(vs.reply || "").trim();
+    const intent = String(vs.intent || "").trim();
+    if (phase === "idle" && !transcript && !reply) {
+      dom.skydivePlanCard.hidden = true;
+      dom.skydivePlanCard.innerHTML = "";
+      return;
+    }
+    const phaseLabel =
+      phase === "listening"
+        ? "Listening"
+        : phase === "thinking"
+          ? "Thinking"
+          : phase === "speaking"
+            ? "Speaking"
+            : "Ready";
+    const intentTag =
+      intent === "os_control"
+        ? "OS Control"
+        : intent === "awdive_guide"
+          ? "Guide"
+          : intent === "awdive_drive"
+            ? "Drive"
+            : "";
+    const parts = [];
+    if (transcript) {
+      parts.push(`<div class="voice-turn-you"><strong>You:</strong> ${escapeHtml(transcript)}</div>`);
+    }
+    if (phase === "listening" && !transcript) {
+      parts.push(`<div class="voice-turn-aither">Listening… speak naturally and pause when done, or tap the mic to send.</div>`);
+    } else if (phase === "thinking") {
+      parts.push(`<div class="voice-turn-aither">Aither is thinking…</div>`);
+    } else if (reply) {
+      parts.push(`<div class="voice-turn-aither"><strong>Aither:</strong> ${escapeHtml(reply)}</div>`);
+    }
+    dom.skydivePlanCard.innerHTML = `
+      <div class="skydive-plan-head voice-turn-head">
+        <span>✦ Aither Voice <em class="voice-turn-badge is-${escapeHtml(phase)}">${escapeHtml(phaseLabel)}</em>${intentTag ? ` <em class="voice-turn-intent">${escapeHtml(intentTag)}</em>` : ""}</span>
+        <div class="voice-turn-actions">
+          <button type="button" class="voice-turn-reply-btn" data-voice-reply="1">${phase === "speaking" ? "Interrupt" : phase === "listening" ? "Send" : "Reply"}</button>
+          <button type="button" class="skydive-plan-close" aria-label="Dismiss voice card">×</button>
+        </div>
+      </div>
+      <div class="skydive-plan-body voice-turn-body">${parts.join("")}</div>
+    `;
+    const replyBtn = dom.skydivePlanCard.querySelector("[data-voice-reply]");
+    if (replyBtn) {
+      replyBtn.addEventListener("click", () => {
+        toggleHomeVoice();
+      });
+    }
+    const closeBtn = dom.skydivePlanCard.querySelector(".skydive-plan-close");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", () => {
+        stopHomeVoiceSession({ clearCard: true });
+      });
+    }
+    dom.skydivePlanCard.hidden = false;
+  }
+
+  function setHomeVoicePhase(phase, extra = {}) {
+    state.voiceSession = {
+      ...state.voiceSession,
+      ...extra,
+      phase,
+    };
+    renderDriveState();
+    renderVoiceTurnCard();
+    if (dom.privacyCaption) {
+      if (phase === "listening") {
+        dom.privacyCaption.textContent = "◎ Listening · 100% local voice";
+      } else if (phase === "thinking") {
+        dom.privacyCaption.textContent = "◎ Thinking · Local Aither";
+      } else if (phase === "speaking") {
+        dom.privacyCaption.textContent = "◎ Speaking · Local voice";
+      } else {
+        setTimeout(restorePrivacyCaption, 1800);
+      }
+    }
+  }
+
+  function stopHomeVoiceSession(opts = {}) {
+    state.voiceSession.turnGen = (state.voiceSession.turnGen || 0) + 1;
+    if (_homeVoiceRt.abortCtrl) {
+      try { _homeVoiceRt.abortCtrl.abort(); } catch (_) {}
+      _homeVoiceRt.abortCtrl = null;
+    }
+    _releaseHomeVoiceMic();
+    stopHomeVoicePlayback();
+    if (opts.clearCard) {
+      state.voiceSession.transcript = "";
+      state.voiceSession.reply = "";
+      state.voiceSession.intent = "";
+    }
+    setHomeVoicePhase("idle");
+  }
+
+  async function playHomeVoiceAudioBase64(b64, gen) {
+    if (!b64 || gen !== state.voiceSession.turnGen) return false;
+    stopHomeVoicePlayback();
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtor) {
+      try {
+        if (!_homeVoiceRt.playCtx || _homeVoiceRt.playCtx.state === "closed") {
+          _homeVoiceRt.playCtx = new AudioCtor();
+        }
+        const ctx = _homeVoiceRt.playCtx;
+        if (ctx.state === "suspended") {
+          await ctx.resume();
+        }
+        const ab = _base64ToArrayBuffer(b64);
+        const decoded = await ctx.decodeAudioData(ab.slice(0));
+        if (gen !== state.voiceSession.turnGen) return false;
+        await new Promise((resolve) => {
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          src.connect(ctx.destination);
+          _homeVoiceRt.playSource = src;
+          _homeVoiceRt.playResolve = resolve;
+          src.onended = () => {
+            if (_homeVoiceRt.playSource === src) _homeVoiceRt.playSource = null;
+            if (_homeVoiceRt.playResolve === resolve) _homeVoiceRt.playResolve = null;
+            resolve();
+          };
+          src.start(0);
+        });
+        return true;
+      } catch (_) {
+        // Fall through to HTMLAudioElement playback
+      }
+    }
+    if (gen !== state.voiceSession.turnGen) return false;
+    try {
+      await new Promise((resolve) => {
+        const el = new Audio(`data:audio/wav;base64,${String(b64).replace(/^data:[^;]+;base64,/i, "")}`);
+        _homeVoiceRt.playAudioEl = el;
+        _homeVoiceRt.playResolve = resolve;
+        const finish = () => {
+          if (_homeVoiceRt.playAudioEl === el) _homeVoiceRt.playAudioEl = null;
+          if (_homeVoiceRt.playResolve === resolve) _homeVoiceRt.playResolve = null;
+          resolve();
+        };
+        el.onended = finish;
+        el.onerror = finish;
+        const p = el.play();
+        if (p && typeof p.catch === "function") p.catch(finish);
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function sendHomeVoiceTranscript(transcript, gen) {
+    const clean = String(transcript || "").trim();
+    if (!clean || gen !== state.voiceSession.turnGen) {
+      if (gen === state.voiceSession.turnGen) setHomeVoicePhase("idle");
+      return { ok: false, empty: true };
+    }
+    setHomeVoicePhase("thinking", { transcript: clean, reply: "", intent: "" });
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    _homeVoiceRt.abortCtrl = ctrl;
+    try {
+      const res = await api("/api/voice/command", {
+        method: "POST",
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({
+          text: clean,
+          session_id: state.voiceSession.sessionId || "homeos-voice",
+          composer_mode: state.composerMode || "grow",
+        }),
+      });
+      if (gen !== state.voiceSession.turnGen) return { ok: false, aborted: true };
+      const reply = String((res && (res.reply || res.response || res.message)) || "").trim();
+      const intent = String((res && res.intent) || "agent_chat");
+      if (!res || !res.ok) {
+        const errText = String((res && (res.detail || res.error)) || "Voice command unavailable");
+        showHearthToast(errText);
+        setHomeVoicePhase("idle", { transcript: clean, reply: errText, intent });
+        return res || { ok: false };
+      }
+      if (intent === "awdive_drive" || intent === "awdive_guide") {
+        setTimeout(refreshTelemetry, 500);
+      }
+      if (!reply) {
+        setHomeVoicePhase("idle", { transcript: clean, reply: "Done.", intent });
+        return res;
+      }
+      setHomeVoicePhase("speaking", { transcript: clean, reply, intent });
+      const synth = await api("/api/voice/synthesize", {
+        method: "POST",
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({
+          text: reply.slice(0, 720),
+          voice: _resolveHomeVoiceId(),
+          household: String(state.activeTheme || "hearth").toLowerCase() === "hearth",
+        }),
+      });
+      if (gen !== state.voiceSession.turnGen) return { ok: false, aborted: true };
+      if (synth && synth.ok && synth.audio_base64) {
+        await playHomeVoiceAudioBase64(synth.audio_base64, gen);
+      }
+      if (gen === state.voiceSession.turnGen) {
+        setHomeVoicePhase("idle", { transcript: clean, reply, intent });
+      }
+      return res;
+    } catch (err) {
+      if (gen === state.voiceSession.turnGen && (!err || err.name !== "AbortError")) {
+        showHearthToast("Could not reach local Aither Voice");
+        setHomeVoicePhase("idle");
+      }
+      return { ok: false };
+    } finally {
+      if (_homeVoiceRt.abortCtrl === ctrl) _homeVoiceRt.abortCtrl = null;
+    }
+  }
+
+  async function _submitHomeVoiceAudio(audioBase64, format, gen) {
+    if (gen !== state.voiceSession.turnGen) return;
+    if (!audioBase64) {
+      showHearthToast("Didn't catch that — tap mic to try again");
+      setHomeVoicePhase("idle");
+      return;
+    }
+    setHomeVoicePhase("thinking", { transcript: "", reply: "", intent: "" });
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    _homeVoiceRt.abortCtrl = ctrl;
+    try {
+      const hear = await api("/api/voice/hear", {
+        method: "POST",
+        signal: ctrl ? ctrl.signal : undefined,
+        body: JSON.stringify({ audio_base64: audioBase64, format: format || "wav" }),
+      });
+      if (gen !== state.voiceSession.turnGen) return;
+      const text = String((hear && hear.text) || "").trim();
+      if (!hear || !hear.ok) {
+        showHearthToast("Local voice transcription unavailable — switching to desktop voice");
+        setHomeVoicePhase("idle");
+        dispatchDriveAction("voice");
+        return;
+      }
+      if (!text) {
+        showHearthToast("Didn't catch that — tap mic to try again");
+        setHomeVoicePhase("idle");
+        return;
+      }
+      await sendHomeVoiceTranscript(text, gen);
+    } catch (err) {
+      if (gen === state.voiceSession.turnGen && (!err || err.name !== "AbortError")) {
+        showHearthToast("Local voice transcription failed");
+        setHomeVoicePhase("idle");
+      }
+    } finally {
+      if (_homeVoiceRt.abortCtrl === ctrl) _homeVoiceRt.abortCtrl = null;
+    }
+  }
+
+  function _finishHomeVoiceCapture(commit) {
+    const gen = state.voiceSession.turnGen;
+    const chunks = _homeVoiceRt.pcmChunks.slice();
+    const rate = _homeVoiceRt.sampleRate;
+    const mr = _homeVoiceRt.mediaRecorder;
+    _homeVoiceRt.pcmChunks = [];
+    if (mr) {
+      if (!commit) {
+        mr.onstop = null;
+        _releaseHomeVoiceMic();
+        setHomeVoicePhase("idle");
+        return;
+      }
+      try {
+        if (mr.state !== "inactive") {
+          mr.stop();
+          return;
+        }
+      } catch (_) {}
+      _releaseHomeVoiceMic();
+      return;
+    }
+    _releaseHomeVoiceMic();
+    if (!commit) {
+      setHomeVoicePhase("idle");
+      return;
+    }
+    const wavB64 = _encodePcm16WavBase64(chunks, rate);
+    _submitHomeVoiceAudio(wavB64, "wav", gen);
+  }
+
+  async function startHomeVoiceTurn() {
+    if (isRemoteWebRuntime()) {
+      dispatchDriveAction("voice");
+      return;
+    }
+    stopHomeVoicePlayback();
+    _releaseHomeVoiceMic();
+    const gen = (state.voiceSession.turnGen || 0) + 1;
+    state.voiceSession.turnGen = gen;
+
+    const origin = effectiveScene() === "seed"
+      ? { x: anim.w * 0.5, y: seedCenterY() }
+      : seedSoilPos();
+    spawnShockwave(origin.x, origin.y, 145, anim.theme.hi);
+
+    // Pre-unlock WebAudio playback inside the user gesture before async awaits
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtor) {
+      try {
+        if (!_homeVoiceRt.playCtx || _homeVoiceRt.playCtx.state === "closed") {
+          _homeVoiceRt.playCtx = new AudioCtor();
+        }
+        if (_homeVoiceRt.playCtx.state === "suspended") {
+          _homeVoiceRt.playCtx.resume().catch(() => {});
+        }
+      } catch (_) {}
+    }
+
+    const canCapture = Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === "function");
+    if (!canCapture) {
+      dispatchDriveAction("voice");
+      return;
+    }
+
+    const vStatus = await api("/api/voice/status").catch(() => null);
+    if (gen !== state.voiceSession.turnGen) return;
+    if (vStatus && vStatus.ok && vStatus.stt_up === false) {
+      dispatchDriveAction("voice");
+      return;
+    }
+
+    let stream = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (_) {
+      if (gen === state.voiceSession.turnGen) {
+        setHomeVoicePhase("idle");
+        dispatchDriveAction("voice");
+      }
+      return;
+    }
+    if (gen !== state.voiceSession.turnGen) {
+      try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      return;
+    }
+
+    _homeVoiceRt.stream = stream;
+    _homeVoiceRt.pcmChunks = [];
+    _homeVoiceRt.speechSeen = false;
+    _homeVoiceRt.speechFrames = 0;
+    _homeVoiceRt.captureStartTs = Date.now();
+    _homeVoiceRt.lastVoiceTs = Date.now();
+    setHomeVoicePhase("listening", { transcript: "", reply: "", intent: "" });
+
+    // Primary path: WebAudio 16kHz PCM WAV capture + RMS VAD (works cleanly in WebKitGTK & Chromium)
+    if (AudioCtor) {
+      try {
+        const capCtx = new AudioCtor();
+        if (capCtx.state === "suspended") await capCtx.resume();
+        const src = capCtx.createMediaStreamSource(stream);
+        const proc = capCtx.createScriptProcessor(4096, 1, 1);
+        _homeVoiceRt.audioCtx = capCtx;
+        _homeVoiceRt.sourceNode = src;
+        _homeVoiceRt.processorNode = proc;
+        _homeVoiceRt.sampleRate = capCtx.sampleRate || 16000;
+
+        proc.onaudioprocess = (ev) => {
+          if (gen !== state.voiceSession.turnGen || state.voiceSession.phase !== "listening") return;
+          const ch = ev.inputBuffer.getChannelData(0);
+          if (!ch || !ch.length) return;
+          const copy = new Float32Array(ch.length);
+          copy.set(ch);
+          _homeVoiceRt.pcmChunks.push(copy);
+
+          let sumSq = 0;
+          for (let i = 0; i < copy.length; i++) sumSq += copy[i] * copy[i];
+          const rms = Math.sqrt(sumSq / copy.length);
+          const now = Date.now();
+          if (rms > 0.014) {
+            _homeVoiceRt.speechFrames += 1;
+            if (_homeVoiceRt.speechFrames >= 2) _homeVoiceRt.speechSeen = true;
+            _homeVoiceRt.lastVoiceTs = now;
+          } else if (_homeVoiceRt.speechSeen && now - _homeVoiceRt.lastVoiceTs >= 1150) {
+            _finishHomeVoiceCapture(true);
+            return;
+          } else if (!_homeVoiceRt.speechSeen && now - _homeVoiceRt.captureStartTs >= 7000) {
+            _finishHomeVoiceCapture(false);
+            showHearthToast("No speech detected — tap mic to try again");
+          }
+        };
+        const sinkGain = capCtx.createGain();
+        sinkGain.gain.value = 0;
+        src.connect(proc);
+        proc.connect(sinkGain);
+        sinkGain.connect(capCtx.destination);
+        _homeVoiceRt.maxTimer = setTimeout(() => {
+          if (gen === state.voiceSession.turnGen && state.voiceSession.phase === "listening") {
+            _finishHomeVoiceCapture(true);
+          }
+        }, 12000);
+        return;
+      } catch (_) {
+        _releaseHomeVoiceMic();
+        _homeVoiceRt.stream = stream;
+      }
+    }
+
+    // Secondary fallback: MediaRecorder -> base64 audio -> /api/voice/hear
+    if (typeof window.MediaRecorder !== "undefined") {
+      try {
+        const mime = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+          ? "audio/webm;codecs=opus"
+          : (MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+        const mr = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+        _homeVoiceRt.mediaRecorder = mr;
+        _homeVoiceRt.recorderBlobs = [];
+        _homeVoiceRt.recorderMime = mime || "audio/webm";
+        mr.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) _homeVoiceRt.recorderBlobs.push(ev.data);
+        };
+        mr.onstop = () => {
+          const blobs = _homeVoiceRt.recorderBlobs.slice();
+          const fmt = _homeVoiceRt.recorderMime.includes("ogg") ? "ogg" : "webm";
+          _homeVoiceRt.recorderBlobs = [];
+          _releaseHomeVoiceMic();
+          if (gen !== state.voiceSession.turnGen) return;
+          const blob = new Blob(blobs, { type: _homeVoiceRt.recorderMime });
+          blob.arrayBuffer().then((ab) => {
+            _submitHomeVoiceAudio(_uint8ToBase64(new Uint8Array(ab)), fmt, gen);
+          }).catch(() => {
+            setHomeVoicePhase("idle");
+          });
+        };
+        mr.start(250);
+        _homeVoiceRt.maxTimer = setTimeout(() => {
+          if (gen === state.voiceSession.turnGen && state.voiceSession.phase === "listening") {
+            _finishHomeVoiceCapture(true);
+          }
+        }, 8000);
+        return;
+      } catch (_) {
+        _releaseHomeVoiceMic();
+      }
+    }
+
+    setHomeVoicePhase("idle");
+    dispatchDriveAction("voice");
+  }
+
+  function toggleHomeVoice() {
+    const phase = String((state.voiceSession && state.voiceSession.phase) || "idle").toLowerCase();
+    if (phase === "listening") {
+      _finishHomeVoiceCapture(true);
+      return;
+    }
+    if (phase === "thinking") {
+      stopHomeVoiceSession();
+      return;
+    }
+    // Both "idle" and "speaking" (barge-in!) immediately start a new voice turn
+    startHomeVoiceTurn();
+  }
+
+  window.hearthVoice = {
+    toggle: toggleHomeVoice,
+    start: startHomeVoiceTurn,
+    stop: stopHomeVoiceSession,
+    sendText: (text) => {
+      const gen = (state.voiceSession.turnGen || 0) + 1;
+      state.voiceSession.turnGen = gen;
+      return sendHomeVoiceTranscript(text, gen);
+    },
+    getState: () => ({ ...state.voiceSession }),
+  };
 
   function renderSkydivePlanCard(resSd) {
     if (!dom.skydivePlanCard) return;
@@ -6179,8 +6854,9 @@
         dispatchDriveAction("guide");
         dom.promptInput.focus();
       } else if (dAct === "voice") {
-        dispatchDriveAction("voice");
+        toggleHomeVoice();
       } else if (dAct === "stop") {
+        stopHomeVoiceSession();
         dispatchDriveAction("stop");
       }
       return;
@@ -6204,13 +6880,20 @@
 
   if (dom.btnDriveVoice) {
     dom.btnDriveVoice.addEventListener("click", () => {
-      dispatchDriveAction("voice");
+      toggleHomeVoice();
     });
   }
 
   if (dom.btnDriveStop) {
     dom.btnDriveStop.addEventListener("click", () => {
-      dispatchDriveAction("stop");
+      const vActive = state.voiceSession && state.voiceSession.phase !== "idle";
+      if (vActive) {
+        stopHomeVoiceSession();
+      }
+      const d = resolveDriveSnapshot();
+      if (["driving", "guiding", "listening", "paused", "running", "acting", "thinking"].includes(d.state)) {
+        dispatchDriveAction("stop");
+      }
     });
   }
 
@@ -10713,7 +11396,9 @@
       return;
     }
     if (e.key === "Escape") {
-      if (dom.spotlightOverlay && !dom.spotlightOverlay.hidden) {
+      if (state.voiceSession && state.voiceSession.phase !== "idle") {
+        stopHomeVoiceSession();
+      } else if (dom.spotlightOverlay && !dom.spotlightOverlay.hidden) {
         closeSpotlight();
       } else if (dom.macosControlPopover && !dom.macosControlPopover.hidden) {
         toggleControlCenter(false);

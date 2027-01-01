@@ -5,7 +5,6 @@ import ast
 import base64
 import importlib.machinery
 import importlib.util
-import io
 import json
 import re
 import sys
@@ -58,10 +57,28 @@ def test_tinyasr_phonetic_normalization_and_multipart_audio_field():
     assert norm("Hey either, open the terminal") == "Hey Aither, open the terminal"
     assert norm("Use Al Dive to click search") == "Use awdive to click search"
     assert norm("Use our dive to check Home OS") == "Use awdive to check HomeOS"
+    assert norm("Uzo Dive") == "Use awdive"
+    assert norm("Uzo Dive to click search") == "Use awdive to click search"
+    assert norm("Hey Aither, Uzo Dive to click search") == "Hey Aither, use awdive to click search"
+    assert norm("use a dive to click search") == "use awdive to click search"
+    assert norm("Use a dive to open settings") == "Use awdive to open settings"
+    assert norm("our dive click search") == "awdive click search"
+    assert norm("all dive open terminal") == "awdive open terminal"
     assert norm("Ask Demirg to check Home Os") == "Ask Demiurge to check HomeOS"
+    assert norm("Ask Demurge about the cluster") == "Ask Demiurge about the cluster"
+    assert norm("What is my DPU temperature?") == "What is my GPU temperature?"
+    assert norm("Check DPU temp and VRAM") == "Check GPU temp and VRAM"
+    assert norm("Show DPU utilization and load") == "Show GPU utilization and load"
+    assert norm("Check DPU memory fan and clock") == "Check GPU memory fan and clock"
+    assert norm("NVIDIA DPU status") == "NVIDIA GPU status"
+    assert norm("RTX DPU temp") == "RTX GPU temp"
+    # Unrelated DPU networking term stays untouched
+    assert norm("Configure BlueField DPU networking") == "Configure BlueField DPU networking"
     assert norm("Switch to Up Rise OS") == "Switch to UprizeOS"
     # General English "either" without greeting stays untouched
     assert norm("Pick either option one or two") == "Pick either option one or two"
+    # Never write the literal E-spelling of Aither in awnix-voice phonetic rules
+    assert re.search(r"a[e]ther", (LINUX_DIR / "awnix-voice").read_text(encoding="utf-8"), re.I) is None
 
     extract = ns["_extract_file_bytes"]
     body = (
@@ -164,6 +181,64 @@ def test_hearth_desktop_parses_cleanly_with_voice_routes():
     assert '"set_enable_media_stream"' in src
     assert '"set_enable_webaudio"' in src
     assert "UserMediaPermissionRequest" in src
+    assert "skip_os_control" in src
+    assert "awdive_{act}" in src
+
+
+def test_homeos_hearth_js_unified_bidirectional_voice_and_uprize_hearth_web_override(tmp_path: Path):
+    import subprocess
+    import urllib.request
+
+    hearth_js = (LINUX_DIR / "hearth-web" / "hearth.js").read_text(encoding="utf-8")
+    hearth_css = (LINUX_DIR / "hearth-web" / "hearth.css").read_text(encoding="utf-8")
+
+    # 1. Valid JS syntax
+    chk = subprocess.run(["node", "--check", str(LINUX_DIR / "hearth-web" / "hearth.js")], capture_output=True, text=True)
+    assert chk.returncode == 0, chk.stderr
+
+    # 2. Bidirectional voice pipeline wired end-to-end in hearth.js
+    for needle in (
+        'api("/api/voice/status")',
+        'api("/api/voice/hear"',
+        'api("/api/voice/command"',
+        'api("/api/voice/synthesize"',
+        "toggleHomeVoice",
+        "startHomeVoiceTurn",
+        "stopHomeVoiceSession",
+        "playHomeVoiceAudioBase64",
+        "sendHomeVoiceTranscript",
+        "decodeAudioData",
+        "window.hearthVoice",
+        "◎ Listening",
+        "◎ Thinking",
+        "◎ Speaking",
+    ):
+        assert needle in hearth_js, f"Missing HomeOS voice hook: {needle}"
+
+    # 3. Distinct Listening / Thinking / Speaking styles in hearth.css
+    for css_sel in (".prompt-mic.listening", ".prompt-mic.thinking", ".prompt-mic.speaking", ".voice-turn-reply-btn"):
+        assert css_sel in hearth_css, f"Missing HomeOS voice style: {css_sel}"
+
+    # 4. UprizeLocalWebServer serves /hearth/hearth.js from hearth_web_dir when configured
+    uprize = _load_mod("awnix_uprize_hearth_override_test", "awnix-uprize-desktop")
+    web_dir = tmp_path / "uprizeos-web"
+    (web_dir / "hearth").mkdir(parents=True)
+    (web_dir / "index.html").write_text("<html>uprize</html>", encoding="utf-8")
+    (web_dir / "hearth" / "hearth.js").write_text("/* stale-copy */", encoding="utf-8")
+
+    fresh_hearth = tmp_path / "hearth-web"
+    fresh_hearth.mkdir(parents=True)
+    (fresh_hearth / "hearth.js").write_text("/* fresh-unified-voice */", encoding="utf-8")
+
+    srv = uprize.UprizeLocalWebServer(web_dir=web_dir, port=0, hearth_web_dir=fresh_hearth)
+    base = srv.start()
+    try:
+        with urllib.request.urlopen(base + "hearth/hearth.js", timeout=3.0) as r:
+            body = r.read().decode("utf-8")
+        assert "fresh-unified-voice" in body
+        assert "stale-copy" not in body
+    finally:
+        srv.stop()
 
 
 def test_fast_runner_keeps_search_tools_call_tool_and_awdive_eager_on_voice_turns():

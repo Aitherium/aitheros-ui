@@ -6275,8 +6275,16 @@ class UprizeLocalWebServer:
         web_dir: Optional[Path] = None,
         port: int = DEFAULT_LOCAL_PORT,
         runtime_info: Optional[Dict[str, Any]] = None,
+        hearth_web_dir: Optional[Path] = None,
     ) -> None:
         self.web_dir = web_dir.resolve() if web_dir is not None else None
+        if hearth_web_dir is not None:
+            self.hearth_web_dir: Optional[Path] = hearth_web_dir.resolve()
+        elif self.web_dir is not None and self.web_dir.name in (LOCAL_WEB_DIR_NAME, "out"):
+            h_cand = (Path.home() / ".local" / "share" / "awnix" / "hearth-web").resolve()
+            self.hearth_web_dir = h_cand if (h_cand.is_dir() and (h_cand / "hearth.js").is_file()) else None
+        else:
+            self.hearth_web_dir = None
         self.requested_port = int(port)
         self.port: int = 0
         self.runtime_info: Dict[str, Any] = runtime_info if runtime_info is not None else {}
@@ -6602,32 +6610,46 @@ class UprizeLocalWebServer:
                 if rel == "api" or rel.startswith("api/"):
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
-                if outer.web_dir is None or not outer.web_dir.is_dir():
-                    if rel in ("", "index.html") or not Path(rel).suffix:
+                serve_root = outer.web_dir
+                serve_rel = rel
+                if (rel == "hearth" or rel.startswith("hearth/")) and outer.hearth_web_dir is not None and outer.hearth_web_dir.is_dir():
+                    h_sub = rel[len("hearth"):].lstrip("/") or "index.html"
+                    h_probe = (outer.hearth_web_dir / h_sub).resolve()
+                    try:
+                        h_probe.relative_to(outer.hearth_web_dir)
+                        if h_probe.is_dir():
+                            h_probe = h_probe / "index.html"
+                        if h_probe.is_file():
+                            serve_root = outer.hearth_web_dir
+                            serve_rel = h_sub
+                    except ValueError:
+                        pass
+                if serve_root is None or not serve_root.is_dir():
+                    if serve_rel in ("", "index.html") or not Path(serve_rel).suffix:
                         _send_fallback_html()
                     else:
                         self._send_text("UprizeOS local static bundle not installed", code=404)
                     return
-                candidate = (outer.web_dir / rel).resolve()
+                candidate = (serve_root / serve_rel).resolve()
                 try:
-                    candidate.relative_to(outer.web_dir)
+                    candidate.relative_to(serve_root)
                 except ValueError:
                     self._send_text("Forbidden", code=403)
                     return
                 if candidate.is_dir():
                     candidate = candidate / "index.html"
                 if not candidate.is_file():
-                    if not Path(rel).suffix:
-                        alt = (outer.web_dir / f"{rel}.html").resolve()
+                    if not Path(serve_rel).suffix:
+                        alt = (serve_root / f"{serve_rel}.html").resolve()
                         if alt.is_file():
                             candidate = alt
                         else:
-                            candidate = outer.web_dir / "index.html"
+                            candidate = serve_root / "index.html"
                     else:
                         self._send_text("Not Found", code=404)
                         return
                 if not candidate.is_file():
-                    if candidate.name == "index.html" or not Path(rel).suffix:
+                    if candidate.name == "index.html" or not Path(serve_rel).suffix:
                         _send_fallback_html()
                     else:
                         self._send_text("Not Found", code=404)
