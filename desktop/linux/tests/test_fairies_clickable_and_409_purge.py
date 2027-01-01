@@ -247,3 +247,61 @@ def test_orb_window_swarm_sole_ownership_and_native_card_delegation():
 
     conf72 = (LINUX_DIR / "hypr-conf.d" / "72-desk-avatar-clickthrough.conf").read_text(encoding="utf-8")
     assert "windowrulev2 = pin, class:^(desk|Desk|aitheros)$, title:^(Ask Aither|Aither menu|Aither quick menu)$" in conf72
+
+
+def test_windows_to_awnix_action_card_parity_and_no_card_stacking():
+    """Linux awnix-fairy-voice matches Windows encasing-shell-bubble (queue bar, All(N) drawer,
+    priority pill, Read Aloud, Mic Dictate, Fix with Aither, Snooze 15m, Passkey), and Windows
+    bubble clears prior card thread entries when switching cardId."""
+    fv = _load_script("awnix_fairy_voice_parity_test", LINUX_DIR / "awnix-fairy-voice")
+    fv_src = (LINUX_DIR / "awnix-fairy-voice").read_text(encoding="utf-8")
+
+    # 1. Pure queue & priority helpers
+    assert fv._normalize_bubble_priority("high") == ("HIGH", "high")
+    assert fv._normalize_bubble_priority("CRITICAL") == ("CRITICAL", "critical")
+    assert fv._normalize_bubble_priority("", urgent=True) == ("HIGH", "high")
+    assert fv._normalize_bubble_priority("") == ("", "")
+
+    assert fv._card_requires_passkey({"card_id": "d-ejjn", "title": "Owner terminal (G5)"}) is True
+    assert fv._card_requires_passkey({"card_id": "d-norm", "title": "Regular check"}) is False
+    assert fv._card_requires_passkey({"card_id": "", "title": "No id (G5)"}) is False
+
+    items = fv._build_bubble_queue_items(
+        [
+            {"id": "d-1", "status": "open", "title": "First", "summary": "S1", "urgency": "high"},
+            {"id": "d-closed", "status": "cancelled", "title": "Closed"},
+            {"id": "d-cred", "status": "open", "kind": "credential", "title": "Secret"},
+            {"id": "d-2", "status": "open", "title": "Second", "summary": "S2", "urgency": "critical"},
+        ],
+        {"card_id": "d-0", "title": "Initial", "text": "Init"},
+    )
+    assert [x["card_id"] for x in items] == ["d-0", "d-1", "d-2"]
+    assert items[1]["urgency"] == "high"
+    assert items[2]["urgency"] == "critical"
+    assert fv._resolve_bubble_queue_index(items, "d-2", 0) == 2
+    assert fv._resolve_bubble_queue_index(items, "d-missing", 99) == 2
+
+    # 2. Linux GTK4 action card carries full Windows parity controls
+    for marker in (
+        "fb-queue-bar",
+        "fb-queue-drawer",
+        "fb-prio",
+        'label="Fix with Aither"',
+        'label="Open Thread ↗"',
+        'label="Passkey ↗"',
+        'label="Snooze 15m"',
+        'label="🔊"',
+        'label="◉"',
+        "def _render_queue_ui()",
+        "def _show_inbox_card_at(",
+        "def _hydrate_queue_async(",
+        "def _advance_or_close_after_settle(",
+    ):
+        assert marker in fv_src, f"awnix-fairy-voice missing parity control: {marker}"
+
+    # 3. Windows encasing-shell-bubble clears #thread on cardId switch (no multi-card stacking) & adds Passkey ↗
+    bubble_html = (REPO_ROOT / "packages" / "awkit-shell" / "surfaces" / "encasing-shell-bubble.html").read_text(encoding="utf-8")
+    assert 'id="passkeyBtn"' in bubble_html
+    assert "const switchedCard = Boolean(" in bubble_html
+    assert "if (instant || switchedCard) {" in bubble_html
+    assert 'threadEl.innerHTML = "";' in bubble_html
