@@ -1803,6 +1803,212 @@ def test_watch_wake_loop_waits_bounded_for_dns_before_checkin(tmp_path: Path, mo
         th.join(timeout=3.0)
 
 
+def test_sync_awvision_config_replaces_retired_model_and_preserves_live_models(tmp_path: Path):
+    mod = _load_checkin_module("fc_awvision_sync")
+    home = tmp_path / "home"
+    cfg_p = home / ".config" / "awvision" / "config.json"
+    cfg_p.parent.mkdir(parents=True)
+    cfg_p.write_text(
+        json.dumps(
+            {
+                "endpoint": "http://127.0.0.1:10000",
+                "model": "aitherzeal-35b-5070",
+                "ca_bundle": "/etc/aither/ca.pem",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Node upgraded to aithercore-14b-omni: retired aitherzeal-35b-5070 is replaced, extra keys preserved.
+    def probe_omni(url: str):
+        if url == "http://127.0.0.1:10000":
+            return {
+                "endpoint": url,
+                "model": "aithercore-14b-omni",
+                "models": ["aithercore-14b-omni", "aithercore-14b", "default"],
+                "vision_ready": True,
+            }
+        return None
+
+    res_dry = mod.sync_awvision_config(home, dry_run=True, probe_fn=probe_omni)
+    assert res_dry["status"] == "updated"
+    assert res_dry["changed"] is True
+    assert res_dry["model"] == "aithercore-14b-omni"
+    assert json.loads(cfg_p.read_text(encoding="utf-8"))["model"] == "aitherzeal-35b-5070"
+
+    res_up = mod.sync_awvision_config(home, dry_run=False, probe_fn=probe_omni)
+    assert res_up["status"] == "updated"
+    assert res_up["changed"] is True
+    assert res_up["prev_model"] == "aitherzeal-35b-5070"
+    assert res_up["model"] == "aithercore-14b-omni"
+    saved = json.loads(cfg_p.read_text(encoding="utf-8"))
+    assert saved["endpoint"] == "http://127.0.0.1:10000"
+    assert saved["model"] == "aithercore-14b-omni"
+    assert saved["ca_bundle"] == "/etc/aither/ca.pem"
+
+    # Re-running is idempotent (in_sync, changed=False).
+    res_same = mod.sync_awvision_config(home, dry_run=False, probe_fn=probe_omni)
+    assert res_same["status"] == "in_sync"
+    assert res_same["changed"] is False
+
+    # 2. Node genuinely still serving aitherzeal-35b-5070 (e.g. garg-jason) keeps it untouched!
+    home2 = tmp_path / "home_jason"
+    cfg_p2 = home2 / ".config" / "awvision" / "config.json"
+    cfg_p2.parent.mkdir(parents=True)
+    cfg_p2.write_text(
+        json.dumps({"endpoint": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070"}),
+        encoding="utf-8",
+    )
+
+    def probe_jason(url: str):
+        if url == "http://127.0.0.1:10000":
+            return {
+                "endpoint": url,
+                "model": "aitherzeal-35b-5070",
+                "models": ["aitherzeal-35b-5070", "aitherzeal-35b", "default"],
+                "vision_ready": True,
+            }
+        return None
+
+    res_jason = mod.sync_awvision_config(home2, dry_run=False, probe_fn=probe_jason)
+    assert res_jason["status"] == "in_sync"
+    assert res_jason["changed"] is False
+    assert res_jason["model"] == "aitherzeal-35b-5070"
+
+    # 3. Node without local vision falls back to mesh Spark :8124 from mesh.env.
+    home3 = tmp_path / "home_mesh"
+    mesh_env = home3 / ".config" / "awnix" / "mesh.env"
+    mesh_env.parent.mkdir(parents=True)
+    mesh_env.write_text("AWNIX_SPARK_HOST=100.64.0.1\n", encoding="utf-8")
+
+    def probe_mesh(url: str):
+        if url == "http://127.0.0.1:10000":
+            return {"endpoint": url, "model": "bonsai-selfhost", "models": ["bonsai-selfhost"], "vision_ready": False}
+        if url == "http://100.64.0.1:8124":
+            return {
+                "endpoint": url,
+                "model": "aitherzeal-35b-engineer-mixed",
+                "models": ["aitherzeal-35b-engineer-mixed"],
+                "vision_ready": True,
+            }
+        return None
+
+    res_mesh = mod.sync_awvision_config(home3, dry_run=False, probe_fn=probe_mesh)
+    assert res_mesh["status"] == "updated"
+    assert res_mesh["endpoint"] == "http://100.64.0.1:8124"
+    assert res_mesh["model"] == "aitherzeal-35b-engineer-mixed"
+    assert res_mesh["source"] == "mesh_spark"
+
+    # 4. Offline / no vision endpoint leaves config untouched.
+    res_none = mod.sync_awvision_config(home3, dry_run=False, probe_fn=lambda _u: None)
+    assert res_none["status"] == "no_live_vision_endpoint"
+    assert res_none["changed"] is False
+
+
+def test_check_vision_and_tinyasr_health_ensures_pack_and_checks_elf_arch(tmp_path: Path):
+    import struct as _struct
+
+    mod = _load_checkin_module("fc_vision_tinyasr_health")
+    home = tmp_path / "home"
+    mono = tmp_path / "AitherOS"
+    src_pack = mono / "AitherOS" / "Library" / "packs" / "vision"
+    src_pack.mkdir(parents=True)
+    (src_pack / ".toolpack.yaml").write_text("id: vision\nversion: 0.2.0\n", encoding="utf-8")
+    (src_pack / "tools.py").write_text(
+        "def screen_state(image='screen'):\n    return {}\n\ndef screen_find_element(description):\n    return {}\n",
+        encoding="utf-8",
+    )
+
+    # Seed valid x86_64 ELF header + vad + tzf model
+    tdir = home / ".local" / "share" / "awnix" / "voice" / "tinyasr"
+    tdir.mkdir(parents=True)
+    elf_x86_64 = b"\x7fELF\x02\x01\x01" + (b"\x00" * 11) + _struct.pack("<H", 62) + b"\x00" * 4
+    (tdir / "libtinyasr.so").write_bytes(elf_x86_64)
+    (tdir / "silero_vad.onnx").write_bytes(b"vad")
+    (tdir / "en-ru-uk.tzf").write_bytes(b"tzf")
+
+    res = mod.check_vision_and_tinyasr_health(
+        home,
+        dry_run=False,
+        allow_live_probe=False,
+        monorepo_dir=mono,
+        stt_probe_fn=lambda _u: {"ok": True, "tinyasr_available": True, "tinyasr_loaded": True, "tinyasr_model": "en-ru-uk.tzf"},
+        host_arch="x86_64",
+    )
+    assert res["status"] == "ok"
+    assert res["pack_vision"]["present"] is True
+    assert res["pack_vision"]["ensured"] is True
+    assert res["pack_vision"]["has_screen_state"] is True
+    assert res["pack_vision"]["has_screen_find_element"] is True
+    assert (home / ".aither" / "packs" / "vision" / "tools.py").is_file()
+    assert res["tinyasr"]["lib_arch"] == "x86_64"
+    assert res["tinyasr"]["lib_arch_match"] is True
+    assert res["tinyasr"]["artifacts_ready"] is True
+    assert res["tinyasr"]["tinyasr_available"] is True
+    assert res["tinyasr"]["tinyasr_model"] == "en-ru-uk.tzf"
+
+    # Arch mismatch (x86_64 .so on aarch64) MUST report degraded + lib_arch_match=False!
+    res_arm = mod.check_vision_and_tinyasr_health(
+        home,
+        dry_run=False,
+        allow_live_probe=False,
+        monorepo_dir=mono,
+        stt_probe_fn=lambda _u: None,
+        host_arch="aarch64",
+    )
+    assert res_arm["status"] == "degraded"
+    assert res_arm["tinyasr"]["lib_arch"] == "x86_64"
+    assert res_arm["tinyasr"]["lib_arch_match"] is False
+    assert res_arm["tinyasr"]["artifacts_ready"] is False
+
+
+def test_run_checkin_receipt_includes_awvision_and_tinyasr_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_checkin_module("fc_receipt_vision_tinyasr")
+    bare, _ = _init_mock_ui_repo(tmp_path)
+    fake_home = tmp_path / "home"
+    cfg_p = fake_home / ".config" / "awvision" / "config.json"
+    cfg_p.parent.mkdir(parents=True)
+    cfg_p.write_text(
+        json.dumps({"endpoint": "http://127.0.0.1:10000", "model": "aitherzeal-35b-5070"}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("AITHER_UI_REPO", str(bare))
+    monkeypatch.setenv("AITHER_UI_BRANCH", "main")
+    monkeypatch.delenv("AITHER_FLEET_CHECKIN_ENABLED", raising=False)
+    _orig_which = mod.shutil.which
+    monkeypatch.setattr(mod.shutil, "which", lambda cmd: None if cmd == "agy" else _orig_which(cmd))
+
+    def fake_run_cmd(argv: Sequence[str], timeout: int = 45, env: Any = None) -> Tuple[int, str, str]:
+        if argv and argv[0] == "systemctl":
+            return (0, "", "")
+        return mod._default_run_cmd(argv, timeout=timeout, env=env)
+
+    rc, rec = mod.run_checkin(
+        trigger="manual",
+        home=fake_home,
+        run_cmd=fake_run_cmd,
+        vision_probe_fn=lambda u: {
+            "endpoint": u,
+            "model": "aithercore-14b-omni",
+            "models": ["aithercore-14b-omni"],
+            "vision_ready": True,
+        }
+        if u == "http://127.0.0.1:10000"
+        else None,
+        stt_probe_fn=lambda _u: {"ok": True, "tinyasr_available": True, "tinyasr_loaded": True, "tinyasr_model": "en-ru-uk.tzf"},
+    )
+    assert rc == 0
+    assert rec["awvision"]["status"] == "updated"
+    assert rec["awvision"]["model"] == "aithercore-14b-omni"
+    assert "awvision/config.json" in rec["changed_files"]
+    assert rec["vision_tinyasr"]["tinyasr"]["tinyasr_available"] is True
+    assert rec["vision_tinyasr"]["tinyasr"]["tinyasr_model"] == "en-ru-uk.tzf"
+    assert json.loads(cfg_p.read_text(encoding="utf-8"))["model"] == "aithercore-14b-omni"
+
+
+
+
 
 
 

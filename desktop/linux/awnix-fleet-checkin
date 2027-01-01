@@ -5990,6 +5990,348 @@ def check_awzeal_posture(
     }
 
 
+def _parse_kv_env_file(path: Path) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                out[k] = v
+    except OSError:
+        return out
+    return out
+
+
+def _probe_vision_endpoint_live(base_url: str, timeout_s: float = 1.2) -> Optional[Dict[str, Any]]:
+    """Probe an OpenAI/awzeal base URL for live vision/mmproj capability and served models."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return None
+    health_ok = False
+    vision_ready = False
+    primary_model = ""
+    served_models: List[str] = []
+
+    try:
+        with urllib.request.urlopen(f"{base}/health", timeout=timeout_s) as resp:
+            if 200 <= resp.status < 300:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(doc, dict) and doc.get("status") in ("ok", "healthy", "ready", None):
+                    health_ok = True
+                    primary_model = str(doc.get("model") or "").strip()
+                    ef = (doc.get("scheduler") or {}).get("engine_features") or {}
+                    if (
+                        doc.get("vision")
+                        or doc.get("vision_ready")
+                        or doc.get("mmproj")
+                        or doc.get("mmproj_ready")
+                        or doc.get("mmproj_is_pixtral")
+                        or ef.get("vision_ready")
+                    ):
+                        vision_ready = True
+    except Exception:
+        pass
+
+    try:
+        with urllib.request.urlopen(f"{base}/v1/models", timeout=timeout_s) as resp:
+            if 200 <= resp.status < 300:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+                data = doc.get("data") if isinstance(doc, dict) else []
+                for item in data or []:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    served_models.append(mid)
+                    caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+                    mods = item.get("input_modalities") if isinstance(item.get("input_modalities"), list) else []
+                    if caps.get("vision") or any(str(m).lower() == "image" for m in mods):
+                        vision_ready = True
+                if not primary_model:
+                    for mid in served_models:
+                        low = mid.lower()
+                        if low != "default" and "embed" not in low:
+                            primary_model = mid
+                            break
+                    if not primary_model and served_models:
+                        primary_model = served_models[0]
+                if served_models:
+                    health_ok = True
+    except Exception:
+        pass
+
+    if not health_ok:
+        return None
+    if primary_model and primary_model not in served_models:
+        served_models.insert(0, primary_model)
+    return {
+        "endpoint": base,
+        "model": primary_model,
+        "models": served_models,
+        "vision_ready": vision_ready,
+    }
+
+
+def sync_awvision_config(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    allow_live_probe: bool = True,
+    probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+) -> Dict[str, Any]:
+    """Keep ``~/.config/awvision/config.json`` aligned with the node's live vision endpoint/model.
+
+    Prevents stale/retired model pins (e.g. ``aitherzeal-35b-5070`` on nodes upgraded to
+    ``aithercore-14b-omni``) while preserving any node's active live model (including nodes
+    that genuinely still serve ``aitherzeal-35b-5070``) and any extra keys such as ``ca_bundle``
+    or ``api_key_file``.
+    """
+    cfg_path = home / ".config" / "awvision" / "config.json"
+    existing = _read_json_dict(cfg_path)
+    prev_ep = str(existing.get("endpoint") or "").strip().rstrip("/")
+    prev_model = str(existing.get("model") or "").strip()
+
+    if probe_fn is None and not allow_live_probe:
+        return {
+            "status": "skipped_non_live",
+            "changed": False,
+            "path": str(cfg_path),
+            "endpoint": prev_ep,
+            "model": prev_model,
+            "prev_endpoint": prev_ep,
+            "prev_model": prev_model,
+            "vision_ready": False,
+            "source": "existing",
+        }
+
+    resolved_env = _parse_kv_env_file(home / ".aither" / "awsh-llm-resolved.env")
+    mesh_env = _parse_kv_env_file(home / ".config" / "awnix" / "mesh.env")
+
+    candidates: List[Tuple[str, str]] = []
+    seen_eps: set[str] = set()
+
+    def _add_cand(url: str, source: str) -> None:
+        clean = str(url or "").strip().rstrip("/")
+        if clean and clean not in seen_eps:
+            seen_eps.add(clean)
+            candidates.append((clean, source))
+
+    if resolved_env.get("AWVISION_URL"):
+        _add_cand(resolved_env["AWVISION_URL"], "resolved_env")
+    _add_cand("http://127.0.0.1:10000", "local_10000")
+    _add_cand("http://127.0.0.1:8124", "local_8124")
+    _add_cand("http://127.0.0.1:8098", "local_8098")
+    if prev_ep:
+        _add_cand(prev_ep, "existing_config")
+    spark_host = mesh_env.get("AWNIX_SPARK_HOST", "").strip()
+    if spark_host:
+        _add_cand(f"http://{spark_host}:8124", "mesh_spark")
+    host_5090 = mesh_env.get("AWNIX_5090_HOST", "").strip()
+    if host_5090:
+        _add_cand(f"http://{host_5090}:8098", "mesh_5090")
+
+    prober = probe_fn if probe_fn is not None else _probe_vision_endpoint_live
+    chosen: Optional[Dict[str, Any]] = None
+    chosen_source = ""
+    for cand_url, src in candidates:
+        info = prober(cand_url)
+        if not isinstance(info, dict):
+            continue
+        model = str(info.get("model") or "").strip()
+        if info.get("vision_ready") and model:
+            chosen = info
+            chosen_source = src
+            break
+
+    if chosen is None:
+        return {
+            "status": "no_live_vision_endpoint",
+            "changed": False,
+            "path": str(cfg_path),
+            "endpoint": prev_ep,
+            "model": prev_model,
+            "prev_endpoint": prev_ep,
+            "prev_model": prev_model,
+            "vision_ready": False,
+            "source": "existing",
+        }
+
+    live_ep = str(chosen.get("endpoint") or "").strip().rstrip("/")
+    live_model = str(chosen.get("model") or "").strip()
+    served_models = [str(m).strip() for m in (chosen.get("models") or []) if str(m).strip()]
+    if live_model and live_model not in served_models:
+        served_models.insert(0, live_model)
+
+    # Keep the existing model if the endpoint matches and the model is genuinely served there.
+    target_model = prev_model if (prev_ep == live_ep and prev_model and prev_model in served_models) else live_model
+    changed = (prev_ep != live_ep) or (prev_model != target_model) or (not cfg_path.is_file())
+    if changed and not dry_run:
+        updated = dict(existing)
+        updated["endpoint"] = live_ep
+        updated["model"] = target_model
+        _atomic_write_json(cfg_path, updated, mode=0o600)
+
+    return {
+        "status": "updated" if changed else "in_sync",
+        "changed": changed,
+        "path": str(cfg_path),
+        "endpoint": live_ep,
+        "model": target_model,
+        "prev_endpoint": prev_ep,
+        "prev_model": prev_model,
+        "vision_ready": True,
+        "source": chosen_source,
+    }
+
+
+def _detect_elf_arch(path: Path) -> str:
+    """Return ``x86_64`` / ``aarch64`` / ``unknown`` from an ELF binary header (empty if absent)."""
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(20)
+        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+            return "unknown"
+        endian = "<" if hdr[5] == 1 else ">"
+        e_machine = struct.unpack(f"{endian}H", hdr[18:20])[0]
+        if e_machine == 62:
+            return "x86_64"
+        if e_machine == 183:
+            return "aarch64"
+        return f"elf_{e_machine}"
+    except OSError:
+        return "unknown"
+
+
+def _probe_stt_health_live(url: str, timeout_s: float = 1.0) -> Optional[Dict[str, Any]]:
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+            if 200 <= resp.status < 300:
+                doc = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(doc, dict) and "tinyasr_available" in doc:
+                    return doc
+    except Exception:
+        pass
+    return None
+
+
+def check_vision_and_tinyasr_health(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    allow_live_probe: bool = True,
+    monorepo_dir: Optional[Path] = None,
+    stt_probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    host_arch: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Ensure ``pack:vision`` when a local source exists and report ``pack:vision`` + TinyASR health."""
+    pack_dir = home / ".aither" / "packs" / "vision"
+    tools_py = pack_dir / "tools.py"
+    ensured = False
+
+    if not tools_py.is_file():
+        src_candidates: List[Path] = []
+        if monorepo_dir is not None:
+            src_candidates.append(Path(monorepo_dir) / "AitherOS" / "Library" / "packs" / "vision")
+        if allow_live_probe:
+            src_candidates.append(home / "dev" / "AitherOS" / "AitherOS" / "Library" / "packs" / "vision")
+        for src_dir in src_candidates:
+            if (src_dir / "tools.py").is_file():
+                if not dry_run:
+                    pack_dir.mkdir(parents=True, exist_ok=True)
+                    for item in sorted(src_dir.iterdir()):
+                        if item.is_file() and item.name != ".DS_Store":
+                            _atomic_write_bytes(pack_dir / item.name, item.read_bytes(), mode=0o644)
+                ensured = True
+                break
+
+    pack_present = tools_py.is_file() or (ensured and dry_run)
+    tools_text = ""
+    tools_sha = ""
+    if tools_py.is_file():
+        try:
+            raw = tools_py.read_bytes()
+            tools_sha = _sha256(raw)[:12]
+            tools_text = raw.decode("utf-8", errors="replace")
+        except OSError:
+            pass
+
+    pack_vision_info = {
+        "present": pack_present,
+        "ensured": ensured,
+        "has_screen_state": "def screen_state(" in tools_text,
+        "has_screen_find_element": "def screen_find_element(" in tools_text,
+        "path": str(pack_dir),
+        "sha256": tools_sha,
+    }
+
+    arch = str(host_arch or platform.machine() or "").strip()
+    tinyasr_dir = home / ".local" / "share" / "awnix" / "voice" / "tinyasr"
+    lib_path = tinyasr_dir / "libtinyasr.so"
+    vad_path = tinyasr_dir / "silero_vad.onnx"
+    lib_present = lib_path.is_file()
+    lib_arch = _detect_elf_arch(lib_path) if lib_present else ""
+    lib_arch_match = bool(lib_present and lib_arch == arch)
+    vad_present = vad_path.is_file()
+    tzf_models = sorted(p.name for p in tinyasr_dir.glob("*.tzf")) if tinyasr_dir.is_dir() else []
+    artifacts_ready = bool(lib_present and lib_arch_match and vad_present and tzf_models)
+
+    stt_port = (os.environ.get("AWNIX_STT_PORT") or "").strip()
+    if not stt_port:
+        env_d = _parse_kv_env_file(home / ".config" / "environment.d" / "61-awnix-stt-port.conf")
+        stt_port = env_d.get("AWNIX_STT_PORT", "").strip() or "10004"
+    stt_url = f"http://127.0.0.1:{stt_port}/health"
+
+    stt_checked = False
+    tinyasr_available: Optional[bool] = None
+    tinyasr_loaded: Optional[bool] = None
+    tinyasr_model = ""
+    if stt_probe_fn is not None or allow_live_probe:
+        stt_checked = True
+        probe_res = stt_probe_fn(stt_url) if stt_probe_fn is not None else _probe_stt_health_live(stt_url)
+        if isinstance(probe_res, dict) and "tinyasr_available" in probe_res:
+            tinyasr_available = bool(probe_res.get("tinyasr_available"))
+            tinyasr_loaded = bool(probe_res.get("tinyasr_loaded"))
+            tinyasr_model = str(probe_res.get("tinyasr_model") or "").strip()
+
+    tinyasr_info = {
+        "arch": arch,
+        "dir": str(tinyasr_dir),
+        "lib_present": lib_present,
+        "lib_arch": lib_arch,
+        "lib_arch_match": lib_arch_match,
+        "vad_present": vad_present,
+        "models": tzf_models,
+        "artifacts_ready": artifacts_ready,
+        "stt_url": stt_url,
+        "stt_health_checked": stt_checked,
+        "tinyasr_available": tinyasr_available,
+        "tinyasr_loaded": tinyasr_loaded,
+        "tinyasr_model": tinyasr_model,
+    }
+
+    overall = "ok"
+    if not pack_present or (lib_present and not lib_arch_match):
+        overall = "degraded"
+    elif tinyasr_available is False and artifacts_ready:
+        overall = "degraded"
+
+    return {
+        "status": overall,
+        "pack_vision": pack_vision_info,
+        "tinyasr": tinyasr_info,
+    }
+
+
 def _parse_bootc_status(raw_json: str) -> Dict[str, Any]:
     try:
         doc = json.loads(raw_json)
@@ -7902,6 +8244,8 @@ def run_checkin(
     desk_restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
     desk_verify_fn: Optional[Callable[[Path], bool]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
+    vision_probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    stt_probe_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     hypr_version: Optional[Tuple[int, int, int]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Execute one idempotent pull-and-converge checkin pass.
@@ -8955,6 +9299,24 @@ def run_checkin(
         dry_run=dry_run,
         probe_fn=awzeal_probe_fn,
     )
+    awvision_sync = sync_awvision_config(
+        h,
+        dry_run=dry_run,
+        allow_live_probe=is_live_home,
+        probe_fn=vision_probe_fn,
+    )
+    if awvision_sync.get("changed"):
+        changed_files.append("awvision/config.json")
+    mono_dir_raw = str(cfg.get("monorepo_dir") or "").strip()
+    vision_tinyasr_health = check_vision_and_tinyasr_health(
+        h,
+        dry_run=dry_run,
+        allow_live_probe=is_live_home,
+        monorepo_dir=Path(mono_dir_raw).expanduser() if mono_dir_raw else None,
+        stt_probe_fn=stt_probe_fn,
+    )
+    if vision_tinyasr_health.get("pack_vision", {}).get("ensured"):
+        changed_files.append("packs/vision")
     bootc_lane = check_bootc_lane(
         cfg,
         dry_run=dry_run,
@@ -9049,6 +9411,8 @@ def run_checkin(
         "packs": packs_sync,
         "skills": skills_sync,
         "awzeal": awzeal_posture,
+        "awvision": awvision_sync,
+        "vision_tinyasr": vision_tinyasr_health,
         "bootc": bootc_lane,
         "os_tier_posture": os_tier_posture,
         "awzeal_loras": lora_sync,
