@@ -143,8 +143,13 @@ function esc(s) {
   })[c]);
 }
 
+const TOPO_KEYS = Object.keys(TOPOLOGIES);
+let activeTopoKey = "supernode";
+
 function selectTopology(key) {
-  const t = TOPOLOGIES[key] || TOPOLOGIES.supernode;
+  const safeKey = TOPOLOGIES[key] ? key : "supernode";
+  activeTopoKey = safeKey;
+  const t = TOPOLOGIES[safeKey];
   document.querySelectorAll("[data-topo]").forEach((btn) => {
     const on = btn.dataset.topo === key;
     btn.classList.toggle("is-active", on);
@@ -390,6 +395,92 @@ if (typeof window !== "undefined" && window.hearthNative) {
       if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
     }
   }, true);
+}
+
+function handleHpcGesture(detail) {
+  const d = (detail && typeof detail === "object") ? detail : {};
+  let extra = {};
+  if (d.payload && typeof d.payload === "object") extra = d.payload;
+  else if (typeof d.arg === "string" && d.arg.trim().startsWith("{")) {
+    try { extra = JSON.parse(d.arg.trim()) || {}; } catch (_) {}
+  }
+  const action = String(d.action || extra.action || "").trim().toLowerCase();
+  const scale = d.scale !== undefined ? d.scale : extra.scale;
+  if (!action) return { handled: false, action: "" };
+
+  const dismissModal = () => {
+    const awnixModal = document.querySelector("#awnix-modal");
+    if (awnixModal && awnixModal.style && awnixModal.style.display && awnixModal.style.display !== "none") {
+      const cancelBtn = awnixModal.querySelector("#awnix-modal-cancel");
+      if (cancelBtn && typeof cancelBtn.click === "function") cancelBtn.click();
+      awnixModal.style.display = "none";
+      return "awnix-modal";
+    }
+    const dlg = document.querySelector('[role="dialog"]:not([hidden])');
+    if (dlg) {
+      dlg.hidden = true;
+      return "dialog";
+    }
+    return "";
+  };
+
+  if (action === "cycle_next" || action === "cycle_prev") {
+    const delta = action === "cycle_prev" ? -1 : 1;
+    const idx = Math.max(0, TOPO_KEYS.indexOf(activeTopoKey));
+    const nextKey = TOPO_KEYS[(idx + delta + TOPO_KEYS.length) % TOPO_KEYS.length];
+    activeTopoKey = nextKey;
+    selectTopology(nextKey);
+    return { handled: true, action, topology: nextKey };
+  }
+  if (action === "3f_down") {
+    const dismissed = dismissModal();
+    if (dismissed) return { handled: true, action, target: dismissed, state: "dismissed" };
+    if (typeof window.scrollBy === "function") {
+      window.scrollBy({ top: Math.round((window.innerHeight || 800) * 0.65), behavior: "smooth" });
+    }
+    return { handled: true, action, state: "scrolled_down" };
+  }
+  if (action === "3f_up") {
+    if (typeof window.scrollTo === "function") {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+    return { handled: true, action, state: "scrolled_top" };
+  }
+  if (action === "close") {
+    const dismissed = dismissModal();
+    if (dismissed) return { handled: true, action, target: dismissed, state: "closed" };
+    if (typeof window !== "undefined" && window.hearthNative) {
+      window.location.href = "./desktop";
+      return { handled: true, action, state: "navigated_desktop" };
+    }
+    return { handled: false, action };
+  }
+  if (action === "pinch_scale") {
+    const f = Number(scale);
+    if (Number.isFinite(f) && f > 0) {
+      const nextNodes = Math.max(1, Math.min(64, Math.round(estState.nodes * f)));
+      estState.nodes = nextNodes;
+      if (nodesSlider) nodesSlider.value = String(nextNodes);
+      updateEstimator();
+      return { handled: true, action, nodes: nextNodes };
+    }
+    return { handled: false, action };
+  }
+  return { handled: false, action };
+}
+
+if (typeof window !== "undefined") {
+  window.__hpcHandleGesture = handleHpcGesture;
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("hearth:cmd", (ev) => {
+      const detail = (ev && ev.detail) || {};
+      if (String(detail.cmd || "").toLowerCase() === "gesture") {
+        handleHpcGesture(detail);
+      }
+    });
+    window.addEventListener("uprize:gesture", (ev) => handleHpcGesture((ev && ev.detail) || {}));
+    window.addEventListener("hearth:gesture", (ev) => handleHpcGesture((ev && ev.detail) || {}));
+  }
 }
 
 selectTopology("supernode");

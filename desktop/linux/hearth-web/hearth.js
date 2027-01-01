@@ -1929,7 +1929,7 @@
     let origTop = 0;
 
     handleEl.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button") || state.expandedCardId === card.id) return;
+      if (e.button !== 0 || (e.pointerType === "touch" && !e.isPrimary) || e.target.closest("button") || state.expandedCardId === card.id) return;
       dragging = true;
       startX = e.clientX;
       startY = e.clientY;
@@ -6589,8 +6589,10 @@
   // --- Unified In-OS Window Manager (HomeOS Personal + AitherOS Dev & Platform) ---
   const inOsWmState = {
     openOrder: [],
+    minimizedOrder: [],
     minimized: {},
     maximized: {},
+    snapped: {},
     bounds: {},
     zOrder: {},
     ownerShell: {},
@@ -6834,6 +6836,13 @@
     if (!winEl || !dom.inOsWmWindows) return;
     const isMax = Boolean(inOsWmState.maximized[winId]);
     winEl.classList.toggle("is-maximized", isMax);
+    if (isMax) {
+      winEl.removeAttribute("data-win-snap");
+    } else if (inOsWmState.snapped[winId]) {
+      winEl.setAttribute("data-win-snap", inOsWmState.snapped[winId]);
+    } else {
+      winEl.removeAttribute("data-win-snap");
+    }
     const maxBtn = winEl.querySelector("[data-win-max]");
     if (maxBtn) {
       maxBtn.textContent = isMax ? "❐" : "□";
@@ -6884,6 +6893,7 @@
     inOsWmState.zCounter += 1;
     inOsWmState.zOrder[winId] = inOsWmState.zCounter;
     inOsWmState.minimized[winId] = false;
+    inOsWmState.minimizedOrder = inOsWmState.minimizedOrder.filter((id) => id !== winId);
     inOsWmState.activeId = winId;
     syncInOsWmVisibility();
   }
@@ -6891,6 +6901,7 @@
   function toggleMaximizeInOsWindow(winId) {
     if (!winId || !inOsWmState.openOrder.includes(winId)) return;
     inOsWmState.maximized[winId] = !inOsWmState.maximized[winId];
+    delete inOsWmState.snapped[winId];
     if (!inOsWmState.maximized[winId] && !inOsWmState.bounds[winId] && dom.inOsWmWindows) {
       const r = dom.inOsWmWindows.getBoundingClientRect();
       const stageW = Math.max(360, Math.round(r.width || window.innerWidth - 32));
@@ -6918,10 +6929,12 @@
         toggleMaximizeInOsWindow(winId);
       });
       head.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || ev.target.closest("button")) return;
+        if (ev.button !== 0 || (ev.pointerType === "touch" && !ev.isPrimary) || ev.target.closest("button")) return;
         if (inOsWmState.maximized[winId]) return;
         if (!dom.inOsWmWindows) return;
         focusInOsWindow(winId);
+        delete inOsWmState.snapped[winId];
+        winEl.removeAttribute("data-win-snap");
         const stageRect = dom.inOsWmWindows.getBoundingClientRect();
         const cur = inOsWmState.bounds[winId] || {
           left: winEl.offsetLeft,
@@ -6960,9 +6973,11 @@
     const grip = winEl.querySelector("[data-win-resize]");
     if (grip) {
       grip.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0 || inOsWmState.maximized[winId] || !dom.inOsWmWindows) return;
+        if (ev.button !== 0 || (ev.pointerType === "touch" && !ev.isPrimary) || inOsWmState.maximized[winId] || !dom.inOsWmWindows) return;
         ev.stopPropagation();
         focusInOsWindow(winId);
+        delete inOsWmState.snapped[winId];
+        winEl.removeAttribute("data-win-snap");
         const stageRect = dom.inOsWmWindows.getBoundingClientRect();
         const cur = inOsWmState.bounds[winId] || {
           left: winEl.offsetLeft,
@@ -6975,6 +6990,7 @@
         const startY = ev.clientY;
         const origW = cur.width;
         const origH = cur.height;
+        winEl.classList.add("is-resizing");
         try { grip.setPointerCapture(ev.pointerId); } catch (_) {}
         const onMove = (mv) => {
           const maxW = Math.max(320, Math.round(stageRect.width - cur.left));
@@ -6987,6 +7003,7 @@
           winEl.style.height = `${nh}px`;
         };
         const onUp = () => {
+          winEl.classList.remove("is-resizing");
           grip.removeEventListener("pointermove", onMove);
           grip.removeEventListener("pointerup", onUp);
           grip.removeEventListener("pointercancel", onUp);
@@ -7349,7 +7366,11 @@
   function minimizeInOsWindow(winId) {
     if (!winId || !inOsWmState.openOrder.includes(winId)) return;
     inOsWmState.minimized[winId] = true;
-    const remaining = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
+    inOsWmState.minimizedOrder = inOsWmState.minimizedOrder.filter((id) => id !== winId);
+    inOsWmState.minimizedOrder.push(winId);
+    const remaining = inOsWmState.openOrder
+      .filter((id) => isWinInCurrentShell(id) && !inOsWmState.minimized[id])
+      .sort((a, b) => (inOsWmState.zOrder[a] || 0) - (inOsWmState.zOrder[b] || 0));
     inOsWmState.activeId = remaining[remaining.length - 1] || "";
     syncInOsWmVisibility();
   }
@@ -7361,8 +7382,10 @@
       inOsWmState.activeAudio = null;
     }
     inOsWmState.openOrder = inOsWmState.openOrder.filter((id) => id !== winId);
+    inOsWmState.minimizedOrder = inOsWmState.minimizedOrder.filter((id) => id !== winId);
     delete inOsWmState.minimized[winId];
     delete inOsWmState.maximized[winId];
+    delete inOsWmState.snapped[winId];
     delete inOsWmState.bounds[winId];
     delete inOsWmState.zOrder[winId];
     inOsWmState.historyStack = inOsWmState.historyStack.filter((id) => id !== winId);
@@ -7370,7 +7393,9 @@
       const el = dom.inOsWmWindows.querySelector(`[data-hearth-window="${CSS.escape(winId)}"]`);
       if (el) el.remove();
     }
-    const remaining = inOsWmState.openOrder.filter((id) => !inOsWmState.minimized[id]);
+    const remaining = inOsWmState.openOrder
+      .filter((id) => isWinInCurrentShell(id) && !inOsWmState.minimized[id])
+      .sort((a, b) => (inOsWmState.zOrder[a] || 0) - (inOsWmState.zOrder[b] || 0));
     inOsWmState.activeId = remaining[remaining.length - 1] || "";
     syncInOsWmVisibility();
   }
@@ -7403,6 +7428,7 @@
       inOsWmState.ownerShell[winId] = activeWmShell();
     }
     inOsWmState.minimized[winId] = false;
+    inOsWmState.minimizedOrder = inOsWmState.minimizedOrder.filter((id) => id !== winId);
     inOsWmState.zCounter += 1;
     inOsWmState.zOrder[winId] = inOsWmState.zCounter;
     inOsWmState.activeId = winId;
@@ -10049,12 +10075,403 @@
     }
   });
 
+  // ── Universal Touchpad & LayerShell Gesture Bridge (HomeOS / Hearth & AitherOS) ──
+  // Handles all 8 canonical actions dispatched from awnix-gestures -> awnix-hearth-desktop
+  // via CustomEvent('hearth:cmd', { detail: { cmd: 'gesture', arg: '', action, scale, dir } })
+  // (plus direct 'uprize:gesture' / 'hearth:gesture' events).
+  const HEARTH_GESTURE_ALIASES = {
+    "3f_down": "3f_down",
+    "3f-down": "3f_down",
+    "minimize": "3f_down",
+    "unmaximize": "3f_down",
+    "3f_up": "3f_up",
+    "3f-up": "3f_up",
+    "maximize": "3f_up",
+    "restore": "3f_up",
+    "close": "close",
+    "dismiss": "close",
+    "snap_left": "snap_left",
+    "snap-left": "snap_left",
+    "snap_l": "snap_left",
+    "snap_right": "snap_right",
+    "snap-right": "snap_right",
+    "snap_r": "snap_right",
+    "cycle_next": "cycle_next",
+    "cycle-next": "cycle_next",
+    "next": "cycle_next",
+    "cycle_prev": "cycle_prev",
+    "cycle-prev": "cycle_prev",
+    "prev": "cycle_prev",
+    "previous": "cycle_prev",
+    "pinch_scale": "pinch_scale",
+    "pinch-scale": "pinch_scale",
+    "pinch": "pinch_scale",
+    "scale": "pinch_scale",
+  };
+
+  function getInOsStageSize() {
+    const r = dom.inOsWmWindows && typeof dom.inOsWmWindows.getBoundingClientRect === "function"
+      ? dom.inOsWmWindows.getBoundingClientRect()
+      : null;
+    const width = Math.max(360, Math.round((r && r.width) || (window.innerWidth || 1280) - 32));
+    const height = Math.max(240, Math.round((r && r.height) || (window.innerHeight || 800) - 180));
+    return { width, height };
+  }
+
+  function getOrderedVisibleInOsWindowIds() {
+    return inOsWmState.openOrder
+      .filter((id) => isWinInCurrentShell(id) && !inOsWmState.minimized[id])
+      .sort((a, b) => (inOsWmState.zOrder[a] || 0) - (inOsWmState.zOrder[b] || 0));
+  }
+
+  function getTopmostVisibleInOsWindowId() {
+    const visible = getOrderedVisibleInOsWindowIds();
+    if (!visible.length) return "";
+    if (inOsWmState.activeId && visible.includes(inOsWmState.activeId)) {
+      return inOsWmState.activeId;
+    }
+    return visible[visible.length - 1] || "";
+  }
+
+  function getMostRecentlyMinimizedInOsWindowId() {
+    for (let i = inOsWmState.minimizedOrder.length - 1; i >= 0; i -= 1) {
+      const id = inOsWmState.minimizedOrder[i];
+      if (inOsWmState.openOrder.includes(id) && isWinInCurrentShell(id) && inOsWmState.minimized[id]) {
+        return id;
+      }
+    }
+    for (let i = inOsWmState.openOrder.length - 1; i >= 0; i -= 1) {
+      const id = inOsWmState.openOrder[i];
+      if (isWinInCurrentShell(id) && inOsWmState.minimized[id]) {
+        return id;
+      }
+    }
+    return "";
+  }
+
+  function dismissTopOverlayOrDrawer() {
+    if (ctxMenuEl && !ctxMenuEl.hidden) {
+      closeDesktopContextMenu();
+      return "context-menu";
+    }
+    if (dom.spotlightOverlay && !dom.spotlightOverlay.hidden) {
+      closeSpotlight();
+      return "spotlight";
+    }
+    if (dom.macosControlPopover && !dom.macosControlPopover.hidden) {
+      toggleControlCenter(false);
+      return "control-center";
+    }
+    if (dom.adaptivePopover && !dom.adaptivePopover.hidden) {
+      dom.adaptivePopover.hidden = true;
+      return "adaptive-popover";
+    }
+    const studyModal = document.querySelector(".hearth-fallback-modal-backdrop");
+    if (studyModal) {
+      const cancelBtn = studyModal.querySelector(".hearth-fallback-modal-btn:not(.primary)");
+      if (cancelBtn && typeof cancelBtn.click === "function") cancelBtn.click();
+      else studyModal.remove();
+      return "study-modal";
+    }
+    const awnixModal = document.querySelector("#awnix-modal");
+    if (awnixModal && awnixModal.style && awnixModal.style.display && awnixModal.style.display !== "none") {
+      const cancelBtn = awnixModal.querySelector("#awnix-modal-cancel");
+      if (cancelBtn && typeof cancelBtn.click === "function") cancelBtn.click();
+      awnixModal.style.display = "none";
+      return "awnix-modal";
+    }
+    if (dom.hearthModalHost && !dom.hearthModalHost.hidden) {
+      closeHearthModal();
+      return "hearth-modal";
+    }
+    if (dom.homeosPanel && !dom.homeosPanel.hidden) {
+      dom.homeosPanel.hidden = true;
+      return "homeos-panel";
+    }
+    if (dom.extDrawer && !dom.extDrawer.hidden) {
+      closeExtensionsDrawer();
+      return "extensions-drawer";
+    }
+    if (dom.brainDrawer && !dom.brainDrawer.hidden) {
+      closeBrainDrawer();
+      return "brain-drawer";
+    }
+    if (dom.localPopover && !dom.localPopover.hidden) {
+      togglePopover(false);
+      return "local-popover";
+    }
+    return "";
+  }
+
+  function ensureFloatingBoundsForWindow(winId) {
+    const { width: stageW, height: stageH } = getInOsStageSize();
+    const cur = inOsWmState.bounds[winId];
+    if (cur && Number.isFinite(cur.width) && Number.isFinite(cur.height)) {
+      return {
+        left: clamp(Math.round(cur.left || 0), 0, Math.max(0, stageW - 320)),
+        top: clamp(Math.round(cur.top || 0), 0, Math.max(0, stageH - 220)),
+        width: clamp(Math.round(cur.width), 320, stageW),
+        height: clamp(Math.round(cur.height), 220, stageH),
+      };
+    }
+    const w = Math.min(920, Math.max(360, Math.round(stageW * 0.82)));
+    const h = Math.min(620, Math.max(260, Math.round(stageH * 0.84)));
+    return {
+      left: Math.max(0, Math.round((stageW - w) * 0.5)),
+      top: Math.max(0, Math.round((stageH - h) * 0.4)),
+      width: w,
+      height: h,
+    };
+  }
+
+  function snapInOsWindow(winId, side) {
+    if (!winId || !inOsWmState.openOrder.includes(winId)) return null;
+    const { width: stageW, height: stageH } = getInOsStageSize();
+    const gap = stageW > 720 ? 8 : 0;
+    const halfW = Math.min(stageW, Math.max(320, Math.floor((stageW - gap) / 2)));
+    const left = side === "right" ? Math.max(0, stageW - halfW) : 0;
+    const bounds = { left, top: 0, width: halfW, height: stageH };
+    inOsWmState.maximized[winId] = false;
+    inOsWmState.snapped[winId] = side === "right" ? "right" : "left";
+    inOsWmState.bounds[winId] = bounds;
+    focusInOsWindow(winId);
+    return bounds;
+  }
+
+  function pinchScaleInOsWindow(winId, rawScale, rawDir) {
+    if (!winId || !inOsWmState.openOrder.includes(winId)) return null;
+    const dir = String(rawDir || "").trim().toLowerCase();
+    let factor = Number(rawScale);
+    if (!Number.isFinite(factor) || factor <= 0) {
+      if (dir === "out" || dir === "up" || dir === "expand") factor = 1.15;
+      else if (dir === "in" || dir === "down" || dir === "shrink") factor = 0.85;
+      else factor = 1.0;
+    }
+    factor = clamp(factor, 0.4, 2.5);
+    const { width: stageW, height: stageH } = getInOsStageSize();
+
+    let base;
+    if (inOsWmState.maximized[winId]) {
+      if (factor >= 0.98) {
+        focusInOsWindow(winId);
+        return { left: 0, top: 0, width: stageW, height: stageH, maximized: true };
+      }
+      inOsWmState.maximized[winId] = false;
+      base = { left: 0, top: 0, width: stageW, height: stageH };
+    } else {
+      base = ensureFloatingBoundsForWindow(winId);
+    }
+
+    const cx = base.left + base.width * 0.5;
+    const cy = base.top + base.height * 0.5;
+    const nextW = clamp(Math.round(base.width * factor), Math.min(320, stageW), stageW);
+    const nextH = clamp(Math.round(base.height * factor), Math.min(220, stageH), stageH);
+    const nextL = clamp(Math.round(cx - nextW * 0.5), 0, Math.max(0, stageW - nextW));
+    const nextT = clamp(Math.round(cy - nextH * 0.5), 0, Math.max(0, stageH - nextH));
+    const bounds = { left: nextL, top: nextT, width: nextW, height: nextH };
+    delete inOsWmState.snapped[winId];
+    inOsWmState.bounds[winId] = bounds;
+    focusInOsWindow(winId);
+    return bounds;
+  }
+
+  function cycleInOsWindows(step) {
+    const delta = step < 0 ? -1 : 1;
+    const visibleStable = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id) && !inOsWmState.minimized[id]);
+    const allShellOpen = inOsWmState.openOrder.filter((id) => isWinInCurrentShell(id));
+    const pool = visibleStable.length >= 2 ? visibleStable : allShellOpen;
+    if (pool.length > 0) {
+      const cur = getTopmostVisibleInOsWindowId();
+      const idx = cur ? pool.indexOf(cur) : -1;
+      const nextIdx = idx < 0
+        ? (delta > 0 ? 0 : pool.length - 1)
+        : (idx + delta + pool.length) % pool.length;
+      const nextId = pool[nextIdx];
+      focusInOsWindow(nextId);
+      return { target: "window", winId: nextId };
+    }
+    if (state.expandedCardId && Array.isArray(state.cards) && state.cards.length > 1) {
+      const idx = state.cards.findIndex((c) => c.id === state.expandedCardId);
+      if (idx >= 0) {
+        const nextCard = state.cards[(idx + delta + state.cards.length) % state.cards.length];
+        if (nextCard) {
+          state.expandedCardId = nextCard.id;
+          state.focusedCardId = nextCard.id;
+          applyExpandedCardState();
+          renderLeftRail();
+          return { target: "card", cardId: nextCard.id };
+        }
+      }
+    }
+    return null;
+  }
+
+  function parseHearthGestureDetail(detail) {
+    const d = (detail && typeof detail === "object") ? detail : {};
+    let extra = {};
+    if (d.payload && typeof d.payload === "object") {
+      extra = d.payload;
+    } else if (d.gesture && typeof d.gesture === "object") {
+      extra = d.gesture;
+    } else if (typeof d.arg === "string" && d.arg.trim()) {
+      const rawArg = d.arg.trim();
+      if (rawArg.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(rawArg);
+          if (parsed && typeof parsed === "object") extra = parsed;
+        } catch (_) {}
+      } else {
+        extra = { action: rawArg };
+      }
+    }
+    const rawAction = String(d.action || extra.action || "").trim().toLowerCase();
+    const action = HEARTH_GESTURE_ALIASES[rawAction] || rawAction;
+    const scale = d.scale !== undefined ? d.scale : extra.scale;
+    const dir = d.dir !== undefined ? d.dir : extra.dir;
+    return { action, scale, dir };
+  }
+
+  function handleHearthGesture(detail) {
+    const { action, scale, dir } = parseHearthGestureDetail(detail);
+    if (!action) return { handled: false, action: "" };
+
+    if (action === "3f_down") {
+      const dismissed = dismissTopOverlayOrDrawer();
+      if (dismissed) return { handled: true, action, target: dismissed, state: "dismissed" };
+      const topId = getTopmostVisibleInOsWindowId();
+      if (topId) {
+        if (inOsWmState.maximized[topId]) {
+          inOsWmState.maximized[topId] = false;
+          delete inOsWmState.snapped[topId];
+          inOsWmState.bounds[topId] = ensureFloatingBoundsForWindow(topId);
+          focusInOsWindow(topId);
+          return { handled: true, action, target: "window", winId: topId, state: "unmaximized", bounds: { ...inOsWmState.bounds[topId] } };
+        }
+        minimizeInOsWindow(topId);
+        return { handled: true, action, target: "window", winId: topId, state: "minimized" };
+      }
+      if (state.expandedCardId) {
+        const cid = state.expandedCardId;
+        collapseExpandedCard();
+        return { handled: true, action, target: "card", cardId: cid, state: "collapsed" };
+      }
+      return { handled: false, action };
+    }
+
+    if (action === "3f_up") {
+      const topId = getTopmostVisibleInOsWindowId();
+      if (topId) {
+        inOsWmState.maximized[topId] = true;
+        delete inOsWmState.snapped[topId];
+        focusInOsWindow(topId);
+        return { handled: true, action, target: "window", winId: topId, state: "maximized" };
+      }
+      const minId = getMostRecentlyMinimizedInOsWindowId();
+      if (minId) {
+        focusInOsWindow(minId);
+        return { handled: true, action, target: "window", winId: minId, state: "restored" };
+      }
+      if (effectiveScene() === "cards" && !state.expandedCardId && Array.isArray(state.cards) && state.cards.length > 0) {
+        const targetCardId = (state.focusedCardId && state.cards.some((c) => c.id === state.focusedCardId))
+          ? state.focusedCardId
+          : state.cards[0].id;
+        expandCard(targetCardId);
+        return { handled: true, action, target: "card", cardId: targetCardId, state: "expanded" };
+      }
+      return { handled: false, action };
+    }
+
+    if (action === "close") {
+      const dismissed = dismissTopOverlayOrDrawer();
+      if (dismissed) return { handled: true, action, target: dismissed, state: "closed" };
+      const topId = getTopmostVisibleInOsWindowId();
+      if (topId) {
+        closeInOsWindow(topId);
+        return { handled: true, action, target: "window", winId: topId, state: "closed" };
+      }
+      if (state.expandedCardId) {
+        const cid = state.expandedCardId;
+        collapseExpandedCard();
+        return { handled: true, action, target: "card", cardId: cid, state: "collapsed" };
+      }
+      return { handled: false, action };
+    }
+
+    if (action === "snap_left" || action === "snap_right") {
+      const side = action === "snap_right" ? "right" : "left";
+      const topId = getTopmostVisibleInOsWindowId();
+      if (!topId) return { handled: false, action };
+      const bounds = snapInOsWindow(topId, side);
+      return { handled: Boolean(bounds), action, target: "window", winId: topId, state: `snapped_${side}`, bounds };
+    }
+
+    if (action === "cycle_next" || action === "cycle_prev") {
+      const cycled = cycleInOsWindows(action === "cycle_prev" ? -1 : 1);
+      if (!cycled) return { handled: false, action };
+      return { handled: true, action, ...cycled, state: "focused" };
+    }
+
+    if (action === "pinch_scale") {
+      const topId = getTopmostVisibleInOsWindowId();
+      if (!topId) return { handled: false, action };
+      const bounds = pinchScaleInOsWindow(topId, scale, dir);
+      return { handled: Boolean(bounds), action, target: "window", winId: topId, state: "scaled", bounds };
+    }
+
+    return { handled: false, action };
+  }
+
+  window.__hearthHandleGesture = handleHearthGesture;
+  window.__hearthGestureBridge = {
+    handle: handleHearthGesture,
+    listWindowIds: () => Object.keys(IN_OS_WINDOW_META),
+    openWindow: (id, opts) => openInOsWindow(id, opts),
+    openModal: (cfg) => openHearthModal(cfg),
+    openExtensions: (tab) => openExtensionsDrawer(tab),
+    openBrain: (tab) => openBrainDrawer(tab),
+    openSpotlight: () => openSpotlight(),
+    toggleControlCenter: (open) => toggleControlCenter(open),
+    togglePopover: (open) => togglePopover(open),
+    expandCard: (id) => {
+      if (id && !state.cards.some((c) => c.id === id)) {
+        state.cards.push({ id, title: id, kind: "custom", summary: "" });
+      }
+      state.scene = "cards";
+      expandCard(id);
+    },
+    setShell: (sh) => {
+      state.activeTheme = String(sh || "hearth").toLowerCase();
+      syncInOsWmVisibility();
+    },
+    getState: () => ({
+      activeShell: activeWmShell(),
+      activeId: inOsWmState.activeId,
+      openOrder: [...inOsWmState.openOrder],
+      minimizedOrder: [...inOsWmState.minimizedOrder],
+      minimized: { ...inOsWmState.minimized },
+      maximized: { ...inOsWmState.maximized },
+      snapped: { ...inOsWmState.snapped },
+      bounds: JSON.parse(JSON.stringify(inOsWmState.bounds)),
+      expandedCardId: state.expandedCardId,
+    }),
+  };
+  window.addEventListener("uprize:gesture", (ev) => {
+    handleHearthGesture((ev && ev.detail) || {});
+  });
+  window.addEventListener("hearth:gesture", (ev) => {
+    handleHearthGesture((ev && ev.detail) || {});
+  });
+
   // Control socket & live theme-watch bridge events from awnix-hearth-desktop
   window.addEventListener("hearth:cmd", (ev) => {
     const detail = (ev && ev.detail) || {};
     const cmd = String(detail.cmd || "").toLowerCase();
     if (detail.shell_profile) {
       applyShellProfile(detail.shell_profile);
+    }
+    if (cmd === "gesture") {
+      handleHearthGesture(detail);
+      return;
     }
     if (cmd === "scene" && detail.arg) {
       collapseExpandedCard();
