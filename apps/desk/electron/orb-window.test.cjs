@@ -3436,3 +3436,78 @@ test("isCursorOverSwarmMate keeps transparent swarm gaps click-through while cat
   // Center Aither spirit area (0, 0): not on any companion mate
   assert.equal(orbWindow.isCursorOverSwarmMate({ x: 1000, y: 1000 }, swarmRect, layout, 12), false);
 });
+
+test("clicking the fairy (dragStart -> dragEnd -> click) cleanly toggles Ask Aither closed instead of reopening it", async () => {
+  start();
+  const orb = orbWin();
+  // First click opens Ask Aither
+  await invoke("desk:orb-drag-start", orb);
+  const d1 = await invoke("desk:orb-drag-end", orb);
+  assert.equal(d1.click, true);
+  const c1 = await invoke("desk:orb-click", orb);
+  assert.equal(c1.visible, true);
+  assert.equal(bubbleWin().isVisible(), true);
+
+  // Second click MUST NOT hide Ask Aither in beginDrag() before toggleBubbleFromOrb() checks visibility
+  await invoke("desk:orb-drag-start", orb);
+  assert.equal(bubbleWin().isVisible(), true, "pointerdown before drag slop keeps Ask Aither visible");
+  const d2 = await invoke("desk:orb-drag-end", orb);
+  assert.equal(d2.click, true);
+  const c2 = await invoke("desk:orb-click", orb);
+  assert.equal(c2.ok, true);
+  assert.equal(bubbleWin().isVisible(), false, "second click cleanly dismisses Ask Aither");
+});
+
+test("unpinned Ask Aither self-heals stale (0,0) state, ignores hidden moved events, and opens beside the fairy cluster", async () => {
+  writeState({ visible: true, x: 750, y: 770, card: { pin: false, x: 0, y: 0, mode: "off" } });
+  start();
+  assert.equal(orbWindow.state().card.x, null, "stale unpinned (0,0) card.x is healed on load");
+  assert.equal(orbWindow.state().card.y, null, "stale unpinned (0,0) card.y is healed on load");
+
+  orbWindow.openBubble({ focus: true });
+  const bubble = bubbleWin();
+  const b = bubble.getBounds();
+  assert.equal(b.width, orbWindow.BUBBLE_SIZE.width);
+  assert.ok(b.width >= 500, `Ask Aither width (${b.width}) should be roomy and readable`);
+  assert.ok(b.x > 0 && b.y > 0, `Ask Aither should not jam into (0,0), got (${b.x}, ${b.y})`);
+
+  // A hidden window moved event at (0,0) must never poison state.card
+  bubble.hide();
+  bubble.setBounds({ x: 0, y: 0, width: b.width, height: b.height });
+  bubble.emit("moved");
+  await wait(240);
+  assert.equal(orbWindow.state().card.x, null);
+  assert.equal(orbWindow.state().card.y, null);
+
+  // Pure placement helper opens cleanly beside a swarm cluster without overlapping it
+  const area = { x: 0, y: 58, width: 2560, height: 1474 };
+  const cluster = { x: 690, y: 712, width: 192, height: 192 };
+  const placed = orbWindow.computeBubblePlacement(cluster, { width: 692, height: 360 }, area, 16);
+  assert.ok(placed.x >= cluster.x + cluster.width + 16, `expected right of cluster, got ${placed.x}`);
+  assert.ok(placed.y >= area.y, `must stay below Waybar inset (${area.y}), got ${placed.y}`);
+
+  // When cluster is on the right half, bubble opens toward the screen interior (left of cluster)
+  const rightCluster = { x: 2040, y: 1200, width: 192, height: 192 };
+  const placedLeft = orbWindow.computeBubblePlacement(rightCluster, { width: 692, height: 360 }, area, 16);
+  assert.ok(placedLeft.x + 692 <= rightCluster.x - 16, `expected left of right-side cluster, got ${placedLeft.x}`);
+  assert.ok(placedLeft.y + 360 <= area.y + area.height, "must stay above bottom dock inset");
+});
+
+test("isCursorOverOrbDisc protects center orb & top-right badge without shadowing inner-ring corners", () => {
+  const orbRect = { x: 562, y: 578, width: 53, height: 53 };
+  assert.equal(orbWindow.isCursorOverOrbDisc({ x: 588, y: 604 }, orbRect), true, "center orb disc");
+  assert.equal(orbWindow.isCursorOverOrbDisc({ x: 612, y: 582 }, orbRect), true, "top-right badge");
+  assert.equal(orbWindow.isCursorOverOrbDisc({ x: 562, y: 631 }, orbRect), false, "bottom-left transparent corner yields to inner swarm");
+  assert.equal(orbWindow.isCursorOverOrbDisc({ x: 615, y: 631 }, orbRect), false, "bottom-right transparent corner yields to inner swarm");
+});
+
+test("clicking a cardless companion fairy via desk:swarm-open-panel opens Ask Aither targeted at that fairy", async () => {
+  start();
+  orbWindow.setSwarmVisible(true);
+  orbWindow.setPresence([{ agent: "lyra", label: "Lyra", state: "working", title: "Researching" }]);
+  const swarm = orbWindow.swarmWindow();
+  assert.ok(swarm, "swarm window exists");
+  const r = await invoke("desk:swarm-open-panel", swarm, "lyra");
+  assert.equal(r.ok, true);
+  assert.equal(bubbleWin().isVisible(), true, "Ask Aither opens for cardless companion fairy");
+});

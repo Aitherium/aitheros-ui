@@ -64,6 +64,12 @@ test("a bad saved corner or position is forgotten, never trusted", () => {
   assert.equal(bad.corner, null);
   assert.equal(bad.x, null);
   assert.equal(bad.y, null);
+  // Regression: JSON round-trip of `{ x: null, y: null }` must stay null, never coerce via Number(null) === 0.
+  const nulled = stay.normalizeCard({ x: null, y: null, width: null, height: null });
+  assert.equal(nulled.x, null);
+  assert.equal(nulled.y, null);
+  assert.equal(nulled.width, stay.DEFAULT_WIDTH);
+  assert.equal(nulled.height, stay.DEFAULT_HEIGHT);
 });
 
 test("the label says what the setting does", () => {
