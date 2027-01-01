@@ -5681,6 +5681,104 @@ def _select_new_cards_to_announce(
     return to_announce, newly_seen, True
 
 
+_PRIORITY_CLASSES = ("critical", "urgent", "high", "normal", "medium", "low")
+
+
+def _normalize_bubble_priority(raw: Any, *, urgent: bool = False) -> Tuple[str, str]:
+    """Return ``(LABEL, css_class)`` for the header priority pill (parity with Windows encasing-shell-bubble)."""
+    val = "high" if (urgent and not str(raw or "").strip()) else str(raw or "").strip().lower()
+    if not val:
+        return "", ""
+    cls = val if val in _PRIORITY_CLASSES else "normal"
+    return val.upper(), cls
+
+
+def _card_requires_passkey(payload: Optional[Dict[str, Any]]) -> bool:
+    """True when the active Decision Card is a G5 / passkey-attested approval."""
+    p = payload or {}
+    cid = str(p.get("card_id") or p.get("id") or "").strip()
+    if not cid:
+        return False
+    hay = " ".join([
+        str(p.get("title") or ""),
+        str(p.get("summary") or ""),
+        str(p.get("text") or ""),
+        " ".join(str(f) for f in (p.get("facts") or [])),
+    ]).lower()
+    return "(g5)" in hay or "passkey" in hay or "app.aitherium.com/decide" in hay
+
+
+def _build_bubble_queue_items(
+    open_cards: List[Dict[str, Any]],
+    initial_payload: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Normalize live open Decision Cards for the Linux fairy action card queue bar (parity with Windows)."""
+    items: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in (open_cards or []):
+        if not isinstance(raw, dict):
+            continue
+        status = str(raw.get("status") or "open").strip().lower()
+        if status and status != "open":
+            continue
+        if str(raw.get("kind") or "").strip().lower() == "credential":
+            continue
+        cid = str(raw.get("id") or raw.get("card_id") or "").strip()
+        if not cid or cid in seen:
+            continue
+        seen.add(cid)
+        prov = _extract_card_provenance(raw, fallback_source="awdesk")
+        src_obj = raw.get("source") if isinstance(raw.get("source"), dict) else {}
+        agent_name = str(raw.get("agent") or src_obj.get("agent") or "aither").strip().lower() or "aither"
+        urg_raw = prov.get("urgency") or raw.get("priority") or ("high" if raw.get("urgent") else "normal")
+        title_s = str(prov.get("title") or raw.get("title") or "Decision Waiting").strip()
+        summary_s = str(prov.get("summary") or title_s).strip()
+        items.append({
+            "card_id": cid,
+            "title": title_s,
+            "text": summary_s or title_s,
+            "summary": summary_s,
+            "source": str(prov.get("source") or "awdesk"),
+            "host": str(prov.get("host") or NODE_ID),
+            "agent": agent_name,
+            "urgency": str(urg_raw or "normal").strip().lower(),
+            "facts": list(prov.get("facts") or []),
+            "options": list(prov.get("options") or []),
+            "links": list(prov.get("links") or []),
+            "persistent": True,
+        })
+    init = initial_payload or {}
+    init_cid = str(init.get("card_id") or "").strip()
+    if init_cid and init_cid not in seen:
+        items.insert(0, {
+            "card_id": init_cid,
+            "title": str(init.get("title") or "Decision Waiting").strip(),
+            "text": str(init.get("text") or init.get("summary") or init.get("title") or "").strip(),
+            "summary": str(init.get("summary") or init.get("text") or "").strip(),
+            "source": str(init.get("source") or "awdesk"),
+            "host": str(init.get("host") or NODE_ID),
+            "agent": str(init.get("agent") or "aither").strip().lower() or "aither",
+            "urgency": str(init.get("urgency") or init.get("priority") or "normal").strip().lower(),
+            "facts": list(init.get("facts") or []),
+            "options": list(init.get("options") or []),
+            "links": list(init.get("links") or []),
+            "persistent": True,
+        })
+    return items
+
+
+def _resolve_bubble_queue_index(items: List[Dict[str, Any]], active_card_id: str, cur_idx: int = 0) -> int:
+    """Locate ``active_card_id`` inside ``items``, or clamp ``cur_idx`` cleanly."""
+    if not items:
+        return 0
+    cid = str(active_card_id or "").strip()
+    if cid:
+        for i, item in enumerate(items):
+            if str(item.get("card_id") or "").strip() == cid:
+                return i
+    return max(0, min(int(cur_idx), len(items) - 1))
+
+
 def _run_streaming_bubble(
     agent: str,
     text: str,
@@ -5721,16 +5819,17 @@ def _run_streaming_bubble(
         BUBBLE_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
     except Exception:
         pass
-    eff_state_cid = str((payload or {}).get("card_id") or card_id or "").strip()
+    eff_state_ref: Dict[str, str] = {"cid": str((payload or {}).get("card_id") or card_id or "").strip()}
     shown_at_ts = time.time()
 
     def _write_bubble_state(hovered: bool = False, engaged: bool = False, browsing_history: bool = False) -> None:
         try:
-            if eff_state_cid:
+            cur_cid = str(eff_state_ref.get("cid") or "").strip()
+            if cur_cid:
                 BUBBLE_STATE_FILE.write_text(
                     json.dumps({
                         "pid": os.getpid(),
-                        "card_id": eff_state_cid,
+                        "card_id": cur_cid,
                         "shown_at": shown_at_ts,
                         "hovered": bool(hovered),
                         "engaged": bool(engaged),
@@ -5753,6 +5852,7 @@ def _run_streaming_bubble(
     source = str(p.get("source") or ("decision-card" if card_id else "awnix-fairy")).strip()
     host = str(p.get("host") or NODE_ID).strip()
     summary = str(p.get("summary") or "").strip()
+    urgency = str(p.get("urgency") or p.get("priority") or p.get("severity") or ("high" if p.get("urgent") else "")).strip().lower()
     facts: List[str] = [str(f).strip() for f in (p.get("facts") or []) if str(f).strip()]
     options: List[Dict[str, Any]] = [o for o in (p.get("options") or []) if isinstance(o, dict) and o.get("key")]
     links: List[str] = [str(u).strip() for u in (p.get("links") or []) if str(u).strip()]
@@ -5805,12 +5905,99 @@ def _run_streaming_bubble(
       font-family: "JetBrains Mono", sans-serif;
       font-size: 10px;
       font-weight: 600;
-      color: #94A3B8;
+      color: #CBD5E1;
       background-color: #141B2A;
       background-image: none;
       border: 1px solid #2A364F;
-      border-radius: 999px;
-      padding: 2px 9px;
+      border-radius: 6px;
+      padding: 2px 7px;
+    }}
+    .fb-prio {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      color: #94A3B8;
+      background-color: #121A2B;
+      background-image: none;
+      border: 1px solid #2C3A54;
+      border-radius: 5px;
+      padding: 2px 6px;
+    }}
+    .fb-prio.critical, .fb-prio.urgent {{
+      color: #FDA4AF;
+      background-color: #3E1226;
+      border-color: rgba(251, 113, 133, 0.65);
+    }}
+    .fb-prio.high {{
+      color: #FDE68A;
+      background-color: #3B210B;
+      border-color: rgba(245, 158, 11, 0.60);
+    }}
+    .fb-prio.normal, .fb-prio.medium {{
+      color: #7DD3FC;
+      background-color: #0D293E;
+      border-color: rgba(56, 189, 248, 0.45);
+    }}
+    .fb-prio.low {{
+      color: #94A3B8;
+      background-color: #161F30;
+      border-color: #2A364F;
+    }}
+    .fb-queue-bar {{
+      background-color: #0E1626;
+      background-image: none;
+      border: 1px solid rgba(110, 168, 254, 0.28);
+      border-radius: 8px;
+      padding: 4px 7px;
+    }}
+    .fb-q-count {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 10.5px;
+      font-weight: 600;
+      color: #93C5FD;
+    }}
+    .fb-queue-drawer {{
+      background-color: #07090E;
+      background-image: none;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 8px;
+      padding: 5px;
+    }}
+    button.fb-q-item {{
+      background-color: #141923;
+      background-image: none;
+      box-shadow: none;
+      text-shadow: none;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 6px;
+      padding: 5px 8px;
+      min-height: 26px;
+      color: #CBD5E1;
+    }}
+    button.fb-q-item:hover {{
+      border-color: {accent};
+      color: #FFFFFF;
+      background-color: #142636;
+      background-image: none;
+    }}
+    button.fb-q-item.active {{
+      border-color: {accent};
+      background-color: #122B3B;
+      background-image: none;
+      color: #FFFFFF;
+    }}
+    .fb-q-id {{
+      font-family: "JetBrains Mono", sans-serif;
+      font-size: 9.5px;
+      font-weight: 700;
+      color: #7DD3FC;
+    }}
+    .fb-q-title {{
+      font-family: "Inter", sans-serif;
+      font-size: 11px;
+      font-weight: 500;
+      color: #E2E8F0;
     }}
     .fb-sub {{
       font-family: "JetBrains Mono", sans-serif;
@@ -6077,6 +6264,7 @@ def _run_streaming_bubble(
         bubble_started_mono = time.monotonic()
         st = {
             "idx": 0,
+            "words": list(words),
             "hovered": False,
             "engaged": False,
             "typing": False,
@@ -6085,10 +6273,27 @@ def _run_streaming_bubble(
             "busy": False,
             "close_id": 0,
             "anim_id": 0,
+            "step_id": 0,
             "watchdog_id": 0,
+            "queue_poll_id": 0,
             "last_interaction_mono": bubble_started_mono,
             "hist_items": _load_bubble_history(),
             "hist_pos": -1,
+            "inbox_cards": _build_bubble_queue_items([], {
+                "card_id": card_id,
+                "title": title,
+                "text": text,
+                "summary": summary,
+                "source": source,
+                "host": host,
+                "agent": agent,
+                "urgency": urgency,
+                "facts": list(facts),
+                "options": list(options),
+                "links": list(links),
+            }) if card_id else [],
+            "inbox_idx": 0,
+            "drawer_open": False,
             "active_payload": {
                 "card_id": card_id,
                 "title": title,
@@ -6097,11 +6302,20 @@ def _run_streaming_bubble(
                 "source": source,
                 "host": host,
                 "agent": agent,
+                "urgency": urgency,
                 "facts": list(facts),
                 "options": list(options),
+                "links": list(links),
             },
         }
         anim = {"phase": 0.0, "speaking": True}
+
+        def _clear_box(container: Any) -> None:
+            child = container.get_first_child()
+            while child is not None:
+                nxt_child = child.get_next_sibling()
+                container.remove(child)
+                child = nxt_child
 
         def _cancel_close():
             if st["close_id"]:
@@ -6112,6 +6326,12 @@ def _run_streaming_bubble(
             st["close_id"] = 0
             if not force and (st["hovered"] or st["engaged"] or st["pinned"] or st["busy"]):
                 return False
+            if st["queue_poll_id"]:
+                try:
+                    GLib.source_remove(st["queue_poll_id"])
+                except Exception:
+                    pass
+                st["queue_poll_id"] = 0
             _release_keyboard()
             revealer.set_reveal_child(False)
             GLib.timeout_add(230, lambda: (a.quit(), False)[1])
@@ -6133,7 +6353,7 @@ def _run_streaming_bubble(
                 return
             st["close_id"] = GLib.timeout_add(ms, _fly_out_and_quit)
 
-        # ── Row 1: Crisp 40x40 HiDPI Aither Portrait + Spirit + Concise Badge + Controls ──
+        # ── Row 1: Crisp 40x40 HiDPI Aither Portrait + Spirit + Origin/Priority Pills + Controls ──
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         hdr.set_valign(Gtk.Align.CENTER)
         avatar_da = Gtk.DrawingArea()
@@ -6143,10 +6363,8 @@ def _run_streaming_bubble(
         _avatar_surf = None
         try:
             if FAIRY_AVATAR_PNG.is_file():
-                # Multi-tap Lanczos/HYPER downscale to exact 2x HiDPI (80px) + tight portrait crop
                 _pb_raw = GdkPixbuf.Pixbuf.new_from_file(str(FAIRY_AVATAR_PNG))
                 _rw, _rh = _pb_raw.get_width(), _pb_raw.get_height()
-                # Center-square crop slightly biased toward upper head/face before high-quality downscale
                 _side = min(_rw, _rh)
                 _crop_s = max(64, int(_side * 0.82))
                 _cx0 = max(0, (_rw - _crop_s) // 2)
@@ -6196,37 +6414,71 @@ def _run_streaming_bubble(
         avatar_da.set_draw_func(_draw_avatar)
         hdr.append(avatar_da)
 
+        hdr_meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+        hdr_meta.set_valign(Gtk.Align.CENTER)
+        hdr_meta.set_hexpand(True)
+
         hl = Gtk.Label(label=f"✦ {sp_lbl.upper()}")
         hl.add_css_class("fb-hdr")
         hl.set_xalign(0.0)
-        hdr.append(hl)
+        hl.set_ellipsize(Pango.EllipsizeMode.END)
+        hdr_meta.append(hl)
 
+        hdr_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
         origin_l = Gtk.Label(label=_format_bubble_badge(source, host, card_id))
         origin_l.add_css_class("fb-origin")
         origin_l.set_ellipsize(Pango.EllipsizeMode.END)
-        origin_l.set_max_width_chars(28)
+        origin_l.set_max_width_chars(24)
         origin_l.set_halign(Gtk.Align.START)
         origin_l.set_valign(Gtk.Align.CENTER)
         full_prov = " · ".join(x for x in (source, host, card_id) if x)
         if full_prov:
             origin_l.set_tooltip_text(full_prov)
-        hdr.append(origin_l)
+        hdr_pills.append(origin_l)
 
-        hdr_spacer = Gtk.Box()
-        hdr_spacer.set_hexpand(True)
-        hdr.append(hdr_spacer)
+        prio_l = Gtk.Label(label="")
+        prio_l.add_css_class("fb-prio")
+        prio_l.set_valign(Gtk.Align.CENTER)
+        prio_l.set_visible(False)
+        hdr_pills.append(prio_l)
+        hdr_meta.append(hdr_pills)
+        hdr.append(hdr_meta)
+
+        def _update_priority_pill(raw_val: Any, urgent_flag: bool = False) -> None:
+            for cls_name in _PRIORITY_CLASSES:
+                prio_l.remove_css_class(cls_name)
+            lbl_p, cls_p = _normalize_bubble_priority(raw_val, urgent=urgent_flag)
+            if not lbl_p:
+                prio_l.set_text("")
+                prio_l.set_visible(False)
+                return
+            prio_l.set_text(lbl_p)
+            prio_l.add_css_class(cls_p)
+            prio_l.set_visible(True)
+
+        _update_priority_pill(urgency, urgent_flag=bool(p.get("urgent")))
+
+        read_btn = Gtk.Button(label="🔊")
+        read_btn.add_css_class("fb-hbtn")
+        read_btn.set_tooltip_text("Read aloud via Aither Voice (Chatterbox)")
+        hdr.append(read_btn)
 
         hist_btn = Gtk.Button(label="↺")
         hist_btn.add_css_class("fb-hbtn")
         hist_btn.set_tooltip_text("Recall previous fairy message")
         hdr.append(hist_btn)
 
-        pin_btn = Gtk.Button(label="Pinned" if st["pinned"] else "Pin")
+        pin_btn = Gtk.Button(label="PIN" if st["pinned"] else "Pin")
         pin_btn.add_css_class("fb-hbtn")
         if st["pinned"]:
             pin_btn.add_css_class("pinned")
-        pin_btn.set_tooltip_text("Keep bubble pinned on screen")
+        pin_btn.set_tooltip_text("Pin bubble so it stays open")
         hdr.append(pin_btn)
+
+        mic_btn = Gtk.Button(label="◉")
+        mic_btn.add_css_class("fb-hbtn")
+        mic_btn.set_tooltip_text("Speak your reply (AI Voice Dictate)")
+        hdr.append(mic_btn)
 
         close_btn = Gtk.Button(label="×")
         close_btn.add_css_class("fb-hbtn")
@@ -6234,45 +6486,73 @@ def _run_streaming_bubble(
         close_btn.set_tooltip_text("Dismiss bubble (Esc)")
         def _on_dismiss(*_):
             user_dismissed["flag"] = True
-            if card_id:
-                _mark_cards_announced([card_id])
+            cur_cid = str((st.get("active_payload") or {}).get("card_id") or card_id or "").strip()
+            if cur_cid:
+                _mark_cards_announced([cur_cid])
             _fly_out_and_quit(force=True)
         close_btn.connect("clicked", _on_dismiss)
         hdr.append(close_btn)
         box.append(hdr)
 
-        # ── Row 2: Untruncated Scrollable Context / Facts Block (never echoes body headline) ──
+        # ── Row 1b: Live Decision Queue Bar + Expandable All (N) Drawer (Windows parity) ──
+        queue_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        queue_bar.add_css_class("fb-queue-bar")
+        queue_bar.set_visible(False)
+
+        q_prev_btn = Gtk.Button(label="‹")
+        q_prev_btn.add_css_class("fb-hbtn")
+        q_prev_btn.set_tooltip_text("Previous waiting card")
+        queue_bar.append(q_prev_btn)
+
+        q_count_l = Gtk.Label(label="0 waiting")
+        q_count_l.add_css_class("fb-q-count")
+        q_count_l.set_xalign(0.0)
+        q_count_l.set_hexpand(True)
+        q_count_l.set_ellipsize(Pango.EllipsizeMode.END)
+        queue_bar.append(q_count_l)
+
+        q_next_btn = Gtk.Button(label="›")
+        q_next_btn.add_css_class("fb-hbtn")
+        q_next_btn.set_tooltip_text("Next waiting card")
+        queue_bar.append(q_next_btn)
+
+        q_list_btn = Gtk.Button(label="All")
+        q_list_btn.add_css_class("fb-hbtn")
+        q_list_btn.set_tooltip_text("Show all waiting decision cards")
+        queue_bar.append(q_list_btn)
+
+        q_refresh_btn = Gtk.Button(label="↻")
+        q_refresh_btn.add_css_class("fb-hbtn")
+        q_refresh_btn.set_tooltip_text("Refresh decision queue")
+        queue_bar.append(q_refresh_btn)
+        box.append(queue_bar)
+
+        queue_drawer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        queue_drawer_box.add_css_class("fb-queue-drawer")
+        queue_drawer_scroll = Gtk.ScrolledWindow()
+        queue_drawer_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        queue_drawer_scroll.set_propagate_natural_height(True)
+        queue_drawer_scroll.set_min_content_height(1)
+        queue_drawer_scroll.set_max_content_height(155)
+        queue_drawer_scroll.set_vexpand(False)
+        queue_drawer_scroll.set_child(queue_drawer_box)
+        queue_drawer_scroll.set_visible(False)
+        box.append(queue_drawer_scroll)
+
+        # ── Row 2: Untruncated Scrollable Context / Facts Block (dynamic on card switch) ──
         ctx_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         ctx_box.add_css_class("fb-ctx-box")
-        _t_norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip() if title else ""
-        _txt_norm = re.sub(r"[^a-z0-9]+", " ", text.lower()).strip() if text else ""
-        _title_echoed = bool(_t_norm and _txt_norm and (_txt_norm.startswith(_t_norm) or _t_norm in _txt_norm))
-        show_title = bool(title and not _title_echoed)
-        if show_title:
-            tl = Gtk.Label(label=title)
-            tl.add_css_class("fb-ctx-title")
-            tl.set_xalign(0.0)
-            tl.set_wrap(True)
-            tl.set_selectable(True)
-            ctx_box.append(tl)
-        detail_lines: List[str] = []
-        if summary and summary.strip() != text.strip():
-            detail_lines.append(summary.strip())
-        for f in facts[:10]:
-            detail_lines.append(f"• {f}")
-        for lk in links[:3]:
-            detail_lines.append(f"↗ {lk}")
-        if detail_lines:
-            dl = Gtk.Label(label="\n".join(detail_lines))
-            dl.add_css_class("fb-ctx-detail")
-            dl.set_xalign(0.0)
-            dl.set_wrap(True)
-            dl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-            dl.set_selectable(True)
-            ctx_box.append(dl)
-        has_ctx = bool(show_title or detail_lines)
+        ctx_scroll = Gtk.ScrolledWindow()
+        ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+        ctx_scroll.set_propagate_natural_height(True)
+        ctx_scroll.set_min_content_height(1)
+        ctx_scroll.set_max_content_height(280)
+        ctx_scroll.set_vexpand(False)
+        ctx_scroll.set_child(ctx_box)
+        ctx_scroll.set_visible(False)
+        box.append(ctx_scroll)
 
-        # ── Row 3: Spoken Headline + Live Conversation Thread (tight vertical rhythm, zero phantom gap) ──
+        # ── Row 3: Spoken Headline + Live Conversation Thread (zero cross-card stacking) ──
         thread_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         thread_box.set_valign(Gtk.Align.START)
         body_l = Gtk.Label(label="")
@@ -6290,165 +6570,20 @@ def _run_streaming_bubble(
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
         scroll.set_propagate_natural_height(True)
         scroll.set_min_content_height(1)
-        scroll.set_max_content_height(480)
+        scroll.set_max_content_height(420)
         scroll.set_vexpand(False)
         scroll.set_child(thread_box)
         box.append(scroll)
 
-        if has_ctx:
-            if len(detail_lines) > 4 or sum(len(x) for x in detail_lines) > 240:
-                ctx_scroll = Gtk.ScrolledWindow()
-                ctx_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
-                ctx_scroll.set_propagate_natural_height(True)
-                ctx_scroll.set_min_content_height(1)
-                ctx_scroll.set_max_content_height(320)
-                ctx_scroll.set_vexpand(False)
-                ctx_scroll.set_child(ctx_box)
-                box.append(ctx_scroll)
-            else:
-                box.append(ctx_box)
-
-        # ── Row 4: 1-Click Decision Card Option Buttons (flush 2-column grid) ──
+        # ── Row 4: Dynamic 1-Click Decision Card Option Buttons ──
         opt_buttons: List[Gtk.Button] = []
-        opt_grid_ref: List[Any] = [None]
-        if options:
-            opt_grid = Gtk.Grid()
-            opt_grid_ref[0] = opt_grid
-            opt_grid.set_column_homogeneous(True)
-            opt_grid.set_column_spacing(8)
-            opt_grid.set_row_spacing(8)
-
-            def _on_option_click(_btn, opt_obj):
-                _release_keyboard()
-                st["engaged"] = True
-                st["answered"] = False
-                st["busy"] = True
-                _cancel_close()
-                for b in opt_buttons:
-                    b.set_sensitive(False)
-                opt_key = str(opt_obj.get("key") or "")
-                opt_lbl = str(opt_obj.get("label") or opt_key)
-                short_lbl = opt_lbl[:28] + ("…" if len(opt_lbl) > 28 else "")
-                status_l.set_text(f"● submitting '{short_lbl}'…")
-
-                me_l = Gtk.Label(label=f"You: {opt_lbl}")
-                me_l.add_css_class("fb-msg-me")
-                me_l.set_xalign(0.0)
-                me_l.set_wrap(True)
-                me_l.set_selectable(True)
-                thread_box.append(me_l)
-
-                ack_l = Gtk.Label(label=f"{sp_lbl}: Submitting '{short_lbl}'…")
-                ack_l.add_css_class("fb-msg-ai")
-                ack_l.set_xalign(0.0)
-                ack_l.set_wrap(True)
-                ack_l.set_selectable(True)
-                thread_box.append(ack_l)
-                adj0 = scroll.get_vadjustment()
-                if adj0 is not None:
-                    GLib.idle_add(lambda: (adj0.set_value(adj0.get_upper()), False)[1])
-
-                def _worker():
-                    ok = False
-                    err_msg = ""
-                    thread_url = f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(card_id, safe='')}" if card_id else ""
-                    try:
-                        if card_id:
-                            ok, detail = _submit_answer_detailed(card_id, opt_key, f"clicked on fairy bubble: {opt_lbl}")
-                            if not ok:
-                                err_msg = detail or "submit failed"
-                            c_ctx = {
-                                "id": card_id,
-                                "title": title or text[:140],
-                                "summary": summary or text,
-                                "source": source,
-                                "host": host,
-                                "facts": facts,
-                                "options": options,
-                            }
-                            if ok:
-                                t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
-                                if t_res.get("thread_url"):
-                                    thread_url = str(t_res["thread_url"])
-                                _mark_cards_announced([card_id])
-                                _spawn_detached_ack(f"Got it — {short_lbl} submitted.", agent=agent)
-                        else:
-                            err_msg = "missing card_id"
-                    except Exception as exc:
-                        ok = False
-                        err_msg = str(exc)[:80]
-                    finally:
-                        def _done():
-                            st["busy"] = False
-                            if ok:
-                                ack_l.set_text(f"{sp_lbl}: Got it — '{opt_lbl}' submitted and tracking in Command Center.")
-                                status_l.set_text("✓ Submitted · Closing…")
-                                if open_thread_btn is not None:
-                                    open_thread_btn.set_visible(True)
-                                    st["thread_url"] = thread_url
-                                st["answered"] = True
-                                st["engaged"] = False
-                                st["pinned"] = False
-                                pin_btn.remove_css_class("pinned")
-                                pin_btn.set_label("Pin")
-                                _schedule_close(2200, after_answer=True)
-                            else:
-                                st["engaged"] = False
-                                _write_bubble_state(
-                                    hovered=st["hovered"],
-                                    engaged=False,
-                                    browsing_history=st["hist_pos"] >= 0,
-                                )
-                                reason = f" ({err_msg})" if err_msg else ""
-                                ack_l.set_text(f"{sp_lbl}: Couldn't submit '{opt_lbl}'{reason} — retry, click Fix with Aither, or reply below.")
-                                status_l.set_text(f"! Submit failed{reason}")
-                                for b in opt_buttons:
-                                    b.set_sensitive(True)
-                            adj = scroll.get_vadjustment()
-                            if adj is not None:
-                                GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
-                            return False
-                        GLib.idle_add(_done)
-
-                threading.Thread(target=_worker, daemon=True).start()
-
-            for _oi, o in enumerate(options):
-                lbl = str(o.get("label") or o.get("key") or "").strip()
-                cons = str(o.get("consequence") or "").strip()
-                if o.get("recommended") and not lbl.startswith("★"):
-                    lbl = f"★ {lbl}"
-                ob = Gtk.Button()
-                ob.set_hexpand(True)
-                opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-                opt_l = Gtk.Label(label=lbl)
-                opt_l.set_xalign(0.0)
-                opt_l.set_wrap(True)
-                opt_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-                opt_l.set_lines(2)
-                opt_l.set_ellipsize(Pango.EllipsizeMode.END)
-                opt_box.append(opt_l)
-                if cons:
-                    cons_l = Gtk.Label(label=cons[:180])
-                    cons_l.set_xalign(0.0)
-                    cons_l.set_wrap(True)
-                    cons_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
-                    cons_l.set_lines(2)
-                    cons_l.set_ellipsize(Pango.EllipsizeMode.END)
-                    cons_l.add_css_class("fb-sub")
-                    opt_box.append(cons_l)
-                    ob.set_tooltip_text(cons)
-                ob.set_child(opt_box)
-                ob.add_css_class("fb-opt")
-                if o.get("recommended"):
-                    ob.add_css_class("rec")
-                ob.connect("clicked", _on_option_click, o)
-                opt_buttons.append(ob)
-                # Full-width stack when consequences are present (1:1 parity with Windows whisper cards)
-                if cons:
-                    opt_grid.attach(ob, 0, _oi, 2, 1)
-                else:
-                    opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
-            box.append(opt_grid)
+        opt_grid = Gtk.Grid()
+        opt_grid.set_column_homogeneous(True)
+        opt_grid.set_column_spacing(8)
+        opt_grid.set_row_spacing(8)
+        opt_grid.set_visible(False)
+        opt_grid_ref: List[Any] = [opt_grid]
+        box.append(opt_grid)
 
         # ── Row 5: Quick Reply / Steer Input ──
         reply_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
@@ -6472,18 +6607,434 @@ def _run_streaming_bubble(
         reply_row.append(send_btn)
         box.append(reply_row)
 
-        # ── Row 6: Footer Status + Utility Actions (Copy / Open Chat / Snooze) ──
+        # ── Row 6: Dedicated Utility Actions Bar (exact Windows encasing-shell-bubble parity) ──
+        actions_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+        actions_bar.add_css_class("fb-actions-bar")
+
+        copy_btn = Gtk.Button(label="Copy")
+        copy_btn.add_css_class("fb-hbtn")
+        copy_btn.set_tooltip_text("Copy full context")
+        actions_bar.append(copy_btn)
+
+        chat_btn = Gtk.Button(label="Chat")
+        chat_btn.add_css_class("fb-hbtn")
+        chat_btn.set_tooltip_text("Open full Chat with this card context copied")
+        actions_bar.append(chat_btn)
+
+        fix_btn = Gtk.Button(label="Fix with Aither")
+        fix_btn.add_css_class("fb-hbtn")
+        fix_btn.add_css_class("accent")
+        fix_btn.set_tooltip_text("Dispatch autonomous fix (Copilot Fusion + local/platform agents + Issue/PR/Review)")
+        actions_bar.append(fix_btn)
+
+        open_thread_btn = Gtk.Button(label="Open Thread ↗")
+        open_thread_btn.add_css_class("fb-hbtn")
+        open_thread_btn.set_tooltip_text("Open live tracked work thread in Command Center")
+        open_thread_btn.set_visible(False)
+        actions_bar.append(open_thread_btn)
+
+        pk_btn = Gtk.Button(label="Passkey ↗")
+        pk_btn.add_css_class("fb-hbtn")
+        pk_btn.add_css_class("accent")
+        pk_btn.set_tooltip_text("Open passkey-attested G5 approval page in browser")
+        pk_btn.set_visible(False)
+        actions_bar.append(pk_btn)
+
+        snooze_btn = Gtk.Button(label="Snooze 15m")
+        snooze_btn.add_css_class("fb-hbtn")
+        snooze_btn.set_tooltip_text("Snooze this card for 15 minutes")
+        snooze_btn.set_visible(bool(card_id))
+        actions_bar.append(snooze_btn)
+        box.append(actions_bar)
+
+        # ── Row 7: Dedicated Footer Status Line (parity with Windows subEl) ──
         ftr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        status_l = Gtk.Label(label="● speaking")
+        status_l = Gtk.Label(label="● speaking via Chatterbox…")
         status_l.add_css_class("fb-sub")
         status_l.set_xalign(0.0)
         status_l.set_hexpand(True)
         status_l.set_ellipsize(Pango.EllipsizeMode.END)
         ftr.append(status_l)
+        box.append(ftr)
 
-        copy_btn = Gtk.Button(label="Copy")
-        copy_btn.add_css_class("fb-hbtn")
+        def _set_pinned(val: bool) -> None:
+            st["pinned"] = bool(val)
+            if st["pinned"]:
+                _cancel_close()
+                pin_btn.add_css_class("pinned")
+                pin_btn.set_label("PIN")
+            else:
+                pin_btn.remove_css_class("pinned")
+                pin_btn.set_label("Pin")
+
+        def _advance_or_close_after_settle(settled_cid: str, delay_ms: int = 1200) -> None:
+            if settled_cid:
+                st["inbox_cards"] = [
+                    x for x in st["inbox_cards"] if str(x.get("card_id") or "").strip() != settled_cid
+                ]
+            if st["inbox_cards"]:
+                def _show_next() -> bool:
+                    if not st["inbox_cards"]:
+                        _schedule_close(900, after_answer=True)
+                        return False
+                    st["inbox_idx"] = min(st["inbox_idx"], len(st["inbox_cards"]) - 1)
+                    _show_inbox_card_at(st["inbox_idx"])
+                    status_l.set_text(f"✓ settled · showing {st['inbox_idx'] + 1}/{len(st['inbox_cards'])}")
+                    return False
+                if delay_ms <= 0:
+                    _show_next()
+                else:
+                    GLib.timeout_add(delay_ms, _show_next)
+            else:
+                _render_queue_ui()
+                _schedule_close(2200, after_answer=True)
+
+        def _on_option_click(_btn, opt_obj):
+            _release_keyboard()
+            ap = dict(st.get("active_payload") or {})
+            eff_cid = str(ap.get("card_id") or "").strip()
+            ap_title = str(ap.get("title") or "")
+            ap_text = str(ap.get("text") or "")
+            ap_summary = str(ap.get("summary") or ap_text)
+            ap_source = str(ap.get("source") or source)
+            ap_host = str(ap.get("host") or host)
+            ap_agent = str(ap.get("agent") or agent)
+            ap_facts = list(ap.get("facts") or [])
+            ap_opts = list(ap.get("options") or [])
+            cur_sp_lbl = ap_agent.capitalize() if ap_agent else sp_lbl
+            st["engaged"] = True
+            st["answered"] = False
+            st["busy"] = True
+            _cancel_close()
+            for b in opt_buttons:
+                b.set_sensitive(False)
+            opt_key = str(opt_obj.get("key") or "")
+            opt_lbl = str(opt_obj.get("label") or opt_key)
+            short_lbl = opt_lbl[:28] + ("…" if len(opt_lbl) > 28 else "")
+            status_l.set_text(f"● submitting '{short_lbl}'…")
+
+            me_l = Gtk.Label(label=f"You: {opt_lbl}")
+            me_l.add_css_class("fb-msg-me")
+            me_l.set_xalign(0.0)
+            me_l.set_wrap(True)
+            me_l.set_selectable(True)
+            thread_box.append(me_l)
+
+            ack_l = Gtk.Label(label=f"{cur_sp_lbl}: Submitting '{short_lbl}'…")
+            ack_l.add_css_class("fb-msg-ai")
+            ack_l.set_xalign(0.0)
+            ack_l.set_wrap(True)
+            ack_l.set_selectable(True)
+            thread_box.append(ack_l)
+            adj0 = scroll.get_vadjustment()
+            if adj0 is not None:
+                GLib.idle_add(lambda: (adj0.set_value(adj0.get_upper()), False)[1])
+
+            def _worker():
+                ok = False
+                err_msg = ""
+                thread_url = f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(eff_cid, safe='')}" if eff_cid else ""
+                try:
+                    if eff_cid:
+                        ok, detail = _submit_answer_detailed(eff_cid, opt_key, f"clicked on fairy bubble: {opt_lbl}")
+                        if not ok:
+                            err_msg = detail or "submit failed"
+                        c_ctx = {
+                            "id": eff_cid,
+                            "title": ap_title or ap_text[:140],
+                            "summary": ap_summary or ap_text,
+                            "source": ap_source,
+                            "host": ap_host,
+                            "facts": ap_facts,
+                            "options": ap_opts,
+                        }
+                        if ok:
+                            t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
+                            if t_res.get("thread_url"):
+                                thread_url = str(t_res["thread_url"])
+                            _mark_cards_announced([eff_cid])
+                            _spawn_detached_ack(f"Got it — {short_lbl} submitted.", agent=ap_agent)
+                    else:
+                        err_msg = "missing card_id"
+                except Exception as exc:
+                    ok = False
+                    err_msg = str(exc)[:80]
+                finally:
+                    def _done():
+                        st["busy"] = False
+                        if ok:
+                            ack_l.set_text(f"{cur_sp_lbl}: Got it — '{opt_lbl}' submitted and tracking in Command Center.")
+                            status_l.set_text("✓ Submitted")
+                            open_thread_btn.set_visible(True)
+                            st["thread_url"] = thread_url
+                            st["answered"] = True
+                            st["engaged"] = False
+                            _set_pinned(False)
+                            _advance_or_close_after_settle(eff_cid, delay_ms=1100)
+                        else:
+                            st["engaged"] = False
+                            _write_bubble_state(
+                                hovered=st["hovered"],
+                                engaged=False,
+                                browsing_history=st["hist_pos"] >= 0,
+                            )
+                            reason = f" ({err_msg})" if err_msg else ""
+                            ack_l.set_text(f"{cur_sp_lbl}: Couldn't submit '{opt_lbl}'{reason} — retry, click Fix with Aither, or reply below.")
+                            status_l.set_text(f"! Submit failed{reason}")
+                            for b in opt_buttons:
+                                b.set_sensitive(True)
+                        adj = scroll.get_vadjustment()
+                        if adj is not None:
+                            GLib.idle_add(lambda: (adj.set_value(adj.get_upper()), False)[1])
+                        return False
+                    GLib.idle_add(_done)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        def _render_active_payload(card_p: Dict[str, Any], *, instant: bool = True) -> None:
+            if st["step_id"]:
+                try:
+                    GLib.source_remove(st["step_id"])
+                except Exception:
+                    pass
+                st["step_id"] = 0
+            ap_cid = str(card_p.get("card_id") or "").strip()
+            ap_title = str(card_p.get("title") or "").strip()
+            ap_text = str(card_p.get("text") or card_p.get("summary") or ap_title).strip()
+            ap_summary = str(card_p.get("summary") or "").strip()
+            ap_source = str(card_p.get("source") or ("decision-card" if ap_cid else "awnix-fairy")).strip()
+            ap_host = str(card_p.get("host") or NODE_ID).strip()
+            ap_agent = str(card_p.get("agent") or agent or "aither").strip().lower() or "aither"
+            ap_urg = str(card_p.get("urgency") or card_p.get("priority") or "").strip().lower()
+            ap_facts = [str(f).strip() for f in (card_p.get("facts") or []) if str(f).strip()]
+            ap_links = [str(u).strip() for u in (card_p.get("links") or []) if str(u).strip()]
+            ap_opts = [o for o in (card_p.get("options") or []) if isinstance(o, dict) and o.get("key")]
+
+            st["active_payload"] = {
+                "card_id": ap_cid,
+                "title": ap_title,
+                "text": ap_text,
+                "summary": ap_summary,
+                "source": ap_source,
+                "host": ap_host,
+                "agent": ap_agent,
+                "urgency": ap_urg,
+                "facts": ap_facts,
+                "links": ap_links,
+                "options": ap_opts,
+            }
+            eff_state_ref["cid"] = ap_cid
+            _write_bubble_state(hovered=st["hovered"], engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
+
+            hl.set_text(f"✦ {ap_agent.upper()}")
+            origin_l.set_text(_format_bubble_badge(ap_source, ap_host, ap_cid))
+            full_p = " · ".join(x for x in (ap_source, ap_host, ap_cid) if x)
+            origin_l.set_tooltip_text(full_p or "awdesk")
+            _update_priority_pill(ap_urg, urgent_flag=bool(card_p.get("urgent")))
+
+            # Rebuild Context / Facts block cleanly (never echoes headline verbatim)
+            _clear_box(ctx_box)
+            _t_norm = re.sub(r"[^a-z0-9]+", " ", ap_title.lower()).strip() if ap_title else ""
+            _txt_norm = re.sub(r"[^a-z0-9]+", " ", ap_text.lower()).strip() if ap_text else ""
+            _title_echoed = bool(_t_norm and _txt_norm and (_txt_norm.startswith(_t_norm) or _t_norm in _txt_norm))
+            show_title = bool(ap_title and not _title_echoed)
+            if show_title:
+                tl = Gtk.Label(label=ap_title)
+                tl.add_css_class("fb-ctx-title")
+                tl.set_xalign(0.0)
+                tl.set_wrap(True)
+                tl.set_selectable(True)
+                ctx_box.append(tl)
+            detail_lines: List[str] = []
+            if ap_summary and ap_summary.strip() != ap_text.strip():
+                detail_lines.append(ap_summary.strip())
+            for f in ap_facts[:10]:
+                detail_lines.append(f"• {f}")
+            for lk in ap_links[:3]:
+                detail_lines.append(f"↗ {lk}")
+            if detail_lines:
+                dl = Gtk.Label(label="\n".join(detail_lines))
+                dl.add_css_class("fb-ctx-detail")
+                dl.set_xalign(0.0)
+                dl.set_wrap(True)
+                dl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                dl.set_selectable(True)
+                ctx_box.append(dl)
+            ctx_scroll.set_visible(bool(show_title or detail_lines))
+
+            # Clear any prior card's thread messages so cards NEVER stack on top of each other
+            child = thread_box.get_first_child()
+            while child is not None:
+                nxt_child = child.get_next_sibling()
+                if child is not body_l:
+                    thread_box.remove(child)
+                child = nxt_child
+
+            # Rebuild 1-click decision option buttons for the active card
+            _clear_box(opt_grid)
+            opt_buttons.clear()
+            if ap_opts:
+                for _oi, o in enumerate(ap_opts):
+                    lbl = str(o.get("label") or o.get("key") or "").strip()
+                    cons = str(o.get("consequence") or "").strip()
+                    if o.get("recommended") and not lbl.startswith("★"):
+                        lbl = f"★ {lbl}"
+                    ob = Gtk.Button()
+                    ob.set_hexpand(True)
+                    opt_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    opt_l = Gtk.Label(label=lbl)
+                    opt_l.set_xalign(0.0)
+                    opt_l.set_wrap(True)
+                    opt_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                    opt_l.set_lines(2)
+                    opt_l.set_ellipsize(Pango.EllipsizeMode.END)
+                    opt_box.append(opt_l)
+                    if cons:
+                        cons_l = Gtk.Label(label=cons[:180])
+                        cons_l.set_xalign(0.0)
+                        cons_l.set_wrap(True)
+                        cons_l.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                        cons_l.set_lines(2)
+                        cons_l.set_ellipsize(Pango.EllipsizeMode.END)
+                        cons_l.add_css_class("fb-sub")
+                        opt_box.append(cons_l)
+                        ob.set_tooltip_text(cons)
+                    ob.set_child(opt_box)
+                    ob.add_css_class("fb-opt")
+                    if o.get("recommended"):
+                        ob.add_css_class("rec")
+                    ob.connect("clicked", _on_option_click, o)
+                    opt_buttons.append(ob)
+                    if cons:
+                        opt_grid.attach(ob, 0, _oi, 2, 1)
+                    else:
+                        opt_grid.attach(ob, _oi % 2, _oi // 2, 1, 1)
+                opt_grid.set_visible(True)
+            else:
+                opt_grid.set_visible(False)
+
+            pk_btn.set_visible(_card_requires_passkey(st["active_payload"]))
+            snooze_btn.set_visible(bool(ap_cid))
+            open_thread_btn.set_visible(False)
+
+            should_pin = _should_persist_bubble(st["active_payload"])
+            _set_pinned(should_pin)
+            st["words"] = ap_text.split()
+            if instant:
+                st["idx"] = len(st["words"])
+                anim["speaking"] = False
+                avatar_da.queue_draw()
+                body_l.set_text(ap_text)
+                adj_top = scroll.get_vadjustment()
+                if adj_top is not None:
+                    GLib.idle_add(lambda: (adj_top.set_value(0.0), False)[1])
+            else:
+                st["idx"] = 0
+                anim["speaking"] = True
+                body_l.set_text("")
+
+        def _render_queue_ui() -> None:
+            items = st["inbox_cards"]
+            n = len(items)
+            queue_bar.set_visible(n > 0)
+            if not n:
+                st["drawer_open"] = False
+                queue_drawer_scroll.set_visible(False)
+                return
+            cur_cid = str((st.get("active_payload") or {}).get("card_id") or "").strip()
+            st["inbox_idx"] = _resolve_bubble_queue_index(items, cur_cid, st["inbox_idx"])
+            q_count_l.set_text(f"{st['inbox_idx'] + 1} / {n} waiting")
+            q_prev_btn.set_sensitive(n >= 2)
+            q_next_btn.set_sensitive(n >= 2)
+            q_list_btn.set_label("Hide" if st["drawer_open"] else f"All ({n})")
+            queue_drawer_scroll.set_visible(bool(st["drawer_open"]))
+            if st["drawer_open"]:
+                _clear_box(queue_drawer_box)
+                for idx_i, item in enumerate(items):
+                    row_btn = Gtk.Button()
+                    row_btn.add_css_class("fb-q-item")
+                    if idx_i == st["inbox_idx"]:
+                        row_btn.add_css_class("active")
+                    row_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                    id_l = Gtk.Label(label=str(item.get("card_id") or f"#{idx_i + 1}"))
+                    id_l.add_css_class("fb-q-id")
+                    t_l = Gtk.Label(label=str(item.get("title") or "Decision Waiting"))
+                    t_l.add_css_class("fb-q-title")
+                    t_l.set_xalign(0.0)
+                    t_l.set_hexpand(True)
+                    t_l.set_ellipsize(Pango.EllipsizeMode.END)
+                    row_box.append(id_l)
+                    row_box.append(t_l)
+                    row_btn.set_child(row_box)
+                    row_btn.connect("clicked", lambda _b, target_i=idx_i: (
+                        st.__setitem__("drawer_open", False),
+                        _show_inbox_card_at(target_i),
+                    ))
+                    queue_drawer_box.append(row_btn)
+
+        def _show_inbox_card_at(idx: int) -> None:
+            items = st["inbox_cards"]
+            if not items:
+                return
+            _release_keyboard()
+            st["inbox_idx"] = idx % len(items)
+            st["hist_pos"] = -1
+            st["answered"] = False
+            st["engaged"] = True
+            st["last_interaction_mono"] = time.monotonic()
+            _render_active_payload(items[st["inbox_idx"]], instant=True)
+            _render_queue_ui()
+            status_l.set_text(f"● card {st['inbox_idx'] + 1}/{len(items)} · waiting on you")
+
+        def _hydrate_queue_async(*, force_show: bool = False) -> None:
+            def _bg():
+                try:
+                    raw_cards = _fetch_open_cards()
+                except Exception:
+                    raw_cards = []
+                def _apply() -> bool:
+                    cur_ap = st.get("active_payload") or {}
+                    cur_cid = str(cur_ap.get("card_id") or "").strip()
+                    fresh = _build_bubble_queue_items(raw_cards, cur_ap if (cur_cid and not st.get("answered")) else None)
+                    st["inbox_cards"] = fresh
+                    _render_queue_ui()
+                    if force_show and fresh and not cur_cid:
+                        _show_inbox_card_at(0)
+                    return False
+                GLib.idle_add(_apply)
+            threading.Thread(target=_bg, daemon=True, name="fairy-bubble-queue").start()
+
+        q_prev_btn.connect("clicked", lambda *_: _show_inbox_card_at(st["inbox_idx"] - 1) if len(st["inbox_cards"]) > 1 else None)
+        q_next_btn.connect("clicked", lambda *_: _show_inbox_card_at(st["inbox_idx"] + 1) if len(st["inbox_cards"]) > 1 else None)
+        q_list_btn.connect("clicked", lambda *_: (_release_keyboard(), st.__setitem__("drawer_open", not st["drawer_open"]), _render_queue_ui()))
+        q_refresh_btn.connect("clicked", lambda *_: (_release_keyboard(), status_l.set_text("● refreshing queue…"), _hydrate_queue_async(force_show=False)))
+
+        def _on_read_aloud(*_):
+            _release_keyboard()
+            ap = st.get("active_payload") or {}
+            spoken_txt = str(ap.get("text") or ap.get("summary") or ap.get("title") or "").strip()
+            if not spoken_txt:
+                return
+            st["engaged"] = True
+            _cancel_close()
+            status_l.set_text("● speaking via Chatterbox…")
+            _spawn_detached_ack(spoken_txt[:420], agent=str(ap.get("agent") or agent))
+        read_btn.connect("clicked", _on_read_aloud)
+
+        def _on_mic_dictate(*_):
+            st["engaged"] = True
+            _set_pinned(True)
+            _arm_keyboard_for_entry()
+            try:
+                entry.grab_focus()
+            except Exception:
+                pass
+            status_l.set_text("● listening for dictation…")
+            threading.Thread(target=lambda: _launch_dictate_handsfree(auto_send=False), daemon=True).start()
+        mic_btn.connect("clicked", _on_mic_dictate)
+
         def _on_copy(*_):
+            _release_keyboard()
             st["engaged"] = True
             _cancel_close()
             ap = st.get("active_payload") or {}
@@ -6507,12 +7058,9 @@ def _run_streaming_bubble(
             except Exception:
                 status_l.set_text("! wl-copy unavailable")
         copy_btn.connect("clicked", _on_copy)
-        ftr.append(copy_btn)
 
-        chat_btn = Gtk.Button(label="Chat")
-        chat_btn.add_css_class("fb-hbtn")
-        chat_btn.set_tooltip_text("Open full Chat with this card context copied")
         def _on_chat(*_):
+            _release_keyboard()
             ap = st.get("active_payload") or {}
             ap_cid = str(ap.get("card_id") or "")
             ap_title = str(ap.get("title") or "")
@@ -6528,90 +7076,71 @@ def _run_streaming_bubble(
             )
             status_l.set_text("✓ opened Chat with context")
         chat_btn.connect("clicked", _on_chat)
-        ftr.append(chat_btn)
 
-        fix_btn = None
-        if card_id or title:
-            fix_btn = Gtk.Button(label="Auto-Fix")
-            fix_btn.add_css_class("fb-hbtn")
-            fix_btn.add_css_class("accent")
-            fix_btn.set_tooltip_text("Dispatch autonomous Copilot Fusion fix session (Issue -> Code -> PR -> Review)")
-            ftr.append(fix_btn)
+        def _on_open_thread(*_):
+            _release_keyboard()
+            ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
+            url = str(st.get("thread_url") or f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(ap_cid, safe='')}")
+            open_bin = _resolve_bin("awnix-open-app")
+            if Path(open_bin).is_file() or shutil.which(open_bin):
+                subprocess.Popen(
+                    [open_bin, url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+            else:
+                status_l.set_text("! awnix-open-app unavailable")
+        open_thread_btn.connect("clicked", _on_open_thread)
 
-        open_thread_btn = None
-        if card_id:
-            open_thread_btn = Gtk.Button(label="Thread ↗")
-            open_thread_btn.add_css_class("fb-hbtn")
-            open_thread_btn.set_tooltip_text("Open live tracked work thread in Command Center")
-            open_thread_btn.set_visible(False)
-            def _on_open_thread(*_):
-                ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
-                url = str(st.get("thread_url") or f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(ap_cid, safe='')}")
-                open_bin = _resolve_bin("awnix-open-app")
-                if Path(open_bin).is_file() or shutil.which(open_bin):
-                    subprocess.Popen(
-                        [open_bin, url],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                    )
-                else:
-                    status_l.set_text("! awnix-open-app unavailable")
-            open_thread_btn.connect("clicked", _on_open_thread)
-            ftr.append(open_thread_btn)
+        def _on_passkey_approve(*_):
+            _release_keyboard()
+            ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
+            if not ap_cid:
+                return
+            url = f"https://app.aitherium.com/decide?card={urllib.parse.quote(ap_cid, safe='')}"
+            open_bin = _resolve_bin("awnix-open-app")
+            if Path(open_bin).is_file() or shutil.which(open_bin):
+                subprocess.Popen(
+                    [open_bin, url],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                )
+                status_l.set_text("✓ opened Passkey Approval ↗")
+            else:
+                status_l.set_text("! awnix-open-app unavailable")
+        pk_btn.connect("clicked", _on_passkey_approve)
 
-        if card_id:
-            passkey_hay = " ".join([str(title or ""), str(summary or ""), " ".join(str(f) for f in (facts or []))]).lower()
-            if "(g5)" in passkey_hay or "passkey" in passkey_hay or "app.aitherium.com/decide" in passkey_hay:
-                pk_btn = Gtk.Button(label="Passkey ↗")
-                pk_btn.add_css_class("fb-hbtn")
-                pk_btn.add_css_class("accent")
-                pk_btn.set_tooltip_text("Open passkey-attested G5 approval page in browser")
-                def _on_passkey_approve(*_):
-                    ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
-                    url = f"https://app.aitherium.com/decide?card={urllib.parse.quote(ap_cid, safe='')}"
-                    open_bin = _resolve_bin("awnix-open-app")
-                    if Path(open_bin).is_file() or shutil.which(open_bin):
-                        subprocess.Popen(
-                            [open_bin, url],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-                        )
-                        status_l.set_text("✓ opened Passkey Approval")
-                    else:
-                        status_l.set_text("! awnix-open-app unavailable")
-                pk_btn.connect("clicked", _on_passkey_approve)
-                ftr.append(pk_btn)
+        def _on_snooze(*_):
+            _release_keyboard()
+            ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id).strip()
+            if ap_cid:
+                _snooze_card_local(ap_cid, minutes=15)
+            st["inbox_cards"] = [x for x in st["inbox_cards"] if str(x.get("card_id") or "").strip() != ap_cid]
+            if st["inbox_cards"]:
+                st["inbox_idx"] = min(st["inbox_idx"], len(st["inbox_cards"]) - 1)
+                _show_inbox_card_at(st["inbox_idx"])
+                status_l.set_text(f"● snoozed 15m · {len(st['inbox_cards'])} remaining")
+                return
+            _fly_out_and_quit(force=True)
+        snooze_btn.connect("clicked", _on_snooze)
 
-            snooze_btn = Gtk.Button(label="Snooze")
-            snooze_btn.add_css_class("fb-hbtn")
-            snooze_btn.set_tooltip_text("Snooze this card for 15 minutes")
-            def _on_snooze(*_):
-                ap_cid = str((st.get("active_payload") or {}).get("card_id") or card_id)
-                if ap_cid:
-                    _snooze_card_local(ap_cid, minutes=15)
-                _fly_out_and_quit(force=True)
-            snooze_btn.connect("clicked", _on_snooze)
-            ftr.append(snooze_btn)
-
-        box.append(ftr)
+        # Render the initial payload cleanly before wiring Pin/History/Reply
+        _render_active_payload(st["active_payload"], instant=False)
+        _render_queue_ui()
 
         # Wire Pin toggle
         def _on_pin(*_):
-            st["pinned"] = not st["pinned"]
+            _release_keyboard()
+            _set_pinned(not st["pinned"])
             if st["pinned"]:
                 st["answered"] = False
-                _cancel_close()
-                pin_btn.add_css_class("pinned")
-                pin_btn.set_label("Pinned")
-                status_l.set_text("● Pinned")
+                status_l.set_text("● pinned — stays until ×")
             else:
-                pin_btn.remove_css_class("pinned")
-                pin_btn.set_label("Pin")
-                status_l.set_text("● Unpinned")
+                status_l.set_text("● unpinned")
                 _schedule_close(5000)
         pin_btn.connect("clicked", _on_pin)
 
         # Wire History recall (↺)
         def _on_hist(*_):
-            # Reload fresh history so burst-queued cards that arrived while reading appear immediately
+            _release_keyboard()
             fresh = _load_bubble_history()
             if fresh:
                 st["hist_items"] = fresh
@@ -6619,42 +7148,15 @@ def _run_streaming_bubble(
             if not items:
                 status_l.set_text("no earlier fairy messages")
                 return
-            st["pinned"] = True
+            _set_pinned(True)
             st["engaged"] = True
-            _cancel_close()
-            pin_btn.add_css_class("pinned")
-            pin_btn.set_label("Pinned")
             if st["hist_pos"] < 0:
                 st["hist_pos"] = max(0, len(items) - 2)
             else:
                 st["hist_pos"] = (st["hist_pos"] - 1) % len(items)
-            _write_bubble_state(hovered=st["hovered"], engaged=True, browsing_history=True)
             prev = items[st["hist_pos"]]
-            p_src = str(prev.get("source") or "awnix-fairy")
-            p_host = str(prev.get("host") or NODE_ID)
-            p_cid = str(prev.get("card_id") or "")
-            p_title = str(prev.get("title") or "")
-            p_txt = str(prev.get("text") or "")
-            p_summary = str(prev.get("summary") or p_txt)
-            st["active_payload"] = {
-                "card_id": p_cid,
-                "title": p_title,
-                "text": p_txt,
-                "summary": p_summary,
-                "source": p_src,
-                "host": p_host,
-                "agent": str(prev.get("agent") or agent),
-                "facts": list(prev.get("facts") or []),
-                "options": list(prev.get("options") or []),
-            }
-            showing_orig = bool(card_id and p_cid == card_id and not st.get("answered"))
-            for b in opt_buttons:
-                b.set_sensitive(showing_orig)
-                b.set_visible(showing_orig)
-            if opt_grid_ref[0] is not None:
-                opt_grid_ref[0].set_visible(showing_orig)
-            origin_l.set_text(_format_bubble_badge(p_src, p_host, p_cid))
-            body_l.set_text((f"[{p_title}]\n" if p_title else "") + p_txt)
+            _render_active_payload(prev, instant=True)
+            _render_queue_ui()
             status_l.set_text(f"↺ history {st['hist_pos'] + 1}/{len(items)} · pinned")
         hist_btn.connect("clicked", _on_hist)
 
@@ -6788,12 +7290,10 @@ def _run_streaming_bubble(
                             b.set_sensitive(False)
                         st["answered"] = True
                         st["engaged"] = False
-                        st["pinned"] = False
+                        _set_pinned(False)
                         _release_keyboard()
-                        pin_btn.remove_css_class("pinned")
-                        pin_btn.set_label("Pin")
-                        status_l.set_text("✓ Submitted · Closing…")
-                        _schedule_close(2400, after_answer=True)
+                        status_l.set_text("✓ Submitted")
+                        _advance_or_close_after_settle(eff_cid, delay_ms=1400)
                     else:
                         if st["hovered"] and st["typing"]:
                             entry.grab_focus()
@@ -6826,8 +7326,9 @@ def _run_streaming_bubble(
             if keyval == Gdk.KEY_Escape:
                 _release_keyboard()
                 user_dismissed["flag"] = True
-                if card_id:
-                    _mark_cards_announced([card_id])
+                cur_cid = str((st.get("active_payload") or {}).get("card_id") or card_id or "").strip()
+                if cur_cid:
+                    _mark_cards_announced([cur_cid])
                 _fly_out_and_quit(force=True)
                 return True
             return False
@@ -6857,7 +7358,7 @@ def _run_streaming_bubble(
                 if not st["close_id"]:
                     _schedule_close(1200, after_answer=True)
                 return
-            if st["idx"] >= len(words) and not st["pinned"] and not st["engaged"]:
+            if st["idx"] >= len(st["words"]) and not st["pinned"] and not st["engaged"]:
                 _schedule_close(4500)
         mot.connect("enter", _hold_hover)
         mot.connect("motion", _hold_hover)
@@ -6873,28 +7374,34 @@ def _run_streaming_bubble(
             avatar_da.queue_draw()
             return True
 
-        step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(words)))))
+        step_ms = max(45, min(260, int((dur * 920.0) / max(1, len(st["words"])))))
 
         def _tick() -> bool:
-            if st["idx"] < len(words):
+            cur_words = st["words"]
+            if st["idx"] < len(cur_words):
                 st["idx"] += 1
-                shown = " ".join(words[:st["idx"]])
-                cursor = " ▍" if st["idx"] < len(words) else ""
+                shown = " ".join(cur_words[:st["idx"]])
+                cursor = " ▍" if st["idx"] < len(cur_words) else ""
                 body_l.set_text(shown + cursor)
                 return True
+            st["step_id"] = 0
             anim["speaking"] = False
             avatar_da.queue_draw()
-            if options:
+            cur_opts = (st.get("active_payload") or {}).get("options") or []
+            if cur_opts:
                 status_l.add_css_class("live")
-                status_l.set_text("● Listening")
+                if len(st["inbox_cards"]) > 1:
+                    status_l.set_text(f"● card {st['inbox_idx'] + 1}/{len(st['inbox_cards'])} · waiting on you")
+                else:
+                    status_l.set_text("● waiting on you · pinned (× to close)")
             else:
                 status_l.remove_css_class("live")
                 if st["pinned"]:
-                    status_l.set_text("● Pinned")
+                    status_l.set_text("● pinned — stays until ×")
                 elif st["hovered"] or st["engaged"]:
                     status_l.set_text("● Paused")
                 else:
-                    status_l.set_text("● 12s")
+                    status_l.set_text("● auto-closes in 12s · Pin to keep")
             if not (st["pinned"] or st["hovered"] or st["engaged"]):
                 _schedule_close(linger_ms)
             return False
@@ -6903,13 +7410,12 @@ def _run_streaming_bubble(
             if st["busy"] or st["hovered"] or st["engaged"] or st["hist_pos"] >= 0:
                 status_l.set_text("✓ Card resolved elsewhere · paused while reading (× to close)")
                 return GLib.SOURCE_CONTINUE
+            cur_cid = str((st.get("active_payload") or {}).get("card_id") or "").strip()
             st["answered"] = True
             st["engaged"] = False
-            st["pinned"] = False
-            pin_btn.set_label("Pin")
-            pin_btn.remove_css_class("pinned")
-            status_l.set_text("✓ Answered on another device · closing…")
-            _schedule_close(900, after_answer=True)
+            _set_pinned(False)
+            status_l.set_text("✓ Answered on another device")
+            _advance_or_close_after_settle(cur_cid, delay_ms=900)
             return GLib.SOURCE_REMOVE
 
         if hasattr(signal, "SIGUSR1"):
@@ -6946,10 +7452,17 @@ def _run_streaming_bubble(
                 return False
             return True
 
+        def _poll_queue_tick() -> bool:
+            if not st["busy"]:
+                _hydrate_queue_async(force_show=False)
+            return True
+
         _tick()
         st["anim_id"] = GLib.timeout_add(45, _anim_tick)
         st["watchdog_id"] = GLib.timeout_add_seconds(15, _bubble_ttl_watchdog)
-        GLib.timeout_add(step_ms, _tick)
+        st["queue_poll_id"] = GLib.timeout_add_seconds(10, _poll_queue_tick)
+        st["step_id"] = GLib.timeout_add(step_ms, _tick)
+        GLib.idle_add(lambda: (_hydrate_queue_async(force_show=False), False)[1])
         win.present()
         GLib.idle_add(lambda: (revealer.set_reveal_child(True), False)[1])
 

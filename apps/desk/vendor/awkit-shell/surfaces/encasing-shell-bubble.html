@@ -289,6 +289,7 @@
     <button class="hbtn" id="chatBtn" title="Open in awconnect Chat with context">Chat</button>
     <button class="hbtn primary-act" id="fixBtn" title="Dispatch autonomous fix (Copilot Fusion + local/platform agents + Issue/PR/Review)">Fix with Aither</button>
     <button class="hbtn thread-link" id="threadBtn" title="Open thread in browser">Open Thread ↗</button>
+    <button class="hbtn primary-act thread-link" id="passkeyBtn" title="Open passkey-attested G5 approval page in browser">Passkey ↗</button>
     <button class="hbtn" id="snoozeBtn" title="Snooze for 15 minutes">Snooze 15m</button>
   </div>
   <div class="ftr">
@@ -321,6 +322,7 @@
   const chatBtn = document.getElementById("chatBtn");
   const copyBtn = document.getElementById("copyBtn");
   const threadBtn = document.getElementById("threadBtn");
+  const passkeyBtn = document.getElementById("passkeyBtn");
   const snoozeBtn = document.getElementById("snoozeBtn");
   const queueBar = document.getElementById("queueBar");
   const qCount = document.getElementById("qCount");
@@ -572,6 +574,14 @@
     api.run?.("open.url", activeThreadUrl);
     subEl.textContent = "opening thread ↗";
   });
+  passkeyBtn?.addEventListener("click", () => {
+    const cid = String(activePayload?.cardId || "").trim();
+    if (!cid) return;
+    engaged = true; cancelHide();
+    const url = `https://app.aitherium.com/decide?card=${encodeURIComponent(cid)}`;
+    api.run?.("open.url", url);
+    subEl.textContent = "opened Passkey Approval ↗";
+  });
   snoozeBtn.addEventListener("click", async () => {
     engaged = true; cancelHide();
     const p = activePayload || {};
@@ -750,6 +760,14 @@
     cancelHide();
     const full = String(payload.text || "").trim();
     if (!full) return;
+    const prevPayload = activePayload;
+    const prevCardId = String(prevPayload?.cardId || "").trim();
+    const nextCardId = String(payload.cardId || "").trim();
+    const switchedCard = Boolean(
+      (nextCardId && prevCardId && nextCardId !== prevCardId)
+      || (nextCardId && !prevCardId && prevPayload && prevPayload.isFallback)
+      || (!nextCardId && prevCardId && payload.title && payload.title !== prevPayload?.title)
+    );
     activePayload = payload;
     if (record) {
       bubbleLog.push(payload);
@@ -773,6 +791,9 @@
 
     const facts = Array.isArray(payload.facts) ? payload.facts.filter(Boolean) : [];
     const links = Array.isArray(payload.links) ? payload.links.filter(Boolean) : [];
+    const pkHay = `${payload.title || ""} ${payload.summary || ""} ${facts.join(" ")}`.toLowerCase();
+    const needsPasskey = Boolean(nextCardId && (pkHay.includes("(g5)") || pkHay.includes("passkey") || pkHay.includes("app.aitherium.com/decide")));
+    passkeyBtn?.classList.toggle("show", needsPasskey);
     const detailLines = [];
     if (payload.summary && payload.summary.trim() !== full) detailLines.push(payload.summary.trim().slice(0, 600));
     for (const f of facts.slice(0, 8)) detailLines.push(`• ${String(f).slice(0, 240)}`);
@@ -793,8 +814,11 @@
     setPinned(mustPersist);
 
     const last = history[history.length - 1];
-    if (!instant && last && last.role === "assistant" && last.text === full) return;
-    if (instant) threadEl.innerHTML = "";
+    if (!instant && !switchedCard && last && last.role === "assistant" && last.text === full) return;
+    if (instant || switchedCard) {
+      threadEl.innerHTML = "";
+      history.length = 0;
+    }
     history.push({ role: "assistant", text: full });
     const node = appendMsg("ai", instant ? full : "", "", { autoScroll: false });
     if (instant) {
