@@ -73,13 +73,27 @@ RT_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 STAGE_PID = RT_DIR / "awnix-stage.pid"
 STAGE_SOCK = RT_DIR / "awnix-stage.sock"
 SCRUBBER_SOCK = RT_DIR / "awnix-desktop-scrubber.sock"
+UPRIZE_DESKTOP_SOCK = RT_DIR / "awnix-uprize-desktop.sock"
+HEARTH_DESKTOP_SOCK = RT_DIR / "awnix-hearth-desktop.sock"
 SUPER_STATE_FILE = RT_DIR / "awnix-super.state"
 SHIFT_STATE_FILE = RT_DIR / "awnix-shift.state"
 LAYOUT_SELF_STAMP = RT_DIR / "awnix-layout-self.ts"
 LAYOUT_MODE_FILE = Path.home() / ".config/awnix/layout-mode.json"
+DESKTOP_CFG_FILE = Path.home() / ".config/awnix/desktop.json"
 GESTURES_CFG_FILE = Path.home() / ".config/awnix/gestures.json"
 RUNES_FILE = Path.home() / ".config/awnix/glyph-runes.json"
 LOCAL_BIN = Path.home() / ".local/bin"
+
+_DESKTOP_SURFACE_GESTURE_ACTIONS: frozenset[str] = frozenset({
+    "3f_down",
+    "3f_up",
+    "close",
+    "snap_left",
+    "snap_right",
+    "cycle_next",
+    "cycle_prev",
+    "pinch_scale",
+})
 
 # Default fallback touchpad bounds (dynamically overridden via EVIOCGABS per laptop!)
 TP_MAX_X = 2833.0
@@ -258,17 +272,35 @@ except Exception:
                 w, h = int(sz[0] or 0), int(sz[1] or 0)
             except (TypeError, ValueError):
                 w, h = 0, 0
-        if any(m in f"{t} {it}" for m in ("aithershell", "terminal", "settings", "decisions", "inbox", "stage &", "cast &", "fleet", "phone", "console", "strata", "browser", "popped out")):
+        if any(
+            m in f"{t} {it}"
+            for m in (
+                "aithershell", "terminal", "aitherbrowser", "aither browser", "aitherdesk",
+                "settings", "explore", "decisions", "inbox", "stage &", "cast &", "fleet",
+                "phone", "console", "strata", "mission control", "notebooks", "boards",
+                "localai", "darkmatter", "hearth", "canvas", "browser", "business", "studio",
+                "capture", "mail", "calendar", "chat", "voice", "search", "aithernet",
+                "eusyra", "iris", "saga", "vera", "demi", "hera", "atlas", "awcode", "hydra",
+                "uprize", "fairies", "beadspace", "a2a", "mcp", "agents", "workflows",
+                "skills", "models", "forge", "files", "documents", "notes", "tasks",
+                "editor", "media", "viewer", "support", "doctor", "theme", "manual",
+                "vault", "memory", "docs", "workspace", "graph", "popped out", "assistant panel",
+            )
+        ):
             return False
         if not (w > 560 or h > 640):
             for s in (t, it):
                 if s and ("aitheros online" in s or s.startswith("aitheros — ")):
                     return True
-        if t in ("", "aither", "aitheros", "aitheros overlay", "aitheros orb", "aitheros fairy", "aitheros toast", "aitheros osd", "aither desk", "aither spirit", "aither spirit trail", "aither nudge", "aither swarm", "needs you", "ask aither", "aither quick menu", "aither command", "aither pinned fairy", "aither taskbar", "aither taskbar · open", "desk"):
+        chrome_titles = (
+            "", "aither", "aitheros", "aitheros overlay", "aitheros orb", "aitheros fairy",
+            "aitheros toast", "aitheros osd", "aither desk", "aither spirit",
+            "aither spirit trail", "aither nudge", "aither swarm", "needs you",
+            "ask aither", "aither quick menu", "aither command", "aither pinned fairy",
+            "aither taskbar", "aither taskbar · open", "desk",
+        )
+        if t in chrome_titles and (it in chrome_titles or not it):
             return True
-        if isinstance(c, dict):
-            if c.get("floating") and 0 < w <= 460 and 0 < h <= 560:
-                return True
         return False
 
 
@@ -1036,6 +1068,127 @@ def _is_cursor_on_bottom_hotbar(cy: int) -> bool:
     return cy >= (my + mh - max(64, bot_r + 16))
 
 
+def _read_active_desktop_shell() -> str:
+    """Read active ui_shell ('uprizeos'|'fairies'|'hearth'|'aitheros') from desktop.json."""
+    try:
+        if DESKTOP_CFG_FILE.is_file():
+            raw = json.loads(DESKTOP_CFG_FILE.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                sh = str(raw.get("ui_shell") or raw.get("stage") or raw.get("os_tier") or "").strip().lower()
+                if sh:
+                    return sh
+    except Exception:
+        pass
+    return "uprizeos"
+
+
+def _mapped_desktop_surface_layers() -> set[str]:
+    """Best-effort set of currently mapped LayerShell.BOTTOM desktop namespaces via hyprctl layers."""
+    found: set[str] = set()
+    try:
+        layers = _hypr_json(["layers"])
+        if not isinstance(layers, dict):
+            return found
+        for mon_data in layers.values():
+            if not isinstance(mon_data, dict):
+                continue
+            levels = mon_data.get("levels")
+            if not isinstance(levels, dict):
+                continue
+            for entries in levels.values():
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    ns = str(entry.get("namespace") or "").strip().lower()
+                    if ns in ("awnix-uprize-desktop", "awnix-hearth-desktop"):
+                        found.add(ns)
+    except Exception:
+        pass
+    return found
+
+
+def _desktop_surface_socket_order() -> list[tuple[str, Path]]:
+    """Return ordered (surface_name, sock_path) candidates favoring the active visible desktop surface."""
+    shell = _read_active_desktop_shell()
+    prefer_hearth = shell in ("hearth", "homeos", "aitheros")
+    layers = _mapped_desktop_surface_layers()
+    if "awnix-uprize-desktop" in layers and "awnix-hearth-desktop" not in layers:
+        prefer_hearth = False
+    elif "awnix-hearth-desktop" in layers and "awnix-uprize-desktop" not in layers:
+        prefer_hearth = True
+    if prefer_hearth:
+        return [("hearth", HEARTH_DESKTOP_SOCK), ("uprize", UPRIZE_DESKTOP_SOCK)]
+    return [("uprize", UPRIZE_DESKTOP_SOCK), ("hearth", HEARTH_DESKTOP_SOCK)]
+
+
+def _has_desktop_surface_socket() -> bool:
+    """Fast check for whether any LayerShell.BOTTOM desktop control socket exists."""
+    return any(sock.exists() for _, sock in _desktop_surface_socket_order())
+
+
+def _forward_gesture_to_desktop_surface(
+    action: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Forward a gesture action to the active LayerShell.BOTTOM desktop surface (UprizeOS/FAIRIES or Hearth/AitherOS).
+
+    Wire format: ``gesture {"action": ..., ...}\\n`` over AF_UNIX control socket.
+    Skips warm-hidden surfaces (which reply ``{"ok": false, "reason": "hidden"}``) and falls through
+    to the next live surface so gestures work universally on in-OS WebKit windows & modals.
+    """
+    act = str(action or "").strip().lower()
+    if act not in _DESKTOP_SURFACE_GESTURE_ACTIONS:
+        return None
+    msg: dict[str, Any] = {"action": act}
+    if isinstance(payload, dict):
+        for k, v in payload.items():
+            if k != "action" and v is not None:
+                msg[k] = v
+    wire = f"gesture {json.dumps(msg, separators=(',', ':'))}\n".encode("utf-8")
+    for surface_name, sock_path in _desktop_surface_socket_order():
+        if not sock_path.exists():
+            continue
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                s.connect(str(sock_path))
+                s.sendall(wire)
+                try:
+                    s.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                chunks: list[bytes] = []
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    if b"\n" in chunk:
+                        break
+            raw = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+            if not raw:
+                resp: dict[str, Any] = {
+                    "ok": True,
+                    "handled": True,
+                    "surface": surface_name,
+                    "action": act,
+                }
+            else:
+                parsed = json.loads(raw.splitlines()[0])
+                resp = parsed if isinstance(parsed, dict) else {"ok": False}
+            if resp.get("ok") and resp.get("handled", True):
+                print(
+                    f"[gesture] surface_forward surface={resp.get('surface') or surface_name} action={act} payload={msg}",
+                    flush=True,
+                )
+                return resp
+        except Exception:
+            continue
+    return None
+
+
 def _window_under_cursor(clients: list[Any], ws_id: int) -> dict[str, Any] | None:
     """Return the topmost visible real user window on ws_id directly under the mouse cursor (essential for follow_mouse=2)."""
     cx, cy = _cursor_pos()
@@ -1073,17 +1226,29 @@ def _resolve_active_user_window(*, prefer_cursor: bool = True) -> dict[str, Any]
 
     Under Hyprland follow_mouse=2 (click-to-focus), hovering over a window and performing a
     3F swipe/pinch expects the gesture to act on the window UNDER THE CURSOR rather than an
-    unrelated window across the screen that still holds keyboard focus.
+    unrelated window across the screen that still holds keyboard focus. Also ignores pinned
+    overlays (e.g. Desk / Aither spirit) and stale activewindow references from other workspaces.
     """
     clients = _hypr_json(["clients"]) or []
-    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 1)
+    active_ws_obj = _hypr_json(["activeworkspace"]) or {}
+    active_ws_known_id = int((active_ws_obj.get("id") if isinstance(active_ws_obj, dict) else 0) or 0)
+    ws_id = active_ws_known_id or 1
     if prefer_cursor and clients:
         hovered = _window_under_cursor(clients, ws_id)
         if hovered is not None:
             return hovered
     aw = _hypr_json(["activewindow"]) or {}
-    addr = str(aw.get("address") or "")
-    if addr and not _is_special_client(aw) and not _is_pinch_ignored_client(aw):
+    addr = str(aw.get("address") or "") if isinstance(aw, dict) else ""
+    aw_ws_id = int(((aw.get("workspace") or {}).get("id") or 0)) if isinstance(aw, dict) else 0
+    aw_on_active_ws = (aw_ws_id <= 0) or (active_ws_known_id <= 0) or (aw_ws_id == active_ws_known_id)
+    if (
+        addr
+        and aw_on_active_ws
+        and aw.get("mapped", True)
+        and not aw.get("pinned")
+        and not _is_special_client(aw)
+        and not _is_pinch_ignored_client(aw)
+    ):
         return aw
     cands = [
         c for c in clients
@@ -1161,16 +1326,30 @@ def _is_win_fullscreen(w: Optional[dict[str, Any]]) -> bool:
 
 
 def _has_workspace_fullscreen() -> bool:
+    active_ws_obj = _hypr_json(["activeworkspace"]) or {}
+    ws_id = int((active_ws_obj.get("id") if isinstance(active_ws_obj, dict) else 0) or 0)
     aw = _hypr_json(["activewindow"]) or {}
-    if _is_win_fullscreen(aw):
-        return True
-    ws_id = int(((_hypr_json(["activeworkspace"]) or {}).get("id")) or 0)
+    if isinstance(aw, dict) and _is_win_fullscreen(aw):
+        aw_ws_id = int((aw.get("workspace") or {}).get("id") or 0)
+        if (
+            (aw_ws_id <= 0 or ws_id <= 0 or aw_ws_id == ws_id)
+            and not aw.get("pinned")
+            and not _is_special_client(aw)
+            and not _is_pinch_ignored_client(aw)
+        ):
+            return True
     if ws_id <= 0:
         return False
     for c in (_hypr_json(["clients"]) or []):
-        if isinstance(c, dict) and c.get("mapped", True) and int((c.get("workspace") or {}).get("id") or 0) == ws_id:
-            if _is_win_fullscreen(c):
-                return True
+        if (
+            isinstance(c, dict)
+            and c.get("mapped", True)
+            and not c.get("pinned")
+            and int((c.get("workspace") or {}).get("id") or 0) == ws_id
+            and not _is_pinch_ignored_client(c)
+            and _is_win_fullscreen(c)
+        ):
+            return True
     return False
 
 
@@ -1322,6 +1501,23 @@ class GestureStepAccumulator:
 
 
 def _snap_active_half(side: str) -> None:
+    norm_side = "left" if str(side or "").strip().lower() == "left" else "right"
+    aw = _resolve_active_user_window(prefer_cursor=True)
+    if aw is None:
+        surf_resp = _forward_gesture_to_desktop_surface(
+            f"snap_{norm_side}",
+            {"dir": "L" if norm_side == "left" else "R"},
+        )
+        if surf_resp and surf_resp.get("ok"):
+            _osd("◧ Snap Left" if norm_side == "left" else "◨ Snap Right")
+            return
+    else:
+        cur_aw = _hypr_json(["activewindow"]) or {}
+        addr = str(aw.get("address") or "")
+        if addr and addr != str(cur_aw.get("address") or "") and (
+            cur_aw.get("pinned") or _is_pinch_ignored_client(cur_aw)
+        ):
+            hypr_dispatch("focuswindow", f"address:{addr}")
     resp = _stage_ipc({"cmd": "snap", "pos": side})
     if resp and resp.get("ok"):
         return
@@ -1718,12 +1914,20 @@ class PinchResizer:
         self.last_w = 0
         self.last_h = 0
         self.axis = "both"
+        self.surface_mode = False
+        self.surface_forwarded = False
+        self.last_surface_scale = 1.0
 
     def begin(self) -> None:
         self.reset()
         _CLOSE_CONFIRM_GATE.disarm("other-gesture")
         win = _resolve_active_user_window()
         if not win or not win.get("address"):
+            if _has_desktop_surface_socket():
+                self.active = True
+                self.surface_mode = True
+                self.last_surface_scale = 1.0
+                self.surface_forwarded = False
             return
         sz = win.get("size") or [0, 0]
         at = win.get("at") or [0, 0]
@@ -1759,6 +1963,27 @@ class PinchResizer:
         sx = float(scale if scale_x is None else scale_x)
         sy = float(scale if scale_y is None else scale_y)
         dom_scale = sx if ax == "x" else (sy if ax == "y" else float(scale))
+        if self.surface_mode:
+            if not self.surface_forwarded and abs(angle) >= 18.0 and 0.90 <= dom_scale <= 1.10:
+                return
+            if not self.surface_forwarded and abs(dom_scale - 1.0) < 0.05:
+                return
+            now = time.monotonic()
+            if (now - self.last_apply) < 0.050:
+                return
+            if self.surface_forwarded and abs(dom_scale - self.last_surface_scale) < 0.03:
+                return
+            self.last_apply = now
+            self.axis = ax
+            resp = _forward_gesture_to_desktop_surface(
+                "pinch_scale",
+                {"scale": round(float(dom_scale), 3), "axis": ax},
+            )
+            if resp and resp.get("ok"):
+                self.resized = True
+                self.surface_forwarded = True
+                self.last_surface_scale = float(dom_scale)
+            return
         if not self.resized and abs(angle) >= 18.0 and 0.90 <= dom_scale <= 1.10:
             return
         if not self.resized and abs(dom_scale - 1.0) < 0.035:
@@ -1816,6 +2041,25 @@ class PinchResizer:
         self.last_h = new_h
 
     def end(self, scale: float, angle: float) -> bool:
+        if self.active and self.surface_mode:
+            if (
+                not self.surface_forwarded
+                and abs(float(scale) - 1.0) >= 0.08
+                and not (abs(angle) >= 16.0 and 0.84 <= float(scale) <= 1.18)
+            ):
+                resp = _forward_gesture_to_desktop_surface(
+                    "pinch_scale",
+                    {"scale": round(float(scale), 3), "axis": self.axis, "final": True},
+                )
+                if resp and resp.get("ok"):
+                    self.resized = True
+                    self.surface_forwarded = True
+                    self.last_surface_scale = float(scale)
+            if self.surface_forwarded:
+                _osd(f"⤢ Scale {int(round(self.last_surface_scale * 100))}%")
+            was_resized = self.resized
+            self.reset()
+            return was_resized
         was_resized = self.resized
         if self.active and self.resized:
             cfg = load_config()
@@ -3782,6 +4026,17 @@ def cycle_window_layer(direction: int = 1, *, now: float | None = None) -> dict[
             if not _stage_ipc({"cmd": cmd}):
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} {cmd}")
             return {"ok": True, "mode": "stage-fallback", "cmd": cmd}
+        if len(wins) == 0:
+            act = "cycle_next" if step > 0 else "cycle_prev"
+            surf_resp = _forward_gesture_to_desktop_surface(act, {"dir": "U" if step > 0 else "D"})
+            if surf_resp and surf_resp.get("ok"):
+                _osd("◫ Next Layer" if step > 0 else "◫ Prev Layer")
+                return {
+                    "ok": True,
+                    "mode": "desktop-surface",
+                    "surface": surf_resp.get("surface"),
+                    "action": act,
+                }
         _osd("◫ Single window on desktop")
         return {"ok": False, "reason": "fewer_than_two_windows"}
 
@@ -4075,6 +4330,10 @@ def _request_close_target_user_window(
         win = _resolve_user_window_on_workspace(int(ws_before))
     if not isinstance(win, dict):
         _CLOSE_CONFIRM_GATE.disarm("no-target")
+        surf_resp = _forward_gesture_to_desktop_surface("close", {"dir": "D"})
+        if surf_resp and surf_resp.get("ok"):
+            _osd("✕ Close Window")
+            return "forwarded"
         print(f"[gesture] close_target skip reason=no_user_window ws_before={ws_before}", flush=True)
         _osd("✕ No app to close")
         return "skipped"
@@ -4304,6 +4563,10 @@ def trigger_swipe(
             if docked_here:
                 print(f"[gesture] swipe_3f_up action=hotbar_recall_all ws={active_ws_id}", flush=True)
                 hypr_dispatch("exec", f"{_bin('awnix-mmo-hotbar')} recall-all")
+                return
+            surf_resp = _forward_gesture_to_desktop_surface("3f_up", {"dir": "U"})
+            if surf_resp and surf_resp.get("ok"):
+                _osd("↑ Focus / Maximize")
             return
 
         if d == "D":
@@ -4331,15 +4594,27 @@ def trigger_swipe(
                 hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
                 return
             cur_aw = _hypr_json(["activewindow"]) or {}
-            aw = _resolve_active_user_window(prefer_cursor=True) or cur_aw
+            cur_ws_name = str((cur_aw.get("workspace") or {}).get("name") or "") if isinstance(cur_aw, dict) else ""
+            if cur_ws_name.startswith("special:"):
+                hypr_dispatch("togglespecialworkspace", cur_ws_name.split(":", 1)[1])
+                _osd("↓ Dismissed Overlay")
+                return
+            aw = _resolve_active_user_window(prefer_cursor=True)
+            if not isinstance(aw, dict):
+                surf_resp = _forward_gesture_to_desktop_surface("3f_down", {"dir": "D"})
+                if surf_resp and surf_resp.get("ok"):
+                    _osd("↓ Minimize / Dismiss")
+                return
             addr = str(aw.get("address") or "")
-            cls = str(aw.get("class") or "")
             ws_name = str((aw.get("workspace") or {}).get("name") or "")
             if ws_name.startswith("special:"):
                 hypr_dispatch("togglespecialworkspace", ws_name.split(":", 1)[1])
                 _osd("↓ Dismissed Overlay")
                 return
             if not addr or _is_pinch_ignored_client(aw) or not _is_minimizable_client(aw):
+                surf_resp = _forward_gesture_to_desktop_surface("3f_down", {"dir": "D"})
+                if surf_resp and surf_resp.get("ok"):
+                    _osd("↓ Minimize / Dismiss")
                 return
             if addr != str(cur_aw.get("address") or ""):
                 hypr_dispatch("focuswindow", f"address:{addr}")
@@ -4412,6 +4687,23 @@ def trigger_pinch(fingers: int, scale: float, angle: float) -> None:
         if abs(angle) >= 16.0 and 0.84 <= scale <= 1.18:
             cycle_window_layer(1 if angle > 0 else -1)
             return
+        aw = _resolve_active_user_window()
+        if aw is None:
+            if abs(float(scale) - 1.0) >= 0.08:
+                surf_resp = _forward_gesture_to_desktop_surface(
+                    "pinch_scale",
+                    {"scale": round(float(scale), 3)},
+                )
+                if surf_resp and surf_resp.get("ok"):
+                    _osd(f"⤢ Scale {int(round(float(scale) * 100))}%")
+                    return
+        else:
+            cur_aw = _hypr_json(["activewindow"]) or {}
+            addr = str(aw.get("address") or "")
+            if addr and addr != str(cur_aw.get("address") or "") and (
+                cur_aw.get("pinned") or _is_pinch_ignored_client(cur_aw)
+            ):
+                hypr_dispatch("focuswindow", f"address:{addr}")
         if scale >= 1.28:
             if not _stage_ipc({"cmd": "snap", "pos": "max"}):
                 hypr_dispatch("exec", f"{_bin('awnix-stage')} --snap max")
