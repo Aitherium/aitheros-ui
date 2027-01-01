@@ -289,3 +289,69 @@ def test_awxr_studio_native_app_launcher_and_rolodex():
     ):
         assert 'cmd: "app.awxr-studio"' in (repo_root / rel).read_text(encoding="utf-8"), rel
 
+
+def test_xr_gesture_guide_and_feedback_overlay_wiring(monkeypatch):
+    open_app = (LINUX_DIR / "awnix-open-app").read_text(encoding="utf-8")
+    assert "awxr-studio://guide)" in open_app
+    assert "/?tab=guide" in open_app
+
+    user_conf_raw = (LINUX_DIR / "awnix-user.conf").read_bytes()
+    assert b"\r\n" not in user_conf_raw
+    user_conf = user_conf_raw.decode("utf-8")
+    assert "layerrule = ignorealpha 0.99, awnix-gesture-overlay" in user_conf
+    assert "layerrule = noanim, awnix-gesture-overlay" in user_conf
+
+    shell_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    assert "Gesture Guide" in shell_src
+    assert "awxr-studio://guide" in shell_src
+    assert "Feedback Overlay" in shell_src
+    assert "/api/xr/overlay/toggle" in shell_src
+    assert "2-Hand Resize" in shell_src
+
+    loader = importlib.machinery.SourceFileLoader(
+        "awnix_shell_mode_xr_overlay_test", str(LINUX_DIR / "awnix-shell-mode")
+    )
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None and spec.loader is not None
+    sm = importlib.util.module_from_spec(spec)
+    loader.exec_module(sm)
+
+    # 1. Live awxr daemon -> single call to /api/xr/overlay/toggle
+    calls = []
+
+    def _fake_hub_live(path, body=None, timeout=1.5):
+        calls.append((path, body))
+        return {"ok": True, "running": True}
+
+    monkeypatch.setattr(sm, "_xr_hub_request", _fake_hub_live)
+    res_live = sm._xr_overlay_toggle()
+    assert res_live == {"ok": True, "running": True}
+    assert calls == [("/api/xr/overlay/toggle", {})]
+
+    # 2. Offline awxr daemon -> starts awnix-xr.service on demand and retries once healthy
+    calls.clear()
+    starts = []
+    state = {"started": False}
+
+    def _fake_run(argv, **kwargs):
+        starts.append(list(argv))
+        state["started"] = True
+        return subprocess.CompletedProcess(argv, 0)
+
+    def _fake_hub_retry(path, body=None, timeout=1.5):
+        calls.append(path)
+        if not state["started"]:
+            return None
+        if path == "/health":
+            return {"ok": True}
+        return {"ok": True, "running": False}
+
+    monkeypatch.setattr(sm, "_xr_hub_request", _fake_hub_retry)
+    monkeypatch.setattr(sm.subprocess, "run", _fake_run)
+    monkeypatch.setattr(sm.time, "sleep", lambda _s: None)
+    res_retry = sm._xr_overlay_toggle()
+    assert res_retry == {"ok": True, "running": False}
+    assert starts == [["systemctl", "--user", "start", "awnix-xr.service"]]
+    assert calls == ["/api/xr/overlay/toggle", "/health", "/api/xr/overlay/toggle"]
+
+
