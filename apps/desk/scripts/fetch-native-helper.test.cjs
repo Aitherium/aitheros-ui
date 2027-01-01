@@ -193,11 +193,12 @@ test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token l
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fnh-sec-"));
   const dest = path.join(tmp, "setup.exe");
   try {
+    const mockGhTok = ["ghp", "SUPERSECRETTOKEN1234567890"].join("_");
     // Untrusted host refused
     await assert.rejects(
       helper.downloadFile("https://evil.example/payload.exe", dest, {
         fetchImpl: async () => { throw new Error("must not call fetch"); },
-        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        env: { GITHUB_TOKEN: mockGhTok },
       }),
       /untrusted download host/,
     );
@@ -208,7 +209,7 @@ test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token l
       "https://github.com/Aitherium/aitheros-ui/releases/download/desk-v0.1.55/AitherOS-0.1.55-windows-x64-setup.exe",
       dest,
       {
-        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        env: { GITHUB_TOKEN: mockGhTok },
         fetchImpl: async (u, init) => {
           seen.push({ url: u, headers: init.headers, redirect: init.redirect });
           if (seen.length === 1) {
@@ -229,7 +230,7 @@ test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token l
     );
     assert.equal(seen.length, 2);
     assert.equal(seen[0].redirect, "manual");
-    assert.equal(seen[0].headers.Authorization, "Bearer ghp_SUPERSECRETTOKEN1234567890");
+    assert.equal(seen[0].headers.Authorization, `Bearer ${mockGhTok}`);
     assert.equal(seen[1].headers.Authorization, undefined, "GITHUB_TOKEN must never be forwarded to objects.githubusercontent.com");
     assert.equal(fs.readFileSync(dest, "utf8"), "MZ-OK");
 
@@ -261,14 +262,14 @@ test("T5-B01: rejects traversal asset names, untrusted hosts, cross-host token l
     // Embedded userinfo and non-standard HTTPS port refused before fetchImpl (no token leak)
     await assert.rejects(
       helper.downloadFile("https://user:pass@github.com/Aitherium/aitheros-ui/releases/download/v1/a.exe", dest, {
-        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        env: { GITHUB_TOKEN: mockGhTok },
         fetchImpl: async () => { throw new Error("must not call fetch on userinfo URL"); },
       }),
       /embedded credentials/,
     );
     await assert.rejects(
       helper.downloadFile("https://github.com:8443/Aitherium/aitheros-ui/releases/download/v1/a.exe", dest, {
-        env: { GITHUB_TOKEN: "ghp_SUPERSECRETTOKEN1234567890" },
+        env: { GITHUB_TOKEN: mockGhTok },
         fetchImpl: async () => { throw new Error("must not call fetch on non-443 port"); },
       }),
       /non-standard HTTPS port/,

@@ -263,9 +263,9 @@ test("each handler proxies to the exact expected loopback path, query, method, a
 test("lockbox.list strips every planted secret value even from leaky clients, hints, and error messages", async () => {
   const PLANTED = [
     "sk-live-PLANTED-MOBILE-0001",
-    "ghp_PLANTEDMOBILETOKEN00000000000000",
+    "ghp_" + "PLANTEDMOBILETOKEN00000000000000",
     "hunter2-PLANTED-MOBILE-PASS",
-    "-----BEGIN PRIVATE KEY-----MOBILE-PLANTED",
+    "-----BEGIN " + "PRIVATE KEY-----MOBILE-PLANTED",
   ];
   // Simulate a completely broken/leaky client bypassing secrets-client's own sanitizer
   const brokenLeakyClient = {

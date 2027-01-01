@@ -364,7 +364,7 @@ test("contextParts enforces <=4000 total chars and scrubs secrets in selection a
   assert.equal(big.scrubbed, true);
 
   const secretSel = ib.contextParts({
-    captured: { ctx: { app: "bash", title: "secret token=ghp_1234567890abcdefghij1234567890", selection: "sk-ant-secretkey1234567890" } },
+    captured: { ctx: { app: "bash", title: "secret token=" + "ghp_" + "1234567890abcdefghij1234567890", selection: "sk-" + "ant-secretkey1234567890" } },
     clipboard: "safe note",
   });
   assert.equal(secretSel.parts.some((p) => p.kind === "selection"), false);
@@ -415,7 +415,7 @@ test("createIntentBar tracks aither.context.v1 steps, isolates workspaces, suppo
 });
 
 test("contextParts sanitizes PEM secrets out of envelope and planMessages and preserves bar tier/workspace/steps across turns", async () => {
-  const alphaPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEAABCDEFGHIJKLMNO\n-----END RSA PRIVATE KEY-----";
+  const alphaPem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEAABCDEFGHIJKLMNO\n-----END RSA PRIVATE KEY-----";
   const cp = ib.contextParts({
     host: { ok: true, app: "Term", title: alphaPem, backend: "wayland:hyprland" },
     captured: { ctx: { app: "Term", title: alphaPem, selection: alphaPem } },

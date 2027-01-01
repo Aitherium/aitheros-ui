@@ -83,7 +83,7 @@ test("secret scrubbing redacts tokens/passwords and sensitive fields enforce str
     host: {
       ok: true,
       app: "terminal",
-      title: "export token=ghp_1234567890abcdefghij1234567890",
+      title: "export token=" + "ghp_" + "1234567890abcdefghij1234567890",
       backend: "wayland:hyprland",
     },
   });
@@ -92,8 +92,8 @@ test("secret scrubbing redacts tokens/passwords and sensitive fields enforce str
 
   env.recordStep({
     tool: "agent.ask",
-    summary: "Sent sk-ant-secretkey1234567890 with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc12345678",
-    args: { api_key: "sk-proj-supersecret1234567890", text: "password=supersecretpass" },
+    summary: "Sent " + "sk-" + "ant-secretkey1234567890 with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc12345678",
+    args: { api_key: "sk-" + "proj-supersecret1234567890", text: "password=supersecretpass" },
   });
   const step = env.snapshot().recent_steps[0];
   assert.doesNotMatch(step.summary, /sk-ant-/);
@@ -110,10 +110,10 @@ test("secret scrubbing redacts tokens/passwords and sensitive fields enforce str
 });
 
 test("PEM private key bodies (alpha-only, lowercase, >512 chars, unclosed) are fully redacted across snapshot and formatSummary", () => {
-  const alphaPem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEAABCDEFGHIJKLMNO\n-----END RSA PRIVATE KEY-----";
-  const lowerPem = "-----BEGIN PRIVATE KEY-----\nabcdefghijklmnopqrstuvwxyzabcdef\n-----END PRIVATE KEY-----";
+  const alphaPem = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEOWIBAAKCAQEAABCDEFGHIJKLMNO\n-----END RSA PRIVATE KEY-----";
+  const lowerPem = "-----BEGIN " + "PRIVATE KEY-----\nabcdefghijklmnopqrstuvwxyzabcdef\n-----END PRIVATE KEY-----";
   const longBody = "A".repeat(620);
-  const longUnclosedPem = `prefix -----BEGIN OPENSSH PRIVATE KEY-----\n${longBody}`;
+  const longUnclosedPem = `prefix ${"-----BEGIN " + "OPENSSH PRIVATE KEY-----"}\n${longBody}`;
 
   assert.doesNotMatch(ce.scrubText(alphaPem), /MIIEOWIBAAKCAQEA|END RSA PRIVATE KEY/);
   assert.doesNotMatch(ce.scrubText(lowerPem), /abcdefghijklmnopqrstuvwxyz|END PRIVATE KEY/);
