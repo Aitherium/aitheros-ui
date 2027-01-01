@@ -97,8 +97,21 @@
       agent_name: "Aither",
       tagline: "Local-First AI Operating System",
       is_garg: false,
+      is_pure_homeos: false,
       standalone: true,
     },
+    edition: {
+      present: false,
+      is_pure_homeos: false,
+      edition: "",
+      os_tier: "",
+      ui_shell: "",
+      label: "",
+      upgradable: true,
+      upgrade_targets: ["aitheros", "uprizeos", "fairies"],
+    },
+    isPureHomeOS: false,
+    homeosOtherTiersOpen: false,
     system: {
       username: "user",
       hostname: "workstation",
@@ -290,13 +303,20 @@
     const id = tierId || state.startingMode || "hearth";
     document.body.dataset.tier = id;
     document.body.dataset.tenant = state.brand.is_garg ? "partner" : "aitheros";
+    document.body.dataset.edition = state.isPureHomeOS ? "homeos" : "standard";
     const tier = state.tiers.find((t) => t.id === id) || getActiveTierObj();
     const glyphEl = document.getElementById("topbar-glyph");
     const brandEl = document.getElementById("topbar-brand");
     const subEl = document.getElementById("topbar-tier-pill");
     if (glyphEl) glyphEl.textContent = tier.glyph || "◈";
-    if (brandEl) brandEl.textContent = state.brand.brand || "AitherOS";
-    if (subEl) subEl.textContent = `${tier.name} · First-Boot Setup`;
+    if (brandEl) {
+      brandEl.textContent = state.isPureHomeOS && id === "hearth" ? "HomeOS" : (state.brand.brand || "AitherOS");
+    }
+    if (subEl) {
+      subEl.textContent = state.isPureHomeOS && id === "hearth"
+        ? "Hearth · Family Setup"
+        : `${tier.name} · First-Boot Setup`;
+    }
   }
 
   function initialsForName(name) {
@@ -457,7 +477,8 @@
   function renderStage0() {
     const tier = getActiveTierObj();
     const agent = state.brand.agent_name || "Aither";
-    const headline = `Welcome to ${state.brand.brand || "AitherOS"}`;
+    const pureHome = Boolean(state.isPureHomeOS);
+    const headline = pureHome ? "Welcome to HomeOS" : `Welcome to ${state.brand.brand || "AitherOS"}`;
 
     const orb = el(
       "div",
@@ -465,7 +486,7 @@
       el("div", { className: "orb-halo" }),
       el("div", { className: "orb-ring" }),
       el("div", { className: "orb-ring orb-ring-inner" }),
-      el("div", { className: "orb-core", text: tier.glyph || "◈" })
+      el("div", { className: "orb-core", text: pureHome ? "✿" : (tier.glyph || "◈") })
     );
 
     const eq = el(
@@ -494,40 +515,75 @@
       voiceBlock.appendChild(el("div", { className: "intro-caption", text: state.introCaption }));
     }
 
-    const pillars = el(
-      "div",
-      { className: "pillars-grid" },
-      el(
-        "div",
-        { className: "pillar-card" },
-        el("div", { className: "pillar-icon", text: "✦" }),
-        el("div", { className: "pillar-title", text: "Private On-Device AI · $0 Offline" }),
-        el("div", {
-          className: "pillar-body",
-          text: "Runs directly on your computer with zero cloud dependency, zero subscriptions, and complete privacy.",
-        })
-      ),
-      el(
-        "div",
-        { className: "pillar-card" },
-        el("div", { className: "pillar-icon", text: "◎" }),
-        el("div", { className: "pillar-title", text: "Voice & Context Control" }),
-        el("div", {
-          className: "pillar-body",
-          text: "Speak naturally, launch apps, and automate tasks with privacy-first voice and screen permissions.",
-        })
-      ),
-      el(
-        "div",
-        { className: "pillar-card" },
-        el("div", { className: "pillar-icon", text: "◈" }),
-        el("div", { className: "pillar-title", text: "4 Seamless OS Tiers" }),
-        el("div", {
-          className: "pillar-body",
-          text: "Start calm in HomeOS or grow seamlessly into AitherOS, UprizeOS, or FAIRIES Cluster OS anytime.",
-        })
-      )
-    );
+    const pillars = pureHome
+      ? el(
+          "div",
+          { className: "pillars-grid" },
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "✿" }),
+            el("div", { className: "pillar-title", text: "Hearth Family Desktop" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Warm, uncluttered everyday spaces for family notes, recipes, reading, mail, and home life.",
+            })
+          ),
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "✦" }),
+            el("div", { className: "pillar-title", text: "Local AitherSearch · $0 Private" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Search your files, notes, and helpful answers right on this PC with zero subscriptions or tracking.",
+            })
+          ),
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "◈" }),
+            el("div", { className: "pillar-title", text: "Grows With You Anytime" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Enjoy pure HomeOS today — unlock AitherOS, UprizeOS, or FAIRIES in-place from Settings anytime.",
+            })
+          )
+        )
+      : el(
+          "div",
+          { className: "pillars-grid" },
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "✦" }),
+            el("div", { className: "pillar-title", text: "Private On-Device AI · $0 Offline" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Runs directly on your computer with zero cloud dependency, zero subscriptions, and complete privacy.",
+            })
+          ),
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "◎" }),
+            el("div", { className: "pillar-title", text: "Voice & Context Control" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Speak naturally, launch apps, and automate tasks with privacy-first voice and screen permissions.",
+            })
+          ),
+          el(
+            "div",
+            { className: "pillar-card" },
+            el("div", { className: "pillar-icon", text: "◈" }),
+            el("div", { className: "pillar-title", text: "4 Seamless OS Tiers" }),
+            el("div", {
+              className: "pillar-body",
+              text: "Start calm in HomeOS or grow seamlessly into AitherOS, UprizeOS, or FAIRIES Cluster OS anytime.",
+            })
+          )
+        );
 
     const netOk = Boolean(state.stack.net_connected);
     const wifiPill = el(
@@ -578,7 +634,9 @@
       el("h1", { className: "hero-title", text: headline }),
       el("p", {
         className: "hero-subtitle",
-        text: "Your calm, private, AI-native operating system. Take two minutes to make this computer truly yours.",
+        text: pureHome
+          ? "Your calm, private family desktop with Hearth and local AitherSearch. Take two minutes to make this PC feel right at home."
+          : "Your calm, private, AI-native operating system. Take two minutes to make this computer truly yours.",
       }),
       voiceBlock,
       pillars,
@@ -606,7 +664,7 @@
     }, 3600);
   }
 
-  // ===== STAGE 1: CHOOSE YOUR OS EXPERIENCE (4 CANONICAL TIERS) =====
+  // ===== STAGE 1: CHOOSE YOUR OS EXPERIENCE (4 CANONICAL TIERS OR PURE HOMEOS EDITION) =====
   function renderStage1() {
     const grid = el("div", { className: "tier-grid" });
     for (const tier of state.tiers) {
@@ -649,6 +707,85 @@
         bullets
       );
       grid.appendChild(card);
+    }
+
+    if (state.isPureHomeOS) {
+      const homeCard = el(
+        "div",
+        { className: "homeos-edition-card", id: "homeos-pure-edition-card" },
+        el(
+          "div",
+          { className: "homeos-edition-head" },
+          el(
+            "div",
+            { className: "homeos-edition-title" },
+            el("span", { text: "✿" }),
+            el("span", { text: "HomeOS · Hearth" })
+          ),
+          el("span", { className: "status-pill ok", text: "✓ Ready for Family & Home" })
+        ),
+        el("p", {
+          className: "stage-subtitle",
+          text: "Everything is set up for calm everyday living: Hearth desktop, private local AitherSearch ($0), and family-safe defaults — with zero developer or enterprise clutter.",
+        }),
+        el(
+          "div",
+          { className: "homeos-edition-pills" },
+          el(
+            "div",
+            { className: "homeos-edition-pill" },
+            el("div", { className: "homeos-edition-pill-title", text: "Hearth Spaces" }),
+            el("div", { className: "homeos-edition-pill-desc", text: "Notes, mail, recipes, calendar, reading & media in one calm place." })
+          ),
+          el(
+            "div",
+            { className: "homeos-edition-pill" },
+            el("div", { className: "homeos-edition-pill-title", text: "Local AitherSearch" }),
+            el("div", { className: "homeos-edition-pill-desc", text: "Fast on-device answers & file search with 100% privacy." })
+          ),
+          el(
+            "div",
+            { className: "homeos-edition-pill" },
+            el("div", { className: "homeos-edition-pill-title", text: "Family Profile" }),
+            el("div", { className: "homeos-edition-pill-desc", text: "Gentle plain-English helper and clean automatic updates." })
+          )
+        )
+      );
+
+      const upgradeNote = el(
+        "div",
+        { className: "homeos-upgrade-note", id: "homeos-upgrade-note" },
+        el("span", {
+          text: "Want coding tools, business suites, or GPU clusters later? You can seamlessly unlock AitherOS, UprizeOS, or FAIRIES anytime from Hearth Settings — with zero reinstall.",
+        }),
+        el("button", {
+          type: "button",
+          className: "btn btn-ghost btn-sm",
+          text: state.homeosOtherTiersOpen ? "Hide other editions" : "Preview other editions",
+          onClick: () => {
+            state.homeosOtherTiersOpen = !state.homeosOtherTiersOpen;
+            render();
+          },
+        })
+      );
+
+      return el(
+        "section",
+        { className: "stage-panel" },
+        el(
+          "div",
+          { className: "stage-header" },
+          el("span", { className: "stage-eyebrow", text: "STEP 2 OF 7 · HOMEOS EDITION" }),
+          el("h1", { className: "stage-title", text: "Your HomeOS Desktop" }),
+          el("p", {
+            className: "stage-subtitle",
+            text: "This PC is running Pure HomeOS — serene, private, and ready out of the box.",
+          })
+        ),
+        homeCard,
+        upgradeNote,
+        state.homeosOtherTiersOpen ? grid : null
+      );
     }
 
     const drawer = el("div", { className: "drawer" });
@@ -2282,7 +2419,13 @@
           disabled: state.finishing,
           text: state.finishing ? "Saving & Entering Desktop…" : tier.cta || `Enter ${tier.name} →`,
           onClick: () => finishSetup(false),
-        })
+        }),
+        state.isPureHomeOS && state.startingMode === "hearth"
+          ? el("p", {
+              className: "homeos-launch-note",
+              text: "AitherOS, UprizeOS, and FAIRIES can be unlocked anytime later from Hearth Settings.",
+            })
+          : null
       )
     );
   }
@@ -2627,6 +2770,8 @@
       const data = await api("/api/bootstrap");
       if (data && data.ok) {
         state.brand = data.brand || state.brand;
+        state.edition = data.edition || state.edition;
+        state.isPureHomeOS = Boolean(data.pure_homeos || (state.edition && state.edition.is_pure_homeos));
         state.system = data.system || state.system;
         state.tiers = data.tiers || [];
         state.bootProfiles = data.boot_profiles || [];
@@ -2637,8 +2782,8 @@
         state.avatarAccent = prof.avatar_accent || (state.brand.is_garg ? "gold" : "amber");
         state.role = prof.role || "personal";
         state.timezone = prof.timezone || state.system.timezone || "UTC";
-        state.startingMode = prof.starting_mode || data.current_starting_mode || "hearth";
-        state.bootProfile = prof.boot_profile || data.current_boot_profile || "desktop";
+        state.startingMode = prof.starting_mode || (state.isPureHomeOS ? "hearth" : (data.current_starting_mode || "hearth"));
+        state.bootProfile = prof.boot_profile || (state.isPureHomeOS ? "desktop" : (data.current_boot_profile || "desktop"));
         state.layoutMode = prof.layout_mode || data.current_layout || "command";
         state.agentMode = prof.agent_mode || "ondemand";
         state.visionLevel = prof.vision_level || "ondemand";

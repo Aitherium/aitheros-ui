@@ -316,12 +316,49 @@ def _probe_webkit_available() -> bool:
         return False
 
 
-def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Detect standalone AitherOS Dark Glass vs an explicitly configured partner tenant skin."""
+def detect_system_edition(edition_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read /etc/awnix/edition.json (or AWNIX_EDITION_JSON_PATH) to detect Pure HomeOS installs."""
+    if edition_path is not None:
+        ed_p = Path(edition_path)
+    else:
+        env_p = str(os.environ.get("AWNIX_EDITION_JSON_PATH") or "").strip()
+        ed_p = Path(env_p).expanduser() if env_p else Path("/etc/awnix/edition.json")
+    raw = _read_json(ed_p)
+    present = bool(ed_p.is_file() and raw)
+    raw_ed = str(raw.get("edition") or "").strip().lower()
+    raw_tier = str(raw.get("os_tier") or "").strip().lower()
+    raw_shell = str(raw.get("ui_shell") or "").strip().lower()
+    is_pure_homeos = bool(
+        present and (raw_ed in ("homeos", "hearth", "home") or raw_tier in ("homeos", "hearth", "home"))
+    )
+    targets = raw.get("upgrade_targets") if isinstance(raw.get("upgrade_targets"), list) else ["aitheros", "uprizeos", "fairies"]
+    return {
+        "present": present,
+        "path": str(ed_p),
+        "schema": int(raw.get("schema") or 1),
+        "edition": "homeos" if is_pure_homeos else raw_ed,
+        "os_tier": "homeos" if is_pure_homeos else raw_tier,
+        "ui_shell": "hearth" if is_pure_homeos else raw_shell,
+        "label": str(raw.get("label") or ("HomeOS" if is_pure_homeos else ("AitherOS" if present else ""))).strip(),
+        "variant": str(raw.get("variant") or ("awnix-homeos" if is_pure_homeos else "")).strip(),
+        "bootc_image": str(raw.get("bootc_image") or "").strip(),
+        "default_channel": str(raw.get("default_channel") or "stable").strip().lower(),
+        "is_pure_homeos": is_pure_homeos,
+        "upgradable": bool(raw.get("upgradable", True)),
+        "upgrade_targets": [str(t).strip().lower() for t in targets if str(t).strip()],
+    }
+
+
+def detect_tenant_brand(
+    desktop_cfg_path: Optional[Path] = None,
+    *,
+    edition_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Detect standalone AitherOS Dark Glass, Pure HomeOS edition, or an explicitly configured partner tenant skin."""
     d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
     tenant = str(d.get("tenant") or "").strip().lower()
     brand = str(d.get("brand") or "").strip()
-    is_partner_gold = bool(tenant and tenant not in ("tnt_aitherium", "aitherium", "aither", "aitheros", "platform", "local"))
+    is_partner_gold = bool(tenant and tenant not in ("tnt_aitherium", "aitherium", "aither", "aitheros", "platform", "local", "hearth", "homeos"))
     if is_partner_gold:
         display_brand = brand or "Partner Workstation"
         return {
@@ -335,7 +372,24 @@ def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, An
             "bg_window": "rgba(13, 17, 23, 0.97)",
             "bg_surface": "#111827",
             "is_garg": True,
+            "is_pure_homeos": False,
             "standalone": False,
+        }
+    ed = detect_system_edition(edition_path=edition_path)
+    if ed.get("is_pure_homeos"):
+        return {
+            "tenant": tenant,
+            "brand": brand or str(ed.get("label") or "HomeOS"),
+            "agent_name": "Aither",
+            "tagline": "Calm Family Desktop · Hearth & Local AitherSearch",
+            "accent": "#F5A642",
+            "accent_soft": "rgba(245, 166, 66, 0.16)",
+            "accent_border": "rgba(245, 166, 66, 0.55)",
+            "bg_window": "rgba(7, 8, 11, 0.97)",
+            "bg_surface": "#0C0E13",
+            "is_garg": False,
+            "is_pure_homeos": True,
+            "standalone": not bool(tenant),
         }
     return {
         "tenant": tenant,
@@ -348,6 +402,7 @@ def detect_tenant_brand(desktop_cfg_path: Optional[Path] = None) -> Dict[str, An
         "bg_window": "rgba(7, 8, 11, 0.97)",
         "bg_surface": "#0C0E13",
         "is_garg": False,
+        "is_pure_homeos": False,
         "standalone": not bool(tenant),
     }
 
@@ -1690,10 +1745,19 @@ def detect_current_layout(desktop_cfg_path: Optional[Path] = None) -> str:
     return "command"
 
 
-def detect_current_starting_mode(desktop_cfg_path: Optional[Path] = None) -> str:
+def detect_current_starting_mode(
+    desktop_cfg_path: Optional[Path] = None,
+    *,
+    edition_path: Optional[Path] = None,
+) -> str:
     d = _read_json(desktop_cfg_path or DESKTOP_CFG_PATH)
     mode = str(d.get("ui_shell") or d.get("os_tier") or "").strip().lower()
-    return _STARTING_MODE_ALIAS_MAP.get(mode, "hearth")
+    if mode in _STARTING_MODE_ALIAS_MAP:
+        return _STARTING_MODE_ALIAS_MAP[mode]
+    ed = detect_system_edition(edition_path=edition_path)
+    if ed.get("is_pure_homeos"):
+        return "hearth"
+    return "hearth"
 
 
 def detect_current_boot_profile(desktop_cfg_path: Optional[Path] = None) -> str:
@@ -2225,6 +2289,7 @@ class OobeLocalWebServer:
         device_auth: Optional[DeviceAuthManager] = None,
         on_quit: Optional[Callable[[], None]] = None,
         post_live: bool = True,
+        edition_path: Optional[Path] = None,
     ) -> None:
         self.web_dir = web_dir.resolve()
         self.start_step = max(0, min(6, int(start_step)))
@@ -2233,6 +2298,7 @@ class OobeLocalWebServer:
         self.device_auth = device_auth or DeviceAuthManager(auth_path=self.auth_path)
         self.on_quit = on_quit
         self.post_live = post_live
+        self.edition_path = edition_path
         self.token = secrets.token_urlsafe(32)
         self.port: int = 0
         self._srv: Optional[_ThreadingHTTPServer] = None
@@ -2393,14 +2459,17 @@ class OobeLocalWebServer:
                         prof_p = outer.cfg_dir / "user-profile.json"
                         byok_p = outer.cfg_dir / "byok.json"
                         vp_p = outer.cfg_dir / "voice-profile.json"
+                        edition_doc = detect_system_edition(edition_path=outer.edition_path)
                         self._send_json({
                             "ok": True,
                             "oobe_version": OOBE_VERSION,
                             "start_step": outer.start_step,
-                            "brand": detect_tenant_brand(desk_p),
+                            "edition": edition_doc,
+                            "pure_homeos": bool(edition_doc.get("is_pure_homeos")),
+                            "brand": detect_tenant_brand(desk_p, edition_path=outer.edition_path),
                             "system": detect_system_identity(),
                             "default_display_name": default_display_name(),
-                            "current_starting_mode": detect_current_starting_mode(desk_p),
+                            "current_starting_mode": detect_current_starting_mode(desk_p, edition_path=outer.edition_path),
                             "current_boot_profile": detect_current_boot_profile(desk_p),
                             "current_layout": detect_current_layout(desk_p),
                             "existing_profile": _read_json(prof_p),
@@ -3749,9 +3818,12 @@ def main(argv: List[str]) -> int:
         return 0
     if "--status" in argv:
         web_dir = resolve_oobe_web_dir()
+        ed_now = detect_system_edition()
         print(json.dumps({
             "should_run": should_run_oobe(),
             "oobe_version": OOBE_VERSION,
+            "edition": ed_now,
+            "pure_homeos": bool(ed_now.get("is_pure_homeos")),
             "state": _read_json(OOBE_STATE_PATH),
             "profile": _read_json(USER_PROFILE_PATH),
             "brand": detect_tenant_brand(),
