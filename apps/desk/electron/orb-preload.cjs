@@ -163,6 +163,7 @@ contextBridge.exposeInMainWorld("aitherOrb", {
   // main reads the real cursor on every phase. `onSwarmView` carries the layout, the
   // focused window to keep off and the counts; `onPinMate` is a pinned fairy's own row.
   select: (agent) => ipcRenderer.invoke("desk:swarm-select", String(agent || "")),
+  openForAgent: (agent) => ipcRenderer.invoke("desk:swarm-open-panel", String(agent || "")),
   swarmWheel: (deltaY) => ipcRenderer.invoke("desk:swarm-wheel", Number(deltaY) || 0),
   swarmDrag: (phase, agent, from) => ipcRenderer.invoke("desk:swarm-drag", String(phase || ""), String(agent || ""), from === "pin" ? "pin" : "swarm"),
   swarmLayout: (layout) => ipcRenderer.invoke("desk:swarm-layout", layout && typeof layout === "object" ? layout : null),

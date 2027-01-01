@@ -486,7 +486,7 @@ function bubblePosition(orb, bubble, workArea, gap = 10) {
  *  launch (the same fail-soft rule as window-size.json). */
 function sanitizeState(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
-  const finite = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
+  const finite = (v) => (v != null && v !== "" && Number.isFinite(Number(v)) ? Math.round(Number(v)) : null);
   return {
     // Hidden until somebody shows it (owner 2026-11-13, companion-menu.cjs): a fresh
     // install shows no fairy; the tray icon and the menus bring it back.

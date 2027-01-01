@@ -239,3 +239,11 @@ def test_orb_window_swarm_sole_ownership_and_native_card_delegation():
     uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
     assert "windowrulev2 = float, title:^(Aither spirit|Aither swarm|Aither spirit trail|Aither pinned fairy)$" in uconf
     assert "windowrulev2 = float, class:^(desk|Desk)$, title:^(Ask Aither|Aither menu)$" in uconf
+    assert "windowrulev2 = pin, class:^(desk|Desk)$, title:^(Ask Aither|Aither menu|Aither quick menu)$" in uconf
+    assert "windowrulev2 = float, class:^(desk|Desk)$, title:^(Aither quick menu)$" in uconf
+    assert "function isCursorOverOrbDisc(" in orb_src
+    assert "function computeBubblePlacement(" in orb_src
+    assert "bubbleHiddenByDrag" in orb_src
+
+    conf72 = (LINUX_DIR / "hypr-conf.d" / "72-desk-avatar-clickthrough.conf").read_text(encoding="utf-8")
+    assert "windowrulev2 = pin, class:^(desk|Desk|aitheros)$, title:^(Ask Aither|Aither menu|Aither quick menu)$" in conf72

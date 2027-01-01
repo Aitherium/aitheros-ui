@@ -255,14 +255,14 @@
      aura tint, inline voice mic & read-aloud controls, clickable fairy strip,
      unclipped expandable answers, and Alt+Space / keyboard shortcut hints.
      Still grows cleanly to its content height (no dead space when idle). */
-  body.bubble { padding: 8px; height: auto; }
+  body.bubble { padding: 10px; height: auto; }
   #card {
-    position: relative; width: 100%; max-height: 524px; display: flex; flex-direction: column; overflow: hidden;
+    position: relative; width: 100%; max-height: 660px; display: flex; flex-direction: column; overflow: hidden;
     border-radius: 16px;
-    background: linear-gradient(180deg, rgba(14, 17, 24, 0.97) 0%, rgba(7, 8, 11, 0.985) 100%);
-    border: 1px solid rgba(255, 255, 255, 0.095);
-    box-shadow: 0 20px 54px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.03) inset,
-      0 0 28px -8px var(--fairy-glow, rgba(124, 196, 255, 0.22));
+    background: linear-gradient(180deg, rgba(14, 17, 24, 0.975) 0%, rgba(7, 8, 11, 0.99) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow: 0 22px 58px rgba(0, 0, 0, 0.76), 0 0 0 1px rgba(255, 255, 255, 0.04) inset,
+      0 0 32px -8px var(--fairy-glow, rgba(124, 196, 255, 0.25));
     transition: border-color 0.2s ease, box-shadow 0.25s ease;
   }
   #card::before {
@@ -288,7 +288,7 @@
   #dragbar:active { cursor: grabbing; }
 
   /* ── Top Companion Bar: Active Fairy + Voice Status + Quick Window Controls ── */
-  #b-top { display: flex; align-items: center; gap: 7px; padding: 7px 10px 4px 12px; flex: none;
+  #b-top { display: flex; align-items: center; gap: 8px; padding: 9px 12px 6px 14px; flex: none;
     -webkit-app-region: drag; cursor: grab; user-select: none; }
   #b-top:active { cursor: grabbing; }
   #b-fairy-orb {
@@ -380,17 +380,17 @@
 
   /* ── Composer: Input + Mic PTT + Speak Toggle + Send ── */
   #ask {
-    display: flex; gap: 5px; align-items: flex-end; margin: 4px 10px 6px; padding: 5px 6px 5px 9px;
-    border-radius: 12px; background: #07090d; border: 1px solid rgba(255, 255, 255, 0.1);
+    display: flex; gap: 6px; align-items: flex-end; margin: 6px 12px 8px; padding: 7px 8px 7px 12px;
+    border-radius: 12px; background: #07090d; border: 1px solid rgba(255, 255, 255, 0.11);
     box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset; transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
   #ask:focus-within {
     border-color: var(--fairy-accent, rgba(124, 196, 255, 0.6));
     box-shadow: 0 0 0 2px rgba(124, 196, 255, 0.12);
   }
-  #q { flex: 1; resize: none; max-height: 92px; min-height: 24px; padding: 3px 2px; border: 0;
+  #q { flex: 1; resize: none; max-height: 112px; min-height: 36px; padding: 6px 2px; border: 0;
     background: transparent; color: #f1f5f9;
-    font: 13px/1.42 var(--font-sans, system-ui); outline: none; }
+    font: 13.5px/1.45 var(--font-sans, system-ui); outline: none; }
   #q::placeholder { color: #64748b; }
   #mic, #speak-toggle {
     display: inline-flex; align-items: center; justify-content: center;
@@ -438,13 +438,13 @@
   #voice-kbd { font: 500 10px/1 var(--font-mono, "JetBrains Mono", Consolas, monospace); opacity: 0.75; }
 
   /* ── Quick Action Chips + Shortcut Hints ── */
-  #actions { display: flex; gap: 5px; padding: 0 10px 8px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  #actions { display: flex; gap: 6px; padding: 0 12px 10px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
   #actions::-webkit-scrollbar { display: none; }
   #actions button {
     display: inline-flex; align-items: center; gap: 5px; flex: none;
-    border: 1px solid rgba(255, 255, 255, 0.09); border-radius: 9px;
-    background: rgba(255, 255, 255, 0.028); color: #9aa7ba; padding: 4px 8px;
-    cursor: pointer; font: 500 11px/1.1 var(--font-sans, system-ui); white-space: nowrap;
+    border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 9px;
+    background: rgba(255, 255, 255, 0.032); color: #a8b5c8; padding: 6px 10px;
+    cursor: pointer; font: 500 12px/1.1 var(--font-sans, system-ui); white-space: nowrap;
     transition: all 0.14s ease;
   }
   #actions button svg { width: 12px; height: 12px; flex: none; opacity: 0.85; }
@@ -1453,7 +1453,7 @@
     let lastTick = clock;
     function advance() {
       const t = Date.now();
-      if (!hotMate && !dragging) clock += t - lastTick;
+      if (!hotMate && !dragging && !press) clock += t - lastTick;
       lastTick = t;
       return clock;
     }
@@ -1490,15 +1490,15 @@
       reportSwarmLayout(false);
       // The fairy orbited out from under a still pointer: no mousemove comes, so
       // let go here, or the tip stays up and the window keeps the clicks.
-      if (!dragging && hotMate && mateAt(lastClient.x, lastClient.y) !== hotMate) {
+      if (!dragging && !press && hotMate && mateAt(lastClient.x, lastClient.y) !== hotMate) {
         hotMate.el.classList.remove("hot");
         hotMate = null;
         dwell.off();
         if (Date.now() >= wheelUntil) setInside(false);
       }
       const wall = Date.now();
-      if (sv.mode === "dock" && !sv.avoid && !lively() && wall - lastStir > 1500) return; // a docked column holds still
-      if (!lively() && wall - lastStir > REST_AFTER_MS) { document.body.classList.add("rest"); return; }
+      if (sv.mode === "dock" && !sv.avoid && !lively() && wall - lastStir > 1500) { reportSwarmLayout(true); return; } // a docked column holds still
+      if (!lively() && wall - lastStir > REST_AFTER_MS) { reportSwarmLayout(true); document.body.classList.add("rest"); return; }
       document.body.classList.remove("rest");
       frame = window.setTimeout(place, 100); // 10 fps while awake; 0 fps at rest
     }
@@ -1594,12 +1594,16 @@
       void reason;
     }
     function mateForEvent(e) {
+      if (e && typeof e.clientX === "number" && typeof e.clientY === "number") {
+        lastClient = { x: e.clientX - window.innerWidth / 2, y: e.clientY - window.innerHeight / 2 };
+      }
       if (hotMate) return hotMate;
       if (!e || typeof e.clientX !== "number" || typeof e.clientY !== "number") return null;
-      const m = mateAt(e.clientX - window.innerWidth / 2, e.clientY - window.innerHeight / 2);
+      const m = mateAt(lastClient.x, lastClient.y);
       if (m) {
         hotMate = m;
         m.el.classList.add("hot");
+        stir();
       }
       return m;
     }
@@ -1693,6 +1697,7 @@
       if (hotMate.agent === "more") { if (api.chatAgent) api.chatAgent("more"); return; }
       api.select(hotMate.agent);
       if (hotMate.id) api.openCard(hotMate.id, hotMate.agent);
+      else if (api.openForAgent) api.openForAgent(hotMate.agent);
     });
     window.addEventListener("dblclick", (e) => {
       mateForEvent(e);
@@ -2934,7 +2939,7 @@
     function fit() {
       const card = document.getElementById("card");
       stage.classList.toggle("idle", !stage.querySelector(".on"));
-      const h = Math.ceil(card.getBoundingClientRect().height) + 16;
+      const h = Math.ceil(card.getBoundingClientRect().height) + 22;
       if (Math.abs(h - lastH) > 1 && api.panelSize) { lastH = h; api.panelSize(h); }
     }
     function applyFairyAura(f) {

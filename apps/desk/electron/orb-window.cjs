@@ -71,7 +71,7 @@ const cardStay = require("./card-stay.cjs");
 const bgHibernation = require("./background-hibernation.cjs");
 
 const ORB_SIZE = Object.freeze({ width: 72, height: 72 });
-const BUBBLE_SIZE = Object.freeze({ width: 424, height: 540 });
+const BUBBLE_SIZE = Object.freeze({ width: 520, height: 680 });
 /** The whisper: the card the fairy carries, beside it. Small on purpose. */
 const NUDGE_SIZE = Object.freeze({ width: 420, height: 188 });
 /** The whisper grows to its content (full button labels), within these bounds. */
@@ -327,15 +327,23 @@ function loadState() {
     state = orbCore.sanitizeState(JSON.parse(fs.readFileSync(stateFile(), "utf8")));
     // the owner's hide survives a crash: the cards waiting when they hid it stay quiet
     ownerHidIds = state.ownerHid ? new Set(state.ownerHidIds) : null;
+    let migrated = false;
+    // Self-heal stale unpinned (0, 0) card positions recorded on initial map before
+    // placeBubble ran (which pinned Ask Aither behind Linux Waybar at y=0).
+    if (state.card && !state.card.pin && state.card.x === 0 && state.card.y === 0) {
+      state = { ...state, card: cardStay.normalizeCard({ ...state.card, x: null, y: null, corner: null }) };
+      migrated = true;
+    }
     if (display.mode !== "swarm") {
       const hadPins = state.swarmView && state.swarmView.pins && Object.keys(state.swarmView.pins).length > 0;
       if (state.swarm || state.cluster || hadPins) {
         state.swarm = false;
         state.cluster = false;
         state.swarmView = fairyControl.normalizeView({ ...state.swarmView, pins: {} });
-        saveState();
+        migrated = true;
       }
     }
+    if (migrated) saveState();
   } catch {
     state = orbCore.sanitizeState(null); // unreadable state -> defaults, never a crash
     if (display.mode !== "swarm") {
@@ -384,17 +392,22 @@ function displayForOrb() {
  * judged against THAT monitor: clamping it to the primary first moved every
  * remembered secondary spot onto the primary at launch.
  */
-/** On Linux XWayland, Electron's workArea omits Wayland layer-shell bottom docks/taskbars
- *  (workArea.height === bounds.height), trapping fairies behind the 56px taskbar. Reserve a
- *  safe bottom inset whenever the WM reports none. */
+/** On Linux XWayland, Electron's workArea omits Wayland layer-shell top bars (Waybar)
+ *  and bottom docks/taskbars (workArea.height === bounds.height), clipping Ask Aither's
+ *  header/close button under Waybar at y=0 and trapping fairies behind bottom docks.
+ *  Reserve safe top & bottom insets whenever the WM reports none. */
 function safeWorkArea(display) {
   if (!display || !display.workArea) return null;
   const wa = display.workArea;
   const b = display.bounds;
   if (process.platform === "linux" && b && wa.height >= b.height - 4) {
-    const inset = Math.max(0, Number(process.env.AITHER_DESK_BOTTOM_INSET) || 68);
-    if (wa.height > inset + 200) {
-      return { x: wa.x, y: wa.y, width: wa.width, height: wa.height - inset };
+    const zoom = effectiveBubbleZoom();
+    const topInset = wa.y <= b.y + 4
+      ? Math.max(0, Number(process.env.AITHER_DESK_TOP_INSET) || Math.round(44 * zoom))
+      : 0;
+    const bottomInset = Math.max(0, Number(process.env.AITHER_DESK_BOTTOM_INSET) || 68);
+    if (wa.height > topInset + bottomInset + 200) {
+      return { x: wa.x, y: wa.y + topInset, width: wa.width, height: wa.height - topInset - bottomInset };
     }
   }
   return wa;
@@ -572,33 +585,113 @@ function placeOrb() {
   orbWindow.setBounds({ ...pos, ...ORB_SIZE });
 }
 
+let placingBubble = false;
+let cardManuallyMoved = false;
+
+/**
+ * Pure: place the Ask Aither bubble cleanly beside the fairy cluster (orb + active
+ * swarm ring), never overlapping the fairies and never clipped by top/bottom bars.
+ * Prefers the side facing screen center when both sides fit, falls back to above/below
+ * on narrow displays, and stays comfortably padded inside `workArea`.
+ */
+function computeBubblePlacement(anchor, size, workArea, gap = 16, edgePad = 12) {
+  const a = anchor || { x: 0, y: 0, width: ORB_SIZE.width, height: ORB_SIZE.height };
+  const s = { width: Math.max(1, Number(size && size.width) || BUBBLE_SIZE.width), height: Math.max(1, Number(size && size.height) || 260) };
+  const raw = workArea || { x: 0, y: 0, width: 1920, height: 1080 };
+  const padX = raw.width > s.width + edgePad * 2 ? edgePad : 0;
+  const padY = raw.height > s.height + edgePad * 2 ? edgePad : 0;
+  const area = {
+    x: raw.x + padX,
+    y: raw.y + padY,
+    width: Math.max(s.width, raw.width - padX * 2),
+    height: Math.max(s.height, raw.height - padY * 2),
+  };
+  const anchorCx = a.x + a.width / 2;
+  const anchorCy = a.y + a.height / 2;
+  const areaCx = area.x + area.width / 2;
+  const xRight = a.x + a.width + gap;
+  const xLeft = a.x - s.width - gap;
+  const fitsRight = xRight + s.width <= area.x + area.width;
+  const fitsLeft = xLeft >= area.x;
+  let x;
+  let y;
+  if (fitsRight && fitsLeft) {
+    // Open toward the interior of the screen rather than toward a monitor edge.
+    x = anchorCx >= areaCx ? xLeft : xRight;
+    y = anchorCy - s.height / 2;
+  } else if (fitsLeft) {
+    x = xLeft;
+    y = anchorCy - s.height / 2;
+  } else if (fitsRight) {
+    x = xRight;
+    y = anchorCy - s.height / 2;
+  } else {
+    // Narrow viewport: place cleanly above the cluster if room, else below.
+    x = anchorCx - s.width / 2;
+    const yAbove = a.y - s.height - gap;
+    const yBelow = a.y + a.height + gap;
+    y = yAbove >= area.y ? yAbove : yBelow;
+  }
+  return orbCore.clampToWorkArea({ x, y }, s, area);
+}
+
+function bubbleClusterAnchor() {
+  const [ox, oy] = orbWindow.getPosition();
+  let x1 = ox;
+  let y1 = oy;
+  let x2 = ox + ORB_SIZE.width;
+  let y2 = oy + ORB_SIZE.height;
+  if (alive(swarmWindow) && swarmWindow.isVisible() && swarmCompanions.length > 0) {
+    try {
+      const sb = swarmWindow.getBounds();
+      if (sb && Number(sb.width) > 0 && Number(sb.height) > 0) {
+        x1 = Math.min(x1, sb.x);
+        y1 = Math.min(y1, sb.y);
+        x2 = Math.max(x2, sb.x + sb.width);
+        y2 = Math.max(y2, sb.y + sb.height);
+      }
+    } catch { /* ignore */ }
+  }
+  return { x: x1, y: y1, width: Math.max(ORB_SIZE.width, x2 - x1), height: Math.max(ORB_SIZE.height, y2 - y1) };
+}
+
 function placeBubble() {
   if (!alive(bubbleWindow) || !alive(orbWindow)) return;
-  const size = { width: BUBBLE_SIZE.width, height: bubbleHeight };
-  // A pinned card stands where the owner put it (card-stay.cjs), clamped onto the
-  // display that spot belongs to. Everything else still opens beside the fairy.
-  const card = cardStay.normalizeCard(state.card);
-  if (card.x != null && card.y != null) {
-    const at = { x: card.x + size.width / 2, y: card.y + size.height / 2 };
-    const area = workAreaAt(at) || fairyArea(displayForOrb().workArea);
-    const pos = orbCore.clampToWorkArea({ x: card.x, y: card.y }, size, area);
-    bubbleWindow.setBounds({ ...pos, ...size });
-    return;
-  }
-  const [x, y] = orbWindow.getPosition();
-  const area = fairyArea(displayForOrb().workArea);
-  const pos = orbCore.bubblePosition(
-    { x, y, width: ORB_SIZE.width, height: ORB_SIZE.height },
-    size,
-    area,
-    10,
+  const zoom = effectiveBubbleZoom();
+  const disp = displayForOrb();
+  const area = fairyArea(safeWorkArea(disp) || (disp && disp.workArea));
+  const width = Math.round(BUBBLE_SIZE.width * zoom);
+  const maxH = Math.min(
+    Math.round(BUBBLE_SIZE.height * zoom),
+    Math.max(240, ((area && area.height) || 900) - 24),
   );
-  bubbleWindow.setBounds({ ...pos, ...size });
+  const height = Math.min(maxH, Math.round(bubbleHeight * zoom));
+  const size = { width, height };
+  if (zoom > 1.01 && bubbleWindow.webContents && typeof bubbleWindow.webContents.setZoomFactor === "function") {
+    try { bubbleWindow.webContents.setZoomFactor(zoom); } catch { /* ignore */ }
+  }
+  // A pinned or hand-dragged card stands where the owner put it, clamped safely clear
+  // of top Waybar / bottom dock. An unpinned card always opens cleanly beside the cluster.
+  const card = cardStay.normalizeCard(state.card);
+  let pos;
+  if ((card.pin || cardManuallyMoved) && card.x != null && card.y != null) {
+    const at = { x: card.x + size.width / 2, y: card.y + size.height / 2 };
+    const savedArea = workAreaAt(at) || area;
+    pos = orbCore.clampToWorkArea({ x: card.x, y: card.y }, size, savedArea);
+  } else {
+    pos = computeBubblePlacement(bubbleClusterAnchor(), size, area, 16);
+  }
+  placingBubble = true;
+  try {
+    bubbleWindow.setBounds({ ...pos, ...size });
+  } finally {
+    placingBubble = false;
+  }
 }
 
 // ── the panel: one box, one button (fairy-panel.cjs, owner 2026-11-14) ──────
 /** The bubble's height, set by the page from its content (no dead space). */
-let bubbleHeight = 180;
+let bubbleHeight = 280;
 /** The session the owner switched the panel to (null = follow the attach). */
 let panelSessionId = null;
 /** session id ("free" = none) -> the last few exchanges, newest last. */
@@ -772,6 +865,8 @@ let linuxSwarmCachedBounds = { orb: null, swarm: null, at: 0 };
 let linuxSwarmLayout = { w: 0, h: 0, mates: [] };
 let linuxSwarmDragActive = false;
 let linuxSwarmWheelUntil = 0;
+let linuxMonitorScale = 1;
+let linuxMonitorScaleAt = 0;
 
 function isLinuxElectronRuntime() {
   return process.platform === "linux" && Boolean(process.versions && process.versions.electron);
@@ -779,6 +874,54 @@ function isLinuxElectronRuntime() {
 
 function isLinuxHyprlandSession() {
   return isLinuxElectronRuntime() && Boolean(process.env.HYPRLAND_INSTANCE_SIGNATURE);
+}
+
+/**
+ * Under Hyprland `xwayland { force_zero_scaling = true }`, Electron renders 1 CSS px =
+ * 1 physical px (shrinking cards by 1/scale, e.g. 75% on 1.33x HiDPI laptops).
+ * Scale Ask Aither cleanly to match the active monitor's logical DPI.
+ */
+function effectiveBubbleZoom() {
+  if (!isLinuxHyprlandSession()) return 1;
+  const s = Number(linuxMonitorScale);
+  return Number.isFinite(s) && s > 1.02 ? Math.min(1.5, Math.max(1, s)) : 1;
+}
+
+async function refreshLinuxMonitorScale(force = false) {
+  if (!isLinuxHyprlandSession()) return 1;
+  const now = Date.now();
+  if (!force && linuxMonitorScaleAt && now - linuxMonitorScaleAt < 15_000) return linuxMonitorScale;
+  linuxMonitorScaleAt = now;
+  const monitors = await execHyprctlJson("monitors");
+  if (Array.isArray(monitors) && monitors.length) {
+    const mon = monitors.find((m) => m && m.focused) || monitors[0];
+    const sc = Number(mon && mon.scale);
+    if (Number.isFinite(sc) && sc >= 1 && sc <= 3) {
+      linuxMonitorScale = sc;
+    }
+  }
+  return linuxMonitorScale;
+}
+
+/**
+ * Pure: test whether a Hyprland logical cursor point is on the center orb disc or its
+ * top-right counted badge (NOT the empty transparent corners of the 72px square, which
+ * otherwise swallow inner-ring companion fairies).
+ */
+function isCursorOverOrbDisc(cur, orbRect) {
+  if (!cur || !orbRect) return false;
+  const w = Math.max(1, Number(orbRect.width) || 1);
+  const h = Math.max(1, Number(orbRect.height) || 1);
+  const cx = Number(orbRect.x) + w / 2;
+  const cy = Number(orbRect.y) + h / 2;
+  const r = Math.max(12, Math.min(w, h) * 0.38);
+  if (Math.hypot(Number(cur.x) - cx, Number(cur.y) - cy) <= r) return true;
+  // Top-right badge hitbox (e.g. "37> PAUSED") extends slightly past the disc top-right.
+  const inBadge = Number(cur.x) >= Number(orbRect.x) + w * 0.48
+    && Number(cur.x) <= Number(orbRect.x) + w + 8
+    && Number(cur.y) >= Number(orbRect.y) - 4
+    && Number(cur.y) <= Number(orbRect.y) + h * 0.48;
+  return inBadge;
 }
 
 /**
@@ -895,21 +1038,23 @@ function startLinuxSwarmHitWatcher() {
           linuxSwarmCachedBounds = { orb: orbRect, swarm: swarmRect, at: now };
         }
       }
+      if (!linuxMonitorScaleAt) void refreshLinuxMonitorScale();
       const cur = await execHyprctlJson("cursorpos");
       const swarmRect = linuxSwarmCachedBounds.swarm;
       const orbRect = linuxSwarmCachedBounds.orb;
       if (!cur || !swarmRect) return;
-      // Keep the center Aither spirit disc + badge winning center clicks; make the
-      // swarm interactive only over companion fairies (or active drag/wheel) and
-      // click-through over transparent gaps and outside the ring.
+      // Keep the center Aither spirit disc + badge winning center clicks (circular disc,
+      // never a giant square that shadows inner-ring fairies); make the swarm interactive
+      // only over companion fairies (or active drag/wheel) and click-through elsewhere.
       const gestureActive = linuxSwarmDragActive || now < linuxSwarmWheelUntil;
-      const overOrb = Boolean(orbRect && alive(orbWindow) && orbWindow.isVisible() && pointInHyprRect(cur, orbRect, 3));
+      const overOrb = Boolean(orbRect && alive(orbWindow) && orbWindow.isVisible() && isCursorOverOrbDisc(cur, orbRect));
       const overSwarm = pointInHyprRect(cur, swarmRect, 6);
-      const overMate = overSwarm && !overOrb && isCursorOverSwarmMate(cur, swarmRect, linuxSwarmLayout, 12);
+      const overMate = overSwarm && !overOrb && isCursorOverSwarmMate(cur, swarmRect, linuxSwarmLayout, 14);
       const wantPassThrough = !gestureActive && !overMate;
       if (wantPassThrough !== linuxSwarmLastPassThrough && alive(swarmWindow)) {
         linuxSwarmLastPassThrough = wantPassThrough;
         swarmWindow.setIgnoreMouseEvents(wantPassThrough);
+        if (wantPassThrough && overOrb) raiseOrbOverSwarm();
       }
     } catch { /* keep last state */ } finally {
       linuxSwarmWatcherBusy = false;
@@ -961,8 +1106,9 @@ function ensureBubble() {
   if (isOrbDisabled()) return null;
   if (alive(bubbleWindow)) return bubbleWindow;
   const { BrowserWindow } = electron();
+  const zoom = effectiveBubbleZoom();
   bubbleWindow = new BrowserWindow({
-    width: BUBBLE_SIZE.width, height: bubbleHeight,
+    width: Math.round(BUBBLE_SIZE.width * zoom), height: Math.round(bubbleHeight * zoom),
     show: false, frame: false, transparent: true, resizable: false, movable: true,
     minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
     alwaysOnTop: true, hasShadow: true, title: "Ask Aither",
@@ -981,7 +1127,13 @@ function ensureBubble() {
   }
   bubbleWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   bubbleWindow.webContents.on("will-navigate", (event) => event.preventDefault());
-  bubbleWindow.on("closed", () => { bubbleWindow = null; });
+  bubbleWindow.webContents.on?.("did-finish-load", () => {
+    const z = effectiveBubbleZoom();
+    if (z > 1.01 && alive(bubbleWindow) && typeof bubbleWindow.webContents.setZoomFactor === "function") {
+      try { bubbleWindow.webContents.setZoomFactor(z); } catch { /* ignore */ }
+    }
+  });
+  bubbleWindow.on("closed", () => { bubbleWindow = null; cardManuallyMoved = false; });
   // Owner 2026-11-22: losing focus MUST NOT close the card. The old handler closed it
   // whenever the pointer was off it -- clicking away, another app, or the Snipping
   // Tool taking focus (so the card was gone before it could be screenshotted). The
@@ -991,23 +1143,28 @@ function ensureBubble() {
     drafting = false;
     syncBubble();
   });
-  // Any drag of the card remembers the exact dropped position (clamped to display)
-  // so it stays where the owner put it instead of refusing drag or snapping away.
+  // Any user drag of the visible card remembers the dropped position (clamped safely
+  // clear of top Waybar / bottom dock). Programmatic placeBubble() calls and hidden
+  // initial maps at (0, 0) are ignored so the card can never get stuck under Waybar.
   bubbleWindow.on("moved", () => {
-    if (!alive(bubbleWindow)) return;
+    if (!alive(bubbleWindow) || placingBubble || !bubbleWindow.isVisible()) return;
     const card = cardStay.normalizeCard(state.card);
     const [x, y] = bubbleWindow.getPosition();
     if (card.x === x && card.y === y) return;
     if (cardMoveTimer) clearTimeout(cardMoveTimer);
     cardMoveTimer = setTimeout(() => {
-      if (!alive(bubbleWindow)) return;
+      if (!alive(bubbleWindow) || placingBubble || !bubbleWindow.isVisible()) return;
       try {
         const b = bubbleWindow.getBounds();
         const at = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
-        const area = workAreaAt(at) || fairyArea(displayForOrb().workArea);
+        const disp = displayForOrb();
+        const area = workAreaAt(at) || fairyArea(safeWorkArea(disp) || (disp && disp.workArea));
         const pos = orbCore.clampToWorkArea({ x: b.x, y: b.y }, { width: b.width, height: b.height }, area);
-        state = { ...state, card: cardStay.normalizeCard({ ...state.card, x: pos.x, y: pos.y }) };
-        saveState();
+        cardManuallyMoved = true;
+        if (cardStay.normalizeCard(state.card).pin) {
+          state = { ...state, card: cardStay.normalizeCard({ ...state.card, x: pos.x, y: pos.y }) };
+          saveState();
+        }
         touchCard();
       } catch { /* ignore */ }
     }, 180);
@@ -2601,6 +2758,11 @@ function openBubble({ focus = false } = {}) {
   cardOpen = true;
   const win = ensureBubble();
   placeBubble();
+  if (isLinuxHyprlandSession() && !linuxMonitorScaleAt) {
+    void refreshLinuxMonitorScale(true).then(() => {
+      if (alive(bubbleWindow) && bubbleWindow.isVisible()) placeBubble();
+    });
+  }
   if (!win.isVisible()) win.showInactive();
   send("orb:line", queue.cur);
   armCardIdle();
@@ -2616,6 +2778,7 @@ function openBubble({ focus = false } = {}) {
 function closeBubble() {
   suppressed = true;
   cardOpen = false;
+  cardManuallyMoved = false;
   clearCardIdle();
   bubbleMode = null;
   cardChat = null;
@@ -6288,9 +6451,10 @@ function beginDrag() {
   let cursor = { x: 0, y: 0 };
   try { cursor = screen.getCursorScreenPoint(); } catch { /* keep zero */ }
   const [x, y] = orbWindow.getPosition();
-  dragging = { cx: cursor.x, cy: cursor.y, x, y, moved: 0 };
-  if (alive(bubbleWindow)) bubbleWindow.hide();
-  sendPanel();
+  // Do NOT hide bubbleWindow on pointerdown before movement exceeds CLICK_SLOP_PX:
+  // otherwise a plain click on the fairy hides Ask Aither on pointerdown, causing
+  // toggleBubbleFromOrb() on pointerup to see !isVisible() and immediately re-open it.
+  dragging = { cx: cursor.x, cy: cursor.y, x, y, moved: 0, bubbleHiddenByDrag: false };
   dragTimer = setInterval(() => {
     if (!dragging || !alive(orbWindow)) return;
     let cur;
@@ -6298,7 +6462,16 @@ function beginDrag() {
     const dx = cur.x - dragging.cx;
     const dy = cur.y - dragging.cy;
     dragging.moved = Math.max(dragging.moved, Math.abs(dx) + Math.abs(dy));
-    moveOrb(dragging.x + dx, dragging.y + dy);
+    if (dragging.moved > CLICK_SLOP_PX) {
+      if (!dragging.bubbleHiddenByDrag) {
+        dragging.bubbleHiddenByDrag = true;
+        if (alive(bubbleWindow) && bubbleWindow.isVisible()) {
+          bubbleWindow.hide();
+          sendPanel();
+        }
+      }
+      moveOrb(dragging.x + dx, dragging.y + dy);
+    }
   }, DRAG_STEP_MS);
   if (dragTimer.unref) dragTimer.unref();
   return { ok: true };
@@ -7248,6 +7421,18 @@ function handlers() {
     "desk:orb-chat-agent": guard((_sender, agent) => chatWithAgent(agent)),
     // Fine control (fairy-control.cjs): select, scroll radius, drag out / back.
     "desk:swarm-select": guard((_sender, agent) => selectAgent(agent)),
+    "desk:swarm-open-panel": guard((_sender, agent) => {
+      const key = String(agent || "").trim().toLowerCase();
+      if (key) selectAgent(key);
+      // If a companion fairy has no decision card (e.g. a live session fairy),
+      // clicking it opens Ask Aither targeted at that fairy instead of doing nothing.
+      if (key) {
+        const cardRes = openFairyCard("", key);
+        if (cardRes && cardRes.ok) return cardRes;
+      }
+      openBubble({ focus: true });
+      return { ok: true, visible: true, agent: key };
+    }),
     "desk:swarm-wheel": guard((_sender, deltaY) => {
       linuxSwarmWheelUntil = Date.now() + 1600;
       return swarmWheel(deltaY);
@@ -7664,7 +7849,7 @@ module.exports = {
   // the agent fairy (agent-fairy.cjs): whose colours, which companions
   setSpeaker,
   showSpeechCaption, peekCard, openFairyCard, fairyMenuFor, orbMenu, menuPick, showTip, hideTip,
-  isCursorOverSwarmMate,
+  isCursorOverSwarmMate, isCursorOverOrbDisc, computeBubblePlacement, safeWorkArea,
   // the companions (companion-menu.cjs): hidden by default, one set of rows everywhere
   openCompanionMenu, companionAction, companionTrayItems, companionsState, onCompanionsChange,
   setTenantCompanion, setQuiet, tenantCompanionVisible: () => Boolean(state.tenantCompanion),
@@ -7806,7 +7991,11 @@ module.exports = {
     panelSessionId = null;
     panelHistory = new Map();
     panelSessions = { rows: null, note: "" };
-    bubbleHeight = 180;
+    bubbleHeight = 280;
+    placingBubble = false;
+    cardManuallyMoved = false;
+    linuxMonitorScale = 1;
+    linuxMonitorScaleAt = 0;
     nudgeWindow = null;
     swarmWindow = null;
     veilWindow = null;

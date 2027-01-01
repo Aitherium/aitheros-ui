@@ -45,6 +45,7 @@ const MAX_HEIGHT = 2000;
 const CAP_SHARE = 0.7;
 
 function num(v, fallback = 0) {
+  if (v == null || v === "") return fallback;
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
 }
@@ -72,8 +73,10 @@ function normalizeCard(raw) {
     mode: MODES.includes(src.mode) ? src.mode : DEFAULT_MODE,
     idleSeconds: clampSeconds(src.idleSeconds),
     // Where a pinned card stands (window top-left), and the corner it docked to.
-    x: Number.isFinite(Number(src.x)) ? Math.round(Number(src.x)) : null,
-    y: Number.isFinite(Number(src.y)) ? Math.round(Number(src.y)) : null,
+    // Guard against null / empty string: Number(null) === 0 in JS, which previously
+    // turned `{ x: null, y: null }` into `{ x: 0, y: 0 }` on the second save/load cycle.
+    x: src.x != null && src.x !== "" && Number.isFinite(Number(src.x)) ? Math.round(Number(src.x)) : null,
+    y: src.y != null && src.y !== "" && Number.isFinite(Number(src.y)) ? Math.round(Number(src.y)) : null,
     corner: fairyDrop.CORNERS.includes(src.corner) ? src.corner : null,
     // The card window. fit = grow to content (capped at 70% of the display); the
     // width/height are the defaults and the size the owner left it at.
