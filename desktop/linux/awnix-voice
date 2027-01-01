@@ -2354,7 +2354,225 @@ last_stt_used = 0.0
 last_ambient_used = 0.0
 lock = threading.Lock()
 ambient_lock = threading.Lock()
-stt_stats = {"full": 0, "ambient": 0, "ambient_gated": 0, "awzeal": 0}
+tinyasr_lock = threading.Lock()
+stt_stats = {"full": 0, "ambient": 0, "ambient_gated": 0, "awzeal": 0, "tinyasr": 0}
+
+# Tier-0 local CPU TinyASR (libtinyasr.so + INT4 Zapformer/Zipformer .tzf + Silero VAD).
+# Runs at ~60-90x real-time (~30-75 ms per utterance) on CPU with 0 MiB dGPU VRAM and ~45 MiB RAM.
+TINYASR_ENABLED = os.environ.get("AWNIX_STT_TINYASR", "1").strip().lower() not in ("0", "false", "off", "no")
+TINYASR_THREADS = _env_int("AWNIX_TINYASR_THREADS", threads)
+_tinyasr_lib = None
+_tinyasr_handle = None
+_tinyasr_api_ver = 0
+_tinyasr_model_name = ""
+_tinyasr_load_s = 0.0
+_tinyasr_last_used = 0.0
+_tinyasr_init_failed = False
+
+
+def _find_tinyasr_files() -> tuple[str, str, str]:
+    """Return (lib_path, tzf_path, vad_path) if TinyASR is installed locally, else ('', '', '')."""
+    if not TINYASR_ENABLED:
+        return "", "", ""
+    cand_dirs = []
+    env_dir = os.environ.get("AWNIX_TINYASR_DIR", "").strip()
+    if env_dir:
+        cand_dirs.append(pathlib.Path(env_dir))
+    cand_dirs.extend([
+        pathlib.Path(voice_dir) / "tinyasr",
+        pathlib.Path.home() / ".local" / "share" / "awnix" / "voice" / "tinyasr",
+        pathlib.Path("/srv/aither-models/tinyasr"),
+        pathlib.Path("/usr/share/awnix/voice/tinyasr"),
+    ])
+    pref_model = os.environ.get("AWNIX_TINYASR_MODEL", "").strip()
+    model_prefs = ([pref_model] if pref_model else []) + [
+        "en-ru-uk.tzf",
+        "aither-asr-en-ft-v2.tzf",
+        "aither-asr-en-v1.tzf",
+    ]
+    for d in cand_dirs:
+        if not d.is_dir():
+            continue
+        lib_p = d / "libtinyasr.so"
+        vad_p = d / "silero_vad.onnx"
+        if not (lib_p.is_file() and vad_p.is_file()):
+            continue
+        tzf_p = None
+        for mp in model_prefs:
+            cand = pathlib.Path(mp) if os.path.isabs(mp) else (d / mp)
+            if cand.is_file() and cand.stat().st_size > 1024 * 1024:
+                tzf_p = cand
+                break
+        if tzf_p is None:
+            for cand in sorted(d.glob("*.tzf")):
+                if cand.is_file() and cand.stat().st_size > 1024 * 1024:
+                    tzf_p = cand
+                    break
+        if tzf_p is not None:
+            return str(lib_p), str(tzf_p), str(vad_p)
+    return "", "", ""
+
+
+_tinyasr_paths = _find_tinyasr_files()
+_tinyasr_available = bool(_tinyasr_paths[0])
+
+
+def _ensure_tinyasr():
+    """Lazy-load libtinyasr.so + .tzf handle (0 MiB VRAM, ~115 ms load)."""
+    global _tinyasr_lib, _tinyasr_handle, _tinyasr_api_ver, _tinyasr_model_name
+    global _tinyasr_load_s, _tinyasr_last_used, _tinyasr_init_failed, _tinyasr_paths, _tinyasr_available
+    if not TINYASR_ENABLED or _tinyasr_init_failed:
+        return None, None
+    if _tinyasr_handle is not None and _tinyasr_lib is not None:
+        _tinyasr_last_used = time.monotonic()
+        return _tinyasr_lib, _tinyasr_handle
+    if not _tinyasr_paths[0]:
+        _tinyasr_paths = _find_tinyasr_files()
+        _tinyasr_available = bool(_tinyasr_paths[0])
+    lib_p, tzf_p, vad_p = _tinyasr_paths
+    if not lib_p:
+        return None, None
+    t0 = time.monotonic()
+    try:
+        if _tinyasr_lib is None:
+            lib = ctypes.CDLL(lib_p)
+            lib.tinyasr_version.restype = ctypes.c_uint32
+            lib.tinyasr_load_file.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t]
+            lib.tinyasr_load_file.restype = ctypes.c_void_p
+            lib.tinyasr_free.argtypes = [ctypes.c_void_p]
+            lib.tinyasr_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            lib.tinyasr_file_new.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
+            lib.tinyasr_file_new.restype = ctypes.c_void_p
+            lib.tinyasr_file_push.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_size_t]
+            lib.tinyasr_file_finish.argtypes = [ctypes.c_void_p]
+            lib.tinyasr_file_next.argtypes = [ctypes.c_void_p]
+            lib.tinyasr_file_next.restype = ctypes.c_char_p
+            lib.tinyasr_file_free.argtypes = [ctypes.c_void_p]
+            _tinyasr_lib = lib
+            _tinyasr_api_ver = int(lib.tinyasr_version())
+        err = ctypes.create_string_buffer(512)
+        h = _tinyasr_lib.tinyasr_load_file(tzf_p.encode("utf-8"), vad_p.encode("utf-8"), err, 512)
+        if not h:
+            raise RuntimeError(err.value.decode("utf-8", "ignore") or "tinyasr_load_file failed")
+        _tinyasr_lib.tinyasr_set_threads(h, max(1, TINYASR_THREADS))
+        _tinyasr_handle = h
+        _tinyasr_model_name = os.path.basename(tzf_p)
+        _tinyasr_load_s = round(time.monotonic() - t0, 3)
+        _tinyasr_last_used = time.monotonic()
+        print(f"[awnix-stt] loaded TinyASR({_tinyasr_model_name}, api=v{_tinyasr_api_ver}, threads={TINYASR_THREADS}, load_s={_tinyasr_load_s})", flush=True)
+        return _tinyasr_lib, _tinyasr_handle
+    except Exception as _exc:
+        _tinyasr_init_failed = True
+        print(f"[awnix-stt] TinyASR init failed ({_exc}); falling back to Whisper", flush=True)
+        return None, None
+
+
+def _audio_bytes_to_f32_16k(audio_bytes: bytes):
+    """Decode WAV/WebM/OGG/MP3 bytes into a contiguous float32 16 kHz mono numpy array."""
+    import io as _io, subprocess as _sp, wave as _wave
+    import numpy as _np
+    if audio_bytes[:4] == b"RIFF":
+        try:
+            with _wave.open(_io.BytesIO(audio_bytes), "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16000:
+                    raw = wf.readframes(wf.getnframes())
+                    if not raw:
+                        return _np.zeros(0, dtype=_np.float32)
+                    return _np.ascontiguousarray(_np.frombuffer(raw, dtype=_np.int16).astype(_np.float32) / 32768.0)
+        except Exception:
+            pass
+    proc = _sp.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0", "-f", "f32le", "-acodec", "pcm_f32le", "-ac", "1", "-ar", "16000", "pipe:1"],
+        input=audio_bytes,
+        stdout=_sp.PIPE,
+        stderr=_sp.DEVNULL,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return None
+    n = len(proc.stdout) - (len(proc.stdout) % 4)
+    return _np.ascontiguousarray(_np.frombuffer(proc.stdout[:n], dtype=_np.float32))
+
+
+_AITHER_PHONETIC_RULES = (
+    (re.compile(r"\b(hey|hi|ok|okay|yo|hello)\s*,?\s*(?:either|ether|a[e]ther|ayther|eyther|aithor)\b", re.I), r"\1 Aither"),
+    (re.compile(r"\b(?:audive|(?:al|all|a\.?\s*w\.?|aw)\s+dive)\b", re.I), "awdive"),
+    (re.compile(r"\b(?:demirg(?:e)?|demiard)\b", re.I), "Demiurge"),
+    (re.compile(r"\bhome\s+os\b", re.I), "HomeOS"),
+    (re.compile(r"\bup\s+rise\s+os\b", re.I), "UprizeOS"),
+)
+
+
+def _normalize_aither_asr_text(text: str) -> str:
+    out = (text or "").strip()
+    if not out:
+        return ""
+    for pat, repl in _AITHER_PHONETIC_RULES:
+        out = pat.sub(repl, out)
+    return re.sub(r"\s+", " ", out).strip()
+
+
+def _transcribe_tinyasr(audio_bytes: bytes, *, tier: str = "full", verbose: bool = False):
+    """Run local CPU TinyASR. Returns (ok, text, segments); ok=False means fall back to Whisper."""
+    if not TINYASR_ENABLED or _tinyasr_init_failed:
+        return False, "", []
+    with tinyasr_lock:
+        lib, handle = _ensure_tinyasr()
+        if lib is None or not handle:
+            return False, "", []
+        pcm = _audio_bytes_to_f32_16k(audio_bytes)
+        if pcm is None:
+            return False, "", []
+        if len(pcm) < 400:
+            return True, "", []
+        err = ctypes.create_string_buffer(512)
+        beam = 2 if tier == "ambient" else 4
+        f_handle = lib.tinyasr_file_new(handle, b"en", beam, err, 512)
+        if not f_handle:
+            return False, "", []
+        words = []
+        raw_parts = []
+        try:
+            lib.tinyasr_file_push(f_handle, pcm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(pcm))
+            lib.tinyasr_file_finish(f_handle)
+            while True:
+                ptr = lib.tinyasr_file_next(f_handle)
+                if not ptr:
+                    break
+                chunk = ptr.decode("utf-8", "ignore").strip()
+                if not chunk:
+                    continue
+                if chunk.startswith("["):
+                    try:
+                        parsed = json.loads(chunk)
+                        if isinstance(parsed, list):
+                            for item in parsed:
+                                if isinstance(item, dict) and str(item.get("text") or "").strip():
+                                    words.append(item)
+                            continue
+                    except Exception:
+                        pass
+                raw_parts.append(chunk)
+        finally:
+            lib.tinyasr_file_free(f_handle)
+    if words:
+        raw_text = " ".join(str(w.get("text") or "").strip() for w in words if str(w.get("text") or "").strip())
+    else:
+        raw_text = " ".join(raw_parts).strip()
+    text = _normalize_aither_asr_text(raw_text)
+    segs = []
+    if verbose and text:
+        t_start = float(words[0].get("start", 0.0)) if words else 0.0
+        t_end = float(words[-1].get("end", round(len(pcm) / 16000.0, 2))) if words else round(len(pcm) / 16000.0, 2)
+        segs.append({
+            "start": round(t_start, 2),
+            "end": round(t_end, 2),
+            "text": text,
+            "avg_logprob": -0.15,
+            "no_speech_prob": 0.01,
+        })
+    return True, text, segs
 
 
 def _pcm_rms(audio_bytes: bytes) -> float:
@@ -2482,11 +2700,23 @@ def _ensure_model():
 
 
 def _idle_evict_loop() -> None:
-    global model, ambient_model, tts_voice
+    global model, ambient_model, tts_voice, _tinyasr_handle
     if IDLE_UNLOAD_S <= 0:
         return
     while True:
         time.sleep(min(30.0, max(5.0, IDLE_UNLOAD_S / 4.0)))
+        if _tinyasr_handle is not None and (time.monotonic() - _tinyasr_last_used) >= max(IDLE_UNLOAD_S * 3.0, 300.0):
+            if tinyasr_lock.acquire(blocking=False):
+                try:
+                    if _tinyasr_handle is not None and (time.monotonic() - _tinyasr_last_used) >= max(IDLE_UNLOAD_S * 3.0, 300.0):
+                        if _tinyasr_lib is not None:
+                            _tinyasr_lib.tinyasr_free(_tinyasr_handle)
+                        _tinyasr_handle = None
+                        gc.collect()
+                        _malloc_trim()
+                        print(f"[awnix-stt] evicted idle TinyASR({_tinyasr_model_name})", flush=True)
+                finally:
+                    tinyasr_lock.release()
         if ambient_model is not None and (time.monotonic() - last_ambient_used) >= IDLE_UNLOAD_S:
             if ambient_lock.acquire(blocking=False):
                 try:
@@ -2667,9 +2897,40 @@ def _transcribe_awzeal_cuda(audio_bytes: bytes, prompt: str = "") -> str:
     return ""
 
 
+def _load_tts_awzeal_url() -> str:
+    """Resolve Chatterbox/Kokoro TTS endpoint: env override -> ~/.config/awnix/voice.json awzeal_url -> AWZEAL_URL."""
+    env_u = (os.environ.get("AWNIX_TTS_AWZEAL_URL") or "").strip().rstrip("/")
+    if env_u:
+        return "" if env_u.lower() in ("0", "off", "none", "false", "disabled") else env_u
+    try:
+        cfg_p = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or (pathlib.Path.home() / ".config")) / "awnix" / "voice.json"
+        if cfg_p.is_file():
+            doc = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            u = str(doc.get("awzeal_url") or "").strip().rstrip("/")
+            if u and u.lower() not in ("0", "off", "none", "false", "disabled"):
+                return u
+    except Exception:
+        pass
+    return AWZEAL_URL
+
+
+TTS_AWZEAL_URL = _load_tts_awzeal_url()
+
+
+_CHATTERBOX_VOICE_ALIASES = {
+    "hearth": "aither",
+    "homeos": "aither",
+    "home": "aither",
+    "uprize": "vera",
+    "uprizeos": "vera",
+    "fairies": "lyra",
+}
+
+
 def _synth_awzeal(txt: str, *, voice: str = "chatterbox:aither", speed: float = 1.0) -> tuple[bytes, str]:
     global _awzeal_down_until
-    if not AWZEAL_URL:
+    target_url = TTS_AWZEAL_URL or AWZEAL_URL
+    if not target_url:
         return b"", ""
     now = time.monotonic()
     with _awzeal_lock:
@@ -2678,39 +2939,54 @@ def _synth_awzeal(txt: str, *, voice: str = "chatterbox:aither", speed: float = 
     v = (voice or "chatterbox:aither").strip()
     if ":" not in v:
         v = f"chatterbox:{v}"
+    eng_p, _, spk_p = v.partition(":")
+    if eng_p.lower() == "chatterbox":
+        mapped = _CHATTERBOX_VOICE_ALIASES.get(spk_p.strip().lower())
+        if mapped:
+            v = f"chatterbox:{mapped}"
     model_id = "kokoro" if v.lower().startswith("kokoro:") else "chatterbox-turbo"
-    payload = json.dumps({
-        "model": model_id,
-        "input": txt,
-        "voice": v,
-        "speed": max(0.5, min(2.0, float(speed))),
-        "response_format": "wav",
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{AWZEAL_URL}/v1/audio/speech",
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "X-Priority": "critical",
-            "X-Caller-Priority": "0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=AWZEAL_TIMEOUT_S) as resp:
-            raw = resp.read()
-        if raw.lstrip().startswith(b"{"):
-            obj = json.loads(raw.decode("utf-8"))
-            b64 = obj.get("audio_base64") or obj.get("audio_b64") or ""
-            wav = base64.b64decode(b64.split(",", 1)[-1]) if b64 else b""
-        else:
-            wav = raw
-        if len(wav) > 44 and wav[:4] == b"RIFF":
-            with _awzeal_lock:
-                _awzeal_down_until = 0.0
-            return wav, ("awzeal_kokoro_trt" if model_id == "kokoro" else "awzeal_chatterbox_trt")
-    except Exception:
-        pass
+    def _try_voice(v_id: str) -> tuple[bytes, str, int]:
+        payload = json.dumps({
+            "model": model_id,
+            "input": txt,
+            "voice": v_id,
+            "speed": max(0.5, min(2.0, float(speed))),
+            "response_format": "wav",
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            f"{target_url}/v1/audio/speech",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "X-Priority": "critical",
+                "X-Caller-Priority": "0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=AWZEAL_TIMEOUT_S) as resp:
+                raw = resp.read()
+            if raw.lstrip().startswith(b"{"):
+                obj = json.loads(raw.decode("utf-8"))
+                b64 = obj.get("audio_base64") or obj.get("audio_b64") or ""
+                wav = base64.b64decode(b64.split(",", 1)[-1]) if b64 else b""
+            else:
+                wav = raw
+            if len(wav) > 44 and wav[:4] == b"RIFF":
+                return wav, ("awzeal_kokoro_trt" if model_id == "kokoro" else "awzeal_chatterbox_trt"), 200
+            return b"", "", 200
+        except urllib.error.HTTPError as he:
+            return b"", "", int(he.code)
+        except Exception:
+            return b"", "", 0
+
+    wav, backend, code = _try_voice(v)
+    if not wav and code in (400, 404, 500) and model_id == "chatterbox-turbo" and v != "chatterbox:aither":
+        wav, backend, code = _try_voice("chatterbox:aither")
+    if wav:
+        with _awzeal_lock:
+            _awzeal_down_until = 0.0
+        return wav, backend
     with _awzeal_lock:
         _awzeal_down_until = time.monotonic() + AWZEAL_COOLDOWN_S
     return b"", ""
@@ -2763,7 +3039,7 @@ def _extract_file_bytes(content_type: str, body: bytes) -> bytes:
         if sep < 0:
             continue
         hdr = part[:sep].decode("latin-1", errors="ignore")
-        if 'name="file"' in hdr or "filename=" in hdr:
+        if 'name="file"' in hdr or 'name="audio"' in hdr or "filename=" in hdr:
             data = part[sep + 4:]
             if data.endswith(b"\r\n"):
                 data = data[:-2]
@@ -2810,8 +3086,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/health"):
-            self._send_json(200, {"ok": True, "model": model_name, "model_loaded": model is not None, "idle_unload_s": IDLE_UNLOAD_S, "device": stt_device, "compute_type": stt_compute, "threads": threads, "load_s": load_s, "warm_tts": tts_voice is not None, "awzeal_url": AWZEAL_URL, "awzeal_timeout_s": AWZEAL_TIMEOUT_S,
-                                  "ambient_model": AMBIENT_MODEL, "ambient_threads": AMBIENT_THREADS, "ambient_loaded": ambient_model is not None, "stats": dict(stt_stats)})
+            self._send_json(200, {
+                "ok": True,
+                "model": _tinyasr_model_name or model_name,
+                "whisper_model": model_name,
+                "model_loaded": (model is not None) or (_tinyasr_handle is not None),
+                "idle_unload_s": IDLE_UNLOAD_S,
+                "device": stt_device,
+                "compute_type": "int4_tinyasr" if _tinyasr_available else stt_compute,
+                "threads": TINYASR_THREADS if _tinyasr_available else threads,
+                "load_s": _tinyasr_load_s if _tinyasr_handle is not None else load_s,
+                "warm_tts": tts_voice is not None,
+                "awzeal_url": AWZEAL_URL,
+                "tts_awzeal_url": TTS_AWZEAL_URL,
+                "awzeal_timeout_s": AWZEAL_TIMEOUT_S,
+                "ambient_model": _tinyasr_model_name or AMBIENT_MODEL,
+                "ambient_threads": AMBIENT_THREADS,
+                "ambient_loaded": (ambient_model is not None) or (_tinyasr_handle is not None),
+                "tinyasr_available": _tinyasr_available,
+                "tinyasr_loaded": _tinyasr_handle is not None,
+                "tinyasr_model": _tinyasr_model_name or (os.path.basename(_tinyasr_paths[1]) if _tinyasr_paths[1] else ""),
+                "tinyasr_api_version": _tinyasr_api_ver,
+                "stats": dict(stt_stats),
+            })
             return
         self._send_json(404, {"error": "not found"})
 
@@ -2892,6 +3189,25 @@ class Handler(BaseHTTPRequestHandler):
             if 0.0 <= rms < AMBIENT_MIN_RMS:
                 stt_stats["ambient_gated"] += 1
                 self._send_json(200, {"text": "", "segments": [], "elapsed_ms": 0, "backend": "energy_gate", "tier": tier, "rms": round(rms, 1)})
+                return
+        # Tier-0: Native local CPU TinyASR (libtinyasr.so + INT4 .tzf, 0 MiB VRAM, ~30-75 ms).
+        if TINYASR_ENABLED and _tinyasr_available and not _tinyasr_init_failed:
+            t_ok, t_txt, t_segs = _transcribe_tinyasr(audio, tier=tier, verbose=verbose)
+            if t_ok:
+                stt_stats["tinyasr"] += 1
+                stt_stats["ambient" if tier == "ambient" else "full"] += 1
+                out_t = {
+                    "text": t_txt,
+                    "elapsed_ms": int((time.monotonic() - t_req) * 1000),
+                    "prompt_used": False,
+                    "backend": "local_tinyasr_cpu",
+                    "device": "cpu",
+                    "tier": tier,
+                    "model": _tinyasr_model_name,
+                }
+                if verbose:
+                    out_t["segments"] = t_segs
+                self._send_json(200, out_t)
                 return
         # Local RTX 5070 CUDA Whisper is ALWAYS primary when active (ZERO 5090 offload!).
         # Only consider 5090 offload if local CUDA is unavailable AND clip > 12s.

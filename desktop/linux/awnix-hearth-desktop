@@ -35,6 +35,7 @@ import importlib.machinery
 import importlib.util
 import inspect
 import ipaddress
+import base64
 import json
 import math
 import mimetypes
@@ -6409,6 +6410,34 @@ class HearthLocalWebServer:
                     })
                     return
 
+                if path_clean == "/api/voice/status":
+                    stt_port = int(os.environ.get("AWNIX_STT_PORT") or "10004") if str(os.environ.get("AWNIX_STT_PORT") or "10004").isdigit() else 10004
+                    stt_doc: Dict[str, Any] = {}
+                    stt_up = False
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{stt_port}/health", timeout=0.4) as r:
+                            stt_doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                            stt_up = bool(stt_doc.get("ok"))
+                    except Exception:
+                        stt_up = False
+                    awdive_up = False
+                    try:
+                        with urllib.request.urlopen("http://127.0.0.1:9452/health", timeout=0.25) as dr:
+                            awdive_up = bool(json.loads(dr.read().decode("utf-8", errors="replace") or "{}").get("ok"))
+                    except Exception:
+                        awdive_up = False
+                    self._send_json({
+                        "ok": True,
+                        "stt_up": stt_up,
+                        "stt_url": f"http://127.0.0.1:{stt_port}/v1/audio/transcriptions",
+                        "stt_model": str(stt_doc.get("model") or ""),
+                        "tinyasr_available": bool(stt_doc.get("tinyasr_available", False)),
+                        "tts_up": stt_up,
+                        "tts_url": f"http://127.0.0.1:{stt_port}/synthesize",
+                        "awdive_up": awdive_up,
+                    })
+                    return
+
                 if path_clean == "/api/state":
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
@@ -6759,6 +6788,83 @@ class HearthLocalWebServer:
                 path_clean = parsed.path or "/"
                 if not self._check_loopback_security(path=path_clean, mutating=True):
                     return
+                if path_clean == "/api/voice/hear":
+                    raw_cl = str(self.headers.get("Content-Length") or "0").strip()
+                    if not (raw_cl.isascii() and raw_cl.isdigit()):
+                        self._send_json({"ok": False, "success": False, "error": "Invalid Content-Length"}, code=400)
+                        return
+                    length = int(raw_cl)
+                    if length <= 0 or length > 16 * 1024 * 1024:
+                        self._send_json({"ok": False, "success": False, "error": "payload_too_large"}, code=413 if length > 0 else 400)
+                        return
+                    try:
+                        raw_audio = self.rfile.read(length)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    ct = str(self.headers.get("Content-Type") or "")
+                    audio_bytes = b""
+                    fname = "utterance.webm"
+                    if "application/json" in ct.lower():
+                        try:
+                            jdoc = json.loads(raw_audio.decode("utf-8", errors="replace") or "{}")
+                            b64 = str(jdoc.get("audio_base64") or jdoc.get("audio") or "").strip()
+                            if "," in b64 and b64.lower().startswith("data:"):
+                                b64 = b64.split(",", 1)[1]
+                            audio_bytes = base64.b64decode(b64) if b64 else b""
+                            fmt = re.sub(r"[^a-z0-9]", "", str(jdoc.get("format") or "wav").lower()) or "wav"
+                            fname = f"utterance.{fmt}"
+                        except Exception:
+                            audio_bytes = b""
+                    elif "multipart/form-data" in ct.lower():
+                        bm = re.search(r"boundary=([^;\s]+)", ct, re.I)
+                        if bm:
+                            delim = b"--" + bm.group(1).strip('"').encode("latin-1")
+                            for part in raw_audio.split(delim):
+                                if b"Content-Disposition" not in part:
+                                    continue
+                                sep = part.find(b"\r\n\r\n")
+                                if sep < 0:
+                                    continue
+                                hdr = part[:sep].decode("latin-1", errors="ignore")
+                                if 'name="audio"' in hdr or 'name="file"' in hdr or "filename=" in hdr:
+                                    pdata = part[sep + 4:]
+                                    audio_bytes = pdata[:-2] if pdata.endswith(b"\r\n") else pdata
+                                    fm = re.search(r'filename="([^"]+)"', hdr)
+                                    if fm and fm.group(1).strip():
+                                        fname = Path(fm.group(1).strip()).name
+                                    break
+                    else:
+                        audio_bytes = raw_audio
+                        fname = "utterance.wav"
+                    if not audio_bytes:
+                        self._send_json({"ok": False, "success": False, "error": "missing_audio"}, code=400)
+                        return
+                    stt_port = int(os.environ.get("AWNIX_STT_PORT") or "10004") if str(os.environ.get("AWNIX_STT_PORT") or "10004").isdigit() else 10004
+                    bnd = "----AwnixHearthVoiceBoundary"
+                    mp = (
+                        f'--{bnd}\r\nContent-Disposition: form-data; name="file"; filename="{fname}"\r\n'
+                        f"Content-Type: application/octet-stream\r\n\r\n"
+                    ).encode("utf-8") + audio_bytes + f'\r\n--{bnd}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n--{bnd}--\r\n'.encode("utf-8")
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{stt_port}/v1/audio/transcriptions",
+                        data=mp,
+                        headers={"Content-Type": f"multipart/form-data; boundary={bnd}"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=15.0) as r:
+                            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                        self._send_json({
+                            "ok": True,
+                            "success": True,
+                            "text": str(doc.get("text") or "").strip(),
+                            "backend": str(doc.get("backend") or "local_stt"),
+                            "model": str(doc.get("model") or ""),
+                            "elapsed_ms": int(doc.get("elapsed_ms") or 0),
+                        }, code=200)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "success": False, "error": "stt_unavailable", "detail": str(exc)[:180]}, code=503)
+                    return
                 is_parity = is_hearth_parity_api_path(path_clean)
                 body = self._read_json_body(
                     max_bytes=HEARTH_PARITY_MAX_BODY if is_parity else 262144,
@@ -6790,6 +6896,97 @@ class HearthLocalWebServer:
                     self._send_json({"ok": False, "error": f"internal error: {type(exc).__name__}"}, code=500)
 
             def _handle_post(self, path_clean: str, body: Dict[str, Any]) -> None:
+                if path_clean == "/api/voice/synthesize":
+                    text = str(body.get("text") or body.get("input") or "").strip()
+                    if not text:
+                        self._send_json({"ok": False, "success": False, "error": "text is required"}, code=400)
+                        return
+                    voice = str(body.get("voice") or "chatterbox:hearth").strip()
+                    try:
+                        speed = max(0.5, min(2.0, float(body.get("speed") or 1.0)))
+                    except (TypeError, ValueError):
+                        speed = 1.0
+                    stt_port = int(os.environ.get("AWNIX_STT_PORT") or "10004") if str(os.environ.get("AWNIX_STT_PORT") or "10004").isdigit() else 10004
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{stt_port}/synthesize",
+                        data=json.dumps({"text": text[:800], "voice": voice, "speed": speed, "allow_repeat": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=12.0) as r:
+                            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                        b64 = str(doc.get("audio_base64") or "").strip()
+                        if not b64:
+                            self._send_json({"ok": False, "success": False, "error": "empty_audio"}, code=503)
+                            return
+                        self._send_json({
+                            "ok": True,
+                            "success": True,
+                            "audio_base64": b64,
+                            "format": "wav",
+                            "voice": str(doc.get("voice") or voice),
+                            "backend": str(doc.get("backend") or "local_tts"),
+                        }, code=200)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "success": False, "error": "tts_unavailable", "detail": str(exc)[:180]}, code=503)
+                    return
+
+                if path_clean == "/api/voice/command":
+                    text = str(body.get("text") or body.get("command") or "").strip()
+                    if not text:
+                        self._send_json({"ok": False, "error": "text is required"}, code=400)
+                        return
+                    try:
+                        lbin = str(outer.home / ".local" / "bin")
+                        if lbin not in sys.path:
+                            sys.path.insert(0, lbin)
+                        import awnix_os_control as _aoc  # type: ignore
+                        eng = _aoc.get_engine() if hasattr(_aoc, "get_engine") else None
+                        if eng is not None:
+                            res = eng.dispatch_utterance(text, source="homeos_voice", capture="wake", speaker_verified=True)
+                            if isinstance(res, dict) and res.get("matched"):
+                                reply = str(res.get("spoken") or res.get("message") or res.get("label") or "Done.").strip()
+                                self._send_json({"ok": bool(res.get("ok", True)), "command": text, "intent": "os_control", "reply": reply, "result": res}, code=200)
+                                return
+                    except Exception:
+                        pass
+                    tok = ""
+                    for tp in (outer.home / ".aither" / "daemon-token", Path(f"/run/user/{os.getuid()}/aither/daemon-token")):
+                        try:
+                            if tp.is_file():
+                                tok = tp.read_text(encoding="utf-8", errors="ignore").strip()
+                                if tok:
+                                    break
+                        except OSError:
+                            continue
+                    if not tok:
+                        self._send_json({"ok": False, "command": text, "intent": "agent_chat", "error": "daemon_token_missing"}, code=503)
+                        return
+                    agent_port = int(os.environ.get("AWNIX_AGENT_PORT") or "10001") if str(os.environ.get("AWNIX_AGENT_PORT") or "10001").isdigit() else 10001
+                    sid = str(body.get("session_id") or "homeos-voice").strip()[:64]
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{agent_port}/chat",
+                        data=json.dumps({"message": f"[Voice mode on HomeOS — reply in 1-3 concise spoken sentences.]\n{text}", "session_id": sid}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Aither-Local-Token": tok},
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=95.0) as r:
+                            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+                        self._send_json({
+                            "ok": True,
+                            "command": text,
+                            "intent": "agent_chat",
+                            "reply": str(doc.get("response") or doc.get("reply") or doc.get("text") or "").strip(),
+                            "model": str(doc.get("model") or ""),
+                            "tool_calls": list(doc.get("tool_calls") or []),
+                            "session_id": sid,
+                        }, code=200)
+                    except Exception as exc:
+                        self._send_json({"ok": False, "command": text, "intent": "agent_chat", "error": "agent_unreachable", "detail": str(exc)[:180]}, code=502)
+                    return
+
                 if path_clean in ("/api/grow", "/api/spaces"):
                     prompt = " ".join(str(body.get("prompt") or body.get("title") or "").split()).strip()
                     if not prompt:

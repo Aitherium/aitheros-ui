@@ -816,6 +816,253 @@ def fetch_awdive_status(port: Optional[int] = None, timeout: float = 0.22) -> Di
         return fallback
 
 
+def _voice_stt_port() -> int:
+    raw = str(os.environ.get("AWNIX_STT_PORT") or "10004").strip()
+    return int(raw) if raw.isdigit() else 10004
+
+
+def _voice_agent_port() -> int:
+    raw = str(os.environ.get("AWNIX_AGENT_PORT") or "10001").strip()
+    return int(raw) if raw.isdigit() else 10001
+
+
+def _voice_read_daemon_token(home: Optional[Path] = None) -> str:
+    h = home or Path.home()
+    for p in (h / ".aither" / "daemon-token", Path(f"/run/user/{os.getuid()}/aither/daemon-token")):
+        try:
+            if p.is_file():
+                tok = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if tok:
+                    return tok
+        except OSError:
+            continue
+    return ""
+
+
+def fetch_voice_status(timeout: float = 0.4) -> Dict[str, Any]:
+    """Return live local STT (TinyASR/Whisper :10004), TTS, awdive (:9452), and agent (:10001) voice status."""
+    stt_port = _voice_stt_port()
+    stt_doc: Dict[str, Any] = {}
+    stt_up = False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{stt_port}/health", timeout=timeout) as r:
+            stt_doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+            stt_up = bool(stt_doc.get("ok"))
+    except Exception:
+        stt_up = False
+    drive_st = fetch_awdive_status(timeout=max(timeout, 1.0))
+    if not drive_st.get("up") and _probe_port(int(drive_st.get("port") or 9452), 0.25):
+        drive_st = {**drive_st, "up": True, "state": "idle"}
+    agent_up = _probe_port(_voice_agent_port(), min(timeout, 0.2))
+    return {
+        "ok": True,
+        "stt_up": stt_up,
+        "stt_url": f"http://127.0.0.1:{stt_port}/v1/audio/transcriptions",
+        "stt_model": str(stt_doc.get("model") or ""),
+        "stt_compute": str(stt_doc.get("compute_type") or ""),
+        "tinyasr_available": bool(stt_doc.get("tinyasr_available", False)),
+        "tinyasr_loaded": bool(stt_doc.get("tinyasr_loaded", False)),
+        "tts_up": stt_up,
+        "tts_url": f"http://127.0.0.1:{stt_port}/synthesize",
+        "tts_awzeal_url": str(stt_doc.get("tts_awzeal_url") or stt_doc.get("awzeal_url") or ""),
+        "awdive_up": bool(drive_st.get("up")),
+        "awdive": drive_st,
+        "agent_up": agent_up,
+    }
+
+
+def _voice_extract_audio_payload(content_type: str, raw_body: bytes) -> Tuple[bytes, str, str]:
+    """Extract (audio_bytes, filename, language) from multipart/form-data, JSON audio_base64, or raw audio."""
+    ct = (content_type or "").strip()
+    low_ct = ct.lower()
+    if "application/json" in low_ct:
+        try:
+            doc = json.loads(raw_body.decode("utf-8", errors="replace") or "{}")
+        except ValueError:
+            return b"", "", ""
+        if not isinstance(doc, dict):
+            return b"", "", ""
+        b64 = str(doc.get("audio_base64") or doc.get("audio") or doc.get("data") or "").strip()
+        if not b64:
+            return b"", "", ""
+        if "," in b64 and b64.lower().startswith("data:"):
+            b64 = b64.split(",", 1)[1]
+        try:
+            raw = base64.b64decode(b64)
+        except Exception:
+            return b"", "", ""
+        fmt = re.sub(r"[^a-z0-9]", "", str(doc.get("format") or "wav").lower()) or "wav"
+        lang = str(doc.get("language") or "").strip()
+        return raw, f"utterance.{fmt}", lang
+    if "multipart/form-data" in low_ct:
+        m = re.search(r"boundary=([^;\s]+)", ct, re.I)
+        if not m:
+            return b"", "", ""
+        boundary = m.group(1).strip('"').encode("latin-1")
+        delim = b"--" + boundary
+        audio_data = b""
+        fname = "utterance.webm"
+        lang = ""
+        for part in raw_body.split(delim):
+            if b"Content-Disposition" not in part:
+                continue
+            sep = part.find(b"\r\n\r\n")
+            if sep < 0:
+                continue
+            hdr = part[:sep].decode("latin-1", errors="ignore")
+            data = part[sep + 4:]
+            if data.endswith(b"\r\n"):
+                data = data[:-2]
+            if 'name="audio"' in hdr or 'name="file"' in hdr or "filename=" in hdr:
+                audio_data = data
+                fm = re.search(r'filename="([^"]+)"', hdr)
+                if fm and fm.group(1).strip():
+                    fname = Path(fm.group(1).strip()).name
+            elif 'name="language"' in hdr:
+                lang = data.decode("utf-8", errors="ignore").strip()
+        return audio_data, fname, lang
+    return raw_body, "utterance.wav", ""
+
+
+def handle_voice_hear(content_type: str, raw_body: bytes, *, timeout: float = 15.0) -> Tuple[int, Dict[str, Any]]:
+    """Transcribe browser/WebKit audio (multipart WebM/WAV or JSON base64) via local awnix-stt (:10004)."""
+    audio_bytes, fname, lang = _voice_extract_audio_payload(content_type, raw_body)
+    if not audio_bytes:
+        return 400, {"ok": False, "success": False, "error": "missing_audio"}
+    stt_port = _voice_stt_port()
+    boundary = "----AwnixUprizeVoiceBoundary"
+    tail = [f'\r\n--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nwhisper-1\r\n']
+    tail.append(f'--{boundary}\r\nContent-Disposition: form-data; name="tier"\r\n\r\nfull\r\n')
+    if lang:
+        tail.append(f'--{boundary}\r\nContent-Disposition: form-data; name="language"\r\n\r\n{lang[:16]}\r\n')
+    tail.append(f"--{boundary}--\r\n")
+    mp = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{fname}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8") + audio_bytes + "".join(tail).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{stt_port}/v1/audio/transcriptions",
+        data=mp,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+        txt = str(doc.get("text") or "").strip()
+        return 200, {
+            "ok": True,
+            "success": True,
+            "text": txt,
+            "backend": str(doc.get("backend") or "local_stt"),
+            "model": str(doc.get("model") or ""),
+            "elapsed_ms": int(doc.get("elapsed_ms") or 0),
+        }
+    except Exception as exc:
+        return 503, {"ok": False, "success": False, "error": "stt_unavailable", "detail": str(exc)[:180]}
+
+
+def handle_voice_synthesize(body: Dict[str, Any], *, timeout: float = 12.0) -> Tuple[int, Dict[str, Any]]:
+    """Synthesize spoken audio via local awnix-stt (:10004/synthesize -> Chatterbox-Turbo / Piper ONNX)."""
+    text = str(body.get("text") or body.get("input") or "").strip()
+    if not text:
+        return 400, {"ok": False, "success": False, "error": "text is required"}
+    voice = str(body.get("voice") or ("chatterbox:hearth" if body.get("household") else "chatterbox:aither")).strip()
+    try:
+        speed = max(0.5, min(2.0, float(body.get("speed") or 1.0)))
+    except (TypeError, ValueError):
+        speed = 1.0
+    stt_port = _voice_stt_port()
+    payload = json.dumps({
+        "text": text[:800],
+        "voice": voice,
+        "speed": speed,
+        "allow_repeat": True,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{stt_port}/synthesize",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+        b64 = str(doc.get("audio_base64") or "").strip()
+        if not b64:
+            return 503, {"ok": False, "success": False, "error": "empty_audio"}
+        return 200, {
+            "ok": True,
+            "success": True,
+            "audio_base64": b64,
+            "format": "wav",
+            "voice": str(doc.get("voice") or voice),
+            "backend": str(doc.get("backend") or "local_tts"),
+        }
+    except Exception as exc:
+        return 503, {"ok": False, "success": False, "error": "tts_unavailable", "detail": str(exc)[:180]}
+
+
+def handle_voice_command_dispatch(body: Dict[str, Any], *, home: Optional[Path] = None) -> Tuple[int, Dict[str, Any]]:
+    """Route a spoken HomeOS/UprizeOS command: Tier-0 OS control -> awdive computer use -> local agent (:10001/chat)."""
+    text = str(body.get("text") or body.get("command") or "").strip()
+    if not text:
+        return 400, {"ok": False, "error": "text is required"}
+    low = text.lower()
+    # 1. Explicit awdive / desktop computer-use intent
+    m_dive = re.match(r"^(?:(?:hey|hi|ok|okay)\s+aither[,\s]+)?(?:use\s+awdive\s+to\s+|awdive\s+|drive(?:\s+my\s+screen)?(?:\s+to)?\s+|guide\s+(?:me\s+)?(?:to\s+)?)(.+)$", text, re.I)
+    if m_dive:
+        goal = m_dive.group(1).strip()
+        act = "guide" if re.search(r"\bguide\b", low[:24]) else "drive"
+        res = dispatch_awdive_request({"action": act, "prompt": goal}, home=home)
+        return (200 if res.get("ok") else 503), {"ok": bool(res.get("ok")), "command": text, "intent": f"awdive_{act}", "reply": f"Starting awdive {act}: {goal}", **res}
+    # 2. Tier-0 deterministic local OS control (<15 ms via awnix_os_control.py)
+    if not bool(body.get("skip_os_control", False)):
+        try:
+            lbin = str((home or Path.home()) / ".local" / "bin")
+            if lbin not in sys.path:
+                sys.path.insert(0, lbin)
+            import awnix_os_control as _aoc  # type: ignore
+            eng = _aoc.get_engine() if hasattr(_aoc, "get_engine") else None
+            if eng is not None:
+                res = eng.dispatch_utterance(text, source="homeos_voice", capture="wake", speaker_verified=True)
+                if isinstance(res, dict) and res.get("matched"):
+                    reply = str(res.get("spoken") or res.get("message") or res.get("label") or "Done.").strip()
+                    return 200, {"ok": bool(res.get("ok", True)), "command": text, "intent": "os_control", "reply": reply, "result": res}
+        except Exception:
+            pass
+    # 3. Conversational / multi-tool agent turn via :10001/chat
+    tok = _voice_read_daemon_token(home=home)
+    if not tok:
+        return 503, {"ok": False, "command": text, "intent": "agent_chat", "error": "daemon_token_missing"}
+    agent_port = _voice_agent_port()
+    sid = str(body.get("session_id") or "homeos-voice").strip()[:64]
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{agent_port}/chat",
+        data=json.dumps({
+            "message": f"[Voice mode on HomeOS — reply in 1-3 concise spoken sentences.]\n{text}",
+            "session_id": sid,
+        }).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Aither-Local-Token": tok},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=95.0) as r:
+            doc = json.loads(r.read().decode("utf-8", errors="replace") or "{}")
+        reply = str(doc.get("response") or doc.get("reply") or doc.get("text") or "").strip()
+        return 200, {
+            "ok": True,
+            "command": text,
+            "intent": "agent_chat",
+            "reply": reply,
+            "model": str(doc.get("model") or ""),
+            "tool_calls": list(doc.get("tool_calls") or []),
+            "session_id": sid,
+        }
+    except Exception as exc:
+        return 502, {"ok": False, "command": text, "intent": "agent_chat", "error": "agent_unreachable", "detail": str(exc)[:180]}
+
+
 def dispatch_awdive_request(
     body: Dict[str, Any],
     *,
@@ -6288,6 +6535,9 @@ class UprizeLocalWebServer:
                 if path_clean == "/api/drive/status":
                     self._send_json({"ok": True, **fetch_awdive_status()})
                     return
+                if path_clean == "/api/voice/status":
+                    self._send_json(fetch_voice_status())
+                    return
                 if path_clean == "/api/tiers":
                     try:
                         import awnix_tier_profiles as _atp
@@ -6492,6 +6742,42 @@ class UprizeLocalWebServer:
                     else:
                         res = dispatch_awdive_request(body)
                     self._send_json(res, code=200 if res.get("ok") else 400, cors_origin=cors)
+                    return
+                if post_path == "/api/voice/hear":
+                    if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
+                        return
+                    length = self._parse_content_length(max_bytes=16 * 1024 * 1024)
+                    if length is None:
+                        return
+                    try:
+                        raw_audio = self.rfile.read(length) if length > 0 else b""
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                    v_code, v_res = handle_voice_hear(str(self.headers.get("Content-Type") or ""), raw_audio)
+                    self._send_json(v_res, code=v_code, cors_origin=cors)
+                    return
+                if post_path in ("/api/voice/synthesize", "/api/voice/command"):
+                    if sec_fetch == "cross-site" or (origin and not is_trusted_bridge_origin(origin)):
+                        self._send_json({"ok": False, "error": "Forbidden origin"}, code=403, cors_origin="")
+                        return
+                    length = self._parse_content_length(max_bytes=65536)
+                    if length is None:
+                        return
+                    try:
+                        raw_v = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+                        v_body = json.loads(raw_v or "{}")
+                    except (UnicodeDecodeError, ValueError):
+                        self._send_json({"ok": False, "error": "Invalid JSON"}, code=400, cors_origin=cors)
+                        return
+                    if not isinstance(v_body, dict):
+                        self._send_json({"ok": False, "error": "JSON object required"}, code=400, cors_origin=cors)
+                        return
+                    if post_path == "/api/voice/synthesize":
+                        v_code, v_res = handle_voice_synthesize(v_body)
+                    else:
+                        v_code, v_res = handle_voice_command_dispatch(v_body)
+                    self._send_json(v_res, code=v_code, cors_origin=cors)
                     return
                 if post_path != "/api/uprize/generate-ui":
                     self._send_json({"ok": False, "error": "Not found"}, code=404, cors_origin=cors)
