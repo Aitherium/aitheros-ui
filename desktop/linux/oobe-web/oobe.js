@@ -669,6 +669,11 @@
     const grid = el("div", { className: "tier-grid" });
     for (const tier of state.tiers) {
       const selected = state.startingMode === tier.id;
+      const pricing = tier.pricing || {};
+      const isFree = tier.id === "hearth" || Boolean(pricing.free_forever);
+      const priceLabel = isFree
+        ? "$0 Free Forever"
+        : (pricing.summary || `${pricing.monthly_label || ""} · ${pricing.outright_label || ""}`.replace(/^ · | · $/g, ""));
       const bullets = el("ul", { className: "tier-bullets" });
       for (const h of tier.highlights || []) {
         bullets.appendChild(el("li", null, el("span", { className: "tier-bullet-dot" }), el("span", { text: h })));
@@ -703,6 +708,12 @@
           ),
           el("span", { className: "tier-badge", text: selected ? `✓ ${tier.badge}` : tier.badge })
         ),
+        priceLabel
+          ? el("div", {
+              className: `tier-price-pill${isFree ? " is-free" : ""}`,
+              text: priceLabel,
+            })
+          : null,
         el("p", { className: "tier-desc", text: tier.tagline }),
         bullets
       );
@@ -722,7 +733,12 @@
             el("span", { text: "✿" }),
             el("span", { text: "HomeOS · Hearth" })
           ),
-          el("span", { className: "status-pill ok", text: "✓ Ready for Family & Home" })
+          el(
+            "div",
+            { className: "homeos-head-pills" },
+            el("span", { className: "homeos-free-pill", text: "$0 Free Forever" }),
+            el("span", { className: "status-pill ok", text: "✓ Ready for Family & Home" })
+          )
         ),
         el("p", {
           className: "stage-subtitle",
@@ -755,9 +771,17 @@
       const upgradeNote = el(
         "div",
         { className: "homeos-upgrade-note", id: "homeos-upgrade-note" },
-        el("span", {
-          text: "Want coding tools, business suites, or GPU clusters later? You can seamlessly unlock AitherOS, UprizeOS, or FAIRIES anytime from Hearth Settings — with zero reinstall.",
-        }),
+        el(
+          "div",
+          { className: "homeos-upgrade-copy" },
+          el("span", {
+            text: "Want coding tools, business suites, or GPU clusters later? You can seamlessly unlock AitherOS, UprizeOS, or FAIRIES anytime from Hearth Settings — with zero reinstall.",
+          }),
+          el("span", {
+            className: "homeos-pricing-meta",
+            text: "Monthly or Outright: AitherOS $29/mo · $249 outright · UprizeOS $99/mo · $999 outright (unlimited seats/node) · FAIRIES $499/mo · $2,999 outright · 100% step-up credit · Zero bricking.",
+          })
+        ),
         el("button", {
           type: "button",
           className: "btn btn-ghost btn-sm",
@@ -775,11 +799,11 @@
         el(
           "div",
           { className: "stage-header" },
-          el("span", { className: "stage-eyebrow", text: "STEP 2 OF 7 · HOMEOS EDITION" }),
+          el("span", { className: "stage-eyebrow", text: "STEP 2 OF 7 · HOMEOS EDITION · $0 FREE FOREVER" }),
           el("h1", { className: "stage-title", text: "Your HomeOS Desktop" }),
           el("p", {
             className: "stage-subtitle",
-            text: "This PC is running Pure HomeOS — serene, private, and ready out of the box.",
+            text: "This PC is running Pure HomeOS — serene, private, $0 Free Forever, and ready out of the box.",
           })
         ),
         homeCard,

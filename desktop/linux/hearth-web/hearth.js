@@ -571,8 +571,8 @@
         ...opts,
       });
       const data = await res.json().catch(() => ({ ok: false }));
-      if (!res.ok && data.ok !== false) {
-        return { ok: false, status: res.status, ...data };
+      if (!res.ok) {
+        return { ...data, ok: false, status: res.status };
       }
       return data;
     } catch (_err) {
@@ -9501,6 +9501,7 @@
 
     // ─── Hearth Settings · Upgrade Edition / Unlock OS (HomeOS -> AitherOS -> UprizeOS -> FAIRIES) ───
     if (winId === "edition-upgrade") {
+      const SHOP_BASE_URL = "https://aitherium.com/shop";
       const FALLBACK_LADDER = [
         {
           tier: "hearth",
@@ -9518,6 +9519,28 @@
           accent: "#F5A642",
           needs_bootc_rebase: false,
           target_image: "ghcr.io/aitherium/awnix-homeos:stable",
+          required_tier: "free",
+          entitled: true,
+          pricing: {
+            tier: "hearth",
+            os_tier: "homeos",
+            label: "HomeOS",
+            license_tier: "free",
+            monthly_usd: 0,
+            outright_usd: 0,
+            renewal_yr_usd: 0,
+            unit: "forever",
+            free_forever: true,
+            step_up_credit: true,
+            zero_bricking: true,
+            monthly_label: "$0 Free Forever",
+            outright_label: "$0 Free Forever",
+            outright_note: "Free forever · zero account required · always unlocked",
+            monthly_sku: "",
+            outright_sku: "",
+            checkout_url: "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
+            outright_checkout_url: "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
+          },
         },
         {
           tier: "aitheros",
@@ -9535,6 +9558,28 @@
           accent: "#38BDF8",
           needs_bootc_rebase: true,
           target_image: "ghcr.io/aitherium/awnix:stable",
+          required_tier: "standard",
+          entitled: false,
+          pricing: {
+            tier: "aitheros",
+            os_tier: "aitheros",
+            label: "AitherOS",
+            license_tier: "standard",
+            monthly_usd: 29,
+            outright_usd: 249,
+            renewal_yr_usd: 79,
+            unit: "per node",
+            free_forever: false,
+            step_up_credit: true,
+            zero_bricking: true,
+            monthly_label: "$29/mo",
+            outright_label: "$249 outright",
+            outright_note: "Perpetual + 1 yr signed updates · optional $79/yr renewal · 100% step-up credit",
+            monthly_sku: "os_aitheros_monthly",
+            outright_sku: "os_aitheros_outright",
+            checkout_url: "https://aitherium.com/shop?sku=os_aitheros_monthly",
+            outright_checkout_url: "https://aitherium.com/shop?sku=os_aitheros_outright",
+          },
         },
         {
           tier: "uprizeos",
@@ -9552,6 +9597,28 @@
           accent: "#34D399",
           needs_bootc_rebase: true,
           target_image: "ghcr.io/aitherium/awnix:stable",
+          required_tier: "professional",
+          entitled: false,
+          pricing: {
+            tier: "uprizeos",
+            os_tier: "uprizeos",
+            label: "UprizeOS",
+            license_tier: "professional",
+            monthly_usd: 99,
+            outright_usd: 999,
+            renewal_yr_usd: 299,
+            unit: "per node · unlimited seats",
+            free_forever: false,
+            step_up_credit: true,
+            zero_bricking: true,
+            monthly_label: "$99/mo",
+            outright_label: "$999 outright",
+            outright_note: "Per node, unlimited team seats · perpetual + 1 yr signed updates · optional $299/yr renewal",
+            monthly_sku: "os_uprizeos_monthly",
+            outright_sku: "os_uprizeos_outright",
+            checkout_url: "https://aitherium.com/shop?sku=os_uprizeos_monthly",
+            outright_checkout_url: "https://aitherium.com/shop?sku=os_uprizeos_outright",
+          },
         },
         {
           tier: "fairies",
@@ -9569,25 +9636,90 @@
           accent: "#E8B04A",
           needs_bootc_rebase: true,
           target_image: "ghcr.io/aitherium/awnix-ai:stable",
+          required_tier: "sovereign",
+          entitled: false,
+          pricing: {
+            tier: "fairies",
+            os_tier: "fairies",
+            label: "FAIRIES",
+            license_tier: "sovereign",
+            monthly_usd: 499,
+            fleet_monthly_usd: 799,
+            outright_usd: 2999,
+            renewal_yr_usd: 799,
+            unit: "up to 4 GPU nodes · $2,999/node outright",
+            free_forever: false,
+            step_up_credit: true,
+            zero_bricking: true,
+            monthly_label: "$499/mo",
+            fleet_monthly_label: "$799/mo fleet",
+            outright_label: "$2,999 outright",
+            outright_note: "Per node · Enterprise Multi-Node PO · optional $799/yr renewal · 100% step-up credit",
+            monthly_sku: "os_fairies_monthly",
+            outright_sku: "os_fairies_outright",
+            checkout_url: "https://aitherium.com/shop?sku=os_fairies_monthly",
+            outright_checkout_url: "https://aitherium.com/shop?sku=os_fairies_outright",
+          },
         },
       ];
+
+      let billingCycle = "monthly"; // "monthly" | "outright"
+      let signInOpen = false;
+      let signInFocusLabel = "";
+
+      const pricingForTier = (item, payloadPricing) => {
+        const fb = FALLBACK_LADDER.find((x) => x.tier === item.tier);
+        return (
+          (item && item.pricing)
+          || (payloadPricing && payloadPricing[item.tier])
+          || (fb && fb.pricing)
+          || {}
+        );
+      };
+
+      const checkoutUrlFor = (item, pricing) => {
+        const p = pricing || {};
+        if (billingCycle === "outright") {
+          return item.outright_checkout_url || p.outright_checkout_url || item.checkout_url || p.checkout_url || SHOP_BASE_URL;
+        }
+        return item.checkout_url || p.checkout_url || SHOP_BASE_URL;
+      };
+
+      const openCheckoutUrl = (url) => {
+        const safeUrl = /^https:\/\/(aitherium\.com|github\.com\/Aitherium)\//i.test(String(url || ""))
+          ? String(url)
+          : SHOP_BASE_URL;
+        try {
+          window.open(safeUrl, "_blank", "noopener,noreferrer");
+        } catch (_) {}
+      };
 
       const renderEditionUpgradeView = (payload, statusReceipt = null, busyTarget = "") => {
         const activeTier = String((payload && payload.active_tier) || activeWmShell() || "hearth").toLowerCase();
         const edition = (payload && payload.edition) || {};
         const upState = (payload && payload.upgrade_state) || {};
+        const payloadPricing = (payload && payload.pricing) || {};
+        const licenseInfo = (payload && payload.license) || {};
+        const signinCmd = String((payload && payload.signin_cmd) || "adk login");
         const rawLadder = (payload && Array.isArray(payload.upgrade_ladder) && payload.upgrade_ladder.length)
           ? payload.upgrade_ladder
           : FALLBACK_LADDER.map((item, idx) => {
               const order = ["hearth", "aitheros", "uprizeos", "fairies"];
               const curIdx = Math.max(0, order.indexOf(activeTier));
               const rel = idx === curIdx ? "current" : (idx > curIdx ? "upgrade" : (item.tier === "hearth" ? "rollback" : "downgrade"));
+              const isEntitled = item.tier === "hearth" || idx <= curIdx;
               return {
                 ...item,
                 current: idx === curIdx,
                 unlocked: idx <= curIdx,
+                entitled: isEntitled,
+                entitlement_required: !isEntitled,
                 relation: rel,
-                cta: idx === curIdx ? "Current Edition" : (idx > curIdx ? `Unlock ${item.label}` : (item.tier === "hearth" ? "Return to HomeOS" : `Switch to ${item.label}`)),
+                cta: idx === curIdx
+                  ? "Current Edition"
+                  : (item.tier === "hearth"
+                    ? "Return to HomeOS"
+                    : (isEntitled ? `Unlock & Switch to ${item.label}` : `Upgrade on AitherShop`)),
               };
             });
         const activeEntry = rawLadder.find((x) => x.tier === activeTier) || rawLadder[0];
@@ -9595,6 +9727,21 @@
         if (badgeEl) badgeEl.textContent = `${activeEntry.label.toUpperCase()} · TIER ${activeEntry.stage}`;
         if (dom.ccEditionPill) {
           dom.ccEditionPill.textContent = `${activeEntry.glyph} ${activeEntry.label}`;
+        }
+
+        const licState = String(licenseInfo.state || "unlicensed").toLowerCase();
+        const licTier = String(licenseInfo.active_tier || "free").toLowerCase();
+        let licBadgeText = "HomeOS $0 Free Floor";
+        let licBadgeClass = "";
+        if (licState === "valid" && licTier !== "free") {
+          licBadgeText = `✓ Licensed · ${licTier.toUpperCase()}`;
+          licBadgeClass = " is-licensed";
+        } else if (licState === "expired") {
+          licBadgeText = "License Expired · HomeOS Floor Active";
+          licBadgeClass = " is-warn";
+        } else if (licState === "revoked") {
+          licBadgeText = "License Revoked · HomeOS Floor Active";
+          licBadgeClass = " is-warn";
         }
 
         const effectiveReboot = Boolean(
@@ -9614,25 +9761,84 @@
 
         const cardsHtml = rawLadder.map((item) => {
           const isCur = Boolean(item.current || item.tier === activeTier);
+          const isFree = item.tier === "hearth";
+          const isEntitled = isFree || item.entitled === true;
           const isBusy = busyTarget === item.tier;
-          const statusLabel = isCur
-            ? "Current Edition"
-            : (item.unlocked ? "Unlocked" : `Tier ${item.stage}`);
-          const btnLabel = isBusy
-            ? `Activating ${item.label}…`
-            : (isCur ? "✓ Active Edition" : (item.cta || `Unlock ${item.label}`));
+          const p = pricingForTier(item, payloadPricing);
+          const checkoutUrl = checkoutUrlFor(item, p);
+
+          let statusLabel = `Tier ${item.stage}`;
+          let stageCls = "";
+          if (isCur) {
+            statusLabel = "Current Edition";
+          } else if (isFree) {
+            statusLabel = "$0 Free Forever";
+            stageCls = " is-licensed";
+          } else if (isEntitled) {
+            statusLabel = "✓ Licensed";
+            stageCls = " is-licensed";
+          } else {
+            statusLabel = "License Required";
+            stageCls = " is-locked";
+          }
+
+          let priceMain = "$0 Free Forever";
+          let priceAlt = "Zero account required · always unlocked";
+          if (!isFree) {
+            if (billingCycle === "outright") {
+              priceMain = p.outright_label || `$${p.outright_usd || 0} outright`;
+              const renewPart = p.renewal_yr_usd ? ` · optional $${p.renewal_yr_usd}/yr renewal` : "";
+              const seatPart = item.tier === "uprizeos"
+                ? "Unlimited seats/node"
+                : (item.tier === "fairies" ? "Per node · Enterprise PO" : "Perpetual + 1 yr updates");
+              priceAlt = `${seatPart}${renewPart} · or ${p.monthly_label || ""}`;
+            } else {
+              priceMain = p.monthly_label || `$${p.monthly_usd || 0}/mo`;
+              if (item.tier === "fairies" && p.fleet_monthly_label) {
+                priceMain = `${priceMain} · ${p.fleet_monthly_label}`;
+              }
+              const unitNote = item.tier === "uprizeos"
+                ? "Unlimited seats/node"
+                : (item.tier === "fairies" ? "Up to 4 GPU nodes" : "Per node");
+              priceAlt = `${unitNote} · or ${p.outright_label || ""}`;
+            }
+          }
+
           const rebaseHint = (!isCur && item.needs_bootc_rebase)
-            ? `<span class="edition-rebase-tag">Shell unlocks immediately · stages OS image</span>`
-            : `<span class="dg-row-desc">${isCur ? "All user files & spaces preserved" : "Instant in-place switch"}</span>`;
+            ? `<span class="edition-rebase-tag">${isEntitled ? "Shell unlocks immediately · stages OS image" : "100% step-up credit · zero reinstall"}</span>`
+            : `<span class="dg-row-desc">${isCur ? "All user files & spaces preserved" : (isFree ? "Instant lossless return anytime" : "Instant in-place switch")}</span>`;
+
+          let actionButtonsHtml = "";
+          if (isCur) {
+            actionButtonsHtml = `<button type="button" class="win-btn" data-edition-activate="${escapeHtml(item.tier)}" disabled>✓ Active Edition</button>`;
+          } else if (isEntitled) {
+            const btnLabel = isBusy
+              ? `Activating ${item.label}…`
+              : (isFree ? "✿ Return to HomeOS" : "Unlock & Switch →");
+            actionButtonsHtml = `
+              <button type="button" class="dg-ghost-link" data-edition-plan="${escapeHtml(item.tier)}"${busyTarget ? " disabled" : ""}>Plan</button>
+              <button type="button" class="drawer-primary-btn" data-edition-activate="${escapeHtml(item.tier)}"${busyTarget ? " disabled" : ""}>${escapeHtml(btnLabel)}</button>
+            `;
+          } else {
+            actionButtonsHtml = `
+              <button type="button" class="dg-ghost-link" data-edition-signin="${escapeHtml(item.label)}"${busyTarget ? " disabled" : ""}>Already licensed? Sign in with Aitherium</button>
+              <button type="button" class="drawer-primary-btn edition-shop-link" data-edition-shop="${escapeHtml(checkoutUrl)}" data-edition-tier-shop="${escapeHtml(item.tier)}"${busyTarget ? " disabled" : ""}>Upgrade on AitherShop ↗</button>
+            `;
+          }
+
           return `
-            <article class="edition-card${isCur ? " is-current" : ""}" data-edition-tier="${escapeHtml(item.tier)}" style="--ed-accent:${escapeHtml(item.accent || "#38BDF8")}">
+            <article class="edition-card${isCur ? " is-current" : ""}${!isEntitled && !isCur ? " is-locked" : ""}" data-edition-tier="${escapeHtml(item.tier)}" data-edition-entitled="${isEntitled ? "true" : "false"}" style="--ed-accent:${escapeHtml(item.accent || "#38BDF8")}">
               <div>
                 <div class="edition-card-top">
                   <div class="edition-card-title">
                     <span aria-hidden="true">${escapeHtml(item.glyph || "◈")}</span>
                     <span>${escapeHtml(item.label)}</span>
                   </div>
-                  <span class="edition-card-stage">${escapeHtml(statusLabel)}</span>
+                  <span class="edition-card-stage${stageCls}">${escapeHtml(statusLabel)}</span>
+                </div>
+                <div class="edition-price-row">
+                  <span class="edition-price-main${isFree ? " is-free" : ""}">${escapeHtml(priceMain)}</span>
+                  <span class="edition-price-alt">${escapeHtml(priceAlt)}</span>
                 </div>
                 <div class="edition-card-headline">${escapeHtml(item.short_headline || item.summary || "")}</div>
                 <ul class="edition-card-list">
@@ -9641,17 +9847,36 @@
               </div>
               <div class="edition-card-actions">
                 ${rebaseHint}
-                <div style="display:flex;gap:6px;align-items:center">
-                  ${!isCur ? `<button type="button" class="dg-ghost-link" data-edition-plan="${escapeHtml(item.tier)}"${busyTarget ? " disabled" : ""}>Plan</button>` : ""}
-                  <button type="button" class="${isCur ? "win-btn" : "drawer-primary-btn"}" data-edition-activate="${escapeHtml(item.tier)}"${isCur || busyTarget ? " disabled" : ""}>${escapeHtml(btnLabel)}</button>
-                </div>
+                <div class="edition-card-btns">${actionButtonsHtml}</div>
               </div>
             </article>
           `;
         }).join("");
 
+        const signInPanelHtml = signInOpen ? `
+          <div class="edition-signin-panel" data-edition-signin-panel>
+            <div class="edition-signin-head">
+              <strong>Sign in with Aitherium${signInFocusLabel ? ` · Unlock ${escapeHtml(signInFocusLabel)}` : ""}</strong>
+              <button type="button" class="dg-ghost-link" data-edition-signin-close="true">Close</button>
+            </div>
+            <p class="dg-row-desc" style="margin:0">Already purchased a monthly or outright license? Sign in on this machine to sync your verified Ed25519 license key, then refresh.</p>
+            <div class="edition-cmd-row">
+              <span>${escapeHtml(signinCmd)}</span>
+              <div style="display:flex;gap:6px;align-items:center">
+                <button type="button" class="dg-ghost-link" data-edition-copy-cmd="${escapeHtml(signinCmd)}">Copy</button>
+                <button type="button" class="win-btn" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh License</button>
+              </div>
+            </div>
+          </div>
+        ` : "";
+
         let statusHtml = "";
         if (statusReceipt) {
+          const isPayment = Boolean(
+            statusReceipt.entitlement_required
+            || statusReceipt.error === "entitlement_required"
+            || statusReceipt.status === 402
+          );
           const isErr = statusReceipt.ok === false;
           const isPlan = Boolean(statusReceipt.dry_run && !statusReceipt.applied);
           const steps = statusReceipt.steps || {};
@@ -9664,10 +9889,24 @@
               stepBadges.push(`✓ Packs: ${steps.pack_sync.status}`);
             }
           }
+          const recPricing = statusReceipt.pricing || {};
+          const recCheckout = billingCycle === "outright"
+            ? (statusReceipt.outright_checkout_url || recPricing.outright_checkout_url || statusReceipt.checkout_url || SHOP_BASE_URL)
+            : (statusReceipt.checkout_url || recPricing.checkout_url || SHOP_BASE_URL);
+          const headingText = isPayment
+            ? `License Required · ${statusReceipt.target_label || statusReceipt.target_tier || "Paid Edition"}`
+            : (isErr ? "Upgrade Notice" : (isPlan ? `Upgrade Preview · ${statusReceipt.target_label || ""}` : `Edition Updated · ${statusReceipt.target_label || ""}`));
           statusHtml = `
-            <div class="edition-status-box${isErr ? " is-error" : ""}" data-edition-status role="status" aria-live="polite">
-              <div><strong>${escapeHtml(isErr ? "Upgrade Notice" : (isPlan ? `Upgrade Preview · ${statusReceipt.target_label || ""}` : `Edition Updated · ${statusReceipt.target_label || ""}`))}</strong></div>
+            <div class="edition-status-box${isPayment ? " is-payment" : (isErr ? " is-error" : "")}" data-edition-status role="status" aria-live="polite">
+              <div><strong>${escapeHtml(headingText)}</strong></div>
               <div>${escapeHtml(statusReceipt.message || statusReceipt.detail || statusReceipt.error || "")}</div>
+              ${isPayment ? `
+                <div class="edition-card-btns" style="margin-top:4px">
+                  <button type="button" class="drawer-primary-btn edition-shop-link" data-edition-shop="${escapeHtml(recCheckout)}">Upgrade on AitherShop ↗</button>
+                  <button type="button" class="dg-ghost-link" data-edition-copy-cmd="${escapeHtml(statusReceipt.signin_cmd || signinCmd)}">Copy ${escapeHtml(statusReceipt.signin_cmd || signinCmd)}</button>
+                  <button type="button" class="win-btn" data-edition-refresh="true">↻ Refresh License</button>
+                </div>
+              ` : ""}
               ${stepBadges.length ? `<div class="dg-row-desc">${escapeHtml(stepBadges.join(" · "))}</div>` : ""}
               ${isPlan && Array.isArray(statusReceipt.newly_unlocked_engines) && statusReceipt.newly_unlocked_engines.length
                 ? `<div class="dg-row-desc">Unlocks engines: ${escapeHtml(statusReceipt.newly_unlocked_engines.join(", "))}${statusReceipt.needs_bootc_rebase ? ` · Stages OS image ${escapeHtml(statusReceipt.target_image || "")}` : " · Zero reboot needed"}</div>`
@@ -9692,7 +9931,7 @@
 
         const rollbackHtml = activeTier !== "hearth" ? `
           <div class="edition-rollback-bar">
-            <span>Prefer the calm, clutter-free family desktop? You can return to HomeOS anytime — all files, spaces, and settings stay safe.</span>
+            <span>Prefer the calm, clutter-free family desktop? HomeOS is $0 Free Forever — return anytime with all files, spaces, and settings safe.</span>
             <button type="button" class="win-btn" data-edition-rollback="true"${busyTarget ? " disabled" : ""}>✿ Return to HomeOS</button>
           </div>
         ` : "";
@@ -9704,22 +9943,65 @@
                 <span>ACTIVE EDITION · <strong>${escapeHtml(activeEntry.label.toUpperCase())}</strong></span>
                 <span>·</span>
                 <span>${isPureHomeImage ? "PURE HOMEOS IMAGE (awnix-homeos)" : "STANDARD AWNIX"}</span>
+                <span>·</span>
+                <span class="edition-license-pill${licBadgeClass}" data-edition-license-pill>${escapeHtml(licBadgeText)}</span>
               </div>
-              <span class="dg-status-inline"><span class="dg-dot ok"></span>Zero reinstall · Data preserved</span>
+              <span class="dg-status-inline"><span class="dg-dot ok"></span>100% step-up credit · Zero bricking</span>
             </div>
             <div class="edition-hero-banner">
               <div>
                 <h2 class="edition-hero-title">Upgrade Edition &amp; Unlock OS</h2>
-                <p class="edition-hero-sub">Move seamlessly from calm HomeOS to AitherOS, UprizeOS, or FAIRIES in-place — and return to HomeOS anytime without losing your files.</p>
+                <p class="edition-hero-sub">HomeOS is $0 Free Forever. Unlock AitherOS, UprizeOS, or FAIRIES in-place with monthly or perpetual outright licensing — 100% step-up credit, zero bricking, and return to HomeOS anytime.</p>
               </div>
-              <button type="button" class="dg-ghost-link" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh</button>
+              <div class="edition-hero-controls">
+                <div class="edition-billing-toggle" role="group" aria-label="Billing cycle">
+                  <button type="button" class="edition-billing-btn${billingCycle === "monthly" ? " is-active" : ""}" data-edition-billing="monthly" aria-pressed="${billingCycle === "monthly"}">Monthly</button>
+                  <button type="button" class="edition-billing-btn${billingCycle === "outright" ? " is-active" : ""}" data-edition-billing="outright" aria-pressed="${billingCycle === "outright"}">Outright (Perpetual)</button>
+                </div>
+                <button type="button" class="dg-ghost-link" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh License</button>
+              </div>
             </div>
+            ${signInPanelHtml}
             <div class="edition-ladder-grid">${cardsHtml}</div>
             ${statusHtml}
             ${rebootHtml}
             ${rollbackHtml}
           </div>
         `;
+
+        bodyEl.querySelectorAll("[data-edition-billing]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const nextCycle = String(btn.dataset.editionBilling || "monthly");
+            if (nextCycle === "monthly" || nextCycle === "outright") {
+              billingCycle = nextCycle;
+              renderEditionUpgradeView(payload, statusReceipt, busyTarget);
+            }
+          });
+        });
+
+        bodyEl.querySelectorAll("[data-edition-shop]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const url = String(btn.dataset.editionShop || SHOP_BASE_URL);
+            openCheckoutUrl(url);
+            showHearthToast("Opening AitherShop checkout…");
+          });
+        });
+
+        bodyEl.querySelectorAll("[data-edition-signin]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            signInOpen = true;
+            signInFocusLabel = String(btn.dataset.editionSignin || "");
+            renderEditionUpgradeView(payload, statusReceipt, busyTarget);
+          });
+        });
+
+        const signInCloseBtn = bodyEl.querySelector("[data-edition-signin-close]");
+        if (signInCloseBtn) {
+          signInCloseBtn.addEventListener("click", () => {
+            signInOpen = false;
+            renderEditionUpgradeView(payload, statusReceipt, busyTarget);
+          });
+        }
 
         bodyEl.querySelectorAll("[data-edition-plan]").forEach((btn) => {
           btn.addEventListener("click", async () => {
@@ -9783,12 +10065,22 @@
                 },
                 upRes
               );
-            } else if (isRemoteWebRuntime() || (upRes && upRes.offline)) {
-              switchWorkspaceMode(tgt);
-              renderEditionUpgradeView(
-                { ...payload, active_tier: tgt },
-                { ok: true, applied: true, shell_unlocked: true, target_label: tgt, message: `Previewed ${tgt} shell locally. Connect local awnix (:47942) to persist OS tier & stage bootc rebase.` }
-              );
+            } else if (upRes && (upRes.status === 402 || upRes.entitlement_required || upRes.error === "entitlement_required")) {
+              signInOpen = true;
+              signInFocusLabel = upRes.target_label || tgt;
+              showHearthToast(`License required to unlock ${upRes.target_label || tgt}`);
+              renderEditionUpgradeView(payload, upRes);
+            } else if (isRemoteWebRuntime() && (!upRes || upRes.offline)) {
+              renderEditionUpgradeView(payload, {
+                ok: false,
+                status: 402,
+                entitlement_required: true,
+                target_tier: tgt,
+                target_label: tgt,
+                signin_cmd: signinCmd,
+                checkout_url: SHOP_BASE_URL,
+                message: `Unlock ${tgt} with a verified license on your local awnix machine (run \`${signinCmd}\` or upgrade on AitherShop).`,
+              });
             } else {
               renderEditionUpgradeView(payload, upRes || { ok: false, error: "Could not complete edition upgrade." });
             }
@@ -9813,13 +10105,17 @@
           });
         }
 
-        const refBtn = bodyEl.querySelector("[data-edition-refresh]");
-        if (refBtn) {
+        bodyEl.querySelectorAll("[data-edition-refresh]").forEach((refBtn) => {
           refBtn.addEventListener("click", async () => {
             const fresh = await api("/api/tier/upgrade");
-            renderEditionUpgradeView(fresh && fresh.ok ? fresh : payload, statusReceipt);
+            if (fresh && fresh.ok) {
+              showHearthToast("Edition & license status refreshed");
+              renderEditionUpgradeView(fresh, statusReceipt);
+            } else {
+              renderEditionUpgradeView(payload, statusReceipt);
+            }
           });
-        }
+        });
 
         bodyEl.querySelectorAll("[data-edition-copy-cmd]").forEach((btn) => {
           btn.addEventListener("click", async () => {
@@ -9827,7 +10123,7 @@
             if (cmd && navigator.clipboard && navigator.clipboard.writeText) {
               try {
                 await navigator.clipboard.writeText(cmd);
-                showHearthToast("Copied OS upgrade command");
+                showHearthToast(`Copied ${cmd}`);
               } catch (_) {}
             }
           });

@@ -8364,11 +8364,12 @@ def apply_ui_shell(
     src_dir: Optional[Path] = None,
     home: Optional[Path] = None,
     live: bool = True,
+    enforce_entitlement: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Switch the ENTIRE OS desktop theme & UI shell between AitherOS ('aitheros'), Hearth Family ('hearth'), UprizeOS ('uprizeos'), and FAIRIES HPC ('fairies')."""
     h = home or HOME
     norm = (shell or "").strip().lower()
-    if norm in ("uprize", "uprizeos", "enterprise", "business", "new", "activity", "spatial", "3d"):
+    if norm in ("uprize", "uprizeos", "upriseos", "enterprise", "business", "new", "activity", "spatial", "3d"):
         target = "uprizeos"
         ui_mode = "activity"
         preset = "uprizeos"
@@ -8388,6 +8389,12 @@ def apply_ui_shell(
         ui_mode = "power"
         preset = "aitherium-obsidian"
         layout = "command"
+
+    should_enforce = bool(live) if enforce_entitlement is None else bool(enforce_entitlement)
+    if should_enforce and target != "hearth" and _tier_profiles is not None and hasattr(_tier_profiles, "check_tier_entitlement"):
+        ent = _tier_profiles.check_tier_entitlement(target, home=h)
+        if not ent.get("entitled"):
+            return ent
 
     with _desktop_cfg_lock(cfg_path or DESKTOP_CFG):
         cfg = load_config(cfg_path)
@@ -9078,6 +9085,13 @@ def main(argv: List[str]) -> int:
         else:
             order = ("aitheros", "hearth", "uprizeos", "fairies")
             target_ui = order[(order.index(cur_ui) + 1) % len(order)] if cur_ui in order else "hearth"
+        # Fail-closed commercial entitlement gate before switching to any paid OS edition (HomeOS always free)
+        norm_ui = normalize_progression_stage(target_ui, cur_ui)
+        if norm_ui != "hearth" and _tier_profiles is not None and hasattr(_tier_profiles, "check_tier_entitlement"):
+            ent_cli = _tier_profiles.check_tier_entitlement(norm_ui, home=HOME)
+            if not ent_cli.get("entitled"):
+                print(json.dumps(ent_cli, indent=2))
+                return 2
         open_surf = not bool(getattr(args, "no_open", False))
         # Delegate through the live serialized daemon (:47936) first so CLI & _watcher_loop never double-apply/flap!
         if open_surf:
@@ -9087,16 +9101,30 @@ def main(argv: List[str]) -> int:
                 return 0
         out = apply_ui_shell(target_ui, open_surface=open_surf, live=True)
         print(json.dumps(out, indent=2))
-        return 0
+        if out.get("entitlement_required"):
+            return 2
+        return 0 if out.get("ok", True) else 1
     if args.cmd == "stage":
         open_surf = not bool(getattr(args, "no_open", False))
-        if open_surf and str(args.target or "").strip().lower() != "status":
+        raw_st = str(args.target or "").strip().lower()
+        if raw_st not in ("status", "zen"):
+            cfg_st = load_config()
+            cur_st = str(cfg_st.get("ui_shell") or "hearth").strip().lower()
+            norm_st = normalize_progression_stage(raw_st, cur_st)
+            if norm_st != "hearth" and _tier_profiles is not None and hasattr(_tier_profiles, "check_tier_entitlement"):
+                ent_st = _tier_profiles.check_tier_entitlement(norm_st, home=HOME)
+                if not ent_st.get("entitled"):
+                    print(json.dumps(ent_st, indent=2))
+                    return 2
+        if open_surf and raw_st != "status":
             d_res = _delegate_stage_to_daemon(args.target)
             if d_res is not None:
                 print(json.dumps(d_res, indent=2))
                 return 0
         out = apply_progression_stage(args.target, open_surface=open_surf, live=True)
         print(json.dumps(out, indent=2))
+        if out.get("entitlement_required"):
+            return 2
         return 0 if out.get("ok") else 1
     if args.cmd == "overlay":
         out = apply_overlay_command(args.action, live=True)
@@ -9426,6 +9454,8 @@ def main(argv: List[str]) -> int:
             ),
         )
         print(json.dumps(res, indent=2))
+        if res.get("entitlement_required") or res.get("error") == "entitlement_required":
+            return 2
         return 0 if res.get("ok") else 1
     if args.cmd == "rollback-homeos":
         if _tier_profiles is None or not hasattr(_tier_profiles, "rollback_to_homeos"):
