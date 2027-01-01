@@ -6042,8 +6042,31 @@ def _run_streaming_bubble(
             ls.set_margin(win, ls.Edge.TOP, 98)
             ls.set_margin(win, ls.Edge.RIGHT, 18)
             ls.set_exclusive_zone(win, 0)
-            # ON_DEMAND: never steals focus on pop-up, but accepts typing when clicked!
-            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+            # NONE by default: buttons & hover work via pointer without EVER stealing
+            # wl_keyboard from Antigravity/apps (Hyprland 0.45.2 XWayland focus trap).
+            # KeyboardMode.ON_DEMAND is armed ONLY on explicit click inside the reply Entry,
+            # and immediately released back to NONE on pointer-leave, button click, or close.
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+
+        def _arm_keyboard_for_entry() -> None:
+            st["typing"] = True
+            if ls is not None and ls.is_supported():
+                try:
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+                except Exception:
+                    pass
+
+        def _release_keyboard() -> None:
+            st["typing"] = False
+            try:
+                win.set_focus(None)
+            except Exception:
+                pass
+            if ls is not None and ls.is_supported():
+                try:
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+                except Exception:
+                    pass
 
         revealer = Gtk.Revealer()
         revealer.set_transition_type(Gtk.RevealerTransitionType.CROSSFADE)
@@ -6060,6 +6083,7 @@ def _run_streaming_bubble(
             "idx": 0,
             "hovered": False,
             "engaged": False,
+            "typing": False,
             "answered": False,
             "pinned": must_persist,
             "busy": False,
@@ -6092,6 +6116,7 @@ def _run_streaming_bubble(
             st["close_id"] = 0
             if not force and (st["hovered"] or st["engaged"] or st["pinned"] or st["busy"]):
                 return False
+            _release_keyboard()
             revealer.set_reveal_child(False)
             GLib.timeout_add(230, lambda: (a.quit(), False)[1])
             return False
@@ -6298,6 +6323,7 @@ def _run_streaming_bubble(
             opt_grid.set_row_spacing(8)
 
             def _on_option_click(_btn, opt_obj):
+                _release_keyboard()
                 st["engaged"] = True
                 st["answered"] = False
                 st["busy"] = True
@@ -6434,6 +6460,16 @@ def _run_streaming_bubble(
         entry.add_css_class("fb-entry")
         entry.set_hexpand(True)
         entry.set_placeholder_text("Reply, ask why, or steer… (Enter)")
+        entry_click = Gtk.GestureClick.new()
+        entry_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        def _on_entry_press(*_):
+            _arm_keyboard_for_entry()
+            try:
+                entry.grab_focus()
+            except Exception:
+                pass
+        entry_click.connect("pressed", _on_entry_press)
+        entry.add_controller(entry_click)
         send_btn = Gtk.Button(label="Send")
         send_btn.add_css_class("fb-send")
         reply_row.append(entry)
@@ -6757,12 +6793,16 @@ def _run_streaming_bubble(
                         st["answered"] = True
                         st["engaged"] = False
                         st["pinned"] = False
+                        _release_keyboard()
                         pin_btn.remove_css_class("pinned")
                         pin_btn.set_label("Pin")
                         status_l.set_text("✓ Submitted · Closing…")
                         _schedule_close(2400, after_answer=True)
                     else:
-                        entry.grab_focus()
+                        if st["hovered"] and st["typing"]:
+                            entry.grab_focus()
+                        else:
+                            _release_keyboard()
                         status_l.set_text("✓ Tracking in Command Center · Pinned" if eff_cid else "● pinned · Esc to close")
                     adj = scroll.get_vadjustment()
                     if adj is not None:
@@ -6778,7 +6818,7 @@ def _run_streaming_bubble(
         if fix_btn is not None:
             fix_btn.connect(
                 "clicked",
-                lambda *_: _submit_reply_text("Go fix it", force_autofix=True),
+                lambda *_: (_release_keyboard(), _submit_reply_text("Go fix it", force_autofix=True)),
             )
 
         entry.connect("activate", _send_reply)
@@ -6788,6 +6828,7 @@ def _run_streaming_bubble(
         key_ctrl = Gtk.EventControllerKey.new()
         def _on_key(_c, keyval, _keycode, _state):
             if keyval == Gdk.KEY_Escape:
+                _release_keyboard()
                 user_dismissed["flag"] = True
                 if card_id:
                     _mark_cards_announced([card_id])
@@ -6812,6 +6853,9 @@ def _run_streaming_bubble(
         def _leave(*_):
             st["hovered"] = False
             st["last_interaction_mono"] = time.monotonic()
+            # CRITICAL: release wl_keyboard immediately when pointer exits the card so
+            # clicking back in Antigravity/browsers ALWAYS regains typing focus on 1st click.
+            _release_keyboard()
             _write_bubble_state(hovered=False, engaged=st["engaged"], browsing_history=st["hist_pos"] >= 0)
             if st.get("answered") and not st["pinned"] and not st["busy"]:
                 if not st["close_id"]:
@@ -9433,11 +9477,15 @@ def main(argv: List[str]) -> int:
         duration_s = 5.0
         card_id = ""
         payload_file = ""
+        replace_existing = False
         rest: List[str] = []
         i = 1
         while i < len(argv):
             a = argv[i]
             if a == "--bubble":
+                i += 1
+            elif a == "--replace":
+                replace_existing = True
                 i += 1
             elif a == "--payload-file" and i + 1 < len(argv):
                 payload_file = argv[i + 1].strip()
@@ -9457,6 +9505,21 @@ def main(argv: List[str]) -> int:
             else:
                 rest.append(a)
                 i += 1
+        if replace_existing:
+            for p in (BUBBLE_PID_FILE, BUBBLE_STATE_FILE):
+                try:
+                    if not p.is_file():
+                        continue
+                    raw = p.read_text(encoding="utf-8").strip()
+                    old_pid = int(json.loads(raw).get("pid") or 0) if raw.startswith("{") else int(raw)
+                    if old_pid > 1 and old_pid != os.getpid():
+                        os.kill(old_pid, signal.SIGTERM)
+                except Exception:
+                    pass
+            try:
+                BUBBLE_PID_FILE.unlink(missing_ok=True)
+            except Exception:
+                pass
         loaded_payload: Optional[Dict[str, Any]] = None
         if payload_file:
             pf = Path(payload_file)

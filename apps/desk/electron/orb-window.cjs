@@ -708,6 +708,7 @@ function moveOrb(x, y) {
   const ry = Math.round(Number(pos.y));
   if (lastOrbPos && lastOrbPos.x === rx && lastOrbPos.y === ry) return;
   lastOrbPos = { x: rx, y: ry };
+  linuxSwarmCachedBounds.at = 0;
   orbWindow.setBounds({
     x: rx,
     y: ry,
@@ -768,6 +769,9 @@ let linuxSwarmWatcherTimer = null;
 let linuxSwarmWatcherBusy = false;
 let linuxSwarmLastPassThrough = null;
 let linuxSwarmCachedBounds = { orb: null, swarm: null, at: 0 };
+let linuxSwarmLayout = { w: 0, h: 0, mates: [] };
+let linuxSwarmDragActive = false;
+let linuxSwarmWheelUntil = 0;
 
 function isLinuxElectronRuntime() {
   return process.platform === "linux" && Boolean(process.versions && process.versions.electron);
@@ -778,10 +782,38 @@ function isLinuxHyprlandSession() {
 }
 
 /**
+ * Pure: test whether a Hyprland logical cursor point sits within `haloPx` (in
+ * swarm CSS pixels) of any companion fairy reported by `orb.html?view=swarm`.
+ * Keeps transparent gaps between fairies click-through while making every
+ * companion fairy instantly hoverable & clickable before cursor even touches it.
+ */
+function isCursorOverSwarmMate(cur, swarmRect, layout, haloPx = 12) {
+  if (!cur || !swarmRect || !layout || !Array.isArray(layout.mates) || !layout.mates.length) {
+    return true;
+  }
+  const rw = Math.max(1, Number(swarmRect.width) || 1);
+  const rh = Math.max(1, Number(swarmRect.height) || 1);
+  const cw = Number(layout.w) > 0 ? Number(layout.w) : rw;
+  const ch = Number(layout.h) > 0 ? Number(layout.h) : rh;
+  const dx = (Number(cur.x) - (Number(swarmRect.x) + rw / 2)) * (cw / rw);
+  const dy = (Number(cur.y) - (Number(swarmRect.y) + rh / 2)) * (ch / rh);
+  for (const m of layout.mates) {
+    if (!m) continue;
+    const mx = Number(m.x) || 0;
+    const my = Number(m.y) || 0;
+    const mr = Math.max(10, Number(m.r) || 14);
+    if (Math.hypot(dx - mx, dy - my) <= mr + haloPx) return true;
+  }
+  return false;
+}
+
+/**
  * Electron ignores `{ forward: true }` on Linux X11/XWayland, so calling
  * `setIgnoreMouseEvents(true, { forward: true })` permanently deafens fairy
  * windows on awnix. Keep the tiny 72px orb always clickable in Linux Electron,
- * and let the Hyprland cursor watcher toggle click-through for the swarm ring.
+ * and make `startLinuxSwarmHitWatcher` the SOLE owner of swarm click-through
+ * on Hyprland (ignoring renderer `hoverGuard` overrides that otherwise deafen
+ * the ring to ShapeInput 1x1 over transparent gaps between fairies).
  */
 function setFairyPassThrough(win, key, through) {
   if (!alive(win) || typeof win.setIgnoreMouseEvents !== "function") return;
@@ -793,10 +825,11 @@ function setFairyPassThrough(win, key, through) {
       }
       if (key === "swarm") {
         if (isLinuxHyprlandSession()) {
-          win.setIgnoreMouseEvents(Boolean(through));
-        } else {
-          win.setIgnoreMouseEvents(false);
+          // Sole ownership lives in startLinuxSwarmHitWatcher(); never let
+          // renderer hoverGuard flip swarmWindow to pass-through behind its back.
+          return;
         }
+        win.setIgnoreMouseEvents(false);
         return;
       }
     }
@@ -829,6 +862,8 @@ function stopLinuxSwarmHitWatcher() {
   }
   linuxSwarmWatcherBusy = false;
   linuxSwarmLastPassThrough = null;
+  linuxSwarmDragActive = false;
+  linuxSwarmWheelUntil = 0;
 }
 
 function startLinuxSwarmHitWatcher() {
@@ -843,7 +878,7 @@ function startLinuxSwarmHitWatcher() {
     linuxSwarmWatcherBusy = true;
     try {
       const now = Date.now();
-      if (!linuxSwarmCachedBounds.swarm || now - linuxSwarmCachedBounds.at > 1200) {
+      if (!linuxSwarmCachedBounds.swarm || now - linuxSwarmCachedBounds.at > 900) {
         const clients = await execHyprctlJson("clients");
         if (Array.isArray(clients)) {
           let orbRect = null;
@@ -864,11 +899,14 @@ function startLinuxSwarmHitWatcher() {
       const swarmRect = linuxSwarmCachedBounds.swarm;
       const orbRect = linuxSwarmCachedBounds.orb;
       if (!cur || !swarmRect) return;
-      // Keep the center Aither spirit disc winning center clicks; make the outer
-      // swarm ring interactive when hovered, and click-through outside the ring.
-      const overOrb = Boolean(orbRect && alive(orbWindow) && orbWindow.isVisible() && pointInHyprRect(cur, orbRect, 2));
+      // Keep the center Aither spirit disc + badge winning center clicks; make the
+      // swarm interactive only over companion fairies (or active drag/wheel) and
+      // click-through over transparent gaps and outside the ring.
+      const gestureActive = linuxSwarmDragActive || now < linuxSwarmWheelUntil;
+      const overOrb = Boolean(orbRect && alive(orbWindow) && orbWindow.isVisible() && pointInHyprRect(cur, orbRect, 3));
       const overSwarm = pointInHyprRect(cur, swarmRect, 6);
-      const wantPassThrough = overOrb || !overSwarm;
+      const overMate = overSwarm && !overOrb && isCursorOverSwarmMate(cur, swarmRect, linuxSwarmLayout, 12);
+      const wantPassThrough = !gestureActive && !overMate;
       if (wantPassThrough !== linuxSwarmLastPassThrough && alive(swarmWindow)) {
         linuxSwarmLastPassThrough = wantPassThrough;
         swarmWindow.setIgnoreMouseEvents(wantPassThrough);
@@ -876,7 +914,7 @@ function startLinuxSwarmHitWatcher() {
     } catch { /* keep last state */ } finally {
       linuxSwarmWatcherBusy = false;
     }
-  }, 60);
+  }, 50);
   if (typeof linuxSwarmWatcherTimer.unref === "function") linuxSwarmWatcherTimer.unref();
 }
 
@@ -893,7 +931,7 @@ function ensureOrb() {
     ...pos, ...ORB_SIZE,
     show: false, frame: false, transparent: true, resizable: false, movable: false,
     minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
-    alwaysOnTop: true, hasShadow: false, focusable: true, title: "Aither spirit",
+    alwaysOnTop: true, hasShadow: false, focusable: !isLinuxElectronRuntime(), title: "Aither spirit",
     backgroundColor: "#00000000",
     webPreferences: {
       preload: path.join(__dirname, "orb-preload.cjs"),
@@ -995,7 +1033,7 @@ function ensureSwarm() {
     x: 0, y: 0, width: 160, height: 160,
     show: false, frame: false, transparent: true, resizable: false, movable: false,
     minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true,
-    alwaysOnTop: true, hasShadow: false, focusable: true, title: "Aither swarm",
+    alwaysOnTop: true, hasShadow: false, focusable: !isLinuxElectronRuntime(), title: "Aither swarm",
     backgroundColor: "#00000000",
     webPreferences: {
       preload: path.join(__dirname, "orb-preload.cjs"),
@@ -1007,6 +1045,10 @@ function ensureSwarm() {
   swarmWindow.setAlwaysOnTop(true, "floating");
   try { swarmWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* no-op */ }
   setFairyPassThrough(swarmWindow, "swarm", true);
+  if (isLinuxHyprlandSession()) {
+    try { swarmWindow.setIgnoreMouseEvents(true); } catch { /* gone */ }
+    linuxSwarmLastPassThrough = true;
+  }
   swarmWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   swarmWindow.webContents.on("will-navigate", (event) => event.preventDefault());
   swarmWindow.on("closed", () => { swarmWindow = null; stopLinuxSwarmHitWatcher(); });
@@ -1103,6 +1145,7 @@ function placeSwarm(companions = swarmCompanions, { raise = false } = {}) {
   const win = ensureSwarm();
   const cur = win.getBounds();
   if (cur.x !== next.x || cur.y !== next.y || cur.width !== next.width || cur.height !== next.height) {
+    linuxSwarmCachedBounds.at = 0;
     win.setBounds({ x: next.x, y: next.y, width: next.width, height: next.height }); // full bounds every time: a bare setPosition drifts the size
   }
   lastBounds = next;
@@ -5079,6 +5122,62 @@ function peekCard(id, { explicit = false } = {}) {
  * never the empty chat bubble (owner 2026-11-09). `id` is the companion's card;
  * an id that is gone falls back to the same agent's newest open card.
  */
+/**
+ * On awnix Linux Hyprland, Electron's `Aither nudge` window is banished to
+ * `workspace special:desk-nudge-muted` so background nudges never duplicate
+ * native GTK4 LayerShell `awnix-fairy-bubble`. When the user EXPLICITLY clicks
+ * a companion fairy, summon `awnix-fairy-voice --bubble --replace` directly for
+ * that card so the interactive card appears on screen immediately without
+ * stealing wl_keyboard focus.
+ */
+function openLinuxNativeFairyCard(card, fallbackAgent = "") {
+  if (!card || !isLinuxHyprlandSession() || process.env.AWNIX_NATIVE_FAIRY_BUBBLE === "0") {
+    return null;
+  }
+  const home = os.homedir();
+  const bin = [
+    path.join(home, ".local", "bin", "awnix-fairy-voice"),
+    "/usr/bin/awnix-fairy-voice",
+  ].find((p) => {
+    try { return fs.existsSync(p); } catch { return false; }
+  });
+  if (!bin) return null;
+  const cid = String(card.id || "").trim();
+  const ag = String(card.agent || fallbackAgent || "aither").trim().toLowerCase() || "aither";
+  const title = String(card.title || "").trim();
+  const summary = String(card.summary || card.detail || "").trim();
+  const payload = {
+    card_id: cid,
+    title,
+    text: title || summary || "Decision waiting",
+    summary: summary || title,
+    source: String(card.source || "fairy-click"),
+    host: String(card.host || os.hostname()),
+    agent: ag,
+    kind: String(card.kind || "decision_card"),
+    facts: Array.isArray(card.facts) ? card.facts.slice(0, 10) : [],
+    options: Array.isArray(card.options) ? card.options.slice(0, 6) : [],
+    links: Array.isArray(card.links) ? card.links.slice(0, 4) : [],
+    persistent: true,
+    explicit: true,
+  };
+  const runtimeDir = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+  const payloadFile = path.join(runtimeDir, `awnix-fairy-click-${process.pid}-${Date.now()}.json`);
+  try {
+    fs.writeFileSync(payloadFile, JSON.stringify(payload), { mode: 0o600 });
+    const { spawn } = require("child_process");
+    const args = ["--bubble", "--replace", "--agent", ag, "--payload-file", payloadFile];
+    if (cid) args.push("--card-id", cid);
+    const child = spawn(bin, args, { detached: true, stdio: "ignore" });
+    child.on?.("error", () => {});
+    child.unref?.();
+    return { ok: true, delegated: "awnix-fairy-voice", id: cid, agent: ag };
+  } catch {
+    try { fs.unlinkSync(payloadFile); } catch { /* ignore */ }
+    return null;
+  }
+}
+
 function openFairyCard(id, agent = "") {
   if (isOrbDisabled()) return { ok: false, disabled: true, reason: "orb disabled by AWDESK_DISABLE_ORB" };
   let card = attentionCards.find((c) => c && c.id === String(id || ""));
@@ -5088,6 +5187,8 @@ function openFairyCard(id, agent = "") {
     card = mine.sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0))[0];
   }
   if (!card) return { ok: false, reason: "no card for that fairy" };
+  const nativeRes = openLinuxNativeFairyCard(card, agent);
+  if (nativeRes) return nativeRes;
   return peekCard(card.id, { explicit: true });
 }
 
@@ -7147,8 +7248,30 @@ function handlers() {
     "desk:orb-chat-agent": guard((_sender, agent) => chatWithAgent(agent)),
     // Fine control (fairy-control.cjs): select, scroll radius, drag out / back.
     "desk:swarm-select": guard((_sender, agent) => selectAgent(agent)),
-    "desk:swarm-wheel": guard((_sender, deltaY) => swarmWheel(deltaY)),
-    "desk:swarm-drag": guard((_sender, phase, agent, from) => swarmDrag(String(phase || ""), String(agent || ""), from === "pin" ? "pin" : "swarm")),
+    "desk:swarm-wheel": guard((_sender, deltaY) => {
+      linuxSwarmWheelUntil = Date.now() + 1600;
+      return swarmWheel(deltaY);
+    }),
+    "desk:swarm-drag": guard((_sender, phase, agent, from) => {
+      const p = String(phase || "");
+      if (from !== "pin") linuxSwarmDragActive = (p === "start" || p === "move");
+      return swarmDrag(p, String(agent || ""), from === "pin" ? "pin" : "swarm");
+    }),
+    "desk:swarm-layout": guard((_sender, layout) => {
+      if (layout && typeof layout === "object") {
+        const w = Math.max(0, Number(layout.w) || 0);
+        const h = Math.max(0, Number(layout.h) || 0);
+        const mates = Array.isArray(layout.mates)
+          ? layout.mates.slice(0, 64).map((m) => ({
+            x: Number(m && m.x) || 0,
+            y: Number(m && m.y) || 0,
+            r: Math.max(10, Number(m && m.r) || 14),
+          }))
+          : [];
+        linuxSwarmLayout = { w, h, mates };
+      }
+      return { ok: true };
+    }),
     "desk:swarm-hit": guard((_sender, inside) => {
       hoverGuard().hit("swarm", Boolean(inside), () => swarmWindow.getBounds());
       return { ok: true };
@@ -7541,6 +7664,7 @@ module.exports = {
   // the agent fairy (agent-fairy.cjs): whose colours, which companions
   setSpeaker,
   showSpeechCaption, peekCard, openFairyCard, fairyMenuFor, orbMenu, menuPick, showTip, hideTip,
+  isCursorOverSwarmMate,
   // the companions (companion-menu.cjs): hidden by default, one set of rows everywhere
   openCompanionMenu, companionAction, companionTrayItems, companionsState, onCompanionsChange,
   setTenantCompanion, setQuiet, tenantCompanionVisible: () => Boolean(state.tenantCompanion),

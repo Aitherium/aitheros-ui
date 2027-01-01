@@ -165,6 +165,7 @@ contextBridge.exposeInMainWorld("aitherOrb", {
   select: (agent) => ipcRenderer.invoke("desk:swarm-select", String(agent || "")),
   swarmWheel: (deltaY) => ipcRenderer.invoke("desk:swarm-wheel", Number(deltaY) || 0),
   swarmDrag: (phase, agent, from) => ipcRenderer.invoke("desk:swarm-drag", String(phase || ""), String(agent || ""), from === "pin" ? "pin" : "swarm"),
+  swarmLayout: (layout) => ipcRenderer.invoke("desk:swarm-layout", layout && typeof layout === "object" ? layout : null),
   onSwarmView: (fn) => on("orb:swarm-view", fn),
   onPinMate: (fn) => on("orb:pin-mate", fn),
 });

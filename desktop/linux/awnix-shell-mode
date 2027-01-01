@@ -3841,7 +3841,8 @@ def _run_left_rail() -> int:
             ls.set_anchor(win, ls.Edge.TOP, True)
             ls.set_anchor(win, ls.Edge.BOTTOM, True)
             ls.set_margin(win, ls.Edge.BOTTOM, BOTTOM_DOCK_H)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+            # Left rail is pointer/button-only: NONE keeps app text boxes focusable
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
         prefs = load_left_rail_prefs()
         st = {
@@ -4019,7 +4020,7 @@ def _run_left_rail() -> int:
                     left_m = 0 if is_pushing else (int(st.get("last_desk_margin") or 0) if st.get("attach") == "desk" else 0)
                     ls.set_margin(win, ls.Edge.LEFT, left_m)
                     ls.set_layer(win, ls.Layer.TOP if spec["layer"] == "top" else ls.Layer.OVERLAY)
-                    ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
                     if is_pushing:
                         ls.set_exclusive_zone(win, w)
                     else:
@@ -6699,7 +6700,8 @@ def _run_hud_drawer(initial_tab: str = "system") -> int:
                 pass
             drop_right = compute_popup_right_margin(cx_opt, mx, mw, pop_w, default=180)
             ls.set_margin(win, ls.Edge.RIGHT, drop_right)
-            ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+            # Non-backdrop telemetry card has no text inputs: NONE prevents wl_keyboard trap
+            ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
 
         # Escape closes the pull-down popout immediately
         key_ctrl = Gtk.EventControllerKey()

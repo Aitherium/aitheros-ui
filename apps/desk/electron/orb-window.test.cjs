@@ -3414,3 +3414,25 @@ test("Decision Card Show details expands full card inline without popping a web 
   assert.equal(prv.ok, true);
   assert.equal(prv.id, "d-step1");
 });
+
+test("isCursorOverSwarmMate keeps transparent swarm gaps click-through while catching fairy halos", () => {
+  // Swarm logical rect on Hyprland (1.333x scale): 144x144 centered at (1000, 1000)
+  // CSS window size: 192x192 with 2 companion fairies at (+60, 0) and (-60, 0), radius 14 CSS px
+  const swarmRect = { x: 928, y: 928, width: 144, height: 144 };
+  const layout = {
+    w: 192,
+    h: 192,
+    mates: [
+      { x: 60, y: 0, r: 14 },
+      { x: -60, y: 0, r: 14 },
+    ],
+  };
+  // Right on companion #1 (60 CSS px = 45 logical px from center -> x=1045, y=1000)
+  assert.equal(orbWindow.isCursorOverSwarmMate({ x: 1045, y: 1000 }, swarmRect, layout, 12), true);
+  // Approach halo (8 CSS px outside body -> still wakes swarm BEFORE click)
+  assert.equal(orbWindow.isCursorOverSwarmMate({ x: 1045, y: 1016 }, swarmRect, layout, 12), true);
+  // Empty transparent gap at top of ring (0, -60 CSS -> x=1000, y=955): click-through!
+  assert.equal(orbWindow.isCursorOverSwarmMate({ x: 1000, y: 955 }, swarmRect, layout, 12), false);
+  // Center Aither spirit area (0, 0): not on any companion mate
+  assert.equal(orbWindow.isCursorOverSwarmMate({ x: 1000, y: 1000 }, swarmRect, layout, 12), false);
+});

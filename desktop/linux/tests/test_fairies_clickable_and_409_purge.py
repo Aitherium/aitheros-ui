@@ -49,7 +49,14 @@ def test_encasing_shell_bubble_all_four_copies_synced_and_handle_409():
         REPO_ROOT / "apps" / "desk" / "vendor" / "awkit-shell" / "surfaces" / "encasing-shell-bubble.html",
         REPO_ROOT / "desktop" / "windows" / "encasing-shell-bubble.html",
     ]
-    hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
+    # sync-awkit-shell.cjs rewrites ../shared/win-controls.* -> ./shared/win-controls.*
+    # for electron/ and windows/ targets; normalize that relative prefix when verifying parity.
+    hashes = {
+        hashlib.sha256(
+            p.read_text(encoding="utf-8").replace("../shared/win-controls.", "./shared/win-controls.").encode("utf-8")
+        ).hexdigest()
+        for p in paths
+    }
     assert len(hashes) == 1, f"encasing-shell-bubble.html copies drifted: {hashes}"
     txt = paths[0].read_text(encoding="utf-8")
     assert 'String(c.status || "open").toLowerCase() === "open"' in txt
@@ -181,3 +188,54 @@ def test_fairy_voice_unblocks_stale_engaged_dead_card_and_drains_queue(tmp_path)
     assert nxt is not None and nxt["card_id"] == "d-open-new"
     rem = json.loads(queue_file.read_text(encoding="utf-8"))
     assert [x["card_id"] for x in rem] == ["d-open-old"]
+
+
+def test_layershell_cards_never_trap_wl_keyboard_focus():
+    """Layer 3 notification/action cards must default to KeyboardMode.NONE and release on leave."""
+    fv_src = (LINUX_DIR / "awnix-fairy-voice").read_text(encoding="utf-8")
+    # _run_streaming_bubble starts in KeyboardMode.NONE, arms ON_DEMAND only on Entry press,
+    # and releases keyboard focus on pointer leave, button clicks, and close.
+    assert 'ls.set_namespace(win, "awnix-fairy-bubble")' in fv_src
+    assert "ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)" in fv_src
+    assert "def _arm_keyboard_for_entry()" in fv_src
+    assert "def _release_keyboard()" in fv_src
+    assert "elif a == \"--replace\":" in fv_src
+    # _leave MUST call _release_keyboard() so clicking back in Antigravity always works
+    leave_idx = fv_src.index("def _leave(*_):")
+    assert "_release_keyboard()" in fv_src[leave_idx : leave_idx + 450]
+    # Never unconditionally grab_focus on bubble finish when not hovered/typing
+    assert 'if st["hovered"] and st["typing"]:' in fv_src
+
+    # Button-only overlays must stay KeyboardMode.NONE
+    pwr_src = (LINUX_DIR / "awnix-power").read_text(encoding="utf-8")
+    crit_idx = pwr_src.index('layer_shell.set_namespace(win, "awnix-battery-critical")')
+    assert "layer_shell.KeyboardMode.NONE" in pwr_src[crit_idx : crit_idx + 480]
+
+    rec_src = (LINUX_DIR / "awnix-record").read_text(encoding="utf-8")
+    rec_idx = rec_src.index('LayerShell.set_namespace(win, "awnix-record-hud")')
+    assert "LayerShell.KeyboardMode.NONE" in rec_src[rec_idx : rec_idx + 480]
+
+    sm_src = (LINUX_DIR / "awnix-shell-mode").read_text(encoding="utf-8")
+    hud_idx = sm_src.index('ls.set_namespace(win, "awnix-shell-hud")')
+    assert "ls.KeyboardMode.NONE" in sm_src[hud_idx : hud_idx + 1200]
+
+    ado_src = (LINUX_DIR / "awnix-agent-do").read_text(encoding="utf-8")
+    assert "def _release_ado_kb()" in ado_src
+    assert "ls.KeyboardMode.NONE" in ado_src
+
+
+def test_orb_window_swarm_sole_ownership_and_native_card_delegation():
+    orb_src = (REPO_ROOT / "apps" / "desk" / "electron" / "orb-window.cjs").read_text(encoding="utf-8")
+    assert "function isCursorOverSwarmMate(" in orb_src
+    assert "function openLinuxNativeFairyCard(" in orb_src
+    assert '"desk:swarm-layout"' in orb_src
+    assert "focusable: !isLinuxElectronRuntime()" in orb_src
+    # On Linux Hyprland, setFairyPassThrough for swarm returns early so hoverGuard never deafens ShapeInput
+    fn_idx = orb_src.index("function setFairyPassThrough(")
+    fn_body = orb_src[fn_idx : fn_idx + 950]
+    assert "if (isLinuxHyprlandSession()) {" in fn_body
+    assert "return;" in fn_body
+
+    uconf = (LINUX_DIR / "awnix-user.conf").read_text(encoding="utf-8")
+    assert "windowrulev2 = float, title:^(Aither spirit|Aither swarm|Aither spirit trail|Aither pinned fairy)$" in uconf
+    assert "windowrulev2 = float, class:^(desk|Desk)$, title:^(Ask Aither|Aither menu)$" in uconf
