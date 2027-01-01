@@ -197,6 +197,8 @@
     btnCcSound: document.getElementById("btn-cc-sound"),
     btnCcCalm: document.getElementById("btn-cc-calm"),
     btnCcSettings: document.getElementById("btn-cc-settings"),
+    ccEditionPill: document.getElementById("cc-edition-pill"),
+    btnCcUpgradeEdition: document.getElementById("btn-cc-upgrade-edition"),
     ccSoundState: document.getElementById("cc-sound-state"),
     ccCalmState: document.getElementById("cc-calm-state"),
     ccVolumeSlider: document.getElementById("cc-volume-slider"),
@@ -6635,6 +6637,7 @@
     "microsec":          { title: "AitherMicroSec & awseal",     shell: "aitheros", badge: "SECURITY · :8240", nativeApp: "microsec" },
     "build-app":         { title: "Build App · Repos & Strata",  shell: "aitheros", badge: "DEPLOY · WFP",     nativeApp: "build-app" },
     "connect-workspace": { title: "Connect · Agents & MCP",      shell: "any",      badge: "CONNECT · --ROUTED", nativeApp: "" },
+    "edition-upgrade":   { title: "Hearth Settings · Upgrade Edition", shell: "any", badge: "EDITION · UPGRADE", nativeApp: "" },
   };
 
   function openFamilyAppInOs(appName) {
@@ -9496,6 +9499,347 @@
       return;
     }
 
+    // ─── Hearth Settings · Upgrade Edition / Unlock OS (HomeOS -> AitherOS -> UprizeOS -> FAIRIES) ───
+    if (winId === "edition-upgrade") {
+      const FALLBACK_LADDER = [
+        {
+          tier: "hearth",
+          os_tier: "homeos",
+          stage: 1,
+          glyph: "✿",
+          label: "HomeOS",
+          short_headline: "Hearth, Family & Local AitherSearch",
+          summary: "Calm, zero-clutter family desktop with Hearth spaces and 100% local $0 AitherSearch.",
+          highlights: [
+            "Warm Hearth desktop & everyday life spaces",
+            "100% private local AitherSearch ($0 offline)",
+            "Zero developer, business, or cluster clutter",
+          ],
+          accent: "#F5A642",
+          needs_bootc_rebase: false,
+          target_image: "ghcr.io/aitherium/awnix-homeos:stable",
+        },
+        {
+          tier: "aitheros",
+          os_tier: "aitheros",
+          stage: 2,
+          glyph: "◈",
+          label: "AitherOS",
+          short_headline: "Personal AI, OpenCopilot & awcode",
+          summary: "Unlocks Sovereign AI Workstation with OpenCopilot, awcode, AitherShell & MCP Portal.",
+          highlights: [
+            "Personal AI Workstation with OpenCopilot & awcode",
+            "AitherShell, MCP Portal, Router & local coding models",
+            "Keeps all your HomeOS spaces, files & settings intact",
+          ],
+          accent: "#38BDF8",
+          needs_bootc_rebase: true,
+          target_image: "ghcr.io/aitherium/awnix:stable",
+        },
+        {
+          tier: "uprizeos",
+          os_tier: "uprizeos",
+          stage: 3,
+          glyph: "▲",
+          label: "UprizeOS",
+          short_headline: "Hydra Business Suite & A2A Ops",
+          summary: "Unlocks Hydra Business Suite, a30.sh 5-specialist workforce & Unified Server Manager.",
+          highlights: [
+            "10-Headed OccupySaaS Hydra Business Suite & A2A Ops",
+            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera)",
+            "ZeroAuthy Domain Controller, Caddy Ingress & Server Manager",
+          ],
+          accent: "#34D399",
+          needs_bootc_rebase: true,
+          target_image: "ghcr.io/aitherium/awnix:stable",
+        },
+        {
+          tier: "fairies",
+          os_tier: "fairies",
+          stage: 4,
+          glyph: "✦",
+          label: "FAIRIES",
+          short_headline: "Full Unlocked Neural & Spatial Suite",
+          summary: "Unlocks Spatial OS, NeuralNet Universe, Beadspace, awzeal-3fs KV & /hpc GPU Cluster.",
+          highlights: [
+            "Full unlocked NeuralNet Universe, Beadspace & Spatial OS",
+            "Multi-node GPU Cluster OS, awboot PXE & /hpc Topology",
+            "awzeal-3fs tiered KV, MoLoRA training & Swarm100K",
+          ],
+          accent: "#E8B04A",
+          needs_bootc_rebase: true,
+          target_image: "ghcr.io/aitherium/awnix-ai:stable",
+        },
+      ];
+
+      const renderEditionUpgradeView = (payload, statusReceipt = null, busyTarget = "") => {
+        const activeTier = String((payload && payload.active_tier) || activeWmShell() || "hearth").toLowerCase();
+        const edition = (payload && payload.edition) || {};
+        const upState = (payload && payload.upgrade_state) || {};
+        const rawLadder = (payload && Array.isArray(payload.upgrade_ladder) && payload.upgrade_ladder.length)
+          ? payload.upgrade_ladder
+          : FALLBACK_LADDER.map((item, idx) => {
+              const order = ["hearth", "aitheros", "uprizeos", "fairies"];
+              const curIdx = Math.max(0, order.indexOf(activeTier));
+              const rel = idx === curIdx ? "current" : (idx > curIdx ? "upgrade" : (item.tier === "hearth" ? "rollback" : "downgrade"));
+              return {
+                ...item,
+                current: idx === curIdx,
+                unlocked: idx <= curIdx,
+                relation: rel,
+                cta: idx === curIdx ? "Current Edition" : (idx > curIdx ? `Unlock ${item.label}` : (item.tier === "hearth" ? "Return to HomeOS" : `Switch to ${item.label}`)),
+              };
+            });
+        const activeEntry = rawLadder.find((x) => x.tier === activeTier) || rawLadder[0];
+        const isPureHomeImage = Boolean(edition.is_pure_homeos);
+        if (badgeEl) badgeEl.textContent = `${activeEntry.label.toUpperCase()} · TIER ${activeEntry.stage}`;
+        if (dom.ccEditionPill) {
+          dom.ccEditionPill.textContent = `${activeEntry.glyph} ${activeEntry.label}`;
+        }
+
+        const effectiveReboot = Boolean(
+          (statusReceipt && statusReceipt.reboot_required)
+          || upState.reboot_required
+        );
+        const effectiveStagedImage = String(
+          (statusReceipt && statusReceipt.bootc_staged_image)
+          || upState.bootc_staged_image
+          || ""
+        );
+        const effectiveManualCmd = String(
+          (statusReceipt && statusReceipt.manual_command)
+          || upState.manual_command
+          || ""
+        );
+
+        const cardsHtml = rawLadder.map((item) => {
+          const isCur = Boolean(item.current || item.tier === activeTier);
+          const isBusy = busyTarget === item.tier;
+          const statusLabel = isCur
+            ? "Current Edition"
+            : (item.unlocked ? "Unlocked" : `Tier ${item.stage}`);
+          const btnLabel = isBusy
+            ? `Activating ${item.label}…`
+            : (isCur ? "✓ Active Edition" : (item.cta || `Unlock ${item.label}`));
+          const rebaseHint = (!isCur && item.needs_bootc_rebase)
+            ? `<span class="edition-rebase-tag">Shell unlocks immediately · stages OS image</span>`
+            : `<span class="dg-row-desc">${isCur ? "All user files & spaces preserved" : "Instant in-place switch"}</span>`;
+          return `
+            <article class="edition-card${isCur ? " is-current" : ""}" data-edition-tier="${escapeHtml(item.tier)}" style="--ed-accent:${escapeHtml(item.accent || "#38BDF8")}">
+              <div>
+                <div class="edition-card-top">
+                  <div class="edition-card-title">
+                    <span aria-hidden="true">${escapeHtml(item.glyph || "◈")}</span>
+                    <span>${escapeHtml(item.label)}</span>
+                  </div>
+                  <span class="edition-card-stage">${escapeHtml(statusLabel)}</span>
+                </div>
+                <div class="edition-card-headline">${escapeHtml(item.short_headline || item.summary || "")}</div>
+                <ul class="edition-card-list">
+                  ${(item.highlights || []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
+                </ul>
+              </div>
+              <div class="edition-card-actions">
+                ${rebaseHint}
+                <div style="display:flex;gap:6px;align-items:center">
+                  ${!isCur ? `<button type="button" class="dg-ghost-link" data-edition-plan="${escapeHtml(item.tier)}"${busyTarget ? " disabled" : ""}>Plan</button>` : ""}
+                  <button type="button" class="${isCur ? "win-btn" : "drawer-primary-btn"}" data-edition-activate="${escapeHtml(item.tier)}"${isCur || busyTarget ? " disabled" : ""}>${escapeHtml(btnLabel)}</button>
+                </div>
+              </div>
+            </article>
+          `;
+        }).join("");
+
+        let statusHtml = "";
+        if (statusReceipt) {
+          const isErr = statusReceipt.ok === false;
+          const isPlan = Boolean(statusReceipt.dry_run && !statusReceipt.applied);
+          const steps = statusReceipt.steps || {};
+          const stepBadges = [];
+          if (!isErr && !isPlan) {
+            stepBadges.push("✓ Tier & profile updated");
+            stepBadges.push("✓ All user data preserved");
+            if (statusReceipt.shell_unlocked) stepBadges.push("✓ Desktop shell unlocked immediately");
+            if (steps.pack_sync && steps.pack_sync.status && steps.pack_sync.status !== "skipped") {
+              stepBadges.push(`✓ Packs: ${steps.pack_sync.status}`);
+            }
+          }
+          statusHtml = `
+            <div class="edition-status-box${isErr ? " is-error" : ""}" data-edition-status role="status" aria-live="polite">
+              <div><strong>${escapeHtml(isErr ? "Upgrade Notice" : (isPlan ? `Upgrade Preview · ${statusReceipt.target_label || ""}` : `Edition Updated · ${statusReceipt.target_label || ""}`))}</strong></div>
+              <div>${escapeHtml(statusReceipt.message || statusReceipt.detail || statusReceipt.error || "")}</div>
+              ${stepBadges.length ? `<div class="dg-row-desc">${escapeHtml(stepBadges.join(" · "))}</div>` : ""}
+              ${isPlan && Array.isArray(statusReceipt.newly_unlocked_engines) && statusReceipt.newly_unlocked_engines.length
+                ? `<div class="dg-row-desc">Unlocks engines: ${escapeHtml(statusReceipt.newly_unlocked_engines.join(", "))}${statusReceipt.needs_bootc_rebase ? ` · Stages OS image ${escapeHtml(statusReceipt.target_image || "")}` : " · Zero reboot needed"}</div>`
+                : ""}
+            </div>
+          `;
+        }
+
+        const rebootHtml = (effectiveReboot || effectiveManualCmd) ? `
+          <div class="edition-reboot-banner" data-edition-reboot>
+            ${effectiveReboot
+              ? `<strong>OS-layer packages staged via bootc</strong>${effectiveStagedImage ? ` (<code>${escapeHtml(effectiveStagedImage)}</code>)` : ""}. Your new desktop shell is already unlocked right now — reboot whenever convenient to activate full OS-layer packages.`
+              : `<strong>Desktop shell unlocked immediately.</strong> To also stage full OS-layer packages on this Pure HomeOS image, run:`}
+            ${effectiveManualCmd ? `
+              <div class="edition-cmd-row" style="margin-top:8px">
+                <span>${escapeHtml(effectiveManualCmd)}</span>
+                <button type="button" class="dg-ghost-link" data-edition-copy-cmd="${escapeHtml(effectiveManualCmd)}">Copy</button>
+              </div>
+            ` : ""}
+          </div>
+        ` : "";
+
+        const rollbackHtml = activeTier !== "hearth" ? `
+          <div class="edition-rollback-bar">
+            <span>Prefer the calm, clutter-free family desktop? You can return to HomeOS anytime — all files, spaces, and settings stay safe.</span>
+            <button type="button" class="win-btn" data-edition-rollback="true"${busyTarget ? " disabled" : ""}>✿ Return to HomeOS</button>
+          </div>
+        ` : "";
+
+        bodyEl.innerHTML = `
+          <div class="edition-upgrade-wrap">
+            <div class="dg-telemetry-strip">
+              <div class="dg-telemetry-metrics">
+                <span>ACTIVE EDITION · <strong>${escapeHtml(activeEntry.label.toUpperCase())}</strong></span>
+                <span>·</span>
+                <span>${isPureHomeImage ? "PURE HOMEOS IMAGE (awnix-homeos)" : "STANDARD AWNIX"}</span>
+              </div>
+              <span class="dg-status-inline"><span class="dg-dot ok"></span>Zero reinstall · Data preserved</span>
+            </div>
+            <div class="edition-hero-banner">
+              <div>
+                <h2 class="edition-hero-title">Upgrade Edition &amp; Unlock OS</h2>
+                <p class="edition-hero-sub">Move seamlessly from calm HomeOS to AitherOS, UprizeOS, or FAIRIES in-place — and return to HomeOS anytime without losing your files.</p>
+              </div>
+              <button type="button" class="dg-ghost-link" data-edition-refresh="true"${busyTarget ? " disabled" : ""}>↻ Refresh</button>
+            </div>
+            <div class="edition-ladder-grid">${cardsHtml}</div>
+            ${statusHtml}
+            ${rebootHtml}
+            ${rollbackHtml}
+          </div>
+        `;
+
+        bodyEl.querySelectorAll("[data-edition-plan]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tgt = String(btn.dataset.editionPlan || "").trim();
+            if (!tgt) return;
+            const res = await api(`/api/tier/upgrade?target=${encodeURIComponent(tgt)}`);
+            if (res && res.ok && res.plan) {
+              renderEditionUpgradeView(res, {
+                ...res.plan,
+                dry_run: true,
+                applied: false,
+                message: `In-place switch from ${res.plan.from_os_tier} to ${res.plan.target_label} preserves 100% of user data and is reversible back to HomeOS.`,
+              });
+            } else {
+              const fallbackItem = rawLadder.find((x) => x.tier === tgt);
+              renderEditionUpgradeView(payload, {
+                ok: true,
+                dry_run: true,
+                applied: false,
+                target_label: fallbackItem ? fallbackItem.label : tgt,
+                needs_bootc_rebase: Boolean(fallbackItem && fallbackItem.needs_bootc_rebase),
+                target_image: fallbackItem ? fallbackItem.target_image : "",
+                message: `Preview ready for ${fallbackItem ? fallbackItem.label : tgt} — preserves all user data and can return to HomeOS anytime.`,
+              });
+            }
+          });
+        });
+
+        bodyEl.querySelectorAll("[data-edition-activate]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tgt = String(btn.dataset.editionActivate || "").trim();
+            if (!tgt || tgt === activeTier) return;
+            renderEditionUpgradeView(payload, null, tgt);
+            if (tgt === "hearth") {
+              const rbRes = await api("/api/tier/rollback", {
+                method: "POST",
+                body: JSON.stringify({ switch_shell: true, rebase_os: false }),
+              });
+              if (rbRes && rbRes.ok) {
+                showHearthToast("Returned to HomeOS · Hearth");
+                renderEditionUpgradeView({ ...payload, active_tier: "hearth", upgrade_ladder: rbRes.ladder, upgrade_state: rbRes.state, edition: rbRes.edition || edition }, rbRes);
+              } else {
+                switchWorkspaceMode("hearth");
+                renderEditionUpgradeView({ ...payload, active_tier: "hearth" }, rbRes || { ok: true, target_label: "HomeOS", shell_unlocked: true, message: "Switched to HomeOS · Hearth preview." });
+              }
+              return;
+            }
+            const upRes = await api("/api/tier/upgrade", {
+              method: "POST",
+              body: JSON.stringify({ target: tgt, sync_packs: true, rebase_os: true, switch_shell: true }),
+            });
+            if (upRes && upRes.ok) {
+              showHearthToast(`${upRes.target_label || tgt} unlocked!`);
+              renderEditionUpgradeView(
+                {
+                  ...payload,
+                  active_tier: upRes.active_tier || tgt,
+                  upgrade_ladder: upRes.ladder || payload.upgrade_ladder,
+                  upgrade_state: upRes.state || payload.upgrade_state,
+                  edition: upRes.edition || edition,
+                },
+                upRes
+              );
+            } else if (isRemoteWebRuntime() || (upRes && upRes.offline)) {
+              switchWorkspaceMode(tgt);
+              renderEditionUpgradeView(
+                { ...payload, active_tier: tgt },
+                { ok: true, applied: true, shell_unlocked: true, target_label: tgt, message: `Previewed ${tgt} shell locally. Connect local awnix (:47942) to persist OS tier & stage bootc rebase.` }
+              );
+            } else {
+              renderEditionUpgradeView(payload, upRes || { ok: false, error: "Could not complete edition upgrade." });
+            }
+          });
+        });
+
+        const rbBtn = bodyEl.querySelector("[data-edition-rollback]");
+        if (rbBtn) {
+          rbBtn.addEventListener("click", async () => {
+            renderEditionUpgradeView(payload, null, "hearth");
+            const rbRes = await api("/api/tier/rollback", {
+              method: "POST",
+              body: JSON.stringify({ switch_shell: true, rebase_os: false }),
+            });
+            if (rbRes && rbRes.ok) {
+              showHearthToast("Returned to HomeOS · Hearth");
+              renderEditionUpgradeView({ ...payload, active_tier: "hearth", upgrade_ladder: rbRes.ladder, upgrade_state: rbRes.state, edition: rbRes.edition || edition }, rbRes);
+            } else {
+              switchWorkspaceMode("hearth");
+              renderEditionUpgradeView({ ...payload, active_tier: "hearth" }, rbRes || { ok: true, target_label: "HomeOS", shell_unlocked: true, message: "Returned to HomeOS · Hearth." });
+            }
+          });
+        }
+
+        const refBtn = bodyEl.querySelector("[data-edition-refresh]");
+        if (refBtn) {
+          refBtn.addEventListener("click", async () => {
+            const fresh = await api("/api/tier/upgrade");
+            renderEditionUpgradeView(fresh && fresh.ok ? fresh : payload, statusReceipt);
+          });
+        }
+
+        bodyEl.querySelectorAll("[data-edition-copy-cmd]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const cmd = String(btn.dataset.editionCopyCmd || "");
+            if (cmd && navigator.clipboard && navigator.clipboard.writeText) {
+              try {
+                await navigator.clipboard.writeText(cmd);
+                showHearthToast("Copied OS upgrade command");
+              } catch (_) {}
+            }
+          });
+        });
+      };
+
+      bodyEl.innerHTML = buildSkeletonHtml(3);
+      const initial = await api("/api/tier/upgrade");
+      renderEditionUpgradeView(initial && initial.ok ? initial : { ok: true, active_tier: activeWmShell() || "hearth", edition: {} });
+      return;
+    }
+
     // ─── Universal + Connect Workspace OS Window (Tab 1: Aither Stack · Coding Agents · Remote MCP · Local mcp.json · External A2A/ACP) ───
     if (winId === "connect-workspace") {
       const sub = inOsWmState.subtabs[winId] || opts.subtab || "stack";
@@ -10652,6 +10996,7 @@
     parts.push(`<div class="hearth-ctx-sep"></div>`);
 
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="theme"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◐</span>Theme Studio &amp; Wallpaper</span></button>`);
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="edition-upgrade"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✦</span>Upgrade Edition / Unlock OS</span></button>`);
     if (!isHome) {
       parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="stage-toggle"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◧</span>Toggle Stage Manager</span></button>`);
     }
@@ -10790,6 +11135,8 @@
         window.location.href = "./hpc";
       } else if (act === "theme") {
         invokeNativeAction("app.open", { app: "theme-studio" });
+      } else if (act === "edition-upgrade") {
+        openInOsWindow("edition-upgrade");
       } else if (act === "stage-toggle") {
         invokeNativeAction("app.open", { app: "stage-toggle" });
       } else if (act === "control-center") {
@@ -10855,6 +11202,7 @@
     { id: "artcraft", name: "ArtCraft Studio", subtitle: "Creative canvas & illustration studio", category: "Creative", tiers: ["hearth"], kind: "native", running: false },
     { id: "gobbonet", name: "Family Hearth (GobboNet)", subtitle: "Private family chat & shared rooms", category: "Family", tiers: ["hearth"], kind: "native", running: false },
     { id: "awnix-theme-studio", name: "Theme Studio & Settings", subtitle: "Appearance, wallpaper & privacy", category: "Settings", tiers: ["hearth", "aitheros"], kind: "native", running: false },
+    { id: "edition-upgrade", name: "Upgrade Edition / Unlock OS", subtitle: "HomeOS → AitherOS → UprizeOS → FAIRIES in-place", category: "Settings", tiers: ["hearth", "aitheros"], kind: "in-os", running: false },
     { id: "awnix-system-care", name: "System Care", subtitle: "Health, updates & local diagnostics", category: "Settings", tiers: ["hearth", "aitheros"], kind: "native", running: false },
     { id: "awcode", name: "ForgeIDE / awcode", subtitle: "Multi-harness coding IDE & CodeGraph", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
     { id: "awnix-awsh", name: "AitherShell (awsh)", subtitle: "Persistent PTY agent harness (:8362)", category: "Dev", tiers: ["aitheros"], kind: "native", running: false },
@@ -11645,6 +11993,10 @@
       const isRemote = isRemoteWebRuntime();
       dom.ccPrivacyPill.innerHTML = `<span class="cc-privacy-dot" aria-hidden="true"></span>${isRemote ? "Web Preview" : "Local-only · $0"}`;
     }
+    if (dom.ccEditionPill) {
+      const edLabels = { hearth: "✿ HomeOS", aitheros: "◈ AitherOS", uprizeos: "▲ UprizeOS", fairies: "✦ FAIRIES" };
+      dom.ccEditionPill.textContent = edLabels[sh] || "✿ HomeOS";
+    }
     if (dom.ccLocalNote) {
       dom.ccLocalNote.textContent = isRemoteWebRuntime() ? "Connect local awnix for native apps" : "100% private on this PC";
     }
@@ -11868,7 +12220,9 @@
             "awdive": "build-app",
           };
           const mapped = fallbackMap[a.id];
-          if (a.id === "awnix-theme-studio" || a.id === "awnix-system-care") {
+          if (a.id === "edition-upgrade") {
+            openInOsWindow("edition-upgrade");
+          } else if (a.id === "awnix-theme-studio" || a.id === "awnix-system-care") {
             toggleControlCenter(true);
           } else if (mapped && IN_OS_WINDOW_META[mapped]) {
             if (IN_OS_WINDOW_META[mapped].shell === "aitheros") openDevAppInOs(mapped);
@@ -11998,6 +12352,12 @@
     dom.btnCcSettings.addEventListener("click", () => {
       toggleControlCenter(false);
       openSettingsModalOrNative();
+    });
+  }
+  if (dom.btnCcUpgradeEdition) {
+    dom.btnCcUpgradeEdition.addEventListener("click", () => {
+      toggleControlCenter(false);
+      openInOsWindow("edition-upgrade");
     });
   }
   if (dom.ccVolumeSlider) {

@@ -558,14 +558,54 @@ def resolve_theme_dict(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return {"preset": "aitherium-obsidian", **copy.deepcopy(PRESETS["aitherium-obsidian"])}
 
 
-def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Optional[bool] = None) -> Dict[str, Any]:
+def _read_system_edition(edition_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read /etc/awnix/edition.json (or AWNIX_EDITION_JSON_PATH) via awnix_tier_profiles with stdlib fallback."""
+    if _tier_profiles is not None and hasattr(_tier_profiles, "read_system_edition"):
+        try:
+            return dict(_tier_profiles.read_system_edition(edition_path=edition_path))
+        except Exception:
+            pass
+    env_p = str(os.environ.get("AWNIX_EDITION_JSON_PATH") or "").strip()
+    ed_p = Path(edition_path) if edition_path is not None else (Path(env_p).expanduser() if env_p else Path("/etc/awnix/edition.json"))
+    raw: Dict[str, Any] = {}
+    if ed_p.is_file():
+        try:
+            parsed = json.loads(ed_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(parsed, dict):
+                raw = parsed
+        except Exception:
+            raw = {}
+    present = bool(ed_p.is_file() and raw)
+    ed = str(raw.get("edition") or "").strip().lower()
+    ot = str(raw.get("os_tier") or "").strip().lower()
+    is_homeos = bool(present and (ed in ("homeos", "hearth", "home") or ot in ("homeos", "hearth", "home")))
+    return {
+        "present": present,
+        "path": str(ed_p),
+        "edition": "homeos" if is_homeos else ed,
+        "os_tier": "homeos" if is_homeos else ot,
+        "ui_shell": "hearth" if is_homeos else str(raw.get("ui_shell") or "").strip().lower(),
+        "is_pure_homeos": is_homeos,
+        "upgradable": bool(raw.get("upgradable", True)),
+        "raw": raw,
+    }
+
+
+def load_config(
+    cfg_path: Optional[Path] = None,
+    *,
+    aitherd_agent_active: Optional[bool] = None,
+    edition_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Non-destructive config load: preserves unknown keys (brand, tenant, left_rail_*, string theme)."""
     p = cfg_path or DESKTOP_CFG
     cfg = copy.deepcopy(DEFAULT_CONFIG)
+    has_explicit_shell = False
     if p.is_file():
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                has_explicit_shell = bool(str(raw.get("ui_shell") or raw.get("os_tier") or "").strip())
                 # Preserve all unknown top-level keys first
                 for k, v in raw.items():
                     if k not in ("modules", "theme"):
@@ -579,7 +619,7 @@ def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Option
                 if "mmo_hotbar" not in raw_mods:
                     sh_eff = str(cfg.get("ui_shell") or "aitheros").strip().lower()
                     is_non_aither = sh_eff in (
-                        "hearth", "family", "seed", "aither-hearth",
+                        "hearth", "homeos", "family", "seed", "aither-hearth",
                         "uprizeos", "uprize", "activity", "spatial",
                         "fairies", "fairiesos", "fairies.space", "hpc",
                     )
@@ -606,6 +646,19 @@ def load_config(cfg_path: Optional[Path] = None, *, aitherd_agent_active: Option
                         pass
         except Exception:
             pass
+    if not has_explicit_shell:
+        ed_info = _read_system_edition(edition_path=edition_path)
+        if ed_info.get("is_pure_homeos"):
+            cfg["ui_shell"] = "hearth"
+            cfg["ui_mode"] = "hearth"
+            cfg["os_tier"] = "homeos"
+            cfg["modules"]["left_rail"] = False
+            cfg["modules"]["right_rail"] = False
+            cfg["modules"]["mmo_hotbar"] = False
+            cfg["modules"]["bottom_dock"] = False
+            cfg["modules"]["canvas"] = True
+            if "hearth" in PRESETS and not p.is_file():
+                cfg["theme"] = {"preset": "hearth", **copy.deepcopy(PRESETS["hearth"])}
     return cfg
 
 
@@ -6268,11 +6321,14 @@ def create_daemon_server(
                 self._send(200, json.dumps({"ok": True, "service": "aither-desktop", "port": self._server_port()}).encode())
             elif path == "/status":
                 with lock:
+                    eff_sh = str(state["config"].get("ui_shell") or "aitheros")
                     body = {
                         "ok": True,
                         "layout_mode": state["config"].get("layout_mode", "command"),
                         "top_bar_mode": get_top_bar_mode(state["config"]),
-                        "ui_shell": state["config"].get("ui_shell", "aitheros"),
+                        "ui_shell": eff_sh,
+                        "os_tier": "homeos" if eff_sh == "hearth" else eff_sh,
+                        "edition": _read_system_edition(),
                         "modules": state["modules"],
                         "theme": state["config"]["theme"],
                         "presets": sorted(PRESETS.keys()),
@@ -8337,6 +8393,7 @@ def apply_ui_shell(
         cfg = load_config(cfg_path)
         cfg["ui_shell"] = target
         cfg["ui_mode"] = ui_mode
+        cfg["os_tier"] = "homeos" if target == "hearth" else target
         cfg["layout_mode"] = layout
         if target in ("hearth", "uprizeos", "fairies"):
             # mmo_hotbar & AitherOS rails are for AitherOS Pro ONLY (never Hearth, UprizeOS, or FAIRIES)
@@ -8357,6 +8414,23 @@ def apply_ui_shell(
             if "garg" not in tenant_low and "garg" not in brand_low:
                 cfg["accent"] = str(PRESETS[preset]["accent"])
         save_config(cfg, cfg_path)
+        # Keep ~/.aither/os-tier.json aligned with ui_shell so fleet-checkin & tier APIs stay consistent
+        try:
+            env_tier_p = str(os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+            tier_p = Path(env_tier_p).expanduser() if (env_tier_p and home is None) else (h / ".aither" / "os-tier.json")
+            t_cur: Dict[str, Any] = {}
+            if tier_p.is_file():
+                try:
+                    loaded_t = json.loads(tier_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+                    if isinstance(loaded_t, dict):
+                        t_cur = loaded_t
+                except Exception:
+                    t_cur = {}
+            t_cur["version"] = int(t_cur.get("version") or 1)
+            t_cur["tier"] = "homeos" if target == "hearth" else target
+            _atomic_write(tier_p, json.dumps(t_cur, indent=2) + "\n")
+        except Exception:
+            pass
 
     binfo = resolve_brand_info(cfg, home=h)
     theme_dict = resolve_theme_dict(cfg)
@@ -8899,6 +8973,16 @@ def main(argv: List[str]) -> int:
         help="Switch or inspect the unified Home (Hearth) <-> Pro (AitherOS) <-> Spatial (UprizeOS) <-> HPC (FAIRIES) progression",
     )
     p_st.add_argument("--no-open", action="store_true", help="Switch stage config/theme without restarting surface")
+    p_up = sub.add_parser("upgrade-tier", help="In-place OS edition upgrade/switch (HomeOS -> AitherOS -> UprizeOS -> FAIRIES)")
+    p_up.add_argument("target", choices=["homeos", "hearth", "aitheros", "uprizeos", "upriseos", "fairies"])
+    p_up.add_argument("--dry-run", action="store_true", help="Preview upgrade plan without applying changes")
+    p_up.add_argument("--no-rebase", action="store_true", help="Unlock shell immediately without staging bootc OS rebase")
+    p_up.add_argument("--no-packs", action="store_true", help="Skip awpack/fleet-checkin pack sync")
+    p_up.add_argument("--no-open", action="store_true", help="Update tier config without launching target desktop surface")
+    p_up.add_argument("--channel", choices=["stable", "beta"], default=None, help="Override OS rebase channel")
+    p_rb = sub.add_parser("rollback-homeos", help="Reversibly return to calm HomeOS · Hearth mode (preserves all user data)")
+    p_rb.add_argument("--dry-run", action="store_true")
+    p_rb.add_argument("--no-open", action="store_true")
     p_tui = sub.add_parser("toggle-ui")
     p_tui.add_argument("--no-open", action="store_true", help="Cycle shell themes without opening the shell desktop surface")
     p_ov = sub.add_parser("overlay")
@@ -9322,6 +9406,44 @@ def main(argv: List[str]) -> int:
             res = {"ok": True, "offline_saved": True, "modules": cfg["modules"]}
         print(json.dumps(res, indent=2))
         return 0
+    if args.cmd == "upgrade-tier":
+        if _tier_profiles is None or not hasattr(_tier_profiles, "execute_tier_upgrade"):
+            print(json.dumps({"ok": False, "error": "awnix_tier_profiles_unavailable"}, indent=2))
+            return 1
+        open_surf = not bool(getattr(args, "no_open", False))
+        res = _tier_profiles.execute_tier_upgrade(
+            args.target,
+            home=HOME,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            sync_packs=not bool(getattr(args, "no_packs", False)),
+            rebase_os=not bool(getattr(args, "no_rebase", False)),
+            switch_shell=True,
+            channel=getattr(args, "channel", None),
+            apply_shell_fn=(
+                None
+                if bool(getattr(args, "dry_run", False))
+                else (lambda sh: apply_ui_shell(sh, open_surface=open_surf, home=HOME, live=open_surf))
+            ),
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.cmd == "rollback-homeos":
+        if _tier_profiles is None or not hasattr(_tier_profiles, "rollback_to_homeos"):
+            print(json.dumps({"ok": False, "error": "awnix_tier_profiles_unavailable"}, indent=2))
+            return 1
+        open_surf = not bool(getattr(args, "no_open", False))
+        res = _tier_profiles.rollback_to_homeos(
+            home=HOME,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            switch_shell=True,
+            apply_shell_fn=(
+                None
+                if bool(getattr(args, "dry_run", False))
+                else (lambda sh: apply_ui_shell(sh, open_surface=open_surf, home=HOME, live=open_surf))
+            ),
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     ap.print_help()
     return 0
 

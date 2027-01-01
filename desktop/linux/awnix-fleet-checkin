@@ -6091,16 +6091,96 @@ def _parse_os_tier_postures_yaml(text: str) -> Dict[str, Any]:
     return root
 
 
+def read_system_edition_info(edition_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read /etc/awnix/edition.json (or AWNIX_EDITION_JSON_PATH) for Pure HomeOS detection & bootc image lane."""
+    if edition_path is not None:
+        ed_p = Path(edition_path)
+    else:
+        env_p = str(os.environ.get("AWNIX_EDITION_JSON_PATH") or "").strip()
+        ed_p = Path(env_p).expanduser() if env_p else Path("/etc/awnix/edition.json")
+    raw = _read_json_dict(ed_p)
+    present = bool(ed_p.is_file() and raw)
+    raw_ed = str(raw.get("edition") or "").strip().lower()
+    raw_tier = str(raw.get("os_tier") or "").strip().lower()
+    raw_shell = str(raw.get("ui_shell") or "").strip().lower()
+    is_pure_homeos = bool(
+        present and (raw_ed in ("homeos", "hearth", "home") or raw_tier in ("homeos", "hearth", "home"))
+    )
+    return {
+        "present": present,
+        "path": str(ed_p),
+        "edition": "homeos" if is_pure_homeos else raw_ed,
+        "os_tier": "homeos" if is_pure_homeos else raw_tier,
+        "ui_shell": "hearth" if is_pure_homeos else raw_shell,
+        "variant": str(raw.get("variant") or ("awnix-homeos" if is_pure_homeos else "")).strip(),
+        "bootc_image": str(raw.get("bootc_image") or "").strip(),
+        "is_pure_homeos": is_pure_homeos,
+        "upgradable": bool(raw.get("upgradable", True)),
+        "upgrade_targets": list(raw.get("upgrade_targets") or []),
+    }
+
+
+def is_homeos_edition_isolated(
+    home: Path,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+    edition_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve whether this host is operating in isolated HomeOS mode (no dev/UprizeOS/FAIRIES clutter)."""
+    h = _home(home)
+    ed = read_system_edition_info(edition_path=edition_path)
+    dcfg = _read_json_dict(desktop_config_path(h))
+    raw_shell = str(dcfg.get("ui_shell") or dcfg.get("os_tier") or "").strip().lower()
+
+    env_cfg = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+    os_tier_file = Path(env_cfg).expanduser() if (env_cfg and home is None) else (h / ".aither" / "os-tier.json")
+    raw_os_tier = str(_read_json_dict(os_tier_file).get("tier") or "").strip().lower() if os_tier_file.is_file() else ""
+
+    source = "default"
+    active_tier = "aitheros"
+    if raw_shell and raw_shell in _OS_TIER_ALIAS_MAP:
+        active_tier = _OS_TIER_ALIAS_MAP[raw_shell]
+        source = "desktop_json"
+    elif raw_shell in ("family", "seed", "aither-hearth"):
+        active_tier = "homeos"
+        source = "desktop_json"
+    elif raw_os_tier and raw_os_tier in _OS_TIER_ALIAS_MAP:
+        active_tier = _OS_TIER_ALIAS_MAP[raw_os_tier]
+        source = "os_tier_json"
+    elif ed["is_pure_homeos"]:
+        active_tier = "homeos"
+        source = "system_edition"
+    elif ed["present"] and ed["os_tier"] in _OS_TIER_ALIAS_MAP:
+        active_tier = _OS_TIER_ALIAS_MAP[ed["os_tier"]]
+        source = "system_edition"
+
+    explicit_upgrade = bool(ed["is_pure_homeos"] and active_tier != "homeos")
+    homeos_isolated = bool(active_tier == "homeos")
+    return {
+        "is_pure_homeos_image": bool(ed["is_pure_homeos"]),
+        "edition": ed["edition"] or ("homeos" if homeos_isolated else ""),
+        "active_tier": active_tier,
+        "source": source,
+        "explicit_upgrade": explicit_upgrade,
+        "homeos_isolated": homeos_isolated,
+        "bootc_image": ed["bootc_image"],
+        "edition_path": ed["path"],
+        "edition_present": bool(ed["present"]),
+    }
+
+
 def check_os_tier_posture(
     home: Path,
     cfg: Dict[str, Any],
     *,
     postures_path: Optional[Path] = None,
     run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    edition_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Read active ``awsettings`` ``os.tier`` and declarative ``os-tier-postures.yaml``."""
+    """Read active ``awsettings`` ``os.tier``, ``/etc/awnix/edition.json``, and declarative ``os-tier-postures.yaml``."""
     env_cfg = (os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
     os_tier_file = Path(env_cfg).expanduser() if env_cfg else (home / ".aither" / "os-tier.json")
+    iso_info = is_homeos_edition_isolated(home, cfg=cfg, edition_path=edition_path)
     active_tier = "aitheros"
     source = "default"
 
@@ -6123,6 +6203,10 @@ def check_os_tier_posture(
         if raw_t in _OS_TIER_ALIAS_MAP:
             active_tier = _OS_TIER_ALIAS_MAP[raw_t]
             source = "awsettings_file"
+
+    if source == "default" and iso_info["source"] in ("desktop_json", "system_edition"):
+        active_tier = iso_info["active_tier"]
+        source = iso_info["source"]
 
     cands: List[Path] = []
     if postures_path is not None:
@@ -6160,6 +6244,8 @@ def check_os_tier_posture(
         "status": "ok" if tier_entry else "postures_not_installed",
         "active_tier": active_tier,
         "source": source,
+        "homeos_isolated": bool(active_tier == "homeos"),
+        "edition": iso_info,
         "awsettings_key": "os.tier",
         "awsettings_path": str(os_tier_file),
         "postures_path": str(found_postures) if found_postures else None,
@@ -6178,9 +6264,13 @@ def check_bootc_lane(
     converge_os: bool = False,
     approved: bool = False,
     run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    edition_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Inspect ``bootc status --json`` and optionally stage ``bootc switch`` when permitted."""
+    ed_info = read_system_edition_info(edition_path=edition_path)
     expected_lane = str(cfg.get("bootc_image") or "").strip()
+    if not expected_lane and ed_info.get("bootc_image"):
+        expected_lane = str(ed_info["bootc_image"]).strip()
     if not shutil.which("bootc"):
         return {
             "bootc_available": False,
@@ -6209,7 +6299,9 @@ def check_bootc_lane(
     switch_detail = ""
     want_switch = bool(converge_os or cfg.get("bootc_auto_switch"))
     if want_switch and drifted and not dry_run:
-        if cfg.get("approval_required") and not approved:
+        if ed_info.get("is_pure_homeos") and not converge_os and expected_lane != ed_info.get("bootc_image"):
+            switch_detail = "homeos_edition_pinned"
+        elif cfg.get("approval_required") and not approved:
             switch_detail = "approval_required"
         elif cfg.get("auto_converge"):
             rc_sw, _, err_sw = run_cmd(["bootc", "switch", "--quiet", expected_lane], timeout=60)
@@ -6819,6 +6911,23 @@ DESKTOP_ONDEMAND_UNITS: Tuple[str, ...] = (
     "awnix-strata-fm1.service",
 )
 
+# Dev / enterprise / UprizeOS / FAIRIES units that must NEVER be auto-enabled or sit resident
+# on a Pure HomeOS machine (until the user explicitly upgrades editions).
+HOMEOS_EXCLUDED_DEV_ENTERPRISE_UNITS: Tuple[str, ...] = (
+    "awnix-uprize-desktop.service",
+    "awnix-a2ui-host.service",
+    "awdive.service",
+    "awnix-xr.service",
+    "awnix-mmo-hotbar.service",
+    "awnix-right-handle.service",
+    "awnix-mission-control.service",
+    "awnix-stage.service",
+    "awsh-harness-tailnet.service",
+    "awnix-decision-mesh-sync.timer",
+    "awnix-strata-peer.service",
+    "antigravity-cli-daemon.service",
+)
+
 # Desktop, Wayland, audio, and personal-app user units that must NEVER run on headless
 # GPU/compute nodes (e.g. DGX Spark / rack nodes).
 COMPUTE_EXCLUDED_USER_UNITS: Tuple[str, ...] = (
@@ -6975,12 +7084,21 @@ def detect_node_role(
     return "desktop"
 
 
-def _inactive_shell_units_for_desktop(home: Path) -> List[str]:
+def _inactive_shell_units_for_desktop(home: Path, *, edition_path: Optional[Path] = None) -> List[str]:
     """Return inactive shell-tier units that should not sit resident in RAM."""
     dcfg = _read_json_dict(desktop_config_path(home))
-    shell = str(dcfg.get("ui_shell") or "aitheros").strip().lower()
+    raw_shell = str(dcfg.get("ui_shell") or dcfg.get("os_tier") or "").strip().lower()
+    if raw_shell:
+        shell = raw_shell
+    else:
+        ed_info = read_system_edition_info(edition_path=edition_path)
+        shell = "hearth" if ed_info.get("is_pure_homeos") else "aitheros"
     keep_warm = bool(dcfg.get("keep_warm_standby", False))
     units: List[str] = []
+    if shell in ("hearth", "homeos", "home", "family", "seed", "aither-hearth"):
+        # Pure HomeOS / Hearth isolation: never leave dev, enterprise, UprizeOS, or FAIRIES units enabled
+        units.extend(HOMEOS_EXCLUDED_DEV_ENTERPRISE_UNITS)
+        return list(dict.fromkeys(units))
     if not keep_warm:
         if shell not in ("uprizeos", "uprize", "activity", "spatial", "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
             units.append("awnix-uprize-desktop.service")
@@ -6990,7 +7108,7 @@ def _inactive_shell_units_for_desktop(home: Path) -> List[str]:
         units.append("awnix-gobbonet.service")
     if shell not in ("uprizeos", "uprize", "activity", "spatial"):
         units.append("awnix-a2ui-host.service")
-    return units
+    return list(dict.fromkeys(units))
 
 
 def _sync_system_memory_configs(
@@ -7114,10 +7232,11 @@ def reconcile_memory_diet(
         if not dry_run:
             _atomic_write_bytes(dropin_p, USER_MALLOC_ARENA_DROPIN_CONTENT.encode("utf-8"), mode=0o644)
 
+    eff_ed_p = (etc_root / "awnix" / "edition.json") if etc_root != Path("/etc") else None
     target_units: List[str] = (
         list(dict.fromkeys(COMPUTE_EXCLUDED_USER_UNITS))
         if eff_role == "compute"
-        else list(dict.fromkeys((*DESKTOP_ONDEMAND_UNITS, *_inactive_shell_units_for_desktop(h))))
+        else list(dict.fromkeys((*DESKTOP_ONDEMAND_UNITS, *_inactive_shell_units_for_desktop(h, edition_path=eff_ed_p))))
     )
 
     disabled_units: List[str] = []
@@ -8132,6 +8251,9 @@ def run_checkin(
             legacy_env_removed = True
             changed_files.append("environment.d/awconnect.conf(would-remove)")
 
+    homeos_iso = is_homeos_edition_isolated(h, cfg=cfg)
+    is_homeos_isolated = bool(homeos_iso.get("homeos_isolated"))
+
     is_remote_checkin = str(cfg.get("repo_url") or "").startswith(("http://", "https://", "git@"))
     allow_remote_uprize_web = bool(
         cfg.get("uprizeos_web_enabled", True)
@@ -8146,7 +8268,15 @@ def run_checkin(
         if str(cfg.get("uprizeos_web_local_dir") or "").strip()
         else None
     )
-    if cfg.get("uprizeos_web_enabled", True):
+    if is_homeos_isolated and local_web_override is None and uprizeos_web_opener is None:
+        uprizeos_web_sync = {
+            "mode": "homeos_isolated",
+            "status": "skipped_homeos_isolation",
+            "changed": False,
+            "changed_files": [],
+            "removed_files": [],
+        }
+    elif cfg.get("uprizeos_web_enabled", True):
         uprizeos_web_sync = sync_uprizeos_web(
             h,
             dry_run=dry_run,
@@ -8465,9 +8595,11 @@ def run_checkin(
                         reloaded_units.append(f"{strata_timer}(started)")
 
         # Auto-enable awnix-strata-peer.service whenever Tailscale AitherMesh is present
-        # so every mesh node automatically joins the self-configuring Strata RAID array.
+        # so every mesh node automatically joins the self-configuring Strata RAID array
+        # (never enabled automatically on isolated Pure HomeOS hosts).
         if (
-            shutil.which("tailscale")
+            not is_homeos_isolated
+            and shutil.which("tailscale")
             and (h / ".config" / "systemd" / "user" / "awnix-strata-peer.service").is_file()
         ):
             rc_sp, out_sp, _ = run_cmd(["systemctl", "--user", "is-active", "awnix-strata-peer.service"], timeout=10, env=s_env)
@@ -8517,8 +8649,10 @@ def run_checkin(
             reloaded_units.append(f"awnix-desktop-scrubber.service({scrubber_svc_res.get('status')})")
 
         # Auto-enable awnix-decision-mesh-sync.timer so spoke nodes mirror cards <-> hub every 20s
+        # (never enabled automatically on isolated Pure HomeOS hosts).
         if (
-            not _is_wsl_kernel()
+            not is_homeos_isolated
+            and not _is_wsl_kernel()
             and os.geteuid() != 0
             and (h / ".config" / "systemd" / "user" / "awnix-decision-mesh-sync.timer").is_file()
         ):
@@ -8529,8 +8663,10 @@ def run_checkin(
                     reloaded_units.append("awnix-decision-mesh-sync.timer(started)")
 
         # Auto-enable & start awsh-harness-tailnet.service whenever tailscale + socat are installed
+        # (never enabled automatically on isolated Pure HomeOS hosts).
         if (
-            shutil.which("tailscale")
+            not is_homeos_isolated
+            and shutil.which("tailscale")
             and shutil.which("socat")
             and (h / ".config" / "systemd" / "user" / "awsh-harness-tailnet.service").is_file()
         ):
@@ -8725,15 +8861,18 @@ def run_checkin(
         if agy_changed:
             changed_files.append("antigravity/mcp_config.json")
 
-    agy_daemon_health = ensure_antigravity_remote_daemon(
-        h,
-        dry_run=dry_run,
-        manage_services=bool(cfg.get("manage_services", True)),
-        run_cmd=run_cmd,
-        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
-    )
-    if agy_daemon_health.get("changed"):
-        reloaded_units.append(f"antigravity-cli-daemon.service({agy_daemon_health.get('status')})")
+    if is_homeos_isolated:
+        agy_daemon_health = {"ok": True, "status": "skipped_homeos_isolation", "changed": False}
+    else:
+        agy_daemon_health = ensure_antigravity_remote_daemon(
+            h,
+            dry_run=dry_run,
+            manage_services=bool(cfg.get("manage_services", True)),
+            run_cmd=run_cmd,
+            systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+        )
+        if agy_daemon_health.get("changed"):
+            reloaded_units.append(f"antigravity-cli-daemon.service({agy_daemon_health.get('status')})")
 
     if is_live_home and run_cmd is _default_run_cmd:
         disk_headroom = ensure_disk_headroom(dry_run=dry_run, run_cmd=run_cmd)
@@ -8749,7 +8888,9 @@ def run_checkin(
 
     awdive_repo_cfg = str(cfg.get("awdive_repo_url") or "").strip()
     has_local_awdive_dev = (h / "dev" / "awdive" / "awdive").is_dir() and (h / "dev" / "awdive" / "bin" / "awdive").is_file()
-    if cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin or has_local_awdive_dev):
+    if is_homeos_isolated and not awdive_repo_cfg:
+        awdive_sync = {"status": "skipped_homeos_isolation", "changed": []}
+    elif cfg.get("awdive_enabled", True) and (awdive_repo_cfg or is_remote_checkin or has_local_awdive_dev):
         awdive_sync = sync_awdive(
             h,
             dry_run=dry_run,
@@ -8834,22 +8975,29 @@ def run_checkin(
             or desk_asset_opener is not None
         )
     )
-    desk_asset_sync = sync_desk_asset(
-        h,
-        ring=str(cfg.get("ring") or ""),
-        explicit_channel=str(cfg.get("desk_channel") or "auto"),
-        manifest_url=str(cfg.get("desk_manifest_url") or ""),
-        enabled=bool(cfg.get("desk_asset_enabled", True)),
-        dry_run=dry_run,
-        allow_remote=allow_remote_desk_asset,
-        manage_services=bool(cfg.get("manage_services", True)),
-        timeout_s=int(cfg.get("git_timeout_s") or 45),
-        http_opener=desk_asset_opener,
-        run_cmd=run_cmd,
-        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
-        restart_fn=desk_restart_fn,
-        verify_fn=desk_verify_fn,
-    )
+    if is_homeos_isolated and desk_asset_opener is None and not os.environ.get("AITHER_DESK_MANIFEST_URL"):
+        desk_asset_sync = {
+            "status": "skipped_homeos_isolation",
+            "changed": False,
+            "restarted": False,
+        }
+    else:
+        desk_asset_sync = sync_desk_asset(
+            h,
+            ring=str(cfg.get("ring") or ""),
+            explicit_channel=str(cfg.get("desk_channel") or "auto"),
+            manifest_url=str(cfg.get("desk_manifest_url") or ""),
+            enabled=bool(cfg.get("desk_asset_enabled", True)),
+            dry_run=dry_run,
+            allow_remote=allow_remote_desk_asset,
+            manage_services=bool(cfg.get("manage_services", True)),
+            timeout_s=int(cfg.get("git_timeout_s") or 45),
+            http_opener=desk_asset_opener,
+            run_cmd=run_cmd,
+            systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+            restart_fn=desk_restart_fn,
+            verify_fn=desk_verify_fn,
+        )
     if desk_asset_sync.get("restarted"):
         reloaded_units.append("awdesk")
 
@@ -8878,6 +9026,8 @@ def run_checkin(
         "config_migration": config_migration,
         "tenant": str(packs_sync.get("tenant") or cfg.get("tenant", "aitherium")),
         "tenant_id": str(packs_sync.get("tenant_id") or cfg.get("tenant_id", "tnt_aitherium")),
+        "edition": homeos_iso,
+        "homeos_isolated": is_homeos_isolated,
         "approval_required": bool(cfg.get("approval_required", False)),
         "approved": approved,
         "preserve_top_bar_single": top_bar_mode == "single",

@@ -19,12 +19,124 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
+import time
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 CANONICAL_TIER_ORDER: Tuple[str, ...] = ("hearth", "aitheros", "uprizeos", "fairies")
+
+DEFAULT_EDITION_PATH: Path = Path("/etc/awnix/edition.json")
+
+DEFAULT_UPGRADE_IMAGES: Dict[str, str] = {
+    "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
+    "hearth": "ghcr.io/aitherium/awnix-homeos:stable",
+    "aitheros": "ghcr.io/aitherium/awnix:stable",
+    "uprizeos": "ghcr.io/aitherium/awnix:stable",
+    "fairies": "ghcr.io/aitherium/awnix-ai:stable",
+}
+
+_STRICT_TARGET_ALIASES: Dict[str, str] = {
+    "hearth": "hearth",
+    "homeos": "hearth",
+    "home": "hearth",
+    "family": "hearth",
+    "seed": "hearth",
+    "aither-hearth": "hearth",
+    "1": "hearth",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "pro": "aitheros",
+    "workstation": "aitheros",
+    "dev": "aitheros",
+    "2": "aitheros",
+    "uprizeos": "uprizeos",
+    "upriseos": "uprizeos",
+    "uprize": "uprizeos",
+    "business": "uprizeos",
+    "enterprise": "uprizeos",
+    "hydra": "uprizeos",
+    "3": "uprizeos",
+    "fairies": "fairies",
+    "fairiesos": "fairies",
+    "fairies.space": "fairies",
+    "hpc": "fairies",
+    "cluster": "fairies",
+    "supercomputer": "fairies",
+    "awnix-hpc": "fairies",
+    "4": "fairies",
+}
+
+TIER_UPGRADE_META: Dict[str, Dict[str, Any]] = {
+    "hearth": {
+        "tier": "hearth",
+        "os_tier": "homeos",
+        "stage": 1,
+        "glyph": "✿",
+        "label": "HomeOS",
+        "short_headline": "Hearth, Family & Local AitherSearch",
+        "summary": "Calm, zero-clutter family desktop with Hearth spaces and 100% local $0 AitherSearch.",
+        "highlights": [
+            "Warm Hearth desktop & everyday life spaces",
+            "100% private local AitherSearch ($0 offline)",
+            "Zero developer, business, or cluster clutter",
+        ],
+        "accent": "#F5A642",
+        "requires_full_os_image": False,
+    },
+    "aitheros": {
+        "tier": "aitheros",
+        "os_tier": "aitheros",
+        "stage": 2,
+        "glyph": "◈",
+        "label": "AitherOS",
+        "short_headline": "Personal AI, OpenCopilot & awcode",
+        "summary": "Unlocks Sovereign AI Workstation with OpenCopilot, awcode, AitherShell, MCP Portal & local coding models.",
+        "highlights": [
+            "Personal AI Workstation with OpenCopilot & awcode",
+            "AitherShell, MCP Portal, Router & local coding models",
+            "Keeps all your HomeOS spaces, files & settings intact",
+        ],
+        "accent": "#38BDF8",
+        "requires_full_os_image": True,
+    },
+    "uprizeos": {
+        "tier": "uprizeos",
+        "os_tier": "uprizeos",
+        "stage": 3,
+        "glyph": "▲",
+        "label": "UprizeOS",
+        "short_headline": "Hydra Business Suite & A2A Ops",
+        "summary": "Unlocks Hydra Business Suite, a30.sh 5-specialist workforce, ZeroAuthy DC & Unified Server Manager.",
+        "highlights": [
+            "10-Headed OccupySaaS Hydra Business Suite & A2A Ops",
+            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera)",
+            "ZeroAuthy Domain Controller, Caddy Ingress & Server Manager",
+        ],
+        "accent": "#34D399",
+        "requires_full_os_image": True,
+    },
+    "fairies": {
+        "tier": "fairies",
+        "os_tier": "fairies",
+        "stage": 4,
+        "glyph": "✦",
+        "label": "FAIRIES",
+        "short_headline": "Full Unlocked Neural & Spatial Suite",
+        "summary": "Unlocks Spatial OS, NeuralNet Universe, Beadspace, awzeal-3fs KV fabric, MoLoRA & /hpc GPU Cluster.",
+        "highlights": [
+            "Full unlocked NeuralNet Universe, Beadspace & Spatial OS",
+            "Multi-node GPU Cluster OS, awboot PXE & /hpc Topology",
+            "awzeal-3fs tiered KV, MoLoRA training & Swarm100K",
+        ],
+        "accent": "#E8B04A",
+        "requires_full_os_image": True,
+    },
+}
 
 # Canonical Progressive 4-Tier OS Capability Ladder (HomeOS -> AitherOS -> UprizeOS -> Fairies)
 TIER_CAPABILITIES: Dict[str, Dict[str, Any]] = {
@@ -642,15 +754,192 @@ def resolve_desktop_config_path(home: Optional[Path] = None) -> Path:
     return primary
 
 
+def tier_to_os_tier(tier_id: Any) -> str:
+    """Map canonical tier/shell id ('hearth'|'aitheros'|'uprizeos'|'fairies') to OS tier id ('homeos'|...)."""
+    tid = normalize_tier_id(tier_id, default="aitheros")
+    return "homeos" if tid == "hearth" else tid
+
+
+def parse_strict_target_tier(raw: Any) -> Optional[str]:
+    """Strictly parse a target OS tier/shell name into CANONICAL_TIER_ORDER or return None."""
+    s = str(raw or "").strip().lower()
+    if not s:
+        return None
+    return _STRICT_TARGET_ALIASES.get(s)
+
+
+def _resolve_edition_path(edition_path: Optional[Path] = None) -> Path:
+    if edition_path is not None:
+        return Path(edition_path)
+    env_p = str(os.environ.get("AWNIX_EDITION_JSON_PATH") or "").strip()
+    if env_p:
+        return Path(env_p).expanduser()
+    return DEFAULT_EDITION_PATH
+
+
+def _atomic_write_json_file(path: Path, data: Dict[str, Any], *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        try:
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_file_dict(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8", errors="ignore") or "{}")
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _apply_image_channel(image_ref: str, channel: Optional[str]) -> str:
+    ref = str(image_ref or "").strip()
+    if not ref or not channel:
+        return ref
+    ch = str(channel).strip().lower()
+    if ch not in ("stable", "beta"):
+        return ref
+    if "@" in ref:
+        return ref
+    last_slash = ref.rfind("/")
+    last_colon = ref.rfind(":")
+    if last_colon > last_slash:
+        return f"{ref[:last_colon]}:{ch}"
+    return f"{ref}:{ch}"
+
+
+def read_system_edition(*, edition_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Read baked OS edition metadata from /etc/awnix/edition.json (or AWNIX_EDITION_JSON_PATH)."""
+    ed_p = _resolve_edition_path(edition_path)
+    raw = _read_json_file_dict(ed_p)
+    present = bool(ed_p.is_file() and raw)
+
+    raw_edition = str(raw.get("edition") or "").strip().lower()
+    raw_os_tier = str(raw.get("os_tier") or "").strip().lower()
+    raw_shell = str(raw.get("ui_shell") or "").strip().lower()
+    raw_variant = str(raw.get("variant") or "").strip()
+    bootc_image = str(raw.get("bootc_image") or "").strip()
+    default_channel = str(raw.get("default_channel") or "stable").strip().lower()
+    if default_channel not in ("stable", "beta"):
+        default_channel = "stable"
+
+    is_pure_homeos = bool(
+        present
+        and (
+            raw_edition in ("homeos", "hearth", "home")
+            or raw_os_tier in ("homeos", "hearth", "home")
+        )
+    )
+
+    if is_pure_homeos:
+        norm_edition = "homeos"
+        norm_os_tier = "homeos"
+        norm_shell = "hearth"
+    elif present:
+        parsed = (
+            parse_strict_target_tier(raw_shell)
+            or parse_strict_target_tier(raw_os_tier)
+            or parse_strict_target_tier(raw_edition)
+        )
+        norm_shell = parsed or "aitheros"
+        norm_os_tier = tier_to_os_tier(norm_shell)
+        norm_edition = raw_edition or norm_os_tier
+    else:
+        norm_edition = ""
+        norm_os_tier = ""
+        norm_shell = ""
+
+    # Merge upgrade image map from edition.json over canonical defaults
+    upgrade_images: Dict[str, str] = {
+        k: _apply_image_channel(v, default_channel) for k, v in DEFAULT_UPGRADE_IMAGES.items()
+    }
+    raw_img_map = (
+        raw.get("upgrade_images")
+        or raw.get("bootc_images")
+        or raw.get("rebase_images")
+        or raw.get("images")
+    )
+    if isinstance(raw_img_map, dict):
+        for k, v in raw_img_map.items():
+            img = str(v or "").strip()
+            if not img:
+                continue
+            kt = parse_strict_target_tier(k)
+            if kt == "hearth":
+                upgrade_images["homeos"] = img
+                upgrade_images["hearth"] = img
+            elif kt:
+                upgrade_images[kt] = img
+
+    raw_targets = raw.get("upgrade_targets")
+    upgrade_targets: List[str] = []
+    if isinstance(raw_targets, list):
+        for item in raw_targets:
+            kt = parse_strict_target_tier(item)
+            if kt:
+                os_t = tier_to_os_tier(kt)
+                if os_t not in upgrade_targets:
+                    upgrade_targets.append(os_t)
+    if not upgrade_targets:
+        upgrade_targets = ["aitheros", "uprizeos", "fairies"] if is_pure_homeos else ["homeos", "aitheros", "uprizeos", "fairies"]
+
+    upgradable = bool(raw.get("upgradable", True))
+    upgrade_helper = str(raw.get("upgrade_helper") or "awnix-edition-upgrade").strip() or "awnix-edition-upgrade"
+    label = str(raw.get("label") or ("HomeOS" if is_pure_homeos else ("AitherOS" if present else ""))).strip()
+    if is_pure_homeos and not bootc_image:
+        bootc_image = upgrade_images["homeos"]
+
+    return {
+        "present": present,
+        "path": str(ed_p),
+        "schema": int(raw.get("schema") or 1),
+        "edition": norm_edition,
+        "os_tier": norm_os_tier,
+        "ui_shell": norm_shell,
+        "label": label,
+        "variant": raw_variant or ("awnix-homeos" if is_pure_homeos else ""),
+        "bootc_image": bootc_image,
+        "default_channel": default_channel,
+        "is_pure_homeos": is_pure_homeos,
+        "upgradable": upgradable,
+        "upgrade_targets": upgrade_targets,
+        "upgrade_images": upgrade_images,
+        "upgrade_helper": upgrade_helper,
+        "raw": raw,
+    }
+
+
+def is_pure_homeos_edition(*, edition_path: Optional[Path] = None) -> bool:
+    """Return True when /etc/awnix/edition.json marks this OS image as Pure HomeOS."""
+    return bool(read_system_edition(edition_path=edition_path).get("is_pure_homeos"))
+
+
 def read_active_tier(
     *,
     home: Optional[Path] = None,
     fallback_http: bool = False,
     status_url: str = "http://127.0.0.1:47936/status",
+    edition_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Read the live active OS tier from desktop.json (primary: ~/.config/awnix/desktop.json, fallback: ~/.config/aither/desktop.json -> :47936/status)."""
+    """Read the live active OS tier from desktop.json -> darkglass-live.json -> /etc/awnix/edition.json -> default."""
     h = home or Path.home()
     cfg_p = resolve_desktop_config_path(home=h)
+    edition = read_system_edition(edition_path=edition_path)
     raw: Dict[str, Any] = {}
     source = "default"
     if cfg_p.is_file():
@@ -681,31 +970,658 @@ def read_active_tier(
                     source = str(dg_p)
             except Exception:
                 pass
-    raw_shell = str(raw.get("ui_shell") or "").strip().lower()
-    tier = normalize_tier_id(raw_shell, default="aitheros") if raw_shell else "aitheros"
+
+    raw_shell = str(raw.get("ui_shell") or raw.get("os_tier") or "").strip().lower()
+    if raw_shell:
+        tier = normalize_tier_id(raw_shell, default="aitheros")
+    elif edition.get("is_pure_homeos"):
+        tier = "hearth"
+        source = str(edition.get("path") or DEFAULT_EDITION_PATH)
+    elif edition.get("present") and edition.get("ui_shell"):
+        tier = normalize_tier_id(edition.get("ui_shell"), default="aitheros")
+        source = str(edition.get("path") or DEFAULT_EDITION_PATH)
+    else:
+        tier = "aitheros"
+
     layout_mode = str(raw.get("layout_mode") or "command").strip().lower()
     is_zen = layout_mode in ("zen", "minimal")
     return {
         "tier": tier,
+        "os_tier": tier_to_os_tier(tier),
         "ui_shell": tier,
         "layout_mode": layout_mode,
         "zen": is_zen,
         "config_path": str(cfg_p),
         "source": source,
+        "edition": edition,
+        "is_pure_homeos": bool(edition.get("is_pure_homeos")),
         "profile": get_tier_profile(tier, home=h),
     }
 
 
-def build_tiers_payload(*, cfg: Optional[Dict[str, Any]] = None, home: Optional[Path] = None) -> Dict[str, Any]:
+def is_homeos_isolated(
+    *,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+) -> bool:
+    """Return True when the active machine is operating in isolated HomeOS mode (no dev/enterprise/FAIRIES clutter)."""
+    h = home or Path.home()
+    act = read_active_tier(home=h, edition_path=edition_path)
+    return act["tier"] == "hearth"
+
+
+def _upgrade_state_path(home: Optional[Path] = None) -> Path:
+    h = home or Path.home()
+    return h / ".config" / "awnix" / "edition-upgrade-state.json"
+
+
+def read_upgrade_state(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    """Read persisted ~/.config/awnix/edition-upgrade-state.json receipt."""
+    p = _upgrade_state_path(home=home)
+    raw = _read_json_file_dict(p)
+    return {
+        "schema": int(raw.get("schema") or 1),
+        "path": str(p),
+        "exists": bool(p.is_file() and raw),
+        "original_edition": str(raw.get("original_edition") or ""),
+        "previous_tier": str(raw.get("previous_tier") or ""),
+        "active_tier": str(raw.get("active_tier") or ""),
+        "os_tier": str(raw.get("os_tier") or ""),
+        "bootc_staged": bool(raw.get("bootc_staged", False)),
+        "bootc_staged_image": str(raw.get("bootc_staged_image") or ""),
+        "reboot_required": bool(raw.get("reboot_required", False)),
+        "rebase_status": str(raw.get("rebase_status") or "idle"),
+        "manual_command": str(raw.get("manual_command") or ""),
+        "updated_at": str(raw.get("updated_at") or ""),
+        "history": list(raw.get("history") or [])[-20:],
+    }
+
+
+def build_upgrade_ladder(
+    *,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+    active_tier: Optional[str] = None,
+    channel: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Build the canonical 4-step HomeOS -> AitherOS -> UprizeOS -> FAIRIES upgrade ladder payload."""
+    h = home or Path.home()
+    edition = read_system_edition(edition_path=edition_path)
+    if active_tier:
+        cur = normalize_tier_id(active_tier, default="hearth")
+    else:
+        cur = read_active_tier(home=h, edition_path=edition_path)["tier"]
+    cur_idx = CANONICAL_TIER_ORDER.index(cur)
+    eff_channel = channel if channel in ("stable", "beta") else str(edition.get("default_channel") or "stable")
+    img_map = dict(edition.get("upgrade_images") or DEFAULT_UPGRADE_IMAGES)
+    is_pure_homeos = bool(edition.get("is_pure_homeos"))
+    current_bootc = str(edition.get("bootc_image") or "")
+
+    steps: List[Dict[str, Any]] = []
+    for idx, tid in enumerate(CANONICAL_TIER_ORDER):
+        meta = copy.deepcopy(TIER_UPGRADE_META[tid])
+        caps = copy.deepcopy(TIER_CAPABILITIES[tid])
+        os_t = tier_to_os_tier(tid)
+        tgt_img = _apply_image_channel(str(img_map.get(os_t) or img_map.get(tid) or DEFAULT_UPGRADE_IMAGES.get(os_t, "")), eff_channel)
+        needs_rebase = bool(
+            is_pure_homeos
+            and meta.get("requires_full_os_image")
+            and tgt_img
+            and tgt_img != current_bootc
+        )
+        if idx == cur_idx:
+            relation = "current"
+            cta = "Current Edition"
+        elif idx > cur_idx:
+            relation = "upgrade"
+            cta = f"Unlock {meta['label']}"
+        else:
+            relation = "rollback" if tid == "hearth" else "downgrade"
+            cta = "Return to HomeOS" if tid == "hearth" else f"Switch to {meta['label']}"
+        steps.append({
+            **meta,
+            "relation": relation,
+            "current": idx == cur_idx,
+            "unlocked": idx <= cur_idx,
+            "cta": cta,
+            "needs_bootc_rebase": needs_rebase,
+            "target_image": tgt_img,
+            "capabilities": caps,
+        })
+    return steps
+
+
+def build_upgrade_plan(
+    target_tier: Any,
+    *,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+    channel: Optional[str] = None,
+    rebase_os: bool = True,
+) -> Dict[str, Any]:
+    """Compute a dry-run upgrade/switch/rollback plan between current tier and target_tier."""
+    h = home or Path.home()
+    parsed = parse_strict_target_tier(target_tier)
+    if parsed is None:
+        return {
+            "ok": False,
+            "error": "invalid_target_tier",
+            "detail": f"Unsupported target tier: {target_tier!r}. Expected homeos, aitheros, uprizeos, or fairies.",
+            "allowed_targets": ["homeos", "aitheros", "uprizeos", "fairies"],
+        }
+    if channel is not None and str(channel).strip().lower() not in ("", "stable", "beta"):
+        return {
+            "ok": False,
+            "error": "invalid_channel",
+            "detail": f"Unsupported channel: {channel!r}. Expected 'stable' or 'beta'.",
+        }
+
+    act = read_active_tier(home=h, edition_path=edition_path)
+    edition = act["edition"]
+    cur_tier = act["tier"]
+    cur_idx = CANONICAL_TIER_ORDER.index(cur_tier)
+    tgt_idx = CANONICAL_TIER_ORDER.index(parsed)
+    target_os_tier = tier_to_os_tier(parsed)
+    eff_channel = str(channel or edition.get("default_channel") or "stable").strip().lower()
+    if eff_channel not in ("stable", "beta"):
+        eff_channel = "stable"
+
+    if tgt_idx == cur_idx:
+        direction = "same"
+    elif tgt_idx > cur_idx:
+        direction = "upgrade"
+    elif parsed == "hearth":
+        direction = "rollback"
+    else:
+        direction = "downgrade"
+
+    cur_caps = get_tier_capabilities(cur_tier, home=h)
+    tgt_caps = get_tier_capabilities(parsed, home=h)
+    cur_engines = set(cur_caps.get("engines") or [])
+    new_engines = [e for e in (tgt_caps.get("engines") or []) if e not in cur_engines]
+
+    img_map = dict(edition.get("upgrade_images") or DEFAULT_UPGRADE_IMAGES)
+    target_image = _apply_image_channel(
+        str(img_map.get(target_os_tier) or img_map.get(parsed) or DEFAULT_UPGRADE_IMAGES.get(target_os_tier, "")),
+        eff_channel,
+    )
+    current_bootc = str(edition.get("bootc_image") or "")
+    up_state = read_upgrade_state(home=h)
+    already_staged = bool(up_state.get("bootc_staged") and up_state.get("bootc_staged_image") == target_image)
+    needs_bootc_rebase = bool(
+        rebase_os
+        and direction == "upgrade"
+        and bool(edition.get("is_pure_homeos"))
+        and bool(TIER_UPGRADE_META[parsed].get("requires_full_os_image"))
+        and target_image
+        and target_image != current_bootc
+        and not already_staged
+    )
+
+    return {
+        "ok": True,
+        "from_tier": cur_tier,
+        "from_os_tier": tier_to_os_tier(cur_tier),
+        "from_edition": str(edition.get("edition") or tier_to_os_tier(cur_tier)),
+        "target_tier": parsed,
+        "target_os_tier": target_os_tier,
+        "target_shell": parsed,
+        "target_label": TIER_UPGRADE_META[parsed]["label"],
+        "direction": direction,
+        "channel": eff_channel,
+        "shell_unlock_immediate": True,
+        "preserves_user_data": True,
+        "reversible": True,
+        "rollback_target": "homeos",
+        "needs_bootc_rebase": needs_bootc_rebase,
+        "already_staged": already_staged,
+        "current_image": current_bootc,
+        "target_image": target_image,
+        "reboot_recommended": needs_bootc_rebase or already_staged,
+        "newly_unlocked_engines": new_engines,
+        "capabilities": tgt_caps,
+        "edition": edition,
+        "ladder": build_upgrade_ladder(home=h, edition_path=edition_path, active_tier=cur_tier, channel=eff_channel),
+    }
+
+
+def _default_upgrade_run_cmd(argv: List[str], timeout: float = 30.0) -> Tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def _find_upgrade_helper(helper_name: str, home: Path) -> Optional[str]:
+    clean = str(helper_name or "awnix-edition-upgrade").strip()
+    if not clean:
+        clean = "awnix-edition-upgrade"
+    cands = [
+        Path(clean) if "/" in clean else None,
+        Path("/usr/bin") / Path(clean).name,
+        Path("/usr/libexec/awnix") / Path(clean).name,
+        home / ".local" / "bin" / Path(clean).name,
+    ]
+    for p in cands:
+        if p is not None and p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+    found = shutil.which(clean)
+    return found
+
+
+def _find_local_or_system_bin(name: str, home: Path) -> Optional[str]:
+    here = Path(__file__).resolve().parent
+    for cand in (home / ".local" / "bin" / name, here / name, Path("/usr/bin") / name):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return shutil.which(name)
+
+
+def execute_tier_upgrade(
+    target_tier: Any,
+    *,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+    dry_run: bool = False,
+    sync_packs: bool = True,
+    rebase_os: bool = True,
+    switch_shell: bool = True,
+    channel: Optional[str] = None,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    apply_shell_fn: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """Execute seamless in-place tier upgrade or reversible return across HomeOS -> AitherOS -> UprizeOS -> FAIRIES.
+
+    - Preserves 100% of user data, files, spaces, and custom desktop keys.
+    - Immediately unlocks the target desktop shell (`desktop.json`, `os-tier.json`, `aither-desktop`).
+    - Optionally syncs required UI/packs (`awnix-awpack-sync` / `awnix-fleet-checkin`).
+    - When upgrading from a lean Pure HomeOS (`awnix-homeos`) image to a higher tier, invokes
+      `awnix-edition-upgrade --target <os_tier> --json` (or falls back to `bootc switch --quiet <image>`)
+      and reports clear `bootc_staged` + `reboot_required` status without EVER forcing an automatic reboot.
+    """
+    h = home or Path.home()
+    plan = build_upgrade_plan(
+        target_tier,
+        home=h,
+        edition_path=edition_path,
+        channel=channel,
+        rebase_os=rebase_os,
+    )
+    if not plan.get("ok"):
+        return plan
+
+    if dry_run:
+        return {
+            **plan,
+            "dry_run": True,
+            "applied": False,
+            "shell_unlocked": False,
+            "bootc_staged": bool(plan.get("already_staged")),
+            "reboot_required": bool(plan.get("already_staged")),
+            "message": f"Dry-run plan ready for {plan['target_label']} (no changes written).",
+        }
+
+    prev_tier = str(plan["from_tier"])
+    tgt_tier = str(plan["target_tier"])
+    tgt_os_tier = str(plan["target_os_tier"])
+    direction = str(plan["direction"])
+    edition = plan["edition"]
+    eff_channel = str(plan["channel"])
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    headless_guard = (
+        run_cmd is None
+        and (
+            os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1"
+            or os.environ.get("AITHER_TEST_OFFLINE") == "1"
+        )
+    )
+    runner = run_cmd or _default_upgrade_run_cmd
+
+    steps: Dict[str, Any] = {
+        "config_persist": {"ok": False},
+        "shell_switch": {"ok": True, "status": "skipped"},
+        "pack_sync": {"ok": True, "status": "skipped"},
+        "bootc_rebase": {"ok": True, "status": "not_required"},
+    }
+
+    # 1. Atomically persist tier/mode state while preserving ALL existing user config & data
+    desk_p = h / ".config" / "awnix" / "desktop.json"
+    desk_cur = _read_json_file_dict(desk_p)
+    tgt_prof = get_tier_profile(tgt_tier, home=h)
+    tgt_ui_mode = ui_mode_for_tier(tgt_tier)
+    desk_cur["ui_shell"] = tgt_tier
+    desk_cur["ui_mode"] = tgt_ui_mode
+    desk_cur["os_tier"] = tgt_os_tier
+    if not isinstance(desk_cur.get("modules"), dict):
+        desk_cur["modules"] = {}
+    if tgt_tier in ("hearth", "uprizeos", "fairies"):
+        desk_cur["modules"]["left_rail"] = False
+        desk_cur["modules"]["right_rail"] = False
+        desk_cur["modules"]["mmo_hotbar"] = False
+        desk_cur["modules"]["bottom_dock"] = False
+        desk_cur["modules"]["canvas"] = True
+    else:
+        desk_cur["modules"]["left_rail"] = True
+        desk_cur["modules"]["mmo_hotbar"] = not bool(desk_cur.get("mmo_hotbar_user_disabled", False))
+        desk_cur["modules"]["bottom_dock"] = bool(desk_cur.get("bottom_dock_user_enabled", False))
+        desk_cur["modules"]["canvas"] = True
+    if "theme" not in desk_cur or isinstance(desk_cur.get("theme"), dict):
+        theme_cur = dict(desk_cur.get("theme") or {}) if isinstance(desk_cur.get("theme"), dict) else {}
+        theme_cur["preset"] = str(tgt_prof.get("theme_preset") or ("hearth" if tgt_tier == "hearth" else "aitherium-obsidian"))
+        desk_cur["theme"] = theme_cur
+    _atomic_write_json_file(desk_p, desk_cur, mode=0o644)
+
+    # Mirror legacy ~/.config/aither/desktop.json only if directory already exists
+    legacy_desk_p = h / ".config" / "aither" / "desktop.json"
+    if legacy_desk_p.parent.is_dir():
+        leg_cur = _read_json_file_dict(legacy_desk_p)
+        leg_cur["ui_shell"] = tgt_tier
+        leg_cur["os_tier"] = tgt_os_tier
+        _atomic_write_json_file(legacy_desk_p, leg_cur, mode=0o644)
+
+    # Update awsettings os-tier.json
+    env_tier_file = str(os.environ.get("AWSETTINGS_OS_TIER_FILE") or "").strip()
+    os_tier_p = Path(env_tier_file).expanduser() if (env_tier_file and home is None) else (h / ".aither" / "os-tier.json")
+    os_tier_cur = _read_json_file_dict(os_tier_p)
+    os_tier_cur["version"] = int(os_tier_cur.get("version") or 1)
+    os_tier_cur["tier"] = tgt_os_tier
+    os_tier_cur["updated_at"] = now_iso
+    _atomic_write_json_file(os_tier_p, os_tier_cur, mode=0o644)
+
+    # Non-destructively update preferred_tier in onboarding-state.json if it already exists
+    ob_p = h / ".config" / "awnix" / "onboarding-state.json"
+    if ob_p.is_file():
+        ob_cur = _read_json_file_dict(ob_p)
+        if ob_cur:
+            ob_cur["preferred_tier"] = tgt_tier
+            ob_cur["updated_at"] = now_iso
+            _atomic_write_json_file(ob_p, ob_cur, mode=0o644)
+
+    steps["config_persist"] = {
+        "ok": True,
+        "desktop_json": str(desk_p),
+        "os_tier_json": str(os_tier_p),
+    }
+
+    # 2. Immediately unlock/switch desktop shell
+    shell_unlocked = True
+    if switch_shell:
+        if apply_shell_fn is not None:
+            try:
+                fn_res = apply_shell_fn(tgt_tier)
+                steps["shell_switch"] = {"ok": True, "status": "applied_callback", "detail": fn_res if isinstance(fn_res, (dict, str, bool)) else "ok"}
+            except Exception as exc:
+                steps["shell_switch"] = {"ok": False, "status": "callback_error", "error": str(exc)[:200]}
+        elif headless_guard:
+            steps["shell_switch"] = {"ok": True, "status": "skipped_headless_guard", "target": tgt_tier}
+        else:
+            ad_bin = _find_local_or_system_bin("aither-desktop", h)
+            if ad_bin:
+                rc_sh, out_sh, err_sh = runner([ad_bin, "set-ui", tgt_tier], 20.0)
+                steps["shell_switch"] = {
+                    "ok": rc_sh == 0,
+                    "status": "switched" if rc_sh == 0 else "command_failed",
+                    "command": [ad_bin, "set-ui", tgt_tier],
+                    "rc": rc_sh,
+                    "detail": (out_sh or err_sh)[:200],
+                }
+            else:
+                steps["shell_switch"] = {"ok": True, "status": "config_only_no_aither_desktop"}
+
+    # 3. Sync required UI/packs when upgrading to a higher tier
+    if sync_packs and direction == "upgrade":
+        if headless_guard:
+            steps["pack_sync"] = {"ok": True, "status": "skipped_headless_guard"}
+        else:
+            pack_results: List[Dict[str, Any]] = []
+            awpack_bin = _find_local_or_system_bin("awnix-awpack-sync", h)
+            if awpack_bin:
+                rc_pk, out_pk, err_pk = runner([awpack_bin, "--once"], 30.0)
+                pack_results.append({
+                    "tool": "awnix-awpack-sync",
+                    "ok": rc_pk == 0,
+                    "rc": rc_pk,
+                    "detail": (out_pk or err_pk)[:180],
+                })
+            checkin_bin = _find_local_or_system_bin("awnix-fleet-checkin", h)
+            if checkin_bin:
+                rc_fc, out_fc, err_fc = runner([checkin_bin, "run", "--trigger", "tier-upgrade"], 45.0)
+                pack_results.append({
+                    "tool": "awnix-fleet-checkin",
+                    "ok": rc_fc == 0,
+                    "rc": rc_fc,
+                    "detail": (out_fc or err_fc)[:180],
+                })
+            if pack_results:
+                steps["pack_sync"] = {
+                    "ok": any(r["ok"] for r in pack_results),
+                    "status": "synced" if all(r["ok"] for r in pack_results) else "partial",
+                    "runs": pack_results,
+                }
+            else:
+                steps["pack_sync"] = {"ok": True, "status": "no_sync_tool_installed"}
+
+    # 4. Stage OS-layer bootc rebase when upgrading from lean Pure HomeOS image (never auto-reboots)
+    up_prev = read_upgrade_state(home=h)
+    bootc_staged = bool(up_prev.get("bootc_staged") and up_prev.get("bootc_staged_image") == plan["target_image"])
+    bootc_staged_image = str(up_prev.get("bootc_staged_image") or "") if bootc_staged else ""
+    reboot_required = bootc_staged
+    rebase_status = "already_staged" if bootc_staged else "not_required"
+    manual_command = ""
+    target_image = str(plan.get("target_image") or "")
+
+    if plan.get("needs_bootc_rebase") and rebase_os:
+        helper_bin = _find_upgrade_helper(str(edition.get("upgrade_helper") or "awnix-edition-upgrade"), h)
+        manual_command = (
+            f"sudo awnix-edition-upgrade --target {tgt_os_tier} --channel {eff_channel}"
+            if helper_bin
+            else f"sudo bootc switch {target_image}"
+        )
+        if headless_guard:
+            rebase_status = "skipped_headless_guard"
+            steps["bootc_rebase"] = {
+                "ok": True,
+                "status": rebase_status,
+                "target_image": target_image,
+                "manual_command": manual_command,
+            }
+        elif helper_bin:
+            argv_up = [helper_bin, "--target", tgt_os_tier, "--channel", eff_channel, "--json"]
+            rc_up, out_up, err_up = runner(argv_up, 60.0)
+            parsed_up: Dict[str, Any] = {}
+            if out_up.strip():
+                try:
+                    cand = json.loads(out_up.strip().splitlines()[-1])
+                    if isinstance(cand, dict):
+                        parsed_up = cand
+                except Exception:
+                    parsed_up = {}
+            if rc_up == 0 and parsed_up.get("ok", True):
+                bootc_staged = bool(parsed_up.get("bootc_staged", False))
+                reboot_required = bool(parsed_up.get("reboot_required", bootc_staged))
+                if parsed_up.get("target_image"):
+                    target_image = str(parsed_up["target_image"])
+                if bootc_staged:
+                    bootc_staged_image = target_image
+                    rebase_status = "staged_reboot_recommended"
+                else:
+                    rebase_status = "helper_completed_shell_unlocked"
+            else:
+                rebase_status = "manual_command_ready"
+            steps["bootc_rebase"] = {
+                "ok": rc_up == 0,
+                "via": "awnix-edition-upgrade",
+                "status": rebase_status,
+                "rc": rc_up,
+                "bootc_staged": bootc_staged,
+                "reboot_required": reboot_required,
+                "target_image": target_image,
+                "manual_command": manual_command if not bootc_staged else "",
+                "detail": str(parsed_up.get("message") or parsed_up.get("error") or err_up or out_up)[:220],
+            }
+        else:
+            bootc_bin = shutil.which("bootc") or ("bootc" if run_cmd is not None else None)
+            if bootc_bin and target_image:
+                rc_bc, out_bc, err_bc = runner([bootc_bin, "switch", "--quiet", target_image], 60.0)
+                if rc_bc == 0:
+                    bootc_staged = True
+                    bootc_staged_image = target_image
+                    reboot_required = True
+                    rebase_status = "staged_reboot_recommended"
+                else:
+                    rebase_status = "manual_command_ready"
+                steps["bootc_rebase"] = {
+                    "ok": rc_bc == 0,
+                    "via": "bootc",
+                    "status": rebase_status,
+                    "rc": rc_bc,
+                    "bootc_staged": bootc_staged,
+                    "reboot_required": reboot_required,
+                    "target_image": target_image,
+                    "manual_command": manual_command if not bootc_staged else "",
+                    "detail": (err_bc or out_bc)[:220],
+                }
+            else:
+                rebase_status = "manual_command_ready"
+                steps["bootc_rebase"] = {
+                    "ok": True,
+                    "via": "none",
+                    "status": rebase_status,
+                    "bootc_staged": False,
+                    "reboot_required": False,
+                    "target_image": target_image,
+                    "manual_command": manual_command,
+                    "detail": "bootc unavailable on host; desktop shell unlocked immediately.",
+                }
+    elif direction == "rollback":
+        rebase_status = "shell_rollback_lossless"
+        reboot_required = False
+        steps["bootc_rebase"] = {
+            "ok": True,
+            "status": rebase_status,
+            "bootc_staged": False,
+            "reboot_required": False,
+            "detail": "Returned to calm HomeOS mode immediately with all user data preserved.",
+        }
+
+    # 5. Persist upgrade receipt & history (preserving original edition)
+    history = list(up_prev.get("history") or [])
+    history.append({
+        "at": now_iso,
+        "from_tier": prev_tier,
+        "to_tier": tgt_tier,
+        "to_os_tier": tgt_os_tier,
+        "direction": direction,
+        "bootc_staged": bootc_staged,
+        "target_image": target_image if bootc_staged else "",
+    })
+    state_doc: Dict[str, Any] = {
+        "schema": 1,
+        "original_edition": up_prev.get("original_edition") or str(edition.get("edition") or tier_to_os_tier(prev_tier)),
+        "previous_tier": prev_tier,
+        "active_tier": tgt_tier,
+        "os_tier": tgt_os_tier,
+        "bootc_staged": bootc_staged,
+        "bootc_staged_image": bootc_staged_image,
+        "reboot_required": reboot_required,
+        "rebase_status": rebase_status,
+        "manual_command": manual_command if (plan.get("needs_bootc_rebase") and not bootc_staged) else "",
+        "updated_at": now_iso,
+        "history": history[-20:],
+    }
+    _atomic_write_json_file(_upgrade_state_path(home=h), state_doc, mode=0o644)
+
+    if direction == "rollback":
+        msg = "Returned to HomeOS · Hearth. All files, spaces, and settings remain intact."
+    elif bootc_staged:
+        msg = f"{TIER_UPGRADE_META[tgt_tier]['label']} desktop unlocked immediately. OS packages staged via bootc — reboot when ready to finish OS-layer upgrade."
+    elif plan.get("needs_bootc_rebase"):
+        msg = f"{TIER_UPGRADE_META[tgt_tier]['label']} desktop unlocked immediately. Run the staged bootc command anytime if you also want full OS-layer packages."
+    else:
+        msg = f"{TIER_UPGRADE_META[tgt_tier]['label']} is now active. All user data preserved."
+
+    return {
+        "ok": True,
+        "applied": True,
+        "dry_run": False,
+        "previous_tier": prev_tier,
+        "active_tier": tgt_tier,
+        "tier": tgt_tier,
+        "os_tier": tgt_os_tier,
+        "target_tier": tgt_tier,
+        "target_os_tier": tgt_os_tier,
+        "target_shell": tgt_tier,
+        "target_label": TIER_UPGRADE_META[tgt_tier]["label"],
+        "direction": direction,
+        "shell_unlocked": shell_unlocked,
+        "user_data_preserved": True,
+        "reversible": True,
+        "rollback_target": "homeos",
+        "needs_bootc_rebase": bool(plan.get("needs_bootc_rebase")),
+        "bootc_staged": bootc_staged,
+        "bootc_staged_image": bootc_staged_image,
+        "reboot_required": reboot_required,
+        "rebase_status": rebase_status,
+        "target_image": target_image,
+        "manual_command": state_doc["manual_command"],
+        "message": msg,
+        "steps": steps,
+        "capabilities": get_tier_capabilities(tgt_tier, home=h),
+        "ladder": build_upgrade_ladder(home=h, edition_path=edition_path, active_tier=tgt_tier, channel=eff_channel),
+        "edition": edition,
+        "state": state_doc,
+    }
+
+
+def rollback_to_homeos(
+    *,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+    dry_run: bool = False,
+    switch_shell: bool = True,
+    rebase_os: bool = False,
+    run_cmd: Optional[Callable[..., Tuple[int, str, str]]] = None,
+    apply_shell_fn: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """Reversibly return to calm HomeOS · Hearth mode while preserving all user data."""
+    return execute_tier_upgrade(
+        "hearth",
+        home=home,
+        edition_path=edition_path,
+        dry_run=dry_run,
+        sync_packs=False,
+        rebase_os=rebase_os,
+        switch_shell=switch_shell,
+        run_cmd=run_cmd,
+        apply_shell_fn=apply_shell_fn,
+    )
+
+
+def build_tiers_payload(
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+    home: Optional[Path] = None,
+    edition_path: Optional[Path] = None,
+) -> Dict[str, Any]:
     """Build JSON response payload for GET /tiers on aither-desktop (:47936) and hearth (:47942)."""
     h = home or Path.home()
     c = load_tier_contract(home=h)
+    edition = read_system_edition(edition_path=edition_path)
     if isinstance(cfg, dict) and cfg.get("ui_shell"):
         active_id = normalize_tier_id(cfg.get("ui_shell"), default="aitheros")
         layout_mode = str(cfg.get("layout_mode") or "command").strip().lower()
         is_zen = layout_mode in ("zen", "minimal")
     else:
-        act = read_active_tier(home=h)
+        act = read_active_tier(home=h, edition_path=edition_path)
         active_id = act["tier"]
         layout_mode = act["layout_mode"]
         is_zen = act["zen"]
@@ -713,6 +1629,7 @@ def build_tiers_payload(*, cfg: Optional[Dict[str, Any]] = None, home: Optional[
         "ok": True,
         "version": c.get("version", "1.0.0"),
         "active": active_id,
+        "os_tier": tier_to_os_tier(active_id),
         "active_index": CANONICAL_TIER_ORDER.index(active_id),
         "layout_mode": layout_mode,
         "zen": is_zen,
@@ -721,6 +1638,9 @@ def build_tiers_payload(*, cfg: Optional[Dict[str, Any]] = None, home: Optional[
         "capabilities": get_tier_capabilities(active_id, home=h),
         "tier_capabilities": copy.deepcopy(TIER_CAPABILITIES),
         "tiers": get_all_tier_profiles(home=h),
+        "edition": edition,
+        "upgrade_state": read_upgrade_state(home=h),
+        "upgrade_ladder": build_upgrade_ladder(home=h, edition_path=edition_path, active_tier=active_id),
         "config_paths": c.get("config_paths", {}),
         "task_classes": c.get("task_classes", {}),
     }

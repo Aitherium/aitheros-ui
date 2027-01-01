@@ -1438,6 +1438,14 @@ def load_active_shell_profile(
     if stage == "aitheros" and isinstance(mods, dict) and mods.get("mmo_hotbar") is False:
         bottom_pad = 0
 
+    edition_meta: Dict[str, Any] = {}
+    try:
+        atp_ed = _load_tier_profiles(h)
+        if atp_ed is not None and hasattr(atp_ed, "read_system_edition"):
+            edition_meta = dict(atp_ed.read_system_edition())
+    except Exception:
+        edition_meta = {}
+
     return {
         "stage": stage,
         "label": base["label"],
@@ -1447,6 +1455,8 @@ def load_active_shell_profile(
         "is_light": is_light,
         "color_scheme": theme_mode,
         "palette": palette,
+        "edition": edition_meta,
+        "is_pure_homeos": bool(edition_meta.get("is_pure_homeos")),
         "mtime": round(max(mtimes), 3) if mtimes else 0.0,
     }
 
@@ -5160,12 +5170,21 @@ def _hearth_dispatch_parity_route(
                 caps = dict(atp.get_tier_capabilities(eff_tier, home=home))
                 ladder = copy.deepcopy(atp.TIER_CAPABILITIES)
                 order = list(atp.CANONICAL_TIER_ORDER)
+                edition_info = atp.read_system_edition() if hasattr(atp, "read_system_edition") else {}
+                up_state = atp.read_upgrade_state(home=home) if hasattr(atp, "read_upgrade_state") else {}
+                up_ladder = atp.build_upgrade_ladder(home=home, active_tier=active_tier) if hasattr(atp, "build_upgrade_ladder") else []
+                os_tier_str = atp.tier_to_os_tier(eff_tier) if hasattr(atp, "tier_to_os_tier") else ("homeos" if eff_tier == "hearth" else eff_tier)
                 return 200, {
                     "ok": True,
                     "tier": eff_tier,
+                    "os_tier": os_tier_str,
                     "active_tier": active_tier,
+                    "active_os_tier": atp.tier_to_os_tier(active_tier) if hasattr(atp, "tier_to_os_tier") else ("homeos" if active_tier == "hearth" else active_tier),
                     "capabilities": caps,
                     "ladder": ladder,
+                    "upgrade_ladder": up_ladder,
+                    "edition": edition_info,
+                    "upgrade_state": up_state,
                     "order": order,
                 }
             except Exception:
@@ -5179,11 +5198,143 @@ def _hearth_dispatch_parity_route(
         return 200, {
             "ok": True,
             "tier": eff_tier,
+            "os_tier": "homeos" if eff_tier == "hearth" else eff_tier,
             "active_tier": eff_tier,
             "capabilities": caps,
             "ladder": ladder,
             "order": order,
         }
+
+    if p == "/api/tier/upgrade":
+        atp = _load_tier_profiles(home)
+        if atp is None or not hasattr(atp, "build_upgrade_plan") or not hasattr(atp, "execute_tier_upgrade"):
+            return 503, {"ok": False, "error": "tier_upgrade_unavailable"}
+        if m == "GET":
+            req_target = _parity_clean_str(
+                (query.get("target") or query.get("tier") or query.get("os_tier") or [""])[0], 32
+            )
+            req_channel = _parity_clean_str((query.get("channel") or [""])[0], 16) or None
+            active_info = atp.read_active_tier(home=home)
+            active_tier = str(active_info.get("tier") or "hearth")
+            resp: Dict[str, Any] = {
+                "ok": True,
+                "active_tier": active_tier,
+                "active_os_tier": atp.tier_to_os_tier(active_tier),
+                "edition": atp.read_system_edition(),
+                "upgrade_state": atp.read_upgrade_state(home=home),
+                "upgrade_ladder": atp.build_upgrade_ladder(home=home, active_tier=active_tier, channel=req_channel),
+                "capabilities": dict(atp.get_tier_capabilities(active_tier, home=home)),
+                "order": list(atp.CANONICAL_TIER_ORDER),
+                "reversible": True,
+                "rollback_target": "homeos",
+            }
+            if req_target:
+                plan = atp.build_upgrade_plan(req_target, home=home, channel=req_channel)
+                if not plan.get("ok"):
+                    return 400, plan
+                resp["plan"] = plan
+            return 200, resp
+        if m == "POST":
+            req_target = _parity_clean_str(body.get("target") or body.get("tier") or body.get("os_tier"), 32)
+            if not req_target:
+                return 400, {"ok": False, "error": "target_required", "allowed_targets": ["homeos", "aitheros", "uprizeos", "fairies"]}
+            dry_run, err_d = _parity_safe_bool(body.get("dry_run"), False, field="dry_run")
+            if err_d is not None:
+                return err_d
+            sync_packs, err_sp = _parity_safe_bool(body.get("sync_packs"), True, field="sync_packs")
+            if err_sp is not None:
+                return err_sp
+            rebase_os, err_rb = _parity_safe_bool(body.get("rebase_os"), True, field="rebase_os")
+            if err_rb is not None:
+                return err_rb
+            switch_shell, err_sw = _parity_safe_bool(body.get("switch_shell"), True, field="switch_shell")
+            if err_sw is not None:
+                return err_sw
+            req_channel = _parity_clean_str(body.get("channel"), 16).lower() or None
+            if req_channel is not None and req_channel not in ("stable", "beta"):
+                return 400, {"ok": False, "error": "invalid_channel", "detail": "channel must be 'stable' or 'beta'"}
+
+            def _apply_shell_via_spawner(tgt_sh: str) -> Dict[str, Any]:
+                h_eff = home or Path.home()
+                ad_bin = None
+                for cand in (h_eff / ".local" / "bin" / "aither-desktop", Path(__file__).resolve().parent / "aither-desktop", Path("/usr/bin/aither-desktop")):
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        ad_bin = str(cand)
+                        break
+                ad_bin = ad_bin or shutil.which("aither-desktop") or "aither-desktop"
+                argv_sh = [ad_bin, "set-ui", tgt_sh]
+                headless_guard = (
+                    spawner is _spawn_detached
+                    and (
+                        os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1"
+                        or os.environ.get("AITHER_TEST_OFFLINE") == "1"
+                    )
+                )
+                if spawner is not None and not headless_guard:
+                    ok_sp = bool(spawner(argv_sh))
+                    return {"spawned": ok_sp, "argv": argv_sh}
+                return {"spawned": False, "status": "skipped_headless_guard", "argv": argv_sh}
+
+            res_up = atp.execute_tier_upgrade(
+                req_target,
+                home=home,
+                dry_run=bool(dry_run),
+                sync_packs=bool(sync_packs),
+                rebase_os=bool(rebase_os),
+                switch_shell=bool(switch_shell),
+                channel=req_channel,
+                apply_shell_fn=_apply_shell_via_spawner if (switch_shell and not dry_run) else None,
+            )
+            if not res_up.get("ok"):
+                return 400, res_up
+            return 200, res_up
+        return 405, {"ok": False, "error": "method_not_allowed"}
+
+    if p == "/api/tier/rollback":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        atp = _load_tier_profiles(home)
+        if atp is None or not hasattr(atp, "rollback_to_homeos"):
+            return 503, {"ok": False, "error": "tier_upgrade_unavailable"}
+        dry_run, err_d = _parity_safe_bool(body.get("dry_run"), False, field="dry_run")
+        if err_d is not None:
+            return err_d
+        switch_shell, err_sw = _parity_safe_bool(body.get("switch_shell"), True, field="switch_shell")
+        if err_sw is not None:
+            return err_sw
+        rebase_os, err_rb = _parity_safe_bool(body.get("rebase_os"), False, field="rebase_os")
+        if err_rb is not None:
+            return err_rb
+
+        def _apply_homeos_shell(tgt_sh: str) -> Dict[str, Any]:
+            h_eff = home or Path.home()
+            ad_bin = None
+            for cand in (h_eff / ".local" / "bin" / "aither-desktop", Path(__file__).resolve().parent / "aither-desktop", Path("/usr/bin/aither-desktop")):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    ad_bin = str(cand)
+                    break
+            ad_bin = ad_bin or shutil.which("aither-desktop") or "aither-desktop"
+            argv_sh = [ad_bin, "set-ui", tgt_sh]
+            headless_guard = (
+                spawner is _spawn_detached
+                and (
+                    os.environ.get("AWNIX_HEADLESS_TEST_GUARD") == "1"
+                    or os.environ.get("AITHER_TEST_OFFLINE") == "1"
+                )
+            )
+            if spawner is not None and not headless_guard:
+                ok_sp = bool(spawner(argv_sh))
+                return {"spawned": ok_sp, "argv": argv_sh}
+            return {"spawned": False, "status": "skipped_headless_guard", "argv": argv_sh}
+
+        res_rb = atp.rollback_to_homeos(
+            home=home,
+            dry_run=bool(dry_run),
+            switch_shell=bool(switch_shell),
+            rebase_os=bool(rebase_os),
+            apply_shell_fn=_apply_homeos_shell if (switch_shell and not dry_run) else None,
+        )
+        return (200 if res_rb.get("ok") else 400), res_rb
 
     if p == "/api/aithersearch/health":
         if m != "GET":
