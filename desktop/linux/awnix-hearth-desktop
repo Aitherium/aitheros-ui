@@ -2267,8 +2267,63 @@ def _send_control_cmd(command: str, sock_path: Path = SOCK_PATH) -> bool:
         return False
 
 
+VALID_GESTURE_ACTIONS = frozenset({
+    "3f_down",
+    "3f_up",
+    "close",
+    "snap_left",
+    "snap_right",
+    "cycle_next",
+    "cycle_prev",
+    "pinch_scale",
+})
+
+
+def parse_gesture_ctrl_payload(raw_arg: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Parse and validate a ``gesture <json>`` control socket payload."""
+    text = str(raw_arg or "").strip()
+    if not text:
+        return None, "missing_payload"
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None, "invalid_json"
+    if not isinstance(obj, dict):
+        return None, "invalid_payload"
+    action = str(obj.get("action") or "").strip().lower()
+    if action not in VALID_GESTURE_ACTIONS:
+        return None, "unknown_action"
+    payload: Dict[str, Any] = {"action": action}
+    if "scale" in obj and obj["scale"] is not None:
+        try:
+            sc = float(obj["scale"])
+        except (TypeError, ValueError):
+            return None, "invalid_scale"
+        if not math.isfinite(sc) or sc <= 0.0:
+            return None, "invalid_scale"
+        payload["scale"] = round(sc, 4)
+    if "dir" in obj and obj["dir"] is not None:
+        d = str(obj["dir"]).strip().upper()
+        if d:
+            payload["dir"] = d
+    if "axis" in obj and obj["axis"] is not None:
+        ax = str(obj["axis"]).strip().lower()
+        if ax in ("x", "y", "both"):
+            payload["axis"] = ax
+    if "final" in obj and isinstance(obj["final"], bool):
+        payload["final"] = obj["final"]
+    return payload, None
+
+
+def build_gesture_dispatch_js(payload: Dict[str, Any]) -> str:
+    """Build the DOM CustomEvent JS dispatched to Hearth/AitherOS on touchpad gestures."""
+    detail: Dict[str, Any] = {"cmd": "gesture", "arg": ""}
+    detail.update(payload)
+    return f"window.dispatchEvent(new CustomEvent('hearth:cmd', {{ detail: {json.dumps(detail)} }}));"
+
+
 class _ControlSocketServer:
-    def __init__(self, handler: Callable[[str], None], sock_path: Path = SOCK_PATH) -> None:
+    def __init__(self, handler: Callable[[str], Any], sock_path: Path = SOCK_PATH) -> None:
         self._handler = handler
         self._sock_path = sock_path
         self._stop = threading.Event()
@@ -2303,7 +2358,21 @@ class _ControlSocketServer:
                     conn.settimeout(0.5)
                     data = conn.recv(4096).decode("utf-8", errors="ignore").strip()
                     if data:
-                        self._handler(data)
+                        res: Any = None
+                        try:
+                            res = self._handler(data)
+                        except Exception as exc:
+                            res = {"ok": False, "handled": False, "surface": "hearth", "error": str(exc)}
+                        if isinstance(res, dict):
+                            try:
+                                conn.sendall((json.dumps(res, separators=(",", ":")) + "\n").encode("utf-8"))
+                            except OSError:
+                                pass
+                        elif isinstance(res, str) and res:
+                            try:
+                                conn.sendall((res.rstrip("\n") + "\n").encode("utf-8"))
+                            except OSError:
+                                pass
             except OSError:
                 pass
 
@@ -7544,10 +7613,23 @@ if _WEBKIT_AVAILABLE:
             except Exception:
                 pass
 
-        def _handle_ctrl(self, raw: str) -> None:
+        def _is_gesture_surface_visible(self) -> bool:
+            if getattr(self, "_warm_hidden", False):
+                return False
+            if self.win is not None:
+                try:
+                    if hasattr(self.win, "get_visible") and not self.win.get_visible():
+                        return False
+                    if hasattr(self.win, "is_visible") and not self.win.is_visible():
+                        return False
+                except Exception:
+                    pass
+            return self.webview is not None
+
+        def _handle_ctrl(self, raw: str) -> Optional[Dict[str, Any]]:
             parts = raw.strip().split(None, 1)
             if not parts:
-                return
+                return None
             cmd = parts[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
 
@@ -7583,6 +7665,7 @@ if _WEBKIT_AVAILABLE:
             elif cmd in ("open-extensions", "close-extensions", "open-brain", "close-brain", "brain-scope"):
                 GLib.idle_add(lambda c=cmd, a=arg: (self._dispatch_js_cmd(c, a), False)[1])
             elif cmd == "hide":
+                self._warm_hidden = True
                 def _do_hide() -> bool:
                     self._warm_hidden = True
                     if self.webview is not None and is_trusted_hearth_origin(self.webview.get_uri() or ""):
@@ -7592,6 +7675,7 @@ if _WEBKIT_AVAILABLE:
                     return False
                 GLib.idle_add(_do_hide)
             elif cmd == "show":
+                self._warm_hidden = False
                 prof = load_active_shell_profile(override_stage=(arg if arg in ("hearth", "aitheros", "fairies") else None))
                 def _do_show(p: Dict[str, Any] = prof) -> bool:
                     self._warm_hidden = False
@@ -7607,6 +7691,14 @@ if _WEBKIT_AVAILABLE:
                         self._occ_watcher.trigger_probe(force=True)
                     return False
                 GLib.idle_add(_do_show)
+            elif cmd == "gesture":
+                payload, err = parse_gesture_ctrl_payload(arg)
+                if err or payload is None:
+                    return {"ok": False, "handled": False, "surface": "hearth", "error": err or "invalid_gesture"}
+                if not self._is_gesture_surface_visible():
+                    return {"ok": False, "handled": False, "surface": "hearth", "reason": "hidden"}
+                GLib.idle_add(lambda p=payload: (self._dispatch_js_cmd("gesture", "", p), False)[1])
+                return {"ok": True, "handled": True, "surface": "hearth", "action": payload["action"]}
             elif cmd == "appearance":
                 a_lo = arg.lower()
                 if a_lo in ("daylight", "light", "stone", "paper"):
@@ -7641,6 +7733,7 @@ if _WEBKIT_AVAILABLE:
                 GLib.idle_add(lambda p=prof: (self._dispatch_js_cmd("reload", "", {"shell_profile": p}), False)[1])
             elif cmd == "quit":
                 GLib.idle_add(lambda: (self.quit(), False)[1])
+            return None
 
         def do_activate(self) -> None:
             if self.win is not None:
@@ -7942,11 +8035,25 @@ if _GTK_AVAILABLE:
             self.devices_box: Optional[Gtk.Box] = None
             self.ctrl_srv: Optional[_ControlSocketServer] = None
             self._occ_watcher: Optional[_HyprOcclusionWatcher] = None
+            self._warm_hidden: bool = False
 
-        def _handle_ctrl(self, raw: str) -> None:
+        def _is_gesture_surface_visible(self) -> bool:
+            if getattr(self, "_warm_hidden", False):
+                return False
+            if self.win is not None:
+                try:
+                    if hasattr(self.win, "get_visible") and not self.win.get_visible():
+                        return False
+                    if hasattr(self.win, "is_visible") and not self.win.is_visible():
+                        return False
+                except Exception:
+                    pass
+            return True
+
+        def _handle_ctrl(self, raw: str) -> Optional[Dict[str, Any]]:
             parts = raw.strip().split(None, 1)
             if not parts:
-                return
+                return None
             cmd = parts[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
             if cmd == "scene" and arg.lower() in VALID_SCENES:
@@ -7959,10 +8066,35 @@ if _GTK_AVAILABLE:
                 GLib.idle_add(lambda: (self._reset_to_seed(), False)[1])
             elif cmd == "focus-prompt":
                 GLib.idle_add(self._focus_prompt)
+            elif cmd == "hide":
+                self._warm_hidden = True
+                GLib.idle_add(lambda: (self.win.set_visible(False) if self.win is not None else None, False)[1])
+            elif cmd == "show":
+                self._warm_hidden = False
+                GLib.idle_add(lambda: (self.win.set_visible(True) if self.win is not None else None, False)[1])
+            elif cmd == "gesture":
+                payload, err = parse_gesture_ctrl_payload(arg)
+                if err or payload is None:
+                    return {"ok": False, "handled": False, "surface": "hearth", "error": err or "invalid_gesture"}
+                if not self._is_gesture_surface_visible():
+                    return {"ok": False, "handled": False, "surface": "hearth", "reason": "hidden"}
+                act = payload["action"]
+                if act in ("3f_down", "close"):
+                    GLib.idle_add(lambda: (self.set_scene("seed"), False)[1])
+                elif act == "3f_up":
+                    GLib.idle_add(lambda: (self.set_scene("cards"), False)[1])
+                elif act in ("cycle_next", "cycle_prev"):
+                    scenes = list(VALID_SCENES)
+                    cur = str(self.state.get("scene") or "seed")
+                    idx = scenes.index(cur) if cur in scenes else 0
+                    nxt = scenes[(idx + (1 if act == "cycle_next" else -1)) % len(scenes)]
+                    GLib.idle_add(lambda s=nxt: (self.set_scene(s), False)[1])
+                return {"ok": True, "handled": True, "surface": "hearth", "action": act}
             elif cmd == "reload":
                 GLib.idle_add(self._reload_from_disk)
             elif cmd == "quit":
                 GLib.idle_add(lambda: (self.quit(), False)[1])
+            return None
 
         def _focus_prompt(self) -> bool:
             if self.prompt_entry is not None:
