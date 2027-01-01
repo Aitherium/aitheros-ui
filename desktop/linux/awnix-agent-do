@@ -983,8 +983,35 @@ def _run_ui(ctx: Dict[str, str]) -> int:
         btn_go.connect("clicked", lambda *_: _dispatch(entry.get_text()))
         entry.connect("activate", lambda *_: _dispatch(entry.get_text()))
 
+        def _release_ado_kb() -> None:
+            try:
+                win.set_focus(None)
+            except Exception:
+                pass
+            if ls is not None and ls.is_supported():
+                try:
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.NONE)
+                except Exception:
+                    pass
+
+        def _arm_ado_kb(*_a: Any) -> None:
+            if ls is not None and ls.is_supported():
+                try:
+                    ls.set_keyboard_mode(win, ls.KeyboardMode.ON_DEMAND)
+                except Exception:
+                    pass
+
+        ado_entry_click = Gtk.GestureClick.new()
+        ado_entry_click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        ado_entry_click.connect("pressed", lambda *_: (_arm_ado_kb(), entry.grab_focus()))
+        entry.add_controller(ado_entry_click)
+
+        ado_mot = Gtk.EventControllerMotion.new()
+        ado_mot.connect("leave", lambda *_: _release_ado_kb())
+        win.add_controller(ado_mot)
+
         kc = Gtk.EventControllerKey.new()
-        kc.connect("key-pressed", lambda _c, keyval, _kc, _st: (a.quit(), True)[1] if keyval == Gdk.KEY_Escape else False)
+        kc.connect("key-pressed", lambda _c, keyval, _kc, _st: (_release_ado_kb(), a.quit(), True)[2] if keyval == Gdk.KEY_Escape else False)
         win.add_controller(kc)
 
         win.set_child(card)

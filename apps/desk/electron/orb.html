@@ -1458,9 +1458,28 @@
       return clock;
     }
     window.__swarmClockOffset = () => { advance(); return clock - Date.now(); }; // a test seam: where the orbit is vs the wall clock
+    let lastLayoutReport = "";
+    let lastLayoutReportAt = 0;
+    function reportSwarmLayout(force = false) {
+      if (!api || typeof api.swarmLayout !== "function") return;
+      const nowWall = Date.now();
+      if (!force && nowWall - lastLayoutReportAt < 220) return;
+      const w = Math.max(1, Math.round(window.innerWidth || 0));
+      const h = Math.max(1, Math.round(window.innerHeight || 0));
+      const pts = mates.map((m) => ({
+        x: Math.round(Number(m.x) || 0),
+        y: Math.round(Number(m.y) || 0),
+        r: Math.max(10, Math.round(((m.slot && m.slot.hit) || 24) / 2)),
+      }));
+      const sig = `${w}x${h}|${pts.map((p) => `${Math.round(p.x / 3)},${Math.round(p.y / 3)},${p.r}`).join(";")}`;
+      if (!force && sig === lastLayoutReport) return;
+      lastLayoutReport = sig;
+      lastLayoutReportAt = nowWall;
+      void api.swarmLayout({ w, h, mates: pts });
+    }
     function place() {
       frame = 0;
-      if (!mates.length) return;
+      if (!mates.length) { reportSwarmLayout(true); return; }
       const now = advance();
       mates.forEach((m, i) => {
         const o = spot(m, i, now);
@@ -1468,6 +1487,7 @@
         m.x = o.x;
         m.y = o.y;
       });
+      reportSwarmLayout(false);
       // The fairy orbited out from under a still pointer: no mousemove comes, so
       // let go here, or the tip stays up and the window keeps the clicks.
       if (!dragging && hotMate && mateAt(lastClient.x, lastClient.y) !== hotMate) {
@@ -1573,13 +1593,24 @@
       api.swarmDrag("end", d.m.agent, "swarm");
       void reason;
     }
+    function mateForEvent(e) {
+      if (hotMate) return hotMate;
+      if (!e || typeof e.clientX !== "number" || typeof e.clientY !== "number") return null;
+      const m = mateAt(e.clientX - window.innerWidth / 2, e.clientY - window.innerHeight / 2);
+      if (m) {
+        hotMate = m;
+        m.el.classList.add("hot");
+      }
+      return m;
+    }
     window.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || !hotMate) return;
+      const m = e.button === 0 ? mateForEvent(e) : null;
+      if (e.button !== 0 || !m) return;
       e.preventDefault();
       // Capture immediately on press so fast pointer travel past the 22px fairy body never drops the drag.
       setInside(true);
       try { document.body.setPointerCapture(e.pointerId); } catch { /* capture is a nicety */ }
-      press = { m: hotMate, x: e.screenX, y: e.screenY, pointerId: e.pointerId };
+      press = { m, x: e.screenX, y: e.screenY, pointerId: e.pointerId };
     });
     window.addEventListener("pointerup", () => endDrag("up"));
     window.addEventListener("mouseup", () => endDrag("mouseup"));
@@ -1653,16 +1684,18 @@
     // LEFT click on a companion SELECTS it (an outline; push-to-talk goes to it) and, when it
     // carries a card, opens its newest one -- pinned until closed or another click. A double
     // click opens a chat with THAT agent.
-    window.addEventListener("click", () => {
+    window.addEventListener("click", (e) => {
       dwell.off();
       if (Date.now() - droppedAt < 400) return; // the release of a drag is not a click
+      mateForEvent(e);
       if (!hotMate) return;
       // The counted bead (fairy-cluster.cjs): the whole waiting list, never a selection.
       if (hotMate.agent === "more") { if (api.chatAgent) api.chatAgent("more"); return; }
       api.select(hotMate.agent);
       if (hotMate.id) api.openCard(hotMate.id, hotMate.agent);
     });
-    window.addEventListener("dblclick", () => {
+    window.addEventListener("dblclick", (e) => {
+      mateForEvent(e);
       if (hotMate && hotMate.agent && api.chatAgent) api.chatAgent(hotMate.agent);
     });
     // RIGHT click on a companion: its menu (chat, grow, mute, pin, hide, open session, and its
@@ -1670,6 +1703,7 @@
     window.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       dwell.off();
+      mateForEvent(e);
       if (hotMate && api.fairyMenu) api.fairyMenu(hotMate.id, hotMate.agent);
     });
     if (api.onPanel) api.onPanel((p) => { panelOpen = Boolean(p && p.open); if (panelOpen) dwell.off(); });
