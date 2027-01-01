@@ -328,6 +328,7 @@ const sharedModelRouter = require("./model-router.cjs").createModelRouter();
 const sharedEdgeSwarmClient = require("./edge-swarm-client.cjs").createEdgeSwarmClient({
   getRoutingMode: () => sharedModelRouter.getSnapshot().routing_mode,
 });
+const sharedFairySre = require("./fairy-sre.cjs").createFairySre();
 let sharedQuotaClient = null;
 function getUnifiedQuotaClient() {
   if (!sharedQuotaClient) {
@@ -12062,6 +12063,7 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
       quotaHandler: (opts) => getUnifiedQuotaClient().getStatus(opts || {}),
       edgeHandler: (op, opts) => (op === "triage" ? sharedEdgeSwarmClient.runEdgeTriage(opts || {}) : sharedEdgeSwarmClient.getEdgeStatus()),
       microSwarmHandler: (op, opts) => (op === "dispatch" ? sharedEdgeSwarmClient.dispatchSwarm(opts || {}) : sharedEdgeSwarmClient.getSwarmTelemetry()),
+      sreHandler: (op, opts) => (op === "self-heal" ? sharedFairySre.runSelfHeal(opts || {}) : sharedFairySre.getStatus(opts || {})),
       // The registry over loopback: what `awsh /desk` and `adk desk` list and run.
       // The browser overlay (AitherConnect) -> the same engine as the desk pop-up.
       assistHandler: (req) => assistMain().bridge(req),
