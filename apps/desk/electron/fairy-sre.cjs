@@ -155,9 +155,25 @@ function badgeForSeverity(sev) {
   }
 }
 
+const SELF_HEAL_ACTION_ALIASES = Object.freeze({
+  service_restart: "awsvc_restart",
+  cert_sync: "awcert_sync",
+  storage_sweep: "auto",
+  triage_logs: "auto",
+  drift_converge: "awpatch_apply",
+  aitherzero_preflight: "aitherzero_script",
+});
+
+function normalizeSelfHealAction(raw) {
+  const clean = String(raw || "").trim();
+  return SELF_HEAL_ACTION_ALIASES[clean] || clean;
+}
+
 function buildPillActions({
   action,
   target = "",
+  service = "",
+  scriptNumber = "",
   params = undefined,
   consoleUrl = DEFAULT_CONSOLE_URL,
   includeSelfHeal = true,
@@ -165,6 +181,7 @@ function buildPillActions({
 }) {
   const actions = [];
   if (includeSelfHeal && action) {
+    const canonicalAction = normalizeSelfHealAction(action);
     actions.push({
       id: "self-heal-dry-run",
       label: "Self-Heal (Dry-Run)",
@@ -172,8 +189,10 @@ function buildPillActions({
       method: "POST",
       endpoint: "/sre/self-heal",
       payload: {
-        action,
+        action: canonicalAction,
         ...(target ? { target } : {}),
+        ...(service ? { service } : {}),
+        ...(scriptNumber ? { script_number: scriptNumber } : {}),
         ...(params && typeof params === "object" ? { params } : {}),
         apply: false,
         dry_run: true,
@@ -253,8 +272,9 @@ function translateSreStatusToPills(payload, {
         detail: reason,
         target: name,
         actions: buildPillActions({
-          action: "service_restart",
+          action: "awsvc_restart",
           target: name,
+          service: name,
           consoleUrl,
           requiresProdApproval: isProdTarget(name),
         }),
@@ -276,8 +296,9 @@ function translateSreStatusToPills(payload, {
         detail: `OOM kill detected (${cgName})`,
         target: cgName,
         actions: buildPillActions({
-          action: "service_restart",
+          action: "awsvc_restart",
           target: cgName,
+          service: cgName,
           consoleUrl,
           requiresProdApproval: isProdTarget(cgName),
         }),
@@ -298,8 +319,9 @@ function translateSreStatusToPills(payload, {
         detail: String(unit?.sub_state || unit?.state || "failed"),
         target: name,
         actions: buildPillActions({
-          action: "service_restart",
+          action: "awsvc_restart",
           target: name,
+          service: name,
           consoleUrl,
           requiresProdApproval: isProdTarget(name),
         }),
@@ -343,7 +365,7 @@ function translateSreStatusToPills(payload, {
         detail,
         target,
         actions: buildPillActions({
-          action: "cert_sync",
+          action: "awcert_sync",
           target,
           consoleUrl,
           requiresProdApproval: isProdTarget(target),
@@ -351,9 +373,10 @@ function translateSreStatusToPills(payload, {
       });
     }
     const counts = cert.counts && typeof cert.counts === "object" ? cert.counts : null;
-    if (seenCert.size === 0 && counts) {
-      const exp = Number(counts.expired || 0);
-      const warn = Number(counts.expiring || counts.warning || 0);
+    const expiringSoonCount = typeof cert.expiring_soon === "number" ? Number(cert.expiring_soon) : 0;
+    if (seenCert.size === 0 && (counts || expiringSoonCount > 0)) {
+      const exp = Number((counts && counts.expired) || 0);
+      const warn = Number((counts && (counts.expiring || counts.warning)) || expiringSoonCount || 0);
       if (exp > 0 || warn > 0) {
         const sev = exp > 0 ? "critical" : "high";
         pills.push({
@@ -366,15 +389,16 @@ function translateSreStatusToPills(payload, {
           title: exp > 0 ? `${exp} expired cert(s)` : `${warn} expiring cert(s)`,
           detail: `expired=${exp}, expiring=${warn}`,
           target: "certs",
-          actions: buildPillActions({ action: "cert_sync", target: "certs", consoleUrl }),
+          actions: buildPillActions({ action: "awcert_sync", target: "certs", consoleUrl }),
         });
       }
     }
   }
 
-  // 3. awstorage — low disk headroom / under floor
+  // 3. awstorage — low disk headroom / under floor (supports nested `disk` from /ops/sre/status)
   const storage = pickSection(payload, "awstorage", "storage", "disk");
   if (storage) {
+    const diskObj = storage.disk && typeof storage.disk === "object" ? storage.disk : null;
     const lowVolumes = [];
     if (Array.isArray(storage.low_volumes)) lowVolumes.push(...storage.low_volumes);
     if (Array.isArray(storage.alerts)) lowVolumes.push(...storage.alerts);
@@ -409,12 +433,18 @@ function translateSreStatusToPills(payload, {
           title: `Low disk headroom: ${mount}`,
           detail,
           target: mount,
-          actions: buildPillActions({ action: "storage_sweep", target: mount, consoleUrl }),
+          actions: buildPillActions({ action: "auto", target: mount, consoleUrl }),
         });
       }
-    } else if (storage.ok === false || storage.low_headroom === true || storage.under_floor === true) {
-      const mount = String(storage.path || storage.mount || "/");
-      const pct = storage.free_percent != null ? Number(storage.free_percent) : null;
+    } else if (
+      storage.ok === false
+      || storage.low_headroom === true
+      || storage.under_floor === true
+      || (diskObj && diskObj.ok === false)
+    ) {
+      const src = diskObj || storage;
+      const mount = String(src.path || src.mount || storage.path || storage.mount || "/");
+      const pct = src.free_percent != null ? Number(src.free_percent) : null;
       const sev = pct !== null && pct < 5 ? "critical" : "high";
       pills.push({
         id: `sre:awstorage:${mount}`,
@@ -426,7 +456,7 @@ function translateSreStatusToPills(payload, {
         title: `Low disk headroom: ${mount}`,
         detail: pct !== null ? `${pct.toFixed(1)}% free remaining` : "Below configured free-space floor",
         target: mount,
-        actions: buildPillActions({ action: "storage_sweep", target: mount, consoleUrl }),
+        actions: buildPillActions({ action: "auto", target: mount, consoleUrl }),
       });
     }
   }
@@ -462,29 +492,33 @@ function translateSreStatusToPills(payload, {
   if (drift) {
     const critCount = Number(drift.critical_count ?? drift.counts?.critical ?? 0);
     const highCount = Number(drift.high_count ?? drift.counts?.high ?? 0);
+    const driftScore = Number(drift.drift_score ?? 0);
     const items = Array.isArray(drift.items) ? drift.items : (Array.isArray(drift.drifts) ? drift.drifts : []);
     const critItems = items.filter((i) => String(i?.severity || "").toLowerCase() === "critical");
     const highItems = items.filter((i) => String(i?.severity || "").toLowerCase() === "high");
     const totalCrit = critCount || critItems.length;
     const totalHigh = highCount || highItems.length;
-    if (totalCrit > 0 || totalHigh > 0 || drift.reimage_recommended === true) {
-      const sev = totalCrit > 0 || drift.reimage_recommended ? "critical" : "high";
+    const driftStatus = String(drift.status || "").toLowerCase();
+    if (totalCrit > 0 || totalHigh > 0 || drift.reimage_recommended === true || driftScore > 0 || driftStatus === "degraded" || driftStatus === "critical") {
+      const sev = (totalCrit > 0 || drift.reimage_recommended || driftStatus === "critical" || driftScore >= 50) ? "critical" : "high";
       const lead = critItems[0] || highItems[0];
       const target = String(lead?.target || lead?.path || "host-posture");
       pills.push({
         id: `sre:awdrift:${sev}`,
-        dedupeKey: `awdrift:${sev}:${totalCrit}:${totalHigh}`,
+        dedupeKey: `awdrift:${sev}:${totalCrit}:${totalHigh}:${driftScore}`,
         domain: "awdrift",
         kind: "config_drift",
         severity: sev,
         badge: badgeForSeverity(sev),
-        title: totalCrit > 0 ? `Critical config drift (${totalCrit})` : `Config drift (${totalHigh} high)`,
+        title: totalCrit > 0
+          ? `Critical config drift (${totalCrit})`
+          : (totalHigh > 0 ? `Config drift (${totalHigh} high)` : `Host posture drift (score ${driftScore})`),
         detail: drift.reimage_recommended
           ? "Drift exceeds threshold — awboot reimage recommended"
-          : String(lead?.message || lead?.detail || `Target: ${target}`),
+          : String(lead?.message || lead?.detail || drift.summary || `Target: ${target}`),
         target,
         actions: buildPillActions({
-          action: "drift_converge",
+          action: "awpatch_apply",
           target,
           consoleUrl,
           requiresProdApproval: isProdTarget(target),
@@ -517,19 +551,26 @@ function translateSreStatusToPills(payload, {
     }
   }
 
-  // 7. pwsh 7 & AitherZero readiness
-  const az = pickSection(payload, "aitherzero", "pwsh", "pwsh7", "automation");
+  // 7. pwsh 7 & AitherZero readiness (`bricks.aitherzero_pwsh` on /ops/sre/status)
+  const az = pickSection(payload, "aitherzero_pwsh", "aitherzero", "pwsh", "pwsh7", "automation");
   let readiness = null;
   if (az) {
-    const pwshAvail = Boolean(az.pwsh_available ?? az.pwsh7_available ?? az.pwsh_ok ?? az.available);
+    const pwshAvail = Boolean(az.pwsh7_available ?? az.pwsh_available ?? az.pwsh_ok ?? az.available);
     const pwshVersion = String(az.pwsh_version || az.version || "");
-    const scriptCount = Number(az.scripts_count ?? (Array.isArray(az.scripts) ? az.scripts.length : 0));
-    const azReady = Boolean(az.ready ?? (pwshAvail && (az.aitherzero_available !== false)));
+    const scriptCount = Number(az.script_count ?? az.scripts_count ?? (Array.isArray(az.scripts) ? az.scripts.length : 0));
+    const playbookCount = Number(az.playbook_count ?? (Array.isArray(az.playbooks) ? az.playbooks.length : 0));
+    const azRoot = String(az.aitherzero_root || "");
+    const azReady = Boolean(
+      az.ready ?? (pwshAvail && (az.aitherzero_available !== false) && String(az.status || "").toLowerCase() !== "degraded"),
+    );
     readiness = {
       pwsh_available: pwshAvail,
       pwsh_version: pwshVersion,
       aitherzero_ready: azReady,
+      aitherzero_root: azRoot,
       scripts_count: scriptCount,
+      script_count: scriptCount,
+      playbook_count: playbookCount,
     };
     if (!pwshAvail || !azReady) {
       pills.push({
@@ -542,10 +583,10 @@ function translateSreStatusToPills(payload, {
         title: !pwshAvail ? "pwsh 7 not detected" : "AitherZero playbooks not ready",
         detail: !pwshAvail
           ? "Install PowerShell 7+ to enable AitherZero self-maintenance playbooks"
-          : `pwsh ${pwshVersion || "7+"} found; AitherZero root unconfigured`,
+          : String(az.summary || `pwsh ${pwshVersion || "7+"} found; AitherZero root unconfigured`),
         target: "aitherzero",
         actions: buildPillActions({
-          action: "aitherzero_preflight",
+          action: "aitherzero_script",
           target: "aitherzero",
           consoleUrl,
           includeSelfHeal: false,
@@ -554,19 +595,50 @@ function translateSreStatusToPills(payload, {
     } else {
       pills.push({
         id: "sre:aitherzero:ready",
-        dedupeKey: `aitherzero:ready:${pwshVersion}:${scriptCount}`,
+        dedupeKey: `aitherzero:ready:${pwshVersion}:${scriptCount}:${playbookCount}`,
         domain: "aitherzero",
         kind: "automation_readiness",
         severity: "info",
         badge: "OK",
         title: `AitherZero ready (pwsh ${pwshVersion || "7+"})`,
-        detail: `${scriptCount} playbook(s) available for dry-run preflight`,
+        detail: `${scriptCount} script(s)${playbookCount ? `, ${playbookCount} playbook(s)` : ""} available for dry-run preflight`,
         target: "aitherzero",
         actions: buildPillActions({
-          action: "aitherzero_preflight",
-          target: "aitherzero",
+          action: "auto",
+          target: "local",
           consoleUrl,
           includeSelfHeal: true,
+        }),
+      });
+    }
+  }
+
+  // 8. Top-level /ops/sre/status anomalies array (ingest any not already represented by a brick pill)
+  if (Array.isArray(payload.anomalies)) {
+    const representedDomains = new Set(pills.filter((p) => (SEVERITY_RANK[p.severity] ?? 0) >= SEVERITY_RANK.medium).map((p) => p.domain));
+    for (const rawAnom of payload.anomalies) {
+      if (!rawAnom || typeof rawAnom !== "object") continue;
+      const src = String(rawAnom.source || rawAnom.domain || "sre").trim().toLowerCase();
+      if (representedDomains.has(src)) continue;
+      const rawSev = String(rawAnom.severity || "warning").trim().toLowerCase();
+      const sev = rawSev === "critical" ? "critical" : (rawSev === "high" ? "high" : (rawSev === "warning" ? "medium" : "low"));
+      const aid = String(rawAnom.id || `${src}:${String(rawAnom.title || "anomaly").slice(0, 32)}`);
+      const recAction = normalizeSelfHealAction(rawAnom.recommended_action || "auto");
+      pills.push({
+        id: `sre:anomaly:${aid}`,
+        dedupeKey: `anomaly:${aid}:${sev}`,
+        domain: src,
+        kind: "sre_anomaly",
+        severity: sev,
+        badge: badgeForSeverity(sev),
+        title: String(rawAnom.title || `SRE ${sev}: ${src}`),
+        detail: String(rawAnom.detail || ""),
+        target: String(rawAnom.target || "local"),
+        actions: buildPillActions({
+          action: recAction || "auto",
+          target: String(rawAnom.target || "local"),
+          consoleUrl,
+          requiresProdApproval: isProdTarget(rawAnom.target || ""),
         }),
       });
     }
@@ -824,9 +896,13 @@ function createFairySre({
     }
 
     const forwardBody = {
-      action,
+      action: normalizeSelfHealAction(action),
       ...(req.target != null ? { target: String(req.target) } : {}),
       ...(Array.isArray(req.targets) ? { targets: req.targets.map((t) => String(t)) } : {}),
+      ...(req.service != null ? { service: String(req.service) } : {}),
+      ...(req.script_number != null ? { script_number: String(req.script_number) } : {}),
+      ...(req.patch_driver != null ? { patch_driver: String(req.patch_driver) } : {}),
+      ...(req.patch_spec && typeof req.patch_spec === "object" ? { patch_spec: req.patch_spec } : {}),
       ...(req.params && typeof req.params === "object" ? { params: req.params } : {}),
       apply,
       dry_run: !apply,

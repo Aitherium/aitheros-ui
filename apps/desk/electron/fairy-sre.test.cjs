@@ -119,11 +119,63 @@ test("translateSreStatusToPills maps awsvc, awcert, awstorage, awlog, awdrift, a
   const dryAction = crashPill.actions.find((a) => a.id === "self-heal-dry-run");
   assert.ok(dryAction);
   assert.equal(dryAction.endpoint, "/sre/self-heal");
+  assert.equal(dryAction.payload.action, "awsvc_restart");
+  assert.equal(dryAction.payload.service, "aither-worker.service");
   assert.equal(dryAction.payload.apply, false);
   assert.equal(dryAction.payload.dry_run, true);
   const inspectAction = crashPill.actions.find((a) => a.id === "inspect-sre-console");
   assert.ok(inspectAction);
   assert.equal(inspectAction.command, "app.sre");
+});
+
+test("translateSreStatusToPills consumes exact live /ops/sre/status schema (bricks.aitherzero_pwsh, storage.disk, top-level anomalies)", async () => {
+  const liveSchemaPayload = {
+    ok: true,
+    status: "critical",
+    checked_at: "2027-01-01T12:41:00Z",
+    host: "awnix0",
+    platform: "linux",
+    bricks: {
+      awsvc: { installed: true, version: "0.1.0", status: "degraded", summary: "1 crash-loop", crash_loops: [{ name: "aither-api.service", restart_count: 4 }], oom_cgroups: [] },
+      awstorage: { installed: true, version: "0.10.7", status: "critical", summary: "low disk", disk: { ok: false, path: "/var", total_bytes: 100e9, used_bytes: 97e9, free_bytes: 3e9, free_percent: 3.0 } },
+      awcert: { installed: true, version: "0.1.0", status: "degraded", summary: "2 expiring", expiring_soon: 2 },
+      awdrift: { installed: true, version: "0.1.0", status: "degraded", summary: "drift detected", drift_score: 60 },
+      awpatch: { installed: true, version: "0.2.0", status: "ok", drivers: ["microsec-rules", "config-dropin", "os-pkg", "container-oci", "binary-wheel"], summary: "5 drivers" },
+      aitherzero_pwsh: { installed: true, pwsh7_available: true, pwsh_version: "7.4.6", aitherzero_root: "/opt/aitherzero", script_count: 18, playbook_count: 4, status: "ok", summary: "ready" },
+    },
+    anomalies: [
+      { id: "net-01", source: "awnetdiag", severity: "warning", title: "DNS split horizon", detail: "Internal resolver mismatch", recommended_action: "auto" },
+    ],
+    summary: "Multiple local anomalies",
+    last_receipt: null,
+  };
+
+  const { pills, readiness, overall } = translateSreStatusToPills(liveSchemaPayload);
+  assert.equal(overall, "critical");
+  assert.equal(readiness.pwsh_available, true);
+  assert.equal(readiness.pwsh_version, "7.4.6");
+  assert.equal(readiness.script_count, 18);
+  assert.equal(readiness.playbook_count, 4);
+  assert.equal(readiness.aitherzero_root, "/opt/aitherzero");
+
+  assert.ok(pills.some((p) => p.domain === "awstorage" && p.severity === "critical" && p.target === "/var"));
+  assert.ok(pills.some((p) => p.domain === "awcert" && p.severity === "high"));
+  assert.ok(pills.some((p) => p.domain === "awdrift" && p.severity === "critical"));
+  assert.ok(pills.some((p) => p.domain === "awnetdiag" && p.id === "sre:anomaly:net-01"));
+  assert.ok(pills.some((p) => p.domain === "aitherzero" && p.badge === "OK"));
+
+  // Verify self-heal forwards canonical action + service + script_number
+  const sent = [];
+  const sre = createFairySre({
+    readToken: () => "tok",
+    fetchImpl: async (_url, init) => {
+      sent.push(JSON.parse(init.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true, status: "dry_run" }) };
+    },
+  });
+  await sre.runSelfHeal({ action: "service_restart", service: "aither-api.service", target: "local" });
+  assert.equal(sent[0].action, "awsvc_restart");
+  assert.equal(sent[0].service, "aither-api.service");
 });
 
 test("createFairySre degrades silently when offline (zero exceptions, zero popup/speech spam)", async () => {
