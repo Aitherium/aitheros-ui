@@ -3035,6 +3035,8 @@ fn is_sensitive_local_route(path: &str) -> bool {
         || path == "/cmd"
         || path == "/console/open"
         || path == "/decisions/show"
+        || path == "/events"
+        || path == "/speak"
         || path == "/os/control"
         || path == "/mcp"
         || path == "/api/awconnect/local-session"
@@ -3512,6 +3514,8 @@ fn is_fast_lane_route(method: &Method, path_only: &str) -> bool {
         (&Method::Get, "/health")
             | (&Method::Post, "/console/open")
             | (&Method::Post, "/decisions/show")
+            | (&Method::Post, "/events")
+            | (&Method::Post, "/speak")
             | (&Method::Get, "/api/debug/webview-metrics")
             | (&Method::Post, "/api/debug/webview-metrics")
             | (&Method::Get, "/api/awconnect/local-session")
@@ -3756,6 +3760,46 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                         200,
                         &json!({ "ok": true, "opened": "bubble", "pane": pane, "card": card_id }),
                     )
+                }
+                (Method::Post, "/events") => {
+                    let body = read_body_json(&mut req);
+                    let ev_type = body
+                        .get("type")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("nudge")
+                        .to_string();
+                    cp_clone.push_event("avatar_event", body.clone());
+                    json_resp(200, &json!({ "ok": true, "accepted": true, "type": ev_type }))
+                }
+                (Method::Post, "/speak") => {
+                    let body = read_body_json(&mut req);
+                    let text = body
+                        .get("text")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if text.is_empty() {
+                        json_resp(400, &json!({ "ok": false, "error": "text is required" }))
+                    } else {
+                        let voice_opt = body
+                            .get("voice")
+                            .or_else(|| body.get("agent"))
+                            .and_then(|x| x.as_str());
+                        let voice_hint = crate::avatar_stage::normalize_chatterbox_voice(voice_opt);
+                        let bus = cp_clone.clone();
+                        let audio_store = voice_audio_clone.clone();
+                        let spoken_text: String = text.chars().take(320).collect();
+                        std::thread::spawn(move || {
+                            let _ = crate::avatar_stage::synthesize_and_emit_voice(
+                                &spoken_text,
+                                Some(&voice_hint),
+                                &bus,
+                                &audio_store,
+                            );
+                        });
+                        json_resp(200, &json!({ "ok": true, "queued": true }))
+                    }
                 }
                 (Method::Post, p) if p.starts_with("/decisions/") && p.ends_with("/answer") => {
                     let id = p.trim_start_matches("/decisions/").trim_end_matches("/answer");
@@ -5675,6 +5719,20 @@ mod tests {
             cmds.iter().any(|c| c["cmd"] == "bubble.open" && c["arg"]["card"] == "d-test99"),
             "expected bubble.open command in control_plane queue, got {cmds:?}"
         );
+
+        // POST /events + POST /speak for escalate_decision_cards.py (_desk_nudge / _desk_speak)
+        let nudge: Value = ureq::post(&format!("{base}/events"))
+            .send_json(json!({ "type": "animation", "animation": "GREETING" }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(nudge["ok"], true);
+        let speak: Value = ureq::post(&format!("{base}/speak"))
+            .send_json(json!({ "text": "Test decision waiting." }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(speak["ok"], true);
         assert!(snap["decisions"].is_array());
         assert!(snap["servicesTotal"].as_u64().unwrap_or(0) >= 1);
 
