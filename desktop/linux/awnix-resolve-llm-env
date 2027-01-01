@@ -337,11 +337,77 @@ if [ "$LOCAL_OK" = "1" ] && [ -n "$LOCAL_MODEL" ]; then
   FAST_LLM_MODEL="${LOCAL_MODEL}"
 fi
 
-# Fast-fail embedding probe budgets so interactive voice turns NEVER stall 4s+ probing
-# offline/remote embedding services (and never mismatch existing 384-d local graph vectors).
-EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.6
+# Discover a live $0 local/mesh 1024-d embedding endpoint (MicroScheduler :8150 via
+# TLS-verified SAN hostname or local :8229 llama.cpp lane) so Crystal & adk.embeddings
+# never fall through to the metered cloud gateway. Honors LOCAL_ONLY_LOCK=1.
+probe_embed_base() {
+  python3 - "$LOCAL_ONLY_LOCK" "${AWNIX_SPARK_HOST:-}" "${AWNIX_EMBED_PROBE_URL:-}" << 'PY' 2>/dev/null || true
+import ssl, sys, urllib.request
+
+local_only = sys.argv[1] == "1"
+spark_host = (sys.argv[2] or "").strip()
+explicit = (sys.argv[3] or "").strip().rstrip("/")
+
+if explicit:
+    cands = [explicit[:-3] if explicit.endswith("/v1") else explicit]
+else:
+    cands = [
+        "https://127.0.0.1:8150",
+        "http://127.0.0.1:8229",
+    ]
+    if not local_only:
+        cands.extend([
+            "https://aitheros-microscheduler:8150",
+            "https://microscheduler.aithernet.local:8150",
+        ])
+        if spark_host:
+            cands.append(f"http://{spark_host}:8229")
+
+ctx = ssl._create_unverified_context()
+for base in cands:
+    for path in ("/health", "/v1/models"):
+        try:
+            req = urllib.request.Request(
+                f"{base}{path}",
+                headers={"User-Agent": "awnix-resolve-llm-env/2"},
+            )
+            with urllib.request.urlopen(
+                req,
+                timeout=0.8,
+                context=(ctx if base.startswith("https://") else None),
+            ) as r:
+                if 200 <= getattr(r, "status", 0) < 300:
+                    print(base)
+                    raise SystemExit(0)
+        except Exception:
+            continue
+PY
+}
+
+RESOLVED_EMBED_BASE=""
+if [ "${AWNIX_DISABLE_EMBED_PROBE:-0}" != "1" ]; then
+  RESOLVED_EMBED_BASE="$(probe_embed_base)"
+fi
+
+if [ -n "$RESOLVED_EMBED_BASE" ]; then
+  EMBED_LINES="ADK_EMBED_URL=${RESOLVED_EMBED_BASE}/v1
+AITHER_EMBEDDINGS_URL=${RESOLVED_EMBED_BASE}/v1
+AITHER_EMBED_PROBE_TIMEOUT=2.0
+AITHER_EMBED_PROBE_CONNECT_TIMEOUT=1.5
+AITHER_EMBED_PROBE_BUDGET=3.0"
+  case "$RESOLVED_EMBED_BASE" in
+    *:8150)
+      EMBED_LINES="${EMBED_LINES}
+AITHER_MICROSCHEDULER_URL=${RESOLVED_EMBED_BASE}"
+      ;;
+  esac
+else
+  # Fast-fail embedding probe budgets so interactive voice turns NEVER stall 4s+ probing
+  # offline/remote embedding services.
+  EMBED_LINES="AITHER_EMBED_PROBE_TIMEOUT=0.6
 AITHER_EMBED_PROBE_CONNECT_TIMEOUT=0.4
 AITHER_EMBED_PROBE_BUDGET=1.0"
+fi
 
 # Vision endpoint: LOCAL :10000 FIRST when resident mmproj is loaded, else AitherMesh Spark :8124
 VISION_LINES=""
