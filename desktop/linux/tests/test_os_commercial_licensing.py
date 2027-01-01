@@ -413,21 +413,74 @@ def test_forged_tampered_expired_revoked_unsigned_and_no_backdoor_bypasses(
     r_tp = atp.check_tier_entitlement("aitheros", home=h_tamp)
     assert r_tp["entitled"] is False and r_tp["license_state"] == "invalid"
 
-    # 4. Expired signed license -> rejected with license_state == "expired"
-    h_exp = tmp_path / "h_exp"
-    (h_exp / ".aither").mkdir(parents=True)
-    (h_exp / ".aither" / "license.json").write_text(
-        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "exp-1", "tier": "sovereign", "exp": int(now) - 60})),
+    # 4. Calendar 30-day grace period vs lapsed (>30d past exp)
+    # 4a. 1 minute past exp -> inside 30-day grace -> STILL entitled with grace_warning=True
+    h_grace1 = tmp_path / "h_grace1"
+    (h_grace1 / ".aither").mkdir(parents=True)
+    exp_1m = int(now) - 60
+    (h_grace1 / ".aither" / "license.json").write_text(
+        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "grace-1m", "tier": "sovereign", "exp": exp_1m})),
         encoding="utf-8",
     )
-    r_ex = atp.check_tier_entitlement("aitheros", home=h_exp, now=now)
-    assert r_ex["entitled"] is False and r_ex["license_state"] == "expired"
+    r_g1 = atp.check_tier_entitlement("aitheros", home=h_grace1, now=now)
+    assert r_g1["ok"] is True
+    assert r_g1["entitled"] is True
+    assert r_g1["license_state"] == "grace"
+    assert r_g1["grace_active"] is True
+    assert r_g1["grace_warning"] is True
+    assert r_g1["grace_days_remaining"] == 30
+    assert r_g1["grace_until_ts"] == exp_1m + 30 * 86400
+    assert isinstance(r_g1["grace_until"], str) and r_g1["grace_until"].endswith("Z")
+    assert "grace period" in r_g1["grace_message"].lower()
 
-    # 5. Revoked signed license (payload revoked=True) -> rejected with license_state == "revoked"
+    # 4b. 15 days past exp -> mid-grace -> STILL entitled with 15 days remaining
+    exp_15d = int(now) - (15 * 86400)
+    (h_grace1 / ".aither" / "license.json").write_text(
+        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "grace-15d", "tier": "professional", "exp": exp_15d})),
+        encoding="utf-8",
+    )
+    r_g15 = atp.check_tier_entitlement("uprizeos", home=h_grace1, now=now)
+    assert r_g15["ok"] is True and r_g15["entitled"] is True
+    assert r_g15["license_state"] == "grace"
+    assert r_g15["grace_active"] is True
+    assert r_g15["grace_days_remaining"] == 15
+    assert r_g15["grace_warning"] is True
+    # Still enforces monotonic tier ceiling even during grace!
+    r_g15_f = atp.check_tier_entitlement("fairies", home=h_grace1, now=now)
+    assert r_g15_f["entitled"] is False and r_g15_f["license_state"] == "insufficient_tier"
+
+    # 4c. Past 30-day grace (30d + 60s past exp) -> LAPSED -> fail closed (HTTP 402 back to Free HomeOS)
+    h_lapsed = tmp_path / "h_lapsed"
+    (h_lapsed / ".aither").mkdir(parents=True)
+    exp_lapsed = int(now) - (30 * 86400) - 60
+    (h_lapsed / ".aither" / "license.json").write_text(
+        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "lapsed-1", "tier": "sovereign", "exp": exp_lapsed})),
+        encoding="utf-8",
+    )
+    r_lap = atp.check_tier_entitlement("aitheros", home=h_lapsed, now=now)
+    assert r_lap["ok"] is False
+    assert r_lap["entitled"] is False
+    assert r_lap["entitlement_required"] is True
+    assert r_lap["http_status"] == 402
+    assert r_lap["license_state"] == "lapsed"
+    assert r_lap["grace_active"] is False
+    assert r_lap["grace_warning"] is False
+    assert r_lap["grace_until"] is None
+    assert r_lap["grace_until_ts"] is None
+    assert r_lap["grace_days_remaining"] == 0
+    assert r_lap["grace_message"] == ""
+    # HomeOS remains ALWAYS unlocked after lapse!
+    assert atp.check_tier_entitlement("homeos", home=h_lapsed, now=now)["entitled"] is True
+
+    # Desktop lineage alignment (#372): all 4 graphical tiers stay on awnix-homeos:stable (never cross-rebase to headless EL9)
+    for k in ("homeos", "hearth", "aitheros", "uprizeos", "fairies"):
+        assert atp.DEFAULT_UPGRADE_IMAGES[k] == "ghcr.io/aitherium/awnix-homeos:stable"
+
+    # 5. Revoked signed license (payload revoked=True) -> NEVER receives grace; rejected immediately with "revoked"
     h_rev = tmp_path / "h_rev"
     (h_rev / ".aither").mkdir(parents=True)
     (h_rev / ".aither" / "license.json").write_text(
-        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "rev-1", "tier": "sovereign", "revoked": True, "exp": int(now) + 3600})),
+        json.dumps(_sign_adk_json(trusted_priv, {"lic_id": "rev-1", "tier": "sovereign", "revoked": True, "exp": int(now) - 60})),
         encoding="utf-8",
     )
     r_rv = atp.check_tier_entitlement("aitheros", home=h_rev, now=now)
@@ -598,6 +651,34 @@ def test_hearth_47942_402_and_aither_desktop_cli_exit_2_gates(
         c_402_up, d_402_up = _http_req(srv.port, "POST", "/api/tier/upgrade", body={"target": "uprizeos", "sync_packs": False, "rebase_os": False})
         assert c_402_up == 402 and d_402_up["entitlement_required"] is True and d_402_up["license_state"] == "insufficient_tier"
 
+        # Replace with a license 10 days past exp (inside 30-day calendar grace) -> HTTP 200 with grace_warning!
+        (home / ".aither" / "license.json").write_text(
+            json.dumps(_sign_adk_json(priv, {"lic_id": "pro-grace", "tier": "professional", "exp": int(time.time()) - (10 * 86400)})),
+            encoding="utf-8",
+        )
+        c_gr_cap, d_gr_cap = _http_req(srv.port, "GET", "/api/tier/upgrade")
+        assert c_gr_cap == 200 and d_gr_cap["license"]["license_state"] == "grace"
+        assert d_gr_cap["license"]["grace_warning"] is True
+        assert 19 <= int(d_gr_cap["license"]["grace_days_remaining"]) <= 21
+        c_gr_up, d_gr_up = _http_req(srv.port, "POST", "/api/tier/upgrade", body={"target": "uprizeos", "sync_packs": False, "rebase_os": False})
+        assert c_gr_up == 200 and d_gr_up["ok"] is True and d_gr_up["license_state"] == "grace" and d_gr_up["grace_warning"] is True
+
+        # Replace with a license 31 days past exp (lapsed) -> HTTP 402 back to Free HomeOS, while rollback stays 200!
+        (home / ".aither" / "license.json").write_text(
+            json.dumps(_sign_adk_json(priv, {"lic_id": "pro-lapsed", "tier": "professional", "exp": int(time.time()) - (31 * 86400)})),
+            encoding="utf-8",
+        )
+        c_lap_up, d_lap_up = _http_req(srv.port, "POST", "/api/tier/upgrade", body={"target": "aitheros", "sync_packs": False, "rebase_os": False})
+        assert c_lap_up == 402 and d_lap_up["entitlement_required"] is True and d_lap_up["license_state"] == "lapsed"
+        c_lap_home, d_lap_home = _http_req(srv.port, "POST", "/api/tier/rollback", body={"switch_shell": False})
+        assert c_lap_home == 200 and d_lap_home["ok"] is True and d_lap_home["active_tier"] == "hearth"
+
+        # Restore active standard license for CLI check
+        (home / ".aither" / "license.json").write_text(
+            json.dumps(_sign_adk_json(priv, {"lic_id": "std-live", "tier": "standard", "exp": int(time.time()) + 3600})),
+            encoding="utf-8",
+        )
+
         # CLI upgrade-tier aitheros also now succeeds with exit 0 while uprizeos still exits 2!
         p_ok = subprocess.run(
             [sys.executable, str(AITHER_DESKTOP_BIN), "upgrade-tier", "aitheros", "--no-rebase", "--no-packs", "--no-open"],
@@ -681,8 +762,14 @@ def test_hearth_and_oobe_commercial_pricing_ui_and_hygiene(tmp_path: Path) -> No
         "status === 402",
         "entitlement_required",
         "adk login",
+        "30-Day Calendar Grace Period Active",
+        "Renew on AitherShop",
+        "source-available",
     ):
         assert needle in hearth_js, f"Missing expected licensing UI text in hearth.js: {needle}"
+    assert "no login wall" not in hearth_js.lower()
+    assert "no login wall" not in oobe_js.lower()
+    assert "source-available" in oobe_js.lower()
 
     # Pure HomeOS OOBE commercial pricing + strict zero-innerHTML safety
     for needle in (

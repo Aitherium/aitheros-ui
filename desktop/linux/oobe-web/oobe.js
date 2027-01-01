@@ -779,7 +779,7 @@
           }),
           el("span", {
             className: "homeos-pricing-meta",
-            text: "Monthly or Outright: AitherOS $29/mo · $249 outright · UprizeOS $99/mo · $999 outright (unlimited seats/node) · FAIRIES $499/mo · $2,999 outright · 100% step-up credit · Zero bricking.",
+            text: "Source-available HomeOS is $0 Free Forever. Monthly (30-day grace) or Outright: AitherOS $29/mo · $249 outright · UprizeOS $99/mo · $999 outright (unlimited seats/node) · FAIRIES $499/mo · $2,999 outright · 100% step-up credit · Zero bricking.",
           })
         ),
         el("button", {

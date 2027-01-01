@@ -20,6 +20,7 @@ import base64
 import copy
 import datetime as _dt
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -39,6 +40,13 @@ DEFAULT_APPLIANCE_LICENSE_PATH: Path = Path("/etc/aither/appliance.lic")
 
 AITHERSHOP_URL: str = "https://aitherium.com/shop"
 DEFAULT_SIGNIN_CMD: str = "adk login"
+
+# Calendar-based 30-day grace period after license `exp` (APPLIANCE-LICENSING-SPEC.md + license-lifecycle.json).
+# Active within [exp, exp + 30d] with non-blocking renewal warning (`license_state="grace"`).
+# Past exp + 30d -> fail-closed `license_state="lapsed"` stepping cleanly back to Free HomeOS (zero bricking).
+# Revoked or invalid/tampered licenses NEVER receive grace.
+GRACE_PERIOD_DAYS: int = 30
+GRACE_PERIOD_SECONDS: int = GRACE_PERIOD_DAYS * 86400
 
 # Published Ed25519 verification roots (public keys ONLY — ZERO signing keys or signing code).
 # 1. /usr/share/aither/license-pubkey.pem is always loaded first as the immutable OS root.
@@ -129,7 +137,7 @@ TIER_PRICING: Dict[str, Dict[str, Any]] = {
         "zero_bricking": True,
         "monthly_label": "$0 Free Forever",
         "outright_label": "$0 Free Forever",
-        "outright_note": "Free forever · zero account required · always unlocked",
+        "outright_note": "Free forever · source-available · zero account required · always unlocked",
         "monthly_sku": "",
         "outright_sku": "",
         "checkout_url": "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
@@ -199,12 +207,16 @@ TIER_PRICING: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Graphical Fedora 42 desktop lineage: all 4 desktop shells (HomeOS, AitherOS, UprizeOS, FAIRIES)
+# live inside the signed `ghcr.io/aitherium/awnix-homeos:stable` graphical desktop image so tier
+# unlocks happen instantaneously in-place without cross-rebasing onto headless EL9 server images.
+# Explicit /etc/awnix/edition.json `upgrade_images` maps (e.g. EL9 headless servers) are still honored.
 DEFAULT_UPGRADE_IMAGES: Dict[str, str] = {
     "homeos": "ghcr.io/aitherium/awnix-homeos:stable",
     "hearth": "ghcr.io/aitherium/awnix-homeos:stable",
-    "aitheros": "ghcr.io/aitherium/awnix:stable",
-    "uprizeos": "ghcr.io/aitherium/awnix:stable",
-    "fairies": "ghcr.io/aitherium/awnix-ai:stable",
+    "aitheros": "ghcr.io/aitherium/awnix-homeos:stable",
+    "uprizeos": "ghcr.io/aitherium/awnix-homeos:stable",
+    "fairies": "ghcr.io/aitherium/awnix-homeos:stable",
 }
 
 _STRICT_TARGET_ALIASES: Dict[str, str] = {
@@ -281,7 +293,7 @@ TIER_UPGRADE_META: Dict[str, Dict[str, Any]] = {
         "summary": "Unlocks Hydra Business Suite, a30.sh 5-specialist workforce, ZeroAuthy DC & Unified Server Manager.",
         "highlights": [
             "10-Headed OccupySaaS Hydra Business Suite & A2A Ops",
-            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera)",
+            "a30.sh 5-specialist workforce (Plutus, Themis, Lyra, Hera, Vera · Aitherium sign-in)",
             "ZeroAuthy Domain Controller, Caddy Ingress & Server Manager",
         ],
         "accent": "#34D399",
@@ -1388,6 +1400,35 @@ def _verify_ed25519_bytes(pubkey_pems: List[bytes], data: bytes, sig: bytes) -> 
     return False
 
 
+def _format_utc_iso(ts: float) -> str:
+    """Format an epoch timestamp as canonical ISO-8601 UTC string."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ts)))
+
+
+def _evaluate_expiry_window(
+    exp_ts: Optional[float],
+    cur_now: float,
+    *,
+    grace_seconds: int = GRACE_PERIOD_SECONDS,
+) -> Tuple[str, int, Optional[str], int]:
+    """Evaluate calendar expiry against the 30-day grace window.
+
+    Returns ``(state, grace_until_ts, grace_until_iso, grace_days_remaining)``:
+      - ``"valid"``: perpetual (``exp_ts is None``) or ``cur_now <= exp_ts``
+      - ``"grace"``: ``exp_ts < cur_now <= exp_ts + grace_seconds`` (still entitled with warning)
+      - ``"lapsed"``: ``cur_now > exp_ts + grace_seconds`` (fail-closed back to Free HomeOS)
+    """
+    if exp_ts is None or cur_now <= exp_ts:
+        return ("valid", 0, None, 0)
+    grace_until_ts = int(exp_ts) + int(grace_seconds)
+    grace_until_iso = _format_utc_iso(grace_until_ts)
+    if cur_now <= grace_until_ts:
+        rem_s = max(0.0, float(grace_until_ts) - cur_now)
+        days_rem = max(1, min(GRACE_PERIOD_DAYS, int(math.ceil(rem_s / 86400.0))))
+        return ("grace", grace_until_ts, grace_until_iso, days_rem)
+    return ("lapsed", grace_until_ts, grace_until_iso, 0)
+
+
 def _verify_signed_license_envelope(
     raw_content: Any,
     pubkey_pems: List[bytes],
@@ -1475,12 +1516,16 @@ def _verify_signed_license_envelope(
         return {"valid": False, "state": "revoked", "error": "license_revoked", "lic_id": str(payload.get("lic_id") or "")}
 
     exp_ts = _parse_exp_timestamp(payload.get("exp") if "exp" in payload else payload.get("expires_at"))
-    if exp_ts is not None and cur_now > exp_ts:
+    win_state, grace_ts, grace_iso, grace_days = _evaluate_expiry_window(exp_ts, cur_now)
+    if win_state == "lapsed":
         return {
             "valid": False,
-            "state": "expired",
-            "error": "license_expired",
+            "state": "lapsed",
+            "error": "license_lapsed",
             "exp": exp_ts,
+            "grace_until": grace_iso,
+            "grace_until_ts": grace_ts,
+            "grace_days_remaining": 0,
             "lic_id": str(payload.get("lic_id") or ""),
         }
 
@@ -1499,7 +1544,11 @@ def _verify_signed_license_envelope(
 
     return {
         "valid": True,
-        "state": "valid",
+        "state": win_state,  # "valid" or "grace"
+        "in_grace": win_state == "grace",
+        "grace_until": grace_iso,
+        "grace_until_ts": grace_ts,
+        "grace_days_remaining": grace_days,
         "appliance_tier": appliance_tier,
         "tier_rank": APPLIANCE_TIER_RANK.get(appliance_tier, 0),
         "raw_tier": raw_tier,
@@ -1520,7 +1569,7 @@ def _collect_verified_license_summary(
     appliance_lic_path: Optional[Path] = None,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Evaluate all system & user Ed25519 license artifacts fail-closed (highest valid tier + union of packs)."""
+    """Evaluate all system & user Ed25519 license artifacts fail-closed (highest active/grace tier + union of packs)."""
     h = home or Path.home()
     cur_now = float(time.time() if now is None else now)
     pubkey_pems = _resolve_trusted_pubkey_pems(pubkey_path=pubkey_path)
@@ -1550,10 +1599,47 @@ def _collect_verified_license_summary(
     best_tier = "free"
     best_source = "none"
     best_state = "unlicensed"
+    best_grace_until: Optional[str] = None
+    best_grace_until_ts: int = 0
+    best_grace_days: int = 0
+    lapsed_grace_until: Optional[str] = None
+    lapsed_grace_until_ts: int = 0
     granted_packs: Set[str] = set()
     denial_states: List[str] = []
     revoked_ids: Set[str] = set()
     system_status_revoked = False
+
+    def _consider_candidate(
+        *,
+        cand_state: str,
+        cand_rank: int,
+        cand_tier: str,
+        cand_source: str,
+        cand_grace_until: Optional[str] = None,
+        cand_grace_until_ts: int = 0,
+        cand_grace_days: int = 0,
+    ) -> None:
+        nonlocal best_rank, best_tier, best_source, best_state
+        nonlocal best_grace_until, best_grace_until_ts, best_grace_days
+        cur_entitled = best_state in ("valid", "grace")
+        # Higher rank wins; at equal rank, active "valid" beats "grace" (and either beats non-entitled).
+        take = False
+        if not cur_entitled:
+            take = True
+        elif cand_rank > best_rank:
+            take = True
+        elif cand_rank == best_rank and best_state == "grace" and cand_state == "valid":
+            take = True
+        elif cand_rank == best_rank and best_state == "grace" and cand_state == "grace" and cand_grace_days > best_grace_days:
+            take = True
+        if take:
+            best_rank = cand_rank
+            best_tier = cand_tier
+            best_source = cand_source
+            best_state = cand_state
+            best_grace_until = cand_grace_until if cand_state == "grace" else None
+            best_grace_until_ts = cand_grace_until_ts if cand_state == "grace" else 0
+            best_grace_days = cand_grace_days if cand_state == "grace" else 0
 
     # 1. System appliance status (/var/lib/aither/license/status.json) — gracefully handle 0750 PermissionError!
     try:
@@ -1562,23 +1648,47 @@ def _collect_verified_license_summary(
             if isinstance(st_doc, dict) and st_doc:
                 st_state = str(st_doc.get("state") or st_doc.get("status") or "").strip().lower()
                 st_lic_id = str(st_doc.get("lic_id") or "").strip()
-                if st_state == "valid":
+                if st_state in ("valid", "grace", "expired"):
                     exp_ts = _parse_exp_timestamp(st_doc.get("exp") if "exp" in st_doc else st_doc.get("expires_at"))
-                    if exp_ts is not None and cur_now > exp_ts:
-                        denial_states.append("expired")
+                    if exp_ts is not None:
+                        win_state, g_ts, g_iso, g_days = _evaluate_expiry_window(exp_ts, cur_now)
+                    elif st_state == "grace":
+                        g_exp = _parse_exp_timestamp(st_doc.get("grace_until") or st_doc.get("grace_until_ts"))
+                        if g_exp is not None and cur_now > g_exp:
+                            win_state, g_ts, g_iso, g_days = ("lapsed", int(g_exp), _format_utc_iso(g_exp), 0)
+                        elif g_exp is not None:
+                            rem_d = max(1, min(GRACE_PERIOD_DAYS, int(math.ceil(max(0.0, g_exp - cur_now) / 86400.0))))
+                            win_state, g_ts, g_iso, g_days = ("grace", int(g_exp), _format_utc_iso(g_exp), rem_d)
+                        else:
+                            win_state, g_ts, g_iso, g_days = ("lapsed", 0, None, 0)
+                    elif st_state == "expired":
+                        # Expired status.json with no exp timestamp cannot prove it is still within 30d grace -> fail closed
+                        win_state, g_ts, g_iso, g_days = ("lapsed", 0, None, 0)
                     else:
+                        win_state, g_ts, g_iso, g_days = ("valid", 0, None, 0)
+
+                    if win_state in ("valid", "grace"):
                         ent_b = st_doc.get("entitlements") if isinstance(st_doc.get("entitlements"), dict) else {}
                         app_t = _normalize_appliance_tier(ent_b.get("appliance_tier") or st_doc.get("tier") or st_doc.get("sku"))
                         rk = APPLIANCE_TIER_RANK.get(app_t, 0)
                         st_packs = _extract_packs_from_payload(st_doc)
                         granted_packs.update(st_packs)
-                        if rk > best_rank or (rk == best_rank and best_state != "valid"):
-                            best_rank = rk
-                            best_tier = app_t
-                            best_source = str(st_p)
-                            best_state = "valid"
-                elif st_state in ("revoked", "refused", "expired", "invalid", "lapsed"):
-                    denial_states.append("expired" if st_state == "lapsed" else st_state)
+                        _consider_candidate(
+                            cand_state=win_state,
+                            cand_rank=rk,
+                            cand_tier=app_t,
+                            cand_source=str(st_p),
+                            cand_grace_until=g_iso,
+                            cand_grace_until_ts=g_ts,
+                            cand_grace_days=g_days,
+                        )
+                    else:
+                        denial_states.append("lapsed")
+                        if g_iso:
+                            lapsed_grace_until = g_iso
+                            lapsed_grace_until_ts = g_ts
+                elif st_state in ("revoked", "refused", "invalid", "lapsed"):
+                    denial_states.append(st_state)
                     if st_state in ("revoked", "refused"):
                         system_status_revoked = True
                         if st_lic_id:
@@ -1595,14 +1705,20 @@ def _collect_verified_license_summary(
                     ver = _verify_signed_license_envelope(raw_lic, pubkey_pems, now=cur_now)
                     if ver.get("valid") and (not ver.get("lic_id") or ver["lic_id"] not in revoked_ids):
                         granted_packs.update(ver.get("packs") or [])
-                        rk = int(ver.get("tier_rank") or 0)
-                        if rk > best_rank or (rk == best_rank and best_state != "valid"):
-                            best_rank = rk
-                            best_tier = str(ver.get("appliance_tier") or "free")
-                            best_source = str(app_lic_p)
-                            best_state = "valid"
-                    elif ver.get("state") in ("revoked", "expired", "invalid"):
+                        _consider_candidate(
+                            cand_state=str(ver.get("state") or "valid"),
+                            cand_rank=int(ver.get("tier_rank") or 0),
+                            cand_tier=str(ver.get("appliance_tier") or "free"),
+                            cand_source=str(app_lic_p),
+                            cand_grace_until=ver.get("grace_until"),
+                            cand_grace_until_ts=int(ver.get("grace_until_ts") or 0),
+                            cand_grace_days=int(ver.get("grace_days_remaining") or 0),
+                        )
+                    elif ver.get("state") in ("revoked", "lapsed", "expired", "invalid"):
                         denial_states.append(str(ver["state"]))
+                        if ver.get("state") == "lapsed" and ver.get("grace_until"):
+                            lapsed_grace_until = str(ver["grace_until"])
+                            lapsed_grace_until_ts = int(ver.get("grace_until_ts") or 0)
         except OSError:
             pass
 
@@ -1633,31 +1749,58 @@ def _collect_verified_license_summary(
                 denial_states.append("revoked")
                 continue
             granted_packs.update(ver.get("packs") or [])
-            rk = int(ver.get("tier_rank") or 0)
-            if rk > best_rank or (rk == best_rank and best_state != "valid"):
-                best_rank = rk
-                best_tier = str(ver.get("appliance_tier") or "free")
-                best_source = str(lf)
-                best_state = "valid"
+            _consider_candidate(
+                cand_state=str(ver.get("state") or "valid"),
+                cand_rank=int(ver.get("tier_rank") or 0),
+                cand_tier=str(ver.get("appliance_tier") or "free"),
+                cand_source=str(lf),
+                cand_grace_until=ver.get("grace_until"),
+                cand_grace_until_ts=int(ver.get("grace_until_ts") or 0),
+                cand_grace_days=int(ver.get("grace_days_remaining") or 0),
+            )
         else:
             st_fail = str(ver.get("state") or "invalid")
-            if st_fail in ("revoked", "expired", "invalid"):
+            if st_fail in ("revoked", "lapsed", "expired", "invalid"):
                 denial_states.append(st_fail)
+                if st_fail == "lapsed" and ver.get("grace_until"):
+                    lapsed_grace_until = str(ver["grace_until"])
+                    lapsed_grace_until_ts = int(ver.get("grace_until_ts") or 0)
 
-    if best_state != "valid" and denial_states:
-        # Prioritize most specific denial state: revoked > expired > refused > invalid
-        for pref in ("revoked", "expired", "refused", "invalid"):
+    if best_state not in ("valid", "grace") and denial_states:
+        # Prioritize most specific denial state: revoked > lapsed > expired > refused > invalid
+        for pref in ("revoked", "lapsed", "expired", "refused", "invalid"):
             if pref in denial_states:
                 best_state = pref
                 break
 
+    eff_grace_active = best_state == "grace"
+    eff_grace_until: Optional[str] = best_grace_until if eff_grace_active else None
+    eff_grace_ts: Optional[int] = int(best_grace_until_ts) if (eff_grace_active and best_grace_until_ts) else None
+    eff_grace_days = int(best_grace_days) if eff_grace_active else 0
+    eff_grace_msg = (
+        f"30-day calendar grace period active ({eff_grace_days} day(s) remaining"
+        f"{f' until {eff_grace_until}' if eff_grace_until else ''}). "
+        f"Renew at {AITHERSHOP_URL} or step back to HomeOS ($0 Free Forever) with zero data loss."
+        if eff_grace_active
+        else ""
+    )
+
     return {
         "license_state": best_state,
+        "state": best_state,
         "active_license_tier": best_tier,
+        "active_tier": best_tier,
         "tier_rank": best_rank,
         "license_source": best_source,
         "granted_packs": sorted(granted_packs),
         "pubkey_loaded": bool(pubkey_pems),
+        "grace_period_days": GRACE_PERIOD_DAYS,
+        "grace_active": eff_grace_active,
+        "grace_warning": eff_grace_active,
+        "grace_until": eff_grace_until,
+        "grace_until_ts": eff_grace_ts,
+        "grace_days_remaining": eff_grace_days,
+        "grace_message": eff_grace_msg,
     }
 
 
@@ -1681,9 +1824,11 @@ def check_tier_entitlement(
 ) -> Dict[str, Any]:
     """Fail-closed commercial entitlement gate for OS tiers (HomeOS is ALWAYS free & unlocked).
 
-    Verifies /var/lib/aither/license/status.json (state == 'valid') AND offline Ed25519-signed
+    Verifies /var/lib/aither/license/status.json AND offline Ed25519-signed
     ~/.aither/license.json + ~/.aither/licenses/*.json (+ /etc/aither/appliance.lic) against
-    /usr/share/aither/license-pubkey.pem. Zero unsigned production bypasses.
+    /usr/share/aither/license-pubkey.pem. Enforces a 30-day calendar grace period after `exp`
+    (license_state="grace", non-blocking renewal warning) before failing closed to
+    license_state="lapsed" (HTTP 402 / exit 2 back to Free HomeOS). Zero unsigned bypasses.
     """
     parsed = parse_strict_target_tier(target_tier)
     if parsed is None:
@@ -1708,6 +1853,7 @@ def check_tier_entitlement(
         appliance_lic_path=appliance_lic_path,
         now=now,
     )
+    active_ok = summary["license_state"] in ("valid", "grace")
 
     # Tier 1 HomeOS is ALWAYS free forever — returning to HomeOS never requires a license!
     if parsed == "hearth":
@@ -1719,9 +1865,15 @@ def check_tier_entitlement(
             "target_os_tier": "homeos",
             "required_tier": "free",
             "active_license_tier": summary["active_license_tier"],
-            "license_state": summary["license_state"] if summary["license_state"] == "valid" else "free_floor",
-            "license_source": summary["license_source"] if summary["license_state"] == "valid" else "homeos_free_forever",
+            "license_state": summary["license_state"] if active_ok else "free_floor",
+            "license_source": summary["license_source"] if active_ok else "homeos_free_forever",
             "granted_packs": summary["granted_packs"],
+            "grace_active": bool(summary["grace_active"]),
+            "grace_warning": bool(summary["grace_warning"]),
+            "grace_until": summary["grace_until"],
+            "grace_until_ts": summary["grace_until_ts"],
+            "grace_days_remaining": summary["grace_days_remaining"],
+            "grace_message": summary["grace_message"],
             "pricing": pricing,
             "checkout_url": pricing["checkout_url"],
             "shop_url": AITHERSHOP_URL,
@@ -1737,34 +1889,66 @@ def check_tier_entitlement(
         pack_rank = 2
     elif granted_set & _TIER_PACK_GRANTS["aitheros"]:
         pack_rank = 1
-    eff_rank = max(int(summary["tier_rank"]) if summary["license_state"] == "valid" else 0, pack_rank)
-    is_entitled = bool(summary["license_state"] == "valid" and eff_rank >= req_rank)
+    eff_rank = max(int(summary["tier_rank"]) if active_ok else 0, pack_rank)
+    is_entitled = bool(active_ok and eff_rank >= req_rank)
+    lbl = TIER_UPGRADE_META[parsed]["label"]
 
     if is_entitled:
+        in_grace = summary["license_state"] == "grace"
+        if in_grace:
+            days_left = int(summary["grace_days_remaining"] or 0)
+            g_until = str(summary["grace_until"] or "")
+            grace_msg = (
+                f"{lbl} is active in 30-day calendar grace period ({days_left} day(s) remaining"
+                f"{f' until {g_until}' if g_until else ''}). Renew at {AITHERSHOP_URL} or step back to HomeOS ($0 Free Forever) with zero data loss."
+            )
+            msg = grace_msg
+        else:
+            grace_msg = ""
+            msg = f"{lbl} is entitled ({summary['active_license_tier']})."
         return {
             "ok": True,
             "entitled": True,
             "entitlement_required": False,
             "target_tier": parsed,
             "target_os_tier": os_t,
+            "target_label": lbl,
             "required_tier": req_lic_tier,
             "active_license_tier": summary["active_license_tier"],
-            "license_state": "valid",
+            "license_state": summary["license_state"],
             "license_source": summary["license_source"],
             "granted_packs": summary["granted_packs"],
+            "grace_active": in_grace,
+            "grace_warning": in_grace,
+            "grace_until": summary["grace_until"],
+            "grace_until_ts": summary["grace_until_ts"],
+            "grace_days_remaining": summary["grace_days_remaining"],
+            "grace_message": grace_msg,
             "pricing": pricing,
             "checkout_url": pricing["checkout_url"],
+            "outright_checkout_url": pricing["outright_checkout_url"],
             "shop_url": AITHERSHOP_URL,
             "signin_cmd": DEFAULT_SIGNIN_CMD,
-            "message": f"{TIER_UPGRADE_META[parsed]['label']} is entitled ({summary['active_license_tier']}).",
+            "message": msg,
         }
 
     eff_state = (
         "insufficient_tier"
-        if summary["license_state"] == "valid"
+        if active_ok
         else str(summary["license_state"] or "unlicensed")
     )
-    lbl = TIER_UPGRADE_META[parsed]["label"]
+    if eff_state == "lapsed":
+        deny_msg = (
+            f"Your {lbl} license's 30-day calendar grace period has elapsed. "
+            f"HomeOS ($0 Free Forever) remains unlocked with all files intact. "
+            f"Renew at {AITHERSHOP_URL} ({pricing['monthly_label']} or {pricing['outright_label']}) or sign in with `{DEFAULT_SIGNIN_CMD}`."
+        )
+    else:
+        deny_msg = (
+            f"{lbl} requires a verified {req_lic_tier} license "
+            f"({pricing['monthly_label']} or {pricing['outright_label']}; 100% step-up credit, zero bricking). "
+            f"Upgrade at {AITHERSHOP_URL} or sign in with `{DEFAULT_SIGNIN_CMD}`."
+        )
     return {
         "ok": False,
         "entitled": False,
@@ -1779,16 +1963,18 @@ def check_tier_entitlement(
         "license_state": eff_state,
         "license_source": summary["license_source"],
         "granted_packs": summary["granted_packs"],
+        "grace_active": False,
+        "grace_warning": False,
+        "grace_until": None,
+        "grace_until_ts": None,
+        "grace_days_remaining": 0,
+        "grace_message": "",
         "pricing": pricing,
         "checkout_url": pricing["checkout_url"],
         "outright_checkout_url": pricing["outright_checkout_url"],
         "shop_url": AITHERSHOP_URL,
         "signin_cmd": DEFAULT_SIGNIN_CMD,
-        "message": (
-            f"{lbl} requires a verified {req_lic_tier} license "
-            f"({pricing['monthly_label']} or {pricing['outright_label']}; 100% step-up credit, zero bricking). "
-            f"Upgrade at {AITHERSHOP_URL} or sign in with `{DEFAULT_SIGNIN_CMD}`."
-        ),
+        "message": deny_msg,
     }
 
 
@@ -1884,6 +2070,12 @@ def build_upgrade_ladder(
             "required_tier": REQUIRED_LICENSE_TIER[tid],
             "license_state": ent.get("license_state", "unlicensed"),
             "license_source": ent.get("license_source", "none"),
+            "grace_active": bool(ent.get("grace_active")),
+            "grace_warning": bool(ent.get("grace_warning")),
+            "grace_until": ent.get("grace_until"),
+            "grace_until_ts": ent.get("grace_until_ts"),
+            "grace_days_remaining": ent.get("grace_days_remaining", 0),
+            "grace_message": str(ent.get("grace_message") or ""),
             "pricing": pricing,
             "checkout_url": pricing["checkout_url"],
             "outright_checkout_url": pricing["outright_checkout_url"],
@@ -2426,6 +2618,12 @@ def execute_tier_upgrade(
         "license_state": ent_check.get("license_state", "valid"),
         "license_source": ent_check.get("license_source", "none"),
         "active_license_tier": ent_check.get("active_license_tier", "free"),
+        "grace_active": bool(ent_check.get("grace_active")),
+        "grace_warning": bool(ent_check.get("grace_warning")),
+        "grace_until": ent_check.get("grace_until"),
+        "grace_until_ts": ent_check.get("grace_until_ts"),
+        "grace_days_remaining": ent_check.get("grace_days_remaining", 0),
+        "grace_message": str(ent_check.get("grace_message") or ""),
         "pricing": ent_check.get("pricing"),
         "previous_tier": prev_tier,
         "active_tier": tgt_tier,

@@ -342,10 +342,11 @@ def resolve_oobe_web_dir(
         candidates.append(Path(env_dir).expanduser())
     share_dir = h / ".local" / "share" / "awnix" / OOBE_WEB_DIR_NAME
     sibling_dir = sdir / OOBE_WEB_DIR_NAME
+    system_share_dir = Path("/usr/share/awnix") / OOBE_WEB_DIR_NAME
     if sdir.name == "bin":
-        candidates.extend([share_dir, sibling_dir])
+        candidates.extend([share_dir, sibling_dir, system_share_dir])
     else:
-        candidates.extend([sibling_dir, share_dir])
+        candidates.extend([sibling_dir, share_dir, system_share_dir])
     for cand in candidates:
         try:
             if cand.is_dir() and (cand / "index.html").is_file():
