@@ -28,10 +28,12 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import ctypes
 import http.server
 import importlib.machinery
 import importlib.util
+import inspect
 import ipaddress
 import json
 import math
@@ -4148,16 +4150,119 @@ def _hearth_openaw_deployed_apps(
 
 _PLATFORM_BRIDGE_MOD: Any = None
 _PLATFORM_BRIDGE_LOCK = threading.Lock()
+_A30_SEARCH_BRIDGE_MOD: Any = None
+_A30_SEARCH_BRIDGE_LOCK = threading.Lock()
+_AWPACK_MANAGER_MOD: Any = None
+_AWPACK_MANAGER_LOCK = threading.Lock()
+_AWCODE_MOD: Any = None
+_AWCODE_MOD_LOCK = threading.Lock()
+
+AITHERSEARCH_URL = SEARCH_BASE_URL
+HEARTH_PARITY_MAX_BODY = 16384
+HEARTH_PARITY_API_PREFIXES: Tuple[str, ...] = (
+    "/api/tier/",
+    "/api/trinity/",
+    "/api/a30/",
+    "/api/aithersearch/",
+    "/api/opencopilot/",
+    "/api/openaw/status",
+    "/api/awpack/",
+    "/api/awcode/",
+)
+_SAFE_AWPACK_PKG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_SAFE_PARITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,127}$")
+_SAFE_PARITY_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
+_HOMEOS_SAFE_AWPACK_KINDS = frozenset({"os-image", "ui", "kernel", "bundle"})
+_HOMEOS_SAFE_AWPACK_NAMES = frozenset({"aitheros-ui", "awnix", "awnix-os", "hearth", "homeos"})
+_PARITY_STAGE_ALIASES: Dict[str, str] = {
+    "hearth": "hearth",
+    "homeos": "hearth",
+    "home": "hearth",
+    "family": "hearth",
+    "seed": "hearth",
+    "zen": "hearth",
+    "aitheros": "aitheros",
+    "aither": "aitheros",
+    "pro": "aitheros",
+    "workstation": "aitheros",
+    "uprizeos": "uprizeos",
+    "uprize": "uprizeos",
+    "business": "uprizeos",
+    "hydra": "uprizeos",
+    "fairies": "fairies",
+    "hpc": "fairies",
+    "cluster": "fairies",
+    "supercomputer": "fairies",
+}
 
 
-def _load_platform_bridge() -> Any:
+def is_hearth_parity_api_path(path: str) -> bool:
+    """Return True when path belongs to the 4-OS Tier / Trinity / a30 / awpack / awcode parity API."""
+    p = str(path or "").rstrip("/") or "/"
+    return any(p == pre.rstrip("/") or p.startswith(pre) for pre in HEARTH_PARITY_API_PREFIXES)
+
+
+def is_loopback_host_header(host: str) -> bool:
+    """Reject DNS-rebinding attempts: Host header must name a loopback address (or be omitted)."""
+    raw = str(host or "").strip().lower()
+    if not raw:
+        return True
+    if "@" in raw or "/" in raw or "\\" in raw:
+        return False
+    try:
+        host_only = (urllib.parse.urlsplit("//" + raw).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host_only in ("127.0.0.1", "localhost", "::1")
+
+
+def check_hearth_loopback_request(
+    path: str,
+    header_get: Callable[[str], Optional[str]],
+    *,
+    mutating: bool = False,
+) -> Optional[Tuple[int, str]]:
+    """Return (403, error) if Host, Origin, or Sec-Fetch-Site violates loopback isolation, else None."""
+    if not is_loopback_host_header(header_get("Host") or ""):
+        return (403, "Forbidden host")
+    p = str(path or "")
+    if mutating or p.startswith("/api/"):
+        fetch_site = str(header_get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site == "cross-site":
+            return (403, "Cross-site request rejected")
+        origin = str(header_get("Origin") or "").strip()
+        if origin and not is_trusted_hearth_origin(origin):
+            return (403, "Cross-origin request rejected")
+    return None
+
+
+def _parity_lib_dirs(home: Optional[Path] = None) -> List[Path]:
+    h = home or Path.home()
+    dirs: List[Path] = []
+    env_dir = os.environ.get("AWNIX_PLATFORM_LIB_DIR", "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir).expanduser())
+    dirs.extend([
+        Path(__file__).resolve().parent,
+        h / ".local" / "bin",
+        h / ".local" / "share" / "awnix",
+        h / ".local" / "lib" / "awnix",
+    ])
+    out: List[Path] = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _load_platform_bridge(home: Optional[Path] = None) -> Any:
     """Lazy-load sibling awnix_platform_bridge.py (pure stdlib)."""
     global _PLATFORM_BRIDGE_MOD
     with _PLATFORM_BRIDGE_LOCK:
         if _PLATFORM_BRIDGE_MOD is not None:
             return _PLATFORM_BRIDGE_MOD
-        sdir = Path(__file__).resolve().parent
-        for cand in (sdir / "awnix_platform_bridge.py", Path.home() / ".local" / "bin" / "awnix_platform_bridge.py"):
+        for d in _parity_lib_dirs(home):
+            cand = d / "awnix_platform_bridge.py"
             if not cand.is_file():
                 continue
             try:
@@ -4175,6 +4280,971 @@ def _load_platform_bridge() -> Any:
             except Exception:
                 continue
         return None
+
+
+def _load_a30_search_bridge(home: Optional[Path] = None) -> Any:
+    """Lazy-load sibling awnix_a30_search_bridge.py (pure stdlib)."""
+    global _A30_SEARCH_BRIDGE_MOD
+    with _A30_SEARCH_BRIDGE_LOCK:
+        if _A30_SEARCH_BRIDGE_MOD is not None:
+            return _A30_SEARCH_BRIDGE_MOD
+        for d in _parity_lib_dirs(home):
+            cand = d / "awnix_a30_search_bridge.py"
+            if not cand.is_file():
+                continue
+            try:
+                mod = sys.modules.get("awnix_a30_search_bridge")
+                if mod is None:
+                    loader = importlib.machinery.SourceFileLoader("awnix_a30_search_bridge", str(cand))
+                    spec = importlib.util.spec_from_loader(loader.name, loader)
+                    if spec is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["awnix_a30_search_bridge"] = mod
+                    loader.exec_module(mod)
+                _A30_SEARCH_BRIDGE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _load_awpack_manager(home: Optional[Path] = None) -> Any:
+    """Lazy-load sibling awnix_awpack_manager.py (pure stdlib)."""
+    global _AWPACK_MANAGER_MOD
+    with _AWPACK_MANAGER_LOCK:
+        if _AWPACK_MANAGER_MOD is not None:
+            return _AWPACK_MANAGER_MOD
+        for d in _parity_lib_dirs(home):
+            cand = d / "awnix_awpack_manager.py"
+            if not cand.is_file():
+                continue
+            try:
+                mod = sys.modules.get("awnix_awpack_manager")
+                if mod is None:
+                    loader = importlib.machinery.SourceFileLoader("awnix_awpack_manager", str(cand))
+                    spec = importlib.util.spec_from_loader(loader.name, loader)
+                    if spec is None:
+                        continue
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules["awnix_awpack_manager"] = mod
+                    loader.exec_module(mod)
+                _AWPACK_MANAGER_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _load_awcode_launcher(home: Optional[Path] = None) -> Any:
+    """Lazy-load sibling awnix-awcode executable module (pure stdlib)."""
+    global _AWCODE_MOD
+    with _AWCODE_MOD_LOCK:
+        if _AWCODE_MOD is not None:
+            return _AWCODE_MOD
+        for d in _parity_lib_dirs(home):
+            cand = d / "awnix-awcode"
+            if not cand.is_file():
+                continue
+            try:
+                loader = importlib.machinery.SourceFileLoader("_awnix_hearth_awcode", str(cand))
+                spec = importlib.util.spec_from_loader(loader.name, loader)
+                if spec is None:
+                    continue
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                _AWCODE_MOD = mod
+                return mod
+            except Exception:
+                continue
+        return None
+
+
+def _load_tier_profiles(home: Optional[Path] = None) -> Any:
+    """Load canonical awnix_tier_profiles module from sys.path or sibling install dirs."""
+    try:
+        import awnix_tier_profiles as _atp  # type: ignore
+        return _atp
+    except Exception:
+        pass
+    for d in _parity_lib_dirs(home):
+        cand = d / "awnix_tier_profiles.py"
+        if not cand.is_file():
+            continue
+        try:
+            loader = importlib.machinery.SourceFileLoader("awnix_tier_profiles", str(cand))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            if spec is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["awnix_tier_profiles"] = mod
+            loader.exec_module(mod)
+            return mod
+        except Exception:
+            continue
+    return None
+
+
+def _parity_clean_str(val: Any, max_len: int = 160) -> str:
+    if val is None:
+        return ""
+    s = str(val).replace("\x00", "").strip()
+    return s[:max_len]
+
+
+def _parity_safe_int(
+    val: Any,
+    default: int,
+    *,
+    min_val: int = 1,
+    max_val: Optional[int] = None,
+    field: str = "value",
+) -> Tuple[Optional[int], Optional[Tuple[int, Dict[str, Any]]]]:
+    if val is None or val == "":
+        v = int(default)
+    elif isinstance(val, bool):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    elif isinstance(val, float):
+        if math.isnan(val) or math.isinf(val) or not val.is_integer():
+            return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+        v = int(val)
+    elif isinstance(val, int):
+        v = val
+    elif isinstance(val, str):
+        s = val.strip()
+        if not s:
+            v = int(default)
+        else:
+            try:
+                v = int(s, 10)
+            except ValueError:
+                return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    else:
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be an integer"})
+    if v < min_val or (max_val is not None and v > max_val):
+        return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} out of range"})
+    return v, None
+
+
+def _parity_safe_bool(
+    val: Any,
+    default: bool,
+    *,
+    field: str = "value",
+) -> Tuple[Optional[bool], Optional[Tuple[int, Dict[str, Any]]]]:
+    if val is None:
+        return default, None
+    if isinstance(val, bool):
+        return val, None
+    return None, (400, {"ok": False, "error": f"invalid_{field}", "detail": f"{field} must be a boolean"})
+
+
+def _parity_call_adaptive(
+    fn: Callable[..., Any],
+    *,
+    positional: Tuple[Any, ...] = (),
+    named: Optional[Dict[str, Any]] = None,
+) -> Any:
+    named = dict(named or {})
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*positional, **named)
+    params = list(sig.parameters.values())
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+        return fn(*positional, **named)
+    pos_kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    pos_params = [p for p in params if p.kind in pos_kinds]
+    args = list(positional)
+    consumed = {p.name for p in pos_params[: len(args)]}
+    kwargs = {
+        k: v
+        for k, v in named.items()
+        if k not in consumed and k in sig.parameters and sig.parameters[k].kind != inspect.Parameter.POSITIONAL_ONLY
+    }
+    return fn(*args, **kwargs)
+
+
+def _hearth_resolve_parity_tier(
+    req_tier: str = "",
+    *,
+    home: Optional[Path] = None,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Resolve (effective_tier, active_tier, capabilities) using canonical 4-OS ladder."""
+    prof_stage = str(load_active_shell_profile(home).get("stage") or "hearth").strip().lower()
+    active_default = _PARITY_STAGE_ALIASES.get(prof_stage, "hearth")
+    atp = _load_tier_profiles(home)
+    if atp is not None:
+        try:
+            active_info = atp.read_active_tier(home=home)
+            active_tier = str(active_info.get("tier") or active_default)
+            eff_tier = (
+                atp.normalize_tier_id(req_tier, default=active_tier)
+                if req_tier
+                else atp.normalize_tier_id(active_tier, default=active_default)
+            )
+            caps = dict(atp.get_tier_capabilities(eff_tier, home=home))
+            return eff_tier, active_tier, caps
+        except Exception:
+            pass
+    s_bridge = _load_a30_search_bridge(home)
+    if s_bridge is not None and hasattr(s_bridge, "get_tier_capabilities"):
+        try:
+            active_caps = dict(s_bridge.get_tier_capabilities(active_default, home=home))
+            active_tier = str(active_caps.get("tier") or active_default)
+            caps = dict(s_bridge.get_tier_capabilities(req_tier or active_tier, home=home))
+            return str(caps.get("tier") or active_tier), active_tier, caps
+        except Exception:
+            pass
+    eff = _PARITY_STAGE_ALIASES.get(str(req_tier or active_default).strip().lower(), active_default)
+    stage_map = {"hearth": 1, "aitheros": 2, "uprizeos": 3, "fairies": 4}
+    st = stage_map.get(eff, 1)
+    return eff, active_default, {
+        "tier": eff,
+        "stage": st,
+        "hearth_openaw": True,
+        "aithersearch_local": True,
+        "opencopilot": st >= 2,
+        "hydra_business": st >= 3,
+        "a30_specialists": st >= 3,
+        "fairies_cluster": st >= 4,
+        "neuralnet_universe": st >= 4,
+        "all_unlocked": st >= 4,
+    }
+
+
+def _is_homeos_safe_awpack_pkg(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    kind = str(item.get("kind") or item.get("type") or "").strip().lower()
+    name = str(item.get("name") or item.get("package") or item.get("id") or "").strip().lower()
+    base = name.split(":", 1)[-1]
+    return kind in _HOMEOS_SAFE_AWPACK_KINDS or base in _HOMEOS_SAFE_AWPACK_NAMES
+
+
+def _filter_homeos_awpack_payload(doc: Dict[str, Any], tier: str, caps: Dict[str, Any]) -> Dict[str, Any]:
+    """Tier 1 HomeOS stays calm with safe OS/UI update check info only (zero dev aw*/awcode clutter)."""
+    out = dict(doc)
+    pkgs = [p for p in (out.get("packages") or []) if _is_homeos_safe_awpack_pkg(p)]
+    ups = [u for u in (out.get("updates") or []) if _is_homeos_safe_awpack_pkg(u)]
+    out["packages"] = pkgs
+    out["updates"] = ups
+    out["updates_count"] = len(ups)
+    out["available_updates"] = len(ups)
+    out["total_packages"] = len(pkgs)
+    out["installed_count"] = sum(1 for p in pkgs if isinstance(p, dict) and p.get("installed_version"))
+    out["tier"] = tier
+    out["tier_capabilities"] = caps
+    out["tier_scope"] = "os_ui_only"
+    out["scope_label"] = "Safe OS & UI Updates"
+    out["full_stack_allowed"] = False
+    out["developer_stack_visible"] = False
+    out["awcode_allowed"] = False
+    out["awcode_visible"] = False
+    out["awcode"] = {"installed": False, "allowed": False, "mode": "tier_locked"}
+    out.pop("stack_inventory", None)
+    return out
+
+
+def _hearth_awpack_cli_path(home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    local = h / ".local" / "bin" / "awpack"
+    if local.is_file() and os.access(str(local), os.X_OK):
+        return local
+    hit = shutil.which("awpack")
+    return Path(hit) if hit else None
+
+
+def _hearth_awpack_config_path(home: Optional[Path] = None) -> Optional[Path]:
+    h = home or Path.home()
+    for cand in (Path("/etc/aither/awpack.yaml"), h / ".config" / "aither" / "awpack.yaml"):
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _hearth_awpack_run_cli_fallback(
+    args: List[str],
+    *,
+    home: Optional[Path] = None,
+    timeout: float = 15.0,
+) -> Tuple[bool, Any, str]:
+    pbin = _hearth_awpack_cli_path(home=home)
+    if pbin is None:
+        return False, None, "awpack CLI not installed"
+    cmd = [str(pbin)]
+    cfg = _hearth_awpack_config_path(home=home)
+    if cfg is not None:
+        cmd.extend(["--config", str(cfg)])
+    cmd.append("--json")
+    cmd.extend(args)
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except Exception as exc:
+        return False, None, str(exc)[:220]
+    out_s = (proc.stdout or "").strip()
+    err_s = (proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, None, (err_s or out_s or f"awpack exited {proc.returncode}")[:240]
+    try:
+        parsed = json.loads(out_s) if out_s else {}
+    except Exception:
+        parsed = {"raw": out_s}
+    return True, parsed, ""
+
+
+def _hearth_awpack_fallback_status(home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    state_p = h / ".aither" / "state" / "awpack-updates.json"
+    snap: Dict[str, Any] = {}
+    try:
+        if state_p.is_file():
+            raw = json.loads(state_p.read_text(encoding="utf-8", errors="ignore") or "{}")
+            if isinstance(raw, dict):
+                snap = raw
+    except Exception:
+        snap = {}
+    pbin = _hearth_awpack_cli_path(home=h)
+    cfg = _hearth_awpack_config_path(home=h)
+    packages = snap.get("packages") if isinstance(snap.get("packages"), list) else []
+    updates = snap.get("updates") if isinstance(snap.get("updates"), list) else []
+    holds = snap.get("holds") if isinstance(snap.get("holds"), (dict, list)) else {}
+    return {
+        "ok": True,
+        "available": pbin is not None,
+        "awpack_installed": pbin is not None,
+        "awpack_bin": str(pbin) if pbin is not None else "",
+        "config_path": str(cfg) if cfg is not None else "",
+        "packages": packages,
+        "updates": updates,
+        "updates_count": len(updates),
+        "available_updates": len(updates),
+        "holds": holds,
+        "checked_at": snap.get("checked_at") or snap.get("updated_at") or "",
+        "repos": snap.get("repos") if isinstance(snap.get("repos"), list) else [],
+        "source": "cache" if snap else "fallback",
+    }
+
+
+def _hearth_awpack_fallback_check(*, sync: bool = True, home: Optional[Path] = None) -> Dict[str, Any]:
+    h = home or Path.home()
+    pbin = _hearth_awpack_cli_path(home=h)
+    if pbin is None:
+        base = _hearth_awpack_fallback_status(home=h)
+        base["error"] = "awpack CLI not installed"
+        return base
+    sync_ok = False
+    sync_err = ""
+    if sync and os.environ.get("AITHER_TEST_OFFLINE") != "1":
+        sync_ok, _sdoc, sync_err = _hearth_awpack_run_cli_fallback(["repo", "sync"], home=h, timeout=20.0)
+    ok_l, list_doc, _ = _hearth_awpack_run_cli_fallback(["list"], home=h, timeout=10.0)
+    ok_c, chk_doc, err_c = _hearth_awpack_run_cli_fallback(["check"], home=h, timeout=10.0)
+    packages = list_doc if isinstance(list_doc, list) else (list_doc.get("packages") if isinstance(list_doc, dict) else [])
+    updates = chk_doc if isinstance(chk_doc, list) else (chk_doc.get("updates") if isinstance(chk_doc, dict) else [])
+    if not isinstance(packages, list):
+        packages = []
+    if not isinstance(updates, list):
+        updates = []
+    res: Dict[str, Any] = {
+        "ok": bool(ok_c or ok_l),
+        "available": True,
+        "awpack_installed": True,
+        "awpack_bin": str(pbin),
+        "config_path": str(_hearth_awpack_config_path(home=h) or ""),
+        "synced": sync_ok,
+        "sync_error": sync_err,
+        "packages": packages,
+        "updates": updates,
+        "updates_count": len(updates),
+        "available_updates": len(updates),
+        "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": "awpack_cli",
+    }
+    if not res["ok"] and err_c:
+        res["error"] = err_c
+    return res
+
+
+def _hearth_awpack_status_with_awcode(
+    doc: Dict[str, Any],
+    *,
+    tier: str,
+    caps: Dict[str, Any],
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    if tier == "hearth":
+        return _filter_homeos_awpack_payload(doc, tier, caps)
+    out = dict(doc)
+    out.setdefault("ok", True)
+    updates = out.get("updates") if isinstance(out.get("updates"), list) else []
+    out.setdefault("updates", updates)
+    out.setdefault("updates_count", len(updates))
+    out.setdefault("available_updates", len(updates))
+    out["tier"] = tier
+    out["tier_capabilities"] = caps
+    out["tier_scope"] = "full_stack"
+    out.setdefault("scope_label", "Full Aither aw* Stack")
+    out["full_stack_allowed"] = True
+    out["developer_stack_visible"] = True
+    out["awcode_allowed"] = True
+    out["awcode_visible"] = True
+    if not isinstance(out.get("awcode"), dict):
+        awcode_mod = _load_awcode_launcher(home=home)
+        if awcode_mod is not None and hasattr(awcode_mod, "get_status"):
+            try:
+                out["awcode"] = awcode_mod.get_status(home=home)
+            except Exception:
+                out["awcode"] = {"ok": False, "installed": False}
+        else:
+            out["awcode"] = {"ok": False, "installed": False}
+    return out
+
+
+def _hearth_tier_locked_awpack_response(tier: str, caps: Dict[str, Any], feature: str) -> Tuple[int, Dict[str, Any]]:
+    return 403, {
+        "ok": False,
+        "error": "tier_locked",
+        "required_tier": "aitheros",
+        "tier": tier,
+        "tier_capabilities": caps,
+        "tier_scope": "os_ui_only",
+        "message": f"{feature} requires Tier 2 AitherOS or higher. Tier 1 HomeOS stays clean with safe OS/UI update checks only.",
+    }
+
+
+def _hearth_invoke_awpack_manager(
+    fn_names: Tuple[str, ...],
+    *,
+    positional: Tuple[Any, ...] = (),
+    named: Optional[Dict[str, Any]] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    mod = _load_awpack_manager(home=home)
+    if mod is None:
+        return {"ok": False, "available": False, "error": "awnix_awpack_manager_unavailable"}
+    fn: Optional[Callable[..., Any]] = None
+    for name in fn_names:
+        cand = getattr(mod, name, None)
+        if callable(cand):
+            fn = cand
+            break
+    if fn is None:
+        return {"ok": False, "available": True, "error": "unsupported"}
+    try:
+        res = _parity_call_adaptive(fn, positional=positional, named=named)
+    except Exception as exc:
+        return {"ok": False, "available": True, "error": "backend_error", "detail": f"{type(exc).__name__}: {exc}"[:300]}
+    return {"ok": True, "available": True, "result": res}
+
+
+def _hearth_dispatch_awpack_and_awcode(
+    m: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+    *,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+    home: Optional[Path] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """4-OS parity endpoints on :47942 for awpack package management and AwCode smart launcher."""
+    req_tier = _parity_clean_str(
+        (query.get("tier") or query.get("os_tier") or [""])[0]
+        if m == "GET"
+        else (body.get("tier") or body.get("os_tier") or ""),
+        32,
+    )
+    eff_tier, _active_tier, caps = _hearth_resolve_parity_tier(req_tier, home=home)
+    full_stack_allowed = eff_tier in ("aitheros", "uprizeos", "fairies")
+
+    if path == "/api/awpack/status":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        refresh = str((query.get("refresh") or query.get("live") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        sync_q = str((query.get("sync") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        inv = _hearth_invoke_awpack_manager(
+            ("get_awpack_status", "get_status", "awpack_status", "status"),
+            named={"home": home, "live": refresh, "sync": sync_q, "tier": eff_tier},
+            home=home,
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            doc = dict(inv["result"])
+        else:
+            doc = _hearth_awpack_fallback_status(home=home)
+        return 200, _hearth_awpack_status_with_awcode(doc, tier=eff_tier, caps=caps, home=home)
+
+    if path == "/api/awpack/check":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        sync_flag, err_s = _parity_safe_bool(body.get("sync"), True, field="sync")
+        if err_s is not None:
+            return err_s
+        pkg = _parity_clean_str(body.get("package") or body.get("name"), 128)
+        if pkg and (pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg)):
+            return 400, {"ok": False, "error": "invalid_package"}
+        kind = _parity_clean_str(body.get("kind"), 32).lower()
+        if kind and not _SAFE_PARITY_TOKEN_RE.fullmatch(kind):
+            return 400, {"ok": False, "error": "invalid_kind"}
+        inv = _hearth_invoke_awpack_manager(
+            ("check_updates", "run_check", "sync_and_check", "awpack_check", "check"),
+            named={"sync": bool(sync_flag), "package": pkg or None, "kind": kind or None, "home": home},
+            home=home,
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            doc = dict(inv["result"])
+        else:
+            doc = _hearth_awpack_fallback_check(sync=bool(sync_flag), home=home)
+        return 200, _hearth_awpack_status_with_awcode(doc, tier=eff_tier, caps=caps, home=home)
+
+    if path == "/api/awpack/upgrade":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _hearth_tier_locked_awpack_response(eff_tier, caps, "awpack stack upgrades")
+        pkg = _parity_clean_str(body.get("package") or body.get("name"), 128)
+        if pkg and (pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg)):
+            return 400, {"ok": False, "error": "invalid_package"}
+        pkg_list: List[str] = []
+        raw_pkgs = body.get("packages")
+        if raw_pkgs is not None:
+            if not isinstance(raw_pkgs, list):
+                return 400, {"ok": False, "error": "invalid_packages"}
+            for item in raw_pkgs[:64]:
+                p_clean = _parity_clean_str(item, 128)
+                if not p_clean or p_clean.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(p_clean):
+                    return 400, {"ok": False, "error": "invalid_package"}
+                if p_clean not in pkg_list:
+                    pkg_list.append(p_clean)
+        if pkg and pkg not in pkg_list:
+            pkg_list.insert(0, pkg)
+        kind = _parity_clean_str(body.get("kind"), 32).lower()
+        if kind and not _SAFE_PARITY_TOKEN_RE.fullmatch(kind):
+            return 400, {"ok": False, "error": "invalid_kind"}
+        raw_dry = body.get("dry_run")
+        raw_apply = body.get("apply")
+        if raw_dry is not None:
+            dry_run, err_d = _parity_safe_bool(raw_dry, False, field="dry_run")
+            if err_d is not None:
+                return err_d
+            apply_flag, err_a = _parity_safe_bool(raw_apply, not bool(dry_run), field="apply")
+            if err_a is not None:
+                return err_a
+        else:
+            apply_flag, err_a = _parity_safe_bool(raw_apply, True, field="apply")
+            if err_a is not None:
+                return err_a
+            dry_run = not bool(apply_flag)
+        execute_flag, err_e = _parity_safe_bool(body.get("execute"), bool(apply_flag) and not bool(dry_run), field="execute")
+        if err_e is not None:
+            return err_e
+
+        inv = _hearth_invoke_awpack_manager(
+            ("upgrade_packages", "run_upgrade", "apply_updates", "awpack_upgrade", "upgrade"),
+            named={
+                "package": pkg or None,
+                "packages": pkg_list or None,
+                "kind": kind or None,
+                "dry_run": bool(dry_run),
+                "apply": bool(apply_flag),
+                "execute": bool(execute_flag),
+                "home": home,
+            },
+            home=home,
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res["tier"] = eff_tier
+            res["tier_scope"] = "full_stack"
+            return (200 if res.get("ok", True) else 400), res
+
+        if pkg_list == ["awcode"] or pkg.lower() == "awcode":
+            awcode_mod = _load_awcode_launcher(home=home)
+            if awcode_mod is not None and hasattr(awcode_mod, "install_or_upgrade"):
+                res_aw = awcode_mod.install_or_upgrade(home=home, dry_run=bool(dry_run))
+                res_aw["tier"] = eff_tier
+                res_aw["tier_scope"] = "full_stack"
+                return (200 if res_aw.get("ok") else 400), res_aw
+
+        cli_args = ["upgrade"]
+        if pkg:
+            cli_args.extend(["--package", pkg])
+        if kind:
+            cli_args.extend(["--kind", kind])
+        if dry_run:
+            cli_args.append("--dry-run")
+        else:
+            if apply_flag:
+                cli_args.append("--apply")
+            if execute_flag:
+                cli_args.append("--execute")
+        ok_u, udoc, uerr = _hearth_awpack_run_cli_fallback(cli_args, home=home, timeout=60.0)
+        return (200 if ok_u else 502), {
+            "ok": ok_u,
+            "package": pkg,
+            "packages": pkg_list,
+            "kind": kind,
+            "dry_run": bool(dry_run),
+            "result": udoc,
+            "error": uerr,
+            "tier": eff_tier,
+            "tier_scope": "full_stack",
+        }
+
+    if path == "/api/awpack/hold":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _hearth_tier_locked_awpack_response(eff_tier, caps, "awpack package holds")
+        pkg = _parity_clean_str(body.get("package") or body.get("name"), 128)
+        if not pkg:
+            return 400, {"ok": False, "error": "package_required"}
+        if pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg):
+            return 400, {"ok": False, "error": "invalid_package"}
+        action = _parity_clean_str(body.get("action"), 16).lower()
+        unhold = action == "unhold" or body.get("unhold") is True or body.get("hold") is False
+        ver = _parity_clean_str(body.get("version") or "*", 64) or "*"
+        if ver != "*" and (ver.startswith("-") or not _SAFE_PARITY_ID_RE.fullmatch(ver)):
+            return 400, {"ok": False, "error": "invalid_version"}
+
+        fn_names = ("hold_package", "unhold_package", "awpack_hold", "set_hold", "hold")
+        inv = _hearth_invoke_awpack_manager(
+            fn_names,
+            positional=(pkg,),
+            named={"hold": not unhold, "version": ver, "home": home},
+            home=home,
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res.setdefault("package", pkg)
+            res.setdefault("held", not unhold)
+            res["tier"] = eff_tier
+            return (200 if res.get("ok", True) else 400), res
+
+        cli_args = ["unhold", pkg] if unhold else ["hold", "--version", ver, pkg]
+        ok_h, hdoc, herr = _hearth_awpack_run_cli_fallback(cli_args, home=home, timeout=15.0)
+        return (200 if ok_h else 502), {
+            "ok": ok_h,
+            "package": pkg,
+            "held": not unhold,
+            "version": ver if not unhold else "",
+            "result": hdoc,
+            "error": herr,
+            "tier": eff_tier,
+        }
+
+    if path == "/api/awpack/rollback":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _hearth_tier_locked_awpack_response(eff_tier, caps, "awpack package rollback")
+        pkg = _parity_clean_str(body.get("package") or body.get("name"), 128)
+        if not pkg:
+            return 400, {"ok": False, "error": "package_required"}
+        if pkg.startswith("-") or not _SAFE_AWPACK_PKG_RE.fullmatch(pkg):
+            return 400, {"ok": False, "error": "invalid_package"}
+        dry_run, err_d = _parity_safe_bool(body.get("dry_run"), False, field="dry_run")
+        if err_d is not None:
+            return err_d
+        execute_flag, err_e = _parity_safe_bool(body.get("execute"), not bool(dry_run), field="execute")
+        if err_e is not None:
+            return err_e
+
+        inv = _hearth_invoke_awpack_manager(
+            ("rollback_package", "run_rollback", "awpack_rollback", "rollback"),
+            positional=(pkg,),
+            named={"dry_run": bool(dry_run), "execute": bool(execute_flag), "home": home},
+            home=home,
+        )
+        if inv.get("ok") and isinstance(inv.get("result"), dict):
+            res = dict(inv["result"])
+            res.setdefault("package", pkg)
+            res["tier"] = eff_tier
+            return (200 if res.get("ok", True) else 400), res
+
+        cli_args = ["rollback"]
+        if dry_run:
+            cli_args.append("--dry-run")
+        elif execute_flag:
+            cli_args.append("--execute")
+        cli_args.append(pkg)
+        ok_r, rdoc, rerr = _hearth_awpack_run_cli_fallback(cli_args, home=home, timeout=45.0)
+        return (200 if ok_r else 502), {
+            "ok": ok_r,
+            "package": pkg,
+            "dry_run": bool(dry_run),
+            "result": rdoc,
+            "error": rerr,
+            "tier": eff_tier,
+        }
+
+    if path == "/api/awcode/status":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return 200, {
+                "ok": True,
+                "tier": eff_tier,
+                "allowed": False,
+                "installed": False,
+                "mode": "tier_locked",
+                "required_tier": "aitheros",
+            }
+        awcode_mod = _load_awcode_launcher(home=home)
+        if awcode_mod is None or not hasattr(awcode_mod, "get_status"):
+            return 503, {"ok": False, "error": "awnix_awcode_unavailable", "tier": eff_tier}
+        st = dict(awcode_mod.get_status(home=home))
+        st["tier"] = eff_tier
+        st["allowed"] = True
+        return 200, st
+
+    if path == "/api/awcode/launch":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        if not full_stack_allowed:
+            return _hearth_tier_locked_awpack_response(eff_tier, caps, "AwCode IDE")
+        awcode_mod = _load_awcode_launcher(home=home)
+        if awcode_mod is None:
+            return 503, {"ok": False, "error": "awnix_awcode_unavailable", "tier": eff_tier}
+
+        new_win, err_nw = _parity_safe_bool(body.get("new_window"), False, field="new_window")
+        if err_nw is not None:
+            return err_nw
+        dry_run, err_dr = _parity_safe_bool(body.get("dry_run"), False, field="dry_run")
+        if err_dr is not None:
+            return err_dr
+        raw_dir = _parity_clean_str(body.get("dir") or body.get("cwd"), 512)
+        raw_ws = _parity_clean_str(body.get("workspace"), 512)
+        wdir = raw_dir or (raw_ws if raw_ws.startswith(("/", "~")) else "")
+        if "\x00" in wdir:
+            return 400, {"ok": False, "error": "invalid_dir"}
+        act = _parity_clean_str(body.get("action"), 24).lower()
+
+        if act == "install" or body.get("install") is True:
+            res = awcode_mod.install_or_upgrade(home=home, dry_run=bool(dry_run), offline=bool(body.get("offline", False)))
+            res["tier"] = eff_tier
+            res.setdefault("detail", "AwCode native IDE install verified." if res.get("ok") else str(res.get("error") or "AwCode install failed"))
+            return (200 if res.get("ok") else 400), res
+
+        if act in ("check", "check_update") or body.get("check_update") is True:
+            res = awcode_mod.check_update(home=home, offline=bool(body.get("offline", False)))
+            res["tier"] = eff_tier
+            return 200, res
+
+        if act == "status":
+            res = awcode_mod.get_status(home=home)
+            res["tier"] = eff_tier
+            return 200, res
+
+        wrapped_spawner = (lambda argv, _env: bool(spawner(argv))) if spawner is not None else None
+        res = awcode_mod.launch_awcode(
+            new_window=bool(new_win),
+            workspace_dir=wdir,
+            home=home,
+            dry_run=bool(dry_run),
+            spawner=wrapped_spawner,
+        )
+        res["tier"] = eff_tier
+        act_done = str(res.get("action") or "launched")
+        if act_done == "recalled":
+            res.setdefault("detail", "Focused existing AwCode window.")
+        elif act_done == "debounced":
+            res.setdefault("detail", "AwCode launch already in progress.")
+        elif act_done == "headless_guarded":
+            res.setdefault("detail", "AwCode launch verified (headless test guard active).")
+        else:
+            res.setdefault("detail", "Launched AwCode Native IDE." if res.get("mode") == "native" else "Launched AwCode coding shell via AitherDesk.")
+        return (200 if res.get("ok") else 500), res
+
+    return 404, {"ok": False, "error": "not_found", "path": path}
+
+
+def _hearth_dispatch_parity_route(
+    method: str,
+    path: str,
+    query: Dict[str, List[str]],
+    body: Dict[str, Any],
+    *,
+    home: Optional[Path] = None,
+    spawner: Optional[Callable[[List[str]], bool]] = None,
+) -> Optional[Tuple[int, Dict[str, Any]]]:
+    """Unified 4-OS API parity dispatcher on :47942 (exact contract parity with :47940)."""
+    m = str(method or "GET").upper()
+    p = str(path or "").rstrip("/") or "/"
+
+    if p == "/api/tier/capabilities":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        req_tier = _parity_clean_str((query.get("tier") or query.get("os_tier") or [""])[0], 32)
+        atp = _load_tier_profiles(home)
+        s_bridge = _load_a30_search_bridge(home)
+        if atp is not None:
+            try:
+                active_info = atp.read_active_tier(home=home)
+                active_tier = str(active_info.get("tier") or "hearth")
+                eff_tier = atp.normalize_tier_id(req_tier, default=active_tier) if req_tier else active_tier
+                caps = dict(atp.get_tier_capabilities(eff_tier, home=home))
+                ladder = copy.deepcopy(atp.TIER_CAPABILITIES)
+                order = list(atp.CANONICAL_TIER_ORDER)
+                return 200, {
+                    "ok": True,
+                    "tier": eff_tier,
+                    "active_tier": active_tier,
+                    "capabilities": caps,
+                    "ladder": ladder,
+                    "order": order,
+                }
+            except Exception:
+                pass
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "tier_capabilities_unavailable"}
+        caps = dict(s_bridge.get_tier_capabilities(req_tier or None, home=home))
+        eff_tier = str(caps.get("tier") or "hearth")
+        ladder = {k: dict(v) for k, v in s_bridge.TIER_CAPABILITIES.items()}
+        order = list(s_bridge.CANONICAL_TIER_ORDER)
+        return 200, {
+            "ok": True,
+            "tier": eff_tier,
+            "active_tier": eff_tier,
+            "capabilities": caps,
+            "ladder": ladder,
+            "order": order,
+        }
+
+    if p == "/api/aithersearch/health":
+        if m != "GET":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        s_bridge = _load_a30_search_bridge(home)
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        force_q = str((query.get("force") or [""])[0]).strip().lower() in ("1", "true", "yes")
+        return 200, s_bridge.get_search_bridge_health(base_url=AITHERSEARCH_URL, force=force_q)
+
+    if p == "/api/aithersearch/ask":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        s_bridge = _load_a30_search_bridge(home)
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        qtext = _parity_clean_str(body.get("query") or body.get("q"), 512)
+        if not qtext:
+            return 400, {"ok": False, "error": "query_required"}
+        lim_a, err_a = _parity_safe_int(body.get("limit"), 6, min_val=1, max_val=25, field="limit")
+        if err_a is not None:
+            return err_a
+        assert lim_a is not None
+        mode_a = _parity_clean_str(body.get("mode") or "unified", 24).lower() or "unified"
+        if mode_a not in ("unified", "quick", "deep", "recall"):
+            mode_a = "unified"
+        req_tier = _parity_clean_str(body.get("tier") or body.get("os_tier"), 32)
+        eff_tier, _active, caps = _hearth_resolve_parity_tier(req_tier, home=home)
+        a30_unlocked = bool(caps.get("a30_specialists"))
+        escalate_flag = bool(a30_unlocked and body.get("escalate_to_a30", False))
+        allow_fb_a30 = bool(a30_unlocked and body.get("allow_fallback_a30", True))
+        req_spec = _parity_clean_str(body.get("specialist"), 24).lower() or None
+        res = s_bridge.ask_unified(
+            qtext,
+            mode=mode_a,
+            specialist=req_spec if escalate_flag else None,
+            escalate_to_a30=escalate_flag,
+            allow_fallback_a30=allow_fb_a30,
+            limit=lim_a,
+            base_url=AITHERSEARCH_URL,
+            force=bool(body.get("force", False)),
+        )
+        if a30_unlocked and req_spec and req_spec in s_bridge.SPECIALISTS_BY_ID and not res.get("specialist"):
+            res["recommended_specialist"] = req_spec
+        elif not a30_unlocked:
+            res["recommended_specialist"] = None
+            res["escalate_url"] = ""
+        res["tier"] = eff_tier
+        res["tier_capabilities"] = caps
+        res["card"] = s_bridge.format_cited_answer_card(res, os_tier=eff_tier)
+        return 200, res
+
+    if p == "/api/a30/ask":
+        if m != "POST":
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        s_bridge = _load_a30_search_bridge(home)
+        if s_bridge is None:
+            return 503, {"ok": False, "error": "awnix_a30_search_bridge unavailable"}
+        qtext = _parity_clean_str(body.get("query") or body.get("q"), 512)
+        if not qtext:
+            return 400, {"ok": False, "error": "query_required"}
+        req_tier = _parity_clean_str(body.get("tier") or body.get("os_tier"), 32)
+        eff_tier, _active, caps = _hearth_resolve_parity_tier(req_tier, home=home)
+        if not caps.get("a30_specialists"):
+            return 403, {
+                "ok": False,
+                "error": "tier_locked",
+                "required_tier": "uprizeos",
+                "tier": eff_tier,
+                "capabilities": caps,
+                "message": "a30.sh 5-Specialist A2A requires Tier 3 UprizeOS or Tier 4 FAIRIES.",
+            }
+        lim_s, err_s = _parity_safe_int(body.get("limit"), 6, min_val=1, max_val=25, field="limit")
+        if err_s is not None:
+            return err_s
+        assert lim_s is not None
+        spec_s = _parity_clean_str(body.get("specialist") or "auto", 24).lower() or "auto"
+        mode_s = "deep" if _parity_clean_str(body.get("mode") or "quick", 24).lower() == "deep" else "quick"
+        fallback_local = bool(body.get("fallback_local", True))
+        if fallback_local:
+            res = s_bridge.ask_unified(
+                qtext,
+                mode=mode_s,
+                specialist=spec_s,
+                escalate_to_a30=True,
+                limit=lim_s,
+                base_url=AITHERSEARCH_URL,
+                force=bool(body.get("force", False)),
+            )
+        else:
+            res = s_bridge.ask_a30_specialist(
+                qtext,
+                specialist=spec_s,
+                mode=mode_s,
+                force=bool(body.get("force", False)),
+            )
+        res["tier"] = eff_tier
+        res["tier_capabilities"] = caps
+        res["card"] = s_bridge.format_cited_answer_card(res, os_tier=eff_tier)
+        return 200, res
+
+    if p in ("/api/trinity/status", "/api/opencopilot/status", "/api/openaw/status", "/api/opencopilot/dispatch"):
+        expected_m = "POST" if p == "/api/opencopilot/dispatch" else "GET"
+        if m != expected_m:
+            return 405, {"ok": False, "error": "method_not_allowed"}
+        bridge = _load_platform_bridge(home)
+        if bridge is None:
+            return 503, {"ok": False, "error": "awnix_platform_bridge unavailable"}
+        bridge_spawner = (
+            (lambda argv: (bool(spawner(argv)), None, None))
+            if spawner is not None
+            else None
+        )
+        br_res = bridge.dispatch_bridge_http(
+            m,
+            p,
+            query,
+            body,
+            home=home,
+            script_dir=Path(__file__).resolve().parent,
+            spawner=bridge_spawner,
+        )
+        if br_res is not None:
+            return br_res
+        return 404, {"ok": False, "error": "not_found", "path": p}
+
+    if p.startswith("/api/awpack/") or p.startswith("/api/awcode/"):
+        return _hearth_dispatch_awpack_and_awcode(m, p, query, body, spawner=spawner, home=home)
+
+    return None
 
 
 def _hearth_apps_catalog(
@@ -4966,32 +6036,15 @@ class HearthLocalWebServer:
             def log_message(self, _fmt: str, *_args: Any) -> None:
                 return
 
-            def _check_loopback_security(self, mutating: bool = False) -> bool:
-                host_hdr = str(self.headers.get("Host") or "").strip().lower()
-                if host_hdr:
-                    if "@" in host_hdr or "/" in host_hdr or "\\" in host_hdr:
-                        self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
-                        return False
-                    try:
-                        host_only = (urllib.parse.urlsplit("//" + host_hdr).hostname or "").strip().lower()
-                    except ValueError:
-                        host_only = ""
-                    if host_only not in ("127.0.0.1", "localhost", "::1"):
-                        self._send_json({"ok": False, "error": "Forbidden host"}, code=403)
-                        return False
-                if mutating:
-                    origin = str(self.headers.get("Origin") or "").strip()
-                    if origin and not is_trusted_hearth_origin(origin):
-                        self._send_json({"ok": False, "error": "Cross-origin request rejected"}, code=403)
-                        return False
-                    fetch_site = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-                    if fetch_site == "cross-site":
-                        self._send_json({"ok": False, "error": "Cross-site request rejected"}, code=403)
-                        return False
+            def _check_loopback_security(self, *, path: str = "", mutating: bool = False) -> bool:
+                denied = check_hearth_loopback_request(path, self.headers.get, mutating=mutating)
+                if denied is not None:
+                    self._send_json({"ok": False, "error": denied[1]}, code=denied[0])
+                    return False
                 return True
 
             def _send_json(self, payload: Dict[str, Any], code: int = 200) -> None:
-                raw = json.dumps(payload).encode("utf-8")
+                raw = json.dumps(payload, default=str).encode("utf-8")
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -5020,7 +6073,12 @@ class HearthLocalWebServer:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
-            def _read_json_body(self) -> Optional[Dict[str, Any]]:
+            def _read_json_body(
+                self,
+                *,
+                max_bytes: int = 262144,
+                require_json_ct: bool = False,
+            ) -> Optional[Dict[str, Any]]:
                 raw_cl = self.headers.get("Content-Length")
                 if raw_cl is not None and str(raw_cl).strip() != "":
                     cl_s = str(raw_cl).strip()
@@ -5028,11 +6086,15 @@ class HearthLocalWebServer:
                         self._send_json({"ok": False, "error": "Invalid Content-Length"}, code=400)
                         return None
                     length = int(cl_s)
-                    if length > 262144:
-                        self._send_json({"ok": False, "error": "Payload too large"}, code=413)
+                    if length > max_bytes:
+                        self._send_json({"ok": False, "error": "payload_too_large"}, code=413)
                         return None
                 else:
                     length = 0
+                ctype = str(self.headers.get("Content-Type") or "").strip().lower()
+                if require_json_ct and ((length > 0 and "application/json" not in ctype) or (ctype and "application/json" not in ctype)):
+                    self._send_json({"ok": False, "error": "json_required"}, code=415)
+                    return None
                 try:
                     raw = (
                         self.rfile.read(length).decode("utf-8")
@@ -5057,10 +6119,13 @@ class HearthLocalWebServer:
                 return obj
 
             def do_OPTIONS(self) -> None:
+                parsed_o = urllib.parse.urlparse(self.path)
+                path_o = parsed_o.path or "/"
                 origin = str(self.headers.get("Origin") or "").strip()
                 try:
-                    if origin and not is_trusted_hearth_origin(origin):
+                    if check_hearth_loopback_request(path_o, self.headers.get, mutating=True) is not None:
                         self.send_response(403)
+                        self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
                     self.send_response(204)
@@ -5069,15 +6134,33 @@ class HearthLocalWebServer:
                         self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                    self.send_header("Content-Length", "0")
                     self.end_headers()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
 
             def do_GET(self) -> None:
-                if not self._check_loopback_security(mutating=False):
-                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
+                if not self._check_loopback_security(path=path_clean, mutating=False):
+                    return
+
+                if is_hearth_parity_api_path(path_clean):
+                    qs_p = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+                    try:
+                        p_res = _hearth_dispatch_parity_route(
+                            "GET",
+                            path_clean,
+                            qs_p,
+                            {},
+                            home=outer.home,
+                            spawner=outer._on_action,
+                        )
+                    except Exception as exc:
+                        p_res = (500, {"ok": False, "error": "bridge_error", "detail": f"{type(exc).__name__}: {exc}"[:200]})
+                    if p_res is not None:
+                        self._send_json(p_res[1], code=p_res[0])
+                        return
 
                 if path_clean == "/health":
                     self._send_json({
@@ -5436,13 +6519,33 @@ class HearthLocalWebServer:
                     pass
 
             def do_POST(self) -> None:
-                if not self._check_loopback_security(mutating=True):
-                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
-                body = self._read_json_body()
+                if not self._check_loopback_security(path=path_clean, mutating=True):
+                    return
+                is_parity = is_hearth_parity_api_path(path_clean)
+                body = self._read_json_body(
+                    max_bytes=HEARTH_PARITY_MAX_BODY if is_parity else 262144,
+                    require_json_ct=is_parity,
+                )
                 if body is None:
                     return
+                if is_parity:
+                    qs_p = urllib.parse.parse_qs(parsed.query or "", keep_blank_values=False)
+                    try:
+                        p_res = _hearth_dispatch_parity_route(
+                            "POST",
+                            path_clean,
+                            qs_p,
+                            body,
+                            home=outer.home,
+                            spawner=outer._on_action,
+                        )
+                    except Exception as exc:
+                        p_res = (500, {"ok": False, "error": "bridge_error", "detail": f"{type(exc).__name__}: {exc}"[:200]})
+                    if p_res is not None:
+                        self._send_json(p_res[1], code=p_res[0])
+                        return
                 try:
                     self._handle_post(path_clean, body)
                 except ValueError as exc:
@@ -5846,10 +6949,13 @@ class HearthLocalWebServer:
                 self._send_json({"ok": False, "error": "Not found"}, code=404)
 
             def do_PATCH(self) -> None:
-                if not self._check_loopback_security(mutating=True):
-                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
+                if not self._check_loopback_security(path=path_clean, mutating=True):
+                    return
+                if is_hearth_parity_api_path(path_clean):
+                    self._send_json({"ok": False, "error": "method_not_allowed"}, code=405)
+                    return
                 if not path_clean.startswith("/api/spaces/"):
                     self._send_json({"ok": False, "error": "Not found"}, code=404)
                     return
@@ -5913,10 +7019,13 @@ class HearthLocalWebServer:
                 self._send_json({"ok": True, "card": card, "data": saved_data, "state": st})
 
             def do_DELETE(self) -> None:
-                if not self._check_loopback_security(mutating=True):
-                    return
                 parsed = urllib.parse.urlparse(self.path)
                 path_clean = parsed.path or "/"
+                if not self._check_loopback_security(path=path_clean, mutating=True):
+                    return
+                if is_hearth_parity_api_path(path_clean):
+                    self._send_json({"ok": False, "error": "method_not_allowed"}, code=405)
+                    return
                 if path_clean.startswith("/api/backends/"):
                     raw_bid = urllib.parse.unquote(path_clean[len("/api/backends/"):]).strip("/")
                     code_bd, res_bd = _hearth_backends_delete({"backend_id": raw_bid}, home=outer.home)
