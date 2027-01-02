@@ -568,13 +568,13 @@ def test_aither_desktop_and_fleet_checkin_pure_homeos_isolation(tmp_path: Path, 
         "awnix-mmo-hotbar.service",
         "awnix-right-handle.service",
         "awnix-mission-control.service",
-        "awnix-stage.service",
         "awsh-harness-tailnet.service",
         "awnix-decision-mesh-sync.timer",
         "awnix-strata-peer.service",
         "antigravity-cli-daemon.service",
     ):
         assert forbidden_unit in inactive, f"Pure HomeOS must isolate {forbidden_unit}"
+    assert "awnix-stage.service" not in inactive, "HomeOS unified topbar requires awnix-stage.service alive (Stage tiling suspended)"
     assert "awnix-hearth-desktop.service" not in inactive
     assert "awnix-gobbonet.service" not in inactive
 

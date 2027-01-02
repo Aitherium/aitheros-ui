@@ -88,7 +88,7 @@ def test_hotbar_adaptive_pattern_and_multi_pid_kill(tmp_path: Path, monkeypatch:
     [
         ("aitheros", "command", True, True, True),
         ("uprizeos", "command", False, False, True),
-        ("hearth", "command", False, False, False),
+        ("hearth", "command", False, False, True),
         ("aitheros", "zen", False, False, True),
         ("uprizeos", "zen", False, False, True),
         ("hearth", "zen", False, False, True),

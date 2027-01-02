@@ -5618,15 +5618,20 @@ def reconcile_modules(
 
     if not unified:
         # 3b. Stage Manager daemon (awnix-stage): active in AitherOS, UprizeOS, AND Zen Mode
-        # (regardless of underlying ui_shell); only non-Zen Hearth stops Stage Manager by default,
-        # and NEVER murders an explicit user Stage Manager opt-in (`hearth_opt_in`).
+        # (regardless of underlying ui_shell); in unified single-bar mode `awnix-stage.service`
+        # ALSO renders the native left half of Waybar (`awnix-stage-topbar`), so non-Zen Hearth
+        # suspends Stage layout cleanly via `_graceful_stop_stage` without killing the daemon.
         eff_home = (
             cfg_dir.parent.parent
             if (cfg_dir is not None and cfg_dir.name == "awnix" and cfg_dir.parent.name == ".config")
             else HOME
         )
-        want_stage = zen or (not is_hearth_shell) or _stage_hearth_opt_in(eff_home)
+        topbar_needs_stage = _unified_topbar_needs_stage(eff_home, cfg=cfg)
+        hearth_suspend_only = is_hearth_shell and (not zen) and (not _stage_hearth_opt_in(eff_home)) and topbar_needs_stage
+        want_stage = zen or (not is_hearth_shell) or _stage_hearth_opt_in(eff_home) or topbar_needs_stage
         if want_stage:
+            if hearth_suspend_only and active_map.get("awnix-stage.service"):
+                _graceful_stop_stage(home=eff_home)
             installed_stage, _ = _find_installed_user_units(["awnix-stage.service"])
             if installed_stage and not active_map.get("awnix-stage.service"):
                 units_to_start.append("awnix-stage.service")
@@ -7442,10 +7447,12 @@ def apply_layout_command(
                     use_legacy_cairo=use_legacy_cairo,
                     has_hearth_bin=has_hearth_bin,
                 )
-                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
+                topbar_needs_stage = _unified_topbar_needs_stage(eff_home or HOME, cfg=cfg)
+                hearth_suspend_stage = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
+                stop_stage_for_hearth = hearth_suspend_stage and (not topbar_needs_stage)
+                if hearth_suspend_stage and is_real_home and theme_dir is None:
+                    _graceful_stop_stage(home=eff_home or HOME)
                 if stop_stage_for_hearth:
-                    if is_real_home and theme_dir is None:
-                        _graceful_stop_stage(home=eff_home or HOME)
                     subprocess.run(["systemctl", "--user", "stop", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 else:
                     subprocess.run(["systemctl", "--user", "start", "--no-block", "awnix-stage.service"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -7454,7 +7461,8 @@ def apply_layout_command(
             lbin = HOME / ".local/bin"
             _close_embed_taskbar_windows()
             if is_hearth_live or is_uprize_live or is_fairies_live:
-                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME))
+                topbar_needs_stage = _unified_topbar_needs_stage(eff_home or HOME, cfg=cfg)
+                stop_stage_for_hearth = is_hearth_live and (not _stage_hearth_opt_in(eff_home or HOME)) and (not topbar_needs_stage)
                 stop_u = ["awnix-mmo-hotbar.service", "awnix-right-handle.service"]
                 if stop_stage_for_hearth:
                     stop_u.append("awnix-stage.service")
@@ -7776,6 +7784,41 @@ def _clear_stage_hearth_opt_in(home: Optional[Path] = None) -> None:
                 _atomic_write(lm_path, json.dumps(raw))
     except Exception:
         pass
+
+
+def _unified_topbar_needs_stage(
+    home: Optional[Path] = None,
+    *,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True when `awnix-stage.service` owns the left half of the 32px unified Waybar (`awnix-stage-topbar`).
+
+    Never stop or kill `awnix-stage.service` while this is True (even in HomeOS/`hearth`), because
+    `waybar-unified.jsonc` sets `"modules-left": []` and stopping the daemon erases the left top bar.
+    """
+    h = home or HOME
+    if (h / ".config" / "awnix" / "unified-shell").is_file() or os.environ.get("AWKIT_UNIFIED_SHELL") == "1":
+        return False
+    d = cfg if isinstance(cfg, dict) else load_config(h / ".config" / "awnix" / "desktop.json")
+    if isinstance(d, dict) and d:
+        tbm = str(d.get("top_bar_mode") or "single").strip().lower()
+        sh = str(d.get("ui_shell") or "aitheros").strip().lower()
+        if tbm == "single" or is_zen_mode(d) or sh in (
+            "hearth", "homeos", "home", "family", "seed", "aither-hearth",
+            "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc",
+        ):
+            return True
+    else:
+        return True
+    wb_cfg = h / ".config" / "waybar" / "config.jsonc"
+    try:
+        if wb_cfg.is_file():
+            raw_wb = json.loads(wb_cfg.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw_wb, dict) and raw_wb.get("modules-left") == []:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _graceful_stop_stage(home: Optional[Path] = None) -> None:
@@ -8105,7 +8148,8 @@ def _restart_live_theme_surfaces(
         eff_zen = is_zen_mode(load_config(eff_home / ".config" / "awnix" / "desktop.json"))
     else:
         eff_zen = bool(is_zen)
-    stop_stage_for_hearth = is_hearth and (not eff_zen) and (not _stage_hearth_opt_in(eff_home))
+    topbar_needs_stage = _unified_topbar_needs_stage(eff_home)
+    stop_stage_for_hearth = is_hearth and (not eff_zen) and (not _stage_hearth_opt_in(eff_home)) and (not topbar_needs_stage)
     if shutil.which("systemctl"):
         # 1. Waybar: instant SIGUSR2 CSS live-reload (never tears down the top bar or jumps windows)
         _reload_waybar_smooth(force_restart=False)
@@ -8592,28 +8636,35 @@ def apply_ui_shell(
                     )
                     _wait_surface_ready("http://127.0.0.1:47942/health", "awnix-hearth-desktop", timeout_s=3.5, settle_s=0.15)
             _clear_stage_hearth_opt_in(home=h)
+            topbar_needs_stage = _unified_topbar_needs_stage(h)
+            _graceful_stop_stage(home=h)
             if shutil.which("systemctl"):
-                _graceful_stop_stage(home=h)
+                hearth_stop_units = [
+                    "awnix-desktop-canvas.service",
+                    "awnix-uprize-desktop.service",
+                    "awnix-mmo-hotbar.service",
+                    "awnix-right-handle.service",
+                    "awnix-taskbar-top.service",
+                ]
+                if not topbar_needs_stage:
+                    hearth_stop_units.append("awnix-stage.service")
                 _systemctl_batch(
                     "stop",
-                    [
-                        "awnix-desktop-canvas.service",
-                        "awnix-uprize-desktop.service",
-                        "awnix-mmo-hotbar.service",
-                        "awnix-right-handle.service",
-                        "awnix-taskbar-top.service",
-                        "awnix-stage.service",
-                    ],
+                    hearth_stop_units,
                     no_block=True,
                 )
-            for stale_pat in (
+                if topbar_needs_stage:
+                    _systemctl_batch("start", ["awnix-stage.service"], no_block=True)
+            stale_pats = [
                 r"awnix-desktop-canvas(?:\s|$)",
                 r"awnix-mmo-hotbar(?:\s|$)",
                 "awnix-shell-mode --left-rail",
                 "awnix-shell-mode --right-handle",
                 "awnix-shell-mode --bottom-dock",
-                r"awnix-stage(?:\s|$)",
-            ):
+            ]
+            if not topbar_needs_stage:
+                stale_pats.append(r"awnix-stage(?:\s|$)")
+            for stale_pat in stale_pats:
                 _kill_matching_procs(stale_pat)
             if (lbin / "awnix-radial").exists():
                 subprocess.Popen(

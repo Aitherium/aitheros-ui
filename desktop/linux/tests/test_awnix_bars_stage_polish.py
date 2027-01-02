@@ -805,3 +805,125 @@ def test_stage_strip_autohide_default_and_rule9_schema_v1_to_v2_migration(
     assert st.work_area(mon_uni, include_strip=True, stage_cfg={"autohide": True, "strip_width": 208}) == wa_full
     wa_pin = st.work_area(mon_uni, include_strip=True, stage_cfg={"autohide": False, "strip_width": 208})
     assert wa_pin[0] >= wa_full[0] + 208 and wa_pin[2] <= wa_full[2] - 208
+
+
+def test_homeos_hearth_never_kills_awnix_stage_and_keeps_topbar_alive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P0 regression lock: switching to HomeOS (hearth) must NEVER stop/kill awnix-stage.service
+    when the unified topbar is active (otherwise the left half of Waybar disappears!).
+    Instead, Stage Manager suspends cleanly to tile while awnix-stage-topbar keeps rendering."""
+    import unittest.mock as mock
+
+    ad = _load_script("ad_homeos_stage_alive_test", "aither-desktop")
+    st = _load_script("st_homeos_stage_alive_test", "awnix-stage")
+    fc = _load_script("fc_homeos_stage_alive_test", "awnix-fleet-checkin")
+    monkeypatch.delenv("AWKIT_UNIFIED_SHELL", raising=False)
+
+    fake_home = tmp_path / "home"
+    cfg_dir = fake_home / ".config" / "awnix"
+    wb_dir = fake_home / ".config" / "waybar"
+    sysd_dir = fake_home / ".config" / "systemd" / "user"
+    lbin = fake_home / ".local" / "bin"
+    for d in (cfg_dir, wb_dir, sysd_dir, lbin):
+        d.mkdir(parents=True, exist_ok=True)
+    (sysd_dir / "awnix-stage.service").write_text("[Unit]\nDescription=stage\n", encoding="utf-8")
+    (lbin / "awnix-hearth-desktop").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # 1. _unified_topbar_needs_stage: True for single / hearth / zen / modules-left=[]; False for explicit dual
+    assert ad._unified_topbar_needs_stage(fake_home, cfg={"ui_shell": "hearth", "layout_mode": "command", "top_bar_mode": "single"}) is True
+    assert ad._unified_topbar_needs_stage(fake_home, cfg={"ui_shell": "hearth", "layout_mode": "command", "top_bar_mode": "dual"}) is True
+    assert ad._unified_topbar_needs_stage(fake_home, cfg={"ui_shell": "aitheros", "layout_mode": "command", "top_bar_mode": "dual"}) is False
+    (wb_dir / "config.jsonc").write_text(json.dumps({"modules-left": []}), encoding="utf-8")
+    assert ad._unified_topbar_needs_stage(fake_home, cfg={"ui_shell": "aitheros", "layout_mode": "command", "top_bar_mode": "dual"}) is True
+    (wb_dir / "config.jsonc").unlink()
+
+    # 2. reconcile_modules in HomeOS (hearth) WITHOUT hearth_opt_in: keeps awnix-stage.service ALIVE
+    #    and calls _graceful_stop_stage (AWNIX_STAGE_SUSPEND=1 off) instead of stopping/killing the daemon
+    desk_p = cfg_dir / "desktop.json"
+    hearth_cfg = {
+        "schema": 3,
+        "ui_shell": "hearth",
+        "layout_mode": "command",
+        "top_bar_mode": "single",
+        "modules": {"canvas": False, "mmo_hotbar": False, "left_rail": False, "right_rail": False, "bottom_dock": False, "gestures": True, "port9001": True, "fairy_pin": True},
+        "theme": {"preset": "hearth", **ad.PRESETS["hearth"]},
+    }
+    desk_p.write_text(json.dumps(hearth_cfg), encoding="utf-8")
+    monkeypatch.setattr(ad, "HOME", fake_home)
+    monkeypatch.setattr(ad, "CFG_DIR", cfg_dir)
+    monkeypatch.setattr(ad, "WAYBAR_DIR", wb_dir)
+    monkeypatch.setattr(ad, "THEME_DIR", cfg_dir / "theme")
+
+    run_calls: List[List[str]] = []
+    killed: List[str] = []
+    suspended: List[Path] = []
+
+    def fake_run(cmd, **_kw):
+        cmd_l = list(cmd)
+        run_calls.append(cmd_l)
+        if len(cmd_l) >= 4 and cmd_l[:3] == ["systemctl", "--user", "is-active"]:
+            out = "\n".join("active" if u == "awnix-stage.service" else "inactive" for u in cmd_l[3:]) + "\n"
+            return mock.Mock(returncode=0, stdout=out)
+        return mock.Mock(returncode=0, stdout="")
+
+    monkeypatch.setattr(ad.shutil, "which", lambda c: f"/usr/bin/{c}" if c in ("systemctl", "hyprctl", "pkill") else None)
+    monkeypatch.setattr(ad.subprocess, "run", fake_run)
+    monkeypatch.setattr(ad, "_kill_matching_procs", lambda pat, **_kw: (killed.append(pat) or []))
+    monkeypatch.setattr(ad, "_graceful_stop_stage", lambda home=None: suspended.append(home or fake_home))
+    monkeypatch.setattr(ad, "_enforce_fairy_pins", lambda: 0)
+    monkeypatch.setattr(ad, "_close_embed_taskbar_windows", lambda env=None: None)
+    monkeypatch.setattr(ad, "apply_monitor_reserved_for_cfg", lambda *_a, **_k: None)
+
+    res = ad.reconcile_modules(hearth_cfg, cfg_dir=cfg_dir, skip_waybar_sync=True, skip_monitor_reserved=True)
+    assert res["stage"] is True
+    assert suspended, "Entering Hearth without opt-in must still suspend Stage tiling cleanly"
+    assert not any("awnix-stage" in p for p in killed), f"Must never kill awnix-stage in HomeOS: {killed}"
+    stop_cmds = [c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"]]
+    assert not any("awnix-stage.service" in c for c in stop_cmds), f"Must never stop awnix-stage.service in HomeOS: {stop_cmds}"
+
+    # 3. _restart_live_theme_surfaces in non-Zen HomeOS (hearth) also NEVER stops or kills awnix-stage
+    run_calls.clear()
+    killed.clear()
+    monkeypatch.setattr(ad, "_reload_waybar_smooth", lambda **_kw: None)
+    ad._restart_live_theme_surfaces(lbin, ui_shell="hearth", is_zen=False, home=fake_home)
+    assert not any("awnix-stage" in p for p in killed)
+    assert not any("awnix-stage.service" in c for c in run_calls if c[:3] == ["systemctl", "--user", "stop"])
+
+    # 4. switch_ui_shell -> hearth gates awnix-stage.service stop/kill behind `not topbar_needs_stage`
+    ad_src = (LINUX_DIR / "aither-desktop").read_text(encoding="utf-8")
+    assert "if not topbar_needs_stage:\n                    hearth_stop_units.append(\"awnix-stage.service\")" in ad_src
+    assert "if topbar_needs_stage:\n                    _systemctl_batch(\"start\", [\"awnix-stage.service\"], no_block=True)" in ad_src
+
+    # 5. awnix-stage in HomeOS (hearth) without hearth_opt_in: effective_stage_mode() == 'tile'
+    #    while preserving layout-mode.json='cascade' AND rendering awnix-stage-topbar (HomeOS pill + ◫ Stage)
+    lm_p = cfg_dir / "layout-mode.json"
+    lm_p.write_text(json.dumps({"mode": "cascade", "manual": True}), encoding="utf-8")
+    assert st.is_hearth_stage_suspended(desktop_cfg=desk_p, state_file=lm_p) is True
+    assert st.effective_stage_mode(desktop_cfg=desk_p, state_file=lm_p) == "tile"
+    assert st.resolve_topbar_mode_pill(desk_p, home=fake_home)["text"] == "⌂ HomeOS ▾"
+    tb_model = st.build_stage_topbar_model(
+        [{"address": "0x1", "class": "antigravity", "title": "Antigravity", "mapped": True, "workspace": {"id": 1, "name": "1"}}],
+        active_ws_id=1,
+        active_win_addr="0x1",
+        stage_mode=st.effective_stage_mode(desktop_cfg=desk_p, state_file=lm_p),
+        homes={},
+    )
+    assert tb_model["hide_topbar"] is False
+    assert tb_model["stage_pill"]["text"] == "◫ Stage" and tb_model["stage_pill"]["active"] is False
+    assert len(tb_model["current_apps"]) == 1
+    # Explicit hearth_opt_in turns Stage ON inside HomeOS cleanly
+    lm_p.write_text(json.dumps({"mode": "cascade", "manual": True, "hearth_opt_in": True}), encoding="utf-8")
+    st._invalidate_json_cache(lm_p)
+    assert st.effective_stage_mode(desktop_cfg=desk_p, state_file=lm_p) == "cascade"
+    # Switching back to UprizeOS seamlessly resumes cascade even without hearth_opt_in
+    lm_p.write_text(json.dumps({"mode": "cascade", "manual": True}), encoding="utf-8")
+    desk_p.write_text(json.dumps({"ui_shell": "uprizeos", "layout_mode": "command", "top_bar_mode": "single"}), encoding="utf-8")
+    st._invalidate_json_cache(lm_p)
+    st._invalidate_json_cache(desk_p)
+    assert st.effective_stage_mode(desktop_cfg=desk_p, state_file=lm_p) == "cascade"
+
+    # 6. awnix-fleet-checkin memory-diet isolation NEVER excludes awnix-stage.service in HomeOS
+    desk_p.write_text(json.dumps(hearth_cfg), encoding="utf-8")
+    assert "awnix-stage.service" not in fc._inactive_shell_units_for_desktop(fake_home)
