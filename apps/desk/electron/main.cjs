@@ -10392,7 +10392,13 @@ if (!smokeIsRequested && !singleInstanceLock(app, process.argv)) {
     // packaged installs carry the awdesk id. Changing the AUMID resets toast
     // grouping and per-app notification settings once — the deliberate cost
     // of the rename, not a regression to chase.
-    app.setAppUserModelId(app.isPackaged ? "com.xikhar.awdesk" : INTERNAL_APP_NAME);
+    const appIdentity = require("./app-identity.cjs");
+    app.setAppUserModelId(
+      appIdentity.resolveAppUserModelId({
+        isPackaged: app.isPackaged,
+        internalAppName: INTERNAL_APP_NAME,
+      }),
+    );
     app.dock?.hide();
     if (app.isPackaged) app.setAsDefaultProtocolClient(protocolScheme);
 
