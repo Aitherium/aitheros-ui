@@ -68,7 +68,17 @@ const fairyFlight = require("./fairy-flight.cjs");
 const followFocus = require("./follow-focus.cjs");
 const fairyDrop = require("./fairy-drop.cjs");
 const cardStay = require("./card-stay.cjs");
+const cardToast = require("./card-toast.cjs");
 const bgHibernation = require("./background-hibernation.cjs");
+
+/** Legacy synthetic muteUntil sentinel (2100-01-01) previously written by aither-desktop
+ *  to mute Electron whisper popups on awnix Linux. Real user quiet timers are 1h/4h;
+ *  anything at/above year 2096 is cleared so the fairy badge never displays fake "PAUSED". */
+const LEGACY_MUTE_SENTINEL_MS = 4_000_000_000_000;
+
+function isCardNudgeMutedByEnv(env = process.env) {
+  return cardToast.isCardToastDisabled(env);
+}
 
 const ORB_SIZE = Object.freeze({ width: 72, height: 72 });
 const BUBBLE_SIZE = Object.freeze({ width: 520, height: 680 });
@@ -332,6 +342,12 @@ function loadState() {
     // placeBubble ran (which pinned Ask Aither behind Linux Waybar at y=0).
     if (state.card && !state.card.pin && state.card.x === 0 && state.card.y === 0) {
       state = { ...state, card: cardStay.normalizeCard({ ...state.card, x: null, y: null, corner: null }) };
+      migrated = true;
+    }
+    // Clear legacy synthetic headless muteUntil (year 2100) sentinel so the fairy badge
+    // never renders a bogus "PAUSED" label; AWDESK_DISABLE_CARD_TOASTS=1 handles silencing.
+    if (Number(state.muteUntil) >= LEGACY_MUTE_SENTINEL_MS) {
+      state.muteUntil = 0;
       migrated = true;
     }
     if (display.mode !== "swarm") {
@@ -1286,6 +1302,7 @@ function placeSwarm(companions = swarmCompanions, { raise = false } = {}) {
   const next = mk.cluster && display.mode !== "swarm" && list.length && onDesk
     && state.swarm === true ? swarmBounds(list.length) : null;
   if (!next) {
+    stopLinuxSwarmHitWatcher();
     if (state.swarm !== true && display.mode !== "swarm") {
       if (alive(swarmWindow)) { try { swarmWindow.destroy(); } catch { /* gone */ } }
       swarmWindow = null;
@@ -1476,6 +1493,7 @@ function swarmViewPayload() {
     }
   }
   return {
+    active: state.swarm === true,
     mode: v.mode, radius: v.radius, kind: v.kind, edge: lastBounds ? lastBounds.edge : "",
     total: split.total, shown: split.visible.length, hidden: split.hidden, pinned: split.pinned.length, avoid,
     selected: selectedAgent,
@@ -4870,7 +4888,8 @@ function currentCounts() {
 }
 
 function currentQuietReason(nowMs = Date.now()) {
-  const muted = Number(state.muteUntil) > nowMs ? "nudges muted from the fairy's menu" : "";
+  const until = Number(state.muteUntil) || 0;
+  const muted = until > nowMs && until < LEGACY_MUTE_SENTINEL_MS ? "nudges muted from the fairy's menu" : "";
   return !state.visible
     ? "the fairy is hidden"
     : (stoodDownForAvatar ? "the body is carrying the cards" : muted || String(hookValue("quiet") || ""));
@@ -5440,12 +5459,18 @@ async function attentionTick() {
     const bubbleBusy = alive(bubbleWindow) && bubbleWindow.isVisible() && !(state.card && state.card.pin);
     const busy = Boolean(nudging || flight || tripBusy || dragging || inflight || drafting || regionWait
       || bubbleBusy);
-    const muted = Number(state.muteUntil) > nowMs ? "nudges muted from the fairy's menu" : "";
+    const muteUntilVal = Number(state.muteUntil) || 0;
+    const muted = muteUntilVal > nowMs && muteUntilVal < LEGACY_MUTE_SENTINEL_MS ? "nudges muted from the fairy's menu" : "";
     // The body carries the cards while it is up (one companion surface).
     const quiet = !state.visible ? "the fairy is hidden" : (stoodDownForAvatar ? "the body is carrying the cards" : muted || String(hookValue("quiet") || ""));
     if (quiet !== lastQuietBadge) {
       lastQuietBadge = quiet;
       sendBadge();
+    }
+    // Native card owner active (AWDESK_DISABLE_CARD_TOASTS=1 on awnix Linux):
+    // awnix-fairy-voice handles decision popups & chimes; keep badge live without "PAUSED".
+    if (isCardNudgeMutedByEnv()) {
+      return { act: "none", reason: "native card owner active" };
     }
     const ctx = {
       nowMs,
@@ -6433,7 +6458,20 @@ function dockCard() {
 // ── drag and click ──────────────────────────────────────────────────────────
 
 function beginDrag() {
-  if (dragging || !alive(orbWindow) || ringOpen) return { ok: true };
+  if (!alive(orbWindow)) return { ok: true };
+  // Self-heal a leaked ringOpen flag if the radial window is no longer visible.
+  if (ringOpen) {
+    const ringUp = Boolean(ringOpener && typeof ringOpener.isVisible === "function" && ringOpener.isVisible());
+    if (ringUp) return { ok: true };
+    ringOpen = false;
+    ringReturn = null;
+  }
+  // Self-heal a leaked drag (e.g. lost XWayland pointerup on a focusable:false Linux window
+  // where blur never fires): clear stale timer/state instead of permanently freezing drag/click.
+  if (dragging) {
+    if (dragTimer) { clearInterval(dragTimer); dragTimer = null; }
+    dragging = null;
+  }
   hideTip();
   // A new grab cancels a pending "stay N seconds" return; the placement itself is
   // cleared only when this drag actually drops somewhere (a plain click must not
@@ -6454,11 +6492,27 @@ function beginDrag() {
   // Do NOT hide bubbleWindow on pointerdown before movement exceeds CLICK_SLOP_PX:
   // otherwise a plain click on the fairy hides Ask Aither on pointerdown, causing
   // toggleBubbleFromOrb() on pointerup to see !isVisible() and immediately re-open it.
-  dragging = { cx: cursor.x, cy: cursor.y, x, y, moved: 0, bubbleHiddenByDrag: false };
+  const nowStart = Date.now();
+  dragging = { cx: cursor.x, cy: cursor.y, x, y, moved: 0, bubbleHiddenByDrag: false, lastCurX: cursor.x, lastCurY: cursor.y, lastMovedAt: nowStart };
   dragTimer = setInterval(() => {
-    if (!dragging || !alive(orbWindow)) return;
+    if (!dragging || !alive(orbWindow)) {
+      if (dragTimer) { clearInterval(dragTimer); dragTimer = null; }
+      dragging = null;
+      return;
+    }
     let cur;
     try { cur = screen.getCursorScreenPoint(); } catch { return; }
+    const now = Date.now();
+    if (cur.x !== dragging.lastCurX || cur.y !== dragging.lastCurY) {
+      dragging.lastCurX = cur.x;
+      dragging.lastCurY = cur.y;
+      dragging.lastMovedAt = now;
+    } else if (now - dragging.lastMovedAt > 15_000) {
+      // Safety net against orphaned drags when pointerup is dropped by XWayland/compositor.
+      if (dragTimer) { clearInterval(dragTimer); dragTimer = null; }
+      dragging = null;
+      return;
+    }
     const dx = cur.x - dragging.cx;
     const dy = cur.y - dragging.cy;
     dragging.moved = Math.max(dragging.moved, Math.abs(dx) + Math.abs(dy));
@@ -7200,10 +7254,11 @@ function setQuiet(until) {
   if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
   const left = state.muteUntil - Date.now();
   if (left > 0) {
-    quietTimer = setTimeout(() => { quietTimer = null; notifyCompanions(); }, left + 1000);
+    quietTimer = setTimeout(() => { quietTimer = null; sendBadge(); notifyCompanions(); }, left + 1000);
     if (quietTimer.unref) quietTimer.unref();
   }
   if (state.muteUntil > Date.now() && nudging && !nudging.explicit) endNudge("seen", { stay: true });
+  sendBadge();
   notifyCompanions();
   return { ok: true, quietUntil: state.muteUntil };
 }

@@ -3847,23 +3847,35 @@ def _stat_mtime_tuple(paths: Sequence[Path]) -> Tuple[float, ...]:
     return tuple(out)
 
 
+_LEGACY_MUTE_SENTINEL_MS = 4_000_000_000_000
+
+
 def _desk_display_mode_flags(home: Optional[Path] = None) -> tuple[bool, bool, bool]:
-    """Return (want_avatar, want_fairy, want_swarm) from ~/.config/Desk/avatar-dock.json."""
+    """Return (want_avatar, want_fairy, want_swarm) from ~/.config/Desk/avatar-dock.json.
+
+    Pre-migration legacy `displayMode: "swarm"` entries (without `singleFairyMigrated: true`)
+    resolve to singular `"fairy"` so the retired multi-fairy cluster never resurrects.
+    """
     h = home or HOME
     dock_path = h / ".config" / "Desk" / "avatar-dock.json"
-    mode = "both"
+    mode = "fairy"
+    migrated = False
     if dock_path.is_file():
         try:
             raw = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
-                m = str(raw.get("displayMode") or "both").strip().lower()
+                migrated = bool(raw.get("singleFairyMigrated") is True)
+                m = str(raw.get("displayMode") or "fairy").strip().lower()
                 if m in ("both", "swarm", "avatar", "fairy", "orb", "off", "none", "hidden"):
                     mode = m
         except Exception:
             pass
+    if mode == "swarm" and not migrated:
+        mode = "fairy"
     want_avatar = mode in ("both", "swarm", "avatar")
     want_fairy = mode in ("both", "swarm", "fairy", "orb")
-    want_swarm = mode == "swarm"
+    # Single-fairy architecture on native awnix Linux: never resurrect the legacy cluster ring.
+    want_swarm = False
     return want_avatar, want_fairy, want_swarm
 
 
@@ -3924,19 +3936,24 @@ def _awdesk_env(home: Optional[Path] = None, base_env: Optional[Dict[str, str]] 
 
 
 def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool]:
-    """Keep legacy Electron Desk in clean headless bridge mode on native awnix Linux.
+    """Keep Electron Desk in clean singular-fairy bridge mode on native awnix Linux.
 
-    Unconditionally suppresses the duplicate X11 golden orb / 6-dot swarm / amber
-    whisper / avatar windows (`orb.json` `visible=false`, `desk-companion.json`
-    `avatarHidden=true`) because native Wayland `awnix-fairy-voice.service` owns
-    the desktop orb on awnix even when `fairy_pin: true` or `avatar-dock.json`
-    has `explicit: true` + `displayMode: "swarm"` / `"both"`. Also sets
-    `cast.json` `overlay.doNotDisturb = true` and disables the redundant Electron
-    Windows-style inner taskbar.
+    Runs a one-time `singleFairyMigrated` migration on `~/.config/Desk/avatar-dock.json`
+    to retire legacy `displayMode: "swarm"` cluster configs to singular `"fairy"`, keeps
+    `orb.json` singular (`swarm=false`, `cluster=false`, `card.mode="off"`, clearing the
+    legacy year-2100 `muteUntil` sentinel that painted a fake `PAUSED` badge), suppresses
+    the duplicate Electron avatar (`avatarHidden=true`), sets `cast.json`
+    `overlay.doNotDisturb = true`, and disables the redundant Electron inner taskbar.
     """
     h = home or HOME
     desk_dir = h / ".config" / "Desk"
-    changed = {"orb_json": False, "browser_layout_json": False, "cast_json": False, "companion_json": False}
+    changed = {
+        "avatar_dock_json": False,
+        "orb_json": False,
+        "browser_layout_json": False,
+        "cast_json": False,
+        "companion_json": False,
+    }
     comp_path = h / ".aither" / "desk-companion.json"
     if comp_path.is_file():
         try:
@@ -3953,6 +3970,29 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
     if not desk_dir.is_dir():
         return changed
 
+    # One-time migration: retire stale pre-single-fairy `displayMode: "swarm"` cluster config
+    # to singular `"fairy"` while preserving any later explicit user choice.
+    dock_path = desk_dir / "avatar-dock.json"
+    if dock_path.is_file():
+        try:
+            raw_dock = json.loads(dock_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(raw_dock, dict) and raw_dock.get("singleFairyMigrated") is not True:
+                dock_dirty = False
+                dm_val = str(raw_dock.get("displayMode") or "").strip().lower()
+                pre_val = str(raw_dock.get("preDrawerMode") or "").strip().lower()
+                if dm_val == "swarm":
+                    raw_dock["displayMode"] = "fairy"
+                    dock_dirty = True
+                if pre_val == "swarm":
+                    raw_dock["preDrawerMode"] = "fairy"
+                    dock_dirty = True
+                if dock_dirty:
+                    raw_dock["singleFairyMigrated"] = True
+                    _atomic_write(dock_path, json.dumps(raw_dock, separators=(",", ":")))
+                    changed["avatar_dock_json"] = True
+        except Exception:
+            pass
+
     orb_path = desk_dir / "orb.json"
     if orb_path.is_file():
         try:
@@ -3961,16 +4001,24 @@ def converge_desk_headless_config(home: Optional[Path] = None) -> Dict[str, bool
                 dirty = False
                 _want_av_c, _want_f_c, _want_sw_c = _desk_display_mode_flags(h)
                 for k, v in (
-                    ("visible", bool(_want_f_c or _want_sw_c)),
-                    ("swarm", bool(_want_sw_c)),
+                    ("visible", bool(_want_f_c)),
+                    ("swarm", False),
                     ("cluster", False),
                     ("desktopRing", False),
                     ("autoSpeak", False),
-                    ("muteUntil", 4102444800000),
                 ):
                     if raw.get(k) != v:
                         raw[k] = v
                         dirty = True
+                # Clear legacy synthetic year-2100 muteUntil sentinel so the single fairy
+                # badge never shows fake "PAUSED" (AWDESK_DISABLE_CARD_TOASTS=1 mutes popups).
+                try:
+                    cur_mute = int(raw.get("muteUntil") or 0)
+                except Exception:
+                    cur_mute = 0
+                if cur_mute >= _LEGACY_MUTE_SENTINEL_MS:
+                    raw["muteUntil"] = 0
+                    dirty = True
                 card = raw.get("card")
                 if not isinstance(card, dict):
                     raw["card"] = {"mode": "off"}
@@ -4090,6 +4138,7 @@ def _ensure_headless_awdesk_bridge() -> bool:
     global _LAST_AWDESK_CONVERGED_PID, _LAST_AWDESK_HEALTHY_CHECK
     watch_files = (
         HOME / ".aither" / "desk-companion.json",
+        HOME / ".config" / "Desk" / "avatar-dock.json",
         HOME / ".config" / "Desk" / "orb.json",
         HOME / ".config" / "Desk" / "cast.json",
         HOME / ".config" / "Desk" / "browser-layout.json",

@@ -3511,3 +3511,52 @@ test("clicking a cardless companion fairy via desk:swarm-open-panel opens Ask Ai
   assert.equal(r.ok, true);
   assert.equal(bubbleWin().isVisible(), true, "Ask Aither opens for cardless companion fairy");
 });
+
+test("legacy year-2100 muteUntil sentinel is cleared on load and never displays PAUSED; AWDESK_DISABLE_CARD_TOASTS mutes nudges cleanly", async () => {
+  writeState({ visible: true, swarm: false, cluster: false, muteUntil: 4102444800000 });
+  startAttention();
+  assert.equal(orbWindow.state().muteUntil, 0, "legacy synthetic sentinel is cleared on load");
+
+  orbWindow.setAttentionCards([blockedCard({ id: "d-wait", agent: "atlas" })]);
+  const badge = lastSent(orbWin(), "orb:badge");
+  assert.equal(badge.n, 1);
+  assert.equal(badge.label, "waiting", "single fairy shows waiting, never fake PAUSED");
+
+  // With AWDESK_DISABLE_CARD_TOASTS=1 (awnix Linux), attentionTick suppresses Electron nudges without PAUSED
+  process.env.AWDESK_DISABLE_CARD_TOASTS = "1";
+  try {
+    const plan = await orbWindow.attentionTick();
+    assert.equal(plan.act, "none");
+    assert.equal(plan.reason, "native card owner active");
+    assert.equal(orbWindow.nudging(), null);
+    assert.equal(lastSent(orbWin(), "orb:badge").label, "waiting");
+  } finally {
+    delete process.env.AWDESK_DISABLE_CARD_TOASTS;
+  }
+
+  // Genuine user quiet timer (1h) still marks the badge paused
+  orbWindow.setQuiet(Date.now() + 3600_000);
+  assert.equal(lastSent(orbWin(), "orb:badge").label, "paused");
+});
+
+test("beginDrag self-heals a leaked drag after a dropped pointerup so clicks never wedge", async () => {
+  start();
+  const orb = orbWin();
+  // Simulate a lost pointerup (drag started, cursor moved, endDrag never arrived)
+  cursor = { x: 400, y: 400 };
+  await invoke("desk:orb-drag-start", orb);
+  cursor = { x: 460, y: 460 };
+  await wait(40);
+  // A fresh click now arrives without an intervening endDrag: beginDrag must self-heal
+  await invoke("desk:orb-drag-start", orb);
+  const res = await invoke("desk:orb-drag-end", orb);
+  assert.equal(res.ok, true);
+  assert.equal(res.click, true, "fresh click after orphaned drag still resolves as a click");
+
+  // Single-fairy swarmView reports active=false until swarm is explicitly turned on
+  const initPayload = await invoke("desk:orb-init", orb);
+  assert.equal(initPayload.swarmView.active, false);
+  orbWindow.setSwarmVisible(true);
+  const initSwarm = await invoke("desk:orb-init", orb);
+  assert.equal(initSwarm.swarmView.active, true);
+});

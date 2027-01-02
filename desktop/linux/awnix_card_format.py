@@ -348,6 +348,7 @@ def set_companion_mode(mode: str, home: Optional[Path] = None, *, display_swarm:
         except Exception:
             pass
     dock["displayMode"] = m
+    dock["singleFairyMigrated"] = True
     if display_swarm is not None:
         dock["displaySwarm"] = max(1, min(12, int(display_swarm)))
     elif want_swarm and "displaySwarm" not in dock:
