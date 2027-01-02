@@ -61,6 +61,7 @@ BURST_DEDUP_WINDOW_S = 0.045
 DEFAULT_IDLE_RECLAIM_DELAY_MS = 1500
 
 _REDUCED_MOTION_CACHE: Tuple[float, bool] = (0.0, False)
+_WINDOW_FX_ENABLED_CACHE: Tuple[float, bool] = (0.0, False)
 
 
 def is_reduced_motion(
@@ -120,6 +121,81 @@ def is_reduced_motion(
     if use_cache:
         _REDUCED_MOTION_CACHE = (now, reduced)
     return reduced
+
+
+def is_window_fx_enabled(
+    *,
+    home: Optional[Path | str] = None,
+    env: Optional[Dict[str, str]] = None,
+    gtk_enable_animations: Optional[bool] = None,
+    bypass_cache: bool = False,
+) -> bool:
+    """Return True ONLY when window particle FX is explicitly opted in AND reduced motion is off.
+
+    Window appear/dismiss particle effects are disabled by default across AitherOS.
+    Opt-in sources:
+      - `AWNIX_WINDOW_FX=1` (or `true`/`yes`/`on`)
+      - `"window_fx": true` in `~/.config/awnix/fx.json`
+      - `"window_fx": true` or `modules.window_fx: true` in `~/.config/awnix/desktop.json`
+    Always returns `False` whenever `is_reduced_motion(...)` is `True`.
+    """
+    global _WINDOW_FX_ENABLED_CACHE
+    use_cache = (home is None and env is None and gtk_enable_animations is None and not bypass_cache)
+    now = time.monotonic()
+    if use_cache and (now - _WINDOW_FX_ENABLED_CACHE[0]) < 2.0:
+        return _WINDOW_FX_ENABLED_CACHE[1]
+
+    if is_reduced_motion(
+        home=home,
+        env=env,
+        gtk_enable_animations=gtk_enable_animations,
+        bypass_cache=bypass_cache,
+    ):
+        if use_cache:
+            _WINDOW_FX_ENABLED_CACHE = (now, False)
+        return False
+
+    e = env if env is not None else os.environ
+    raw_env = str(e.get("AWNIX_WINDOW_FX") or "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        if use_cache:
+            _WINDOW_FX_ENABLED_CACHE = (now, True)
+        return True
+    if raw_env in ("0", "false", "no", "off"):
+        if use_cache:
+            _WINDOW_FX_ENABLED_CACHE = (now, False)
+        return False
+
+    base = Path(home) if home is not None else Path.home()
+    enabled = False
+    for cfg_rel in ("fx.json", "desktop.json"):
+        cfg_p = base / ".config" / "awnix" / cfg_rel
+        try:
+            if not cfg_p.is_file():
+                continue
+            doc = json.loads(cfg_p.read_text(encoding="utf-8", errors="ignore"))
+            if not isinstance(doc, dict):
+                continue
+            if doc.get("window_fx") is True:
+                enabled = True
+                break
+            if doc.get("window_fx") is False:
+                enabled = False
+                break
+            mods = doc.get("modules")
+            if isinstance(mods, dict):
+                if mods.get("window_fx") is True:
+                    enabled = True
+                    break
+                if mods.get("window_fx") is False:
+                    enabled = False
+                    break
+        except Exception:
+            continue
+
+    if use_cache:
+        _WINDOW_FX_ENABLED_CACHE = (now, enabled)
+    return enabled
 
 
 def _load_live_accent_rgb(default: Tuple[float, float, float] = (0.220, 0.741, 0.973)) -> Tuple[float, float, float]:
@@ -1474,6 +1550,16 @@ def _run_daemon() -> int:
     os.environ.setdefault("MALLOC_ARENA_MAX", "2")
     os.environ.setdefault("GDK_DISABLE", "vulkan")
     os.environ.setdefault("GSK_RENDERER", "gl")
+    if not is_window_fx_enabled(bypass_cache=True):
+        try:
+            CONTROL_SOCK.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(
+            "[awnix-window-fx] disabled by default (opt in via window_fx=true in desktop.json/fx.json or AWNIX_WINDOW_FX=1); exiting cleanly.",
+            flush=True,
+        )
+        return 0
     _preload_layer_shell()
     import cairo
     import gi
@@ -1503,7 +1589,7 @@ def _run_daemon() -> int:
         return None
 
     def _daemon_reduced_motion() -> bool:
-        return is_reduced_motion(gtk_enable_animations=_gtk_animations_enabled())
+        return not is_window_fx_enabled(gtk_enable_animations=_gtk_animations_enabled())
 
     def _schedule_timer() -> None:
         GLib.idle_add(_start_tick)
@@ -1908,7 +1994,7 @@ def _run_daemon() -> int:
                             continue
                         try:
                             x, y, w, h, kind, snap = parse_burst_spec(raw)
-                            if engine.reduced_motion_active():
+                            if engine.reduced_motion_active() or not is_window_fx_enabled():
                                 continue
                             burst = (
                                 create_materialize_burst(x, y, w, h, snap_path=snap)
@@ -1955,6 +2041,12 @@ def run_self_test() -> int:
     assert "fbm(" in FRAG_SHADER_BODY
     assert callable(getattr(EpoxyGLRenderer, "render", None))
     assert callable(getattr(EpoxyGLRenderer, "release_idle_resources", None))
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="awnix-wfx-st-") as td:
+        assert is_window_fx_enabled(home=td, env={}) is False
+        assert is_window_fx_enabled(home=td, env={"AWNIX_WINDOW_FX": "1"}) is True
+        assert is_window_fx_enabled(home=td, env={"AWNIX_WINDOW_FX": "1", "AWNIX_REDUCED_MOTION": "1"}) is False
 
     gl_note = "headless-core-only"
     try:
@@ -1990,6 +2082,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_self_test()
     if args.burst:
         parse_burst_spec(args.burst)
+        if not is_window_fx_enabled():
+            return 0
         if _send_control_burst(args.burst):
             print(f"awnix-window-fx: burst dispatched ({args.burst})")
             return 0

@@ -739,8 +739,9 @@ def test_shell_ui_stub_is_masked_and_real_window_fx_restored(tmp_path: Path) -> 
     assert os.readlink(u_dir / "awnix-shell-ui.service") == "/dev/null"
     assert not (u_dir / "awnix-right-handle.service").exists()
     assert "awnix-right-handle.service" in res["unmasked"]
-    assert set(res["restored_overlays"]) == {"awnix-window-fx.service", "awnix-radial.service"}
-    assert {"awnix-window-fx.service", "awnix-radial.service"}.issubset(active)
+    assert set(res["restored_overlays"]) == {"awnix-radial.service"}
+    assert "awnix-radial.service" in active
+    assert "awnix-window-fx.service" not in active
 
     # 4) Second run with stub masked is 100% idempotent
     res2 = fc._reconcile_superseded_aitherd_units(

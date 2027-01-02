@@ -942,7 +942,10 @@ def _reconcile_superseded_aitherd_units(
             str(aitherd_rt.get("wayland_display") or env.get("WAYLAND_DISPLAY") or "").strip()
         )
         if has_wayland and not dry_run:
-            for unit in ("awnix-window-fx.service", "awnix-radial.service"):
+            restore_units: List[str] = ["awnix-radial.service"]
+            if is_window_fx_opted_in(home_dir):
+                restore_units.insert(0, WINDOW_FX_SERVICE_UNIT)
+            for unit in restore_units:
                 unit_p = user_unit_dir / unit
                 if not (unit_p.is_file() and not _is_masked_local(unit)):
                     continue
@@ -7705,10 +7708,19 @@ def reconcile_memory_diet(
             _atomic_write_bytes(dropin_p, USER_MALLOC_ARENA_DROPIN_CONTENT.encode("utf-8"), mode=0o644)
 
     eff_ed_p = (etc_root / "awnix" / "edition.json") if etc_root != Path("/etc") else None
+    desktop_extra_disabled: Tuple[str, ...] = () if is_window_fx_opted_in(h) else (WINDOW_FX_SERVICE_UNIT,)
     target_units: List[str] = (
         list(dict.fromkeys(COMPUTE_EXCLUDED_USER_UNITS))
         if eff_role == "compute"
-        else list(dict.fromkeys((*DESKTOP_ONDEMAND_UNITS, *_inactive_shell_units_for_desktop(h, edition_path=eff_ed_p))))
+        else list(
+            dict.fromkeys(
+                (
+                    *DESKTOP_ONDEMAND_UNITS,
+                    *desktop_extra_disabled,
+                    *_inactive_shell_units_for_desktop(h, edition_path=eff_ed_p),
+                )
+            )
+        )
     )
 
     disabled_units: List[str] = []
@@ -7988,6 +8000,70 @@ def _is_systemd_bus_error(text: str) -> bool:
 
 AWPACK_SYNC_TIMER_UNIT = "awnix-awpack-sync.timer"
 AWPACK_SYNC_SERVICE_UNIT = "awnix-awpack-sync.service"
+WINDOW_FX_SERVICE_UNIT = "awnix-window-fx.service"
+
+
+def is_window_fx_opted_in(home: Path) -> bool:
+    """Return True ONLY when user explicitly opted into window particle FX (`window_fx: true`) and reduced motion is off."""
+    cfg_dir = home / ".config" / "awnix"
+    for fname in ("desktop.json", "accessibility.json", "fx.json"):
+        doc = _read_json_dict(cfg_dir / fname)
+        if bool(doc.get("reduced_motion") or doc.get("reduce_motion")):
+            return False
+        if doc.get("window_fx") is False or doc.get("animations") is False:
+            return False
+        mods = doc.get("modules")
+        if isinstance(mods, dict) and mods.get("window_fx") is False:
+            return False
+    for fname in ("fx.json", "desktop.json"):
+        doc = _read_json_dict(cfg_dir / fname)
+        if doc.get("window_fx") is True:
+            return True
+        mods = doc.get("modules")
+        if isinstance(mods, dict) and mods.get("window_fx") is True:
+            return True
+    return False
+
+
+def ensure_window_fx_disabled_by_default(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Stop and disable `awnix-window-fx.service` unless user explicitly opted into `window_fx: true`."""
+    if is_window_fx_opted_in(home):
+        return {"status": "opted_in", "disabled": False, "changed": False}
+    if os.geteuid() == 0:
+        return {"status": "skipped_root", "disabled": False, "changed": False}
+    if not manage_services or (run_cmd is _default_run_cmd and not shutil.which("systemctl")):
+        return {"status": "skipped_no_systemctl", "disabled": False, "changed": False}
+
+    s_env = systemd_env if systemd_env is not None else _systemd_env()
+    rc_e, out_e, err_e = run_cmd(["systemctl", "--user", "is-enabled", WINDOW_FX_SERVICE_UNIT], timeout=10, env=s_env)
+    if _is_systemd_bus_error(f"{err_e}\n{out_e}"):
+        return {"status": "skipped_no_systemd_bus", "disabled": False, "changed": False}
+    rc_a, out_a, err_a = run_cmd(["systemctl", "--user", "is-active", WINDOW_FX_SERVICE_UNIT], timeout=10, env=s_env)
+    if _is_systemd_bus_error(f"{err_a}\n{out_a}"):
+        return {"status": "skipped_no_systemd_bus", "disabled": False, "changed": False}
+
+    is_en = rc_e == 0 and out_e.strip() in ("enabled", "enabled-runtime", "linked")
+    is_act = rc_a == 0 and out_a.strip() in ("active", "activating", "reloading", "failed")
+    if not is_en and not is_act:
+        return {"status": "already_disabled", "disabled": True, "changed": False}
+    if dry_run:
+        return {"status": "would_disable", "disabled": False, "changed": True}
+
+    run_cmd(["systemctl", "--user", "disable", "--now", WINDOW_FX_SERVICE_UNIT], timeout=12, env=s_env)
+    run_cmd(["systemctl", "--user", "reset-failed", WINDOW_FX_SERVICE_UNIT], timeout=8, env=s_env)
+    rt_dir = Path(str(s_env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"))
+    try:
+        (rt_dir / "awnix-window-fx.sock").unlink(missing_ok=True)
+    except OSError:
+        pass
+    return {"status": "disabled", "disabled": True, "changed": True}
 
 
 def ensure_awpack_sync_timer(
@@ -9191,6 +9267,17 @@ def run_checkin(
         )
         if scrubber_svc_res.get("changed"):
             reloaded_units.append(f"awnix-desktop-scrubber.service({scrubber_svc_res.get('status')})")
+
+        # Stop & disable awnix-window-fx.service across all fleet nodes unless user explicitly opted into window_fx=true
+        wfx_disable_res = ensure_window_fx_disabled_by_default(
+            h,
+            dry_run=dry_run,
+            manage_services=True,
+            run_cmd=run_cmd,
+            systemd_env=s_env,
+        )
+        if wfx_disable_res.get("changed"):
+            reloaded_units.append(f"{WINDOW_FX_SERVICE_UNIT}({wfx_disable_res.get('status')})")
 
         # Auto-enable awnix-decision-mesh-sync.timer so spoke nodes mirror cards <-> hub every 20s
         # (never enabled automatically on isolated Pure HomeOS hosts).
