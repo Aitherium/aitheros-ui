@@ -461,23 +461,114 @@ def _spawn(cmd: List[str]) -> None:
     )
 
 
-def _launch_rust_awdesk_shell_browser(rust_bin: str, urls: List[str]) -> bool:
-    """Launch native Rust awdesk-shell browser directly when its shared-lib deps resolve cleanly."""
-    # If awdesk-shell bridge is already live on :47931, ask it to open/focus the URL directly
+def _find_rust_awdesk_shell_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return the most recently focused mapped native Rust awdesk-shell window, if any."""
+    matches = []
+    for c in clients or []:
+        if not isinstance(c, dict) or c.get("mapped") is False:
+            continue
+        if _is_protected_shell_window(c):
+            continue
+        cls = str(c.get("class") or "").strip().lower()
+        init_cls = str(c.get("initialClass") or "").strip().lower()
+        if cls in ("awdesk-shell", "com.aitherium.awdesk") or init_cls in ("awdesk-shell", "com.aitherium.awdesk"):
+            matches.append(c)
+    if not matches:
+        return None
+    matches.sort(key=lambda c: int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999))
+    return matches[0]
+
+
+def _rust_awdesk_bridge_alive(timeout: float = 0.6) -> bool:
+    """Return True iff :47931/health responds HTTP 200 with service == 'awdesk-shell'."""
     try:
-        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/health", timeout=0.6) as resp:
-            if 200 <= resp.status < 300:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(data, dict) and str(data.get("service") or "").lower() == "awdesk-shell":
-                    if urls:
-                        for u in urls:
-                            _awdesk_post("/browser/open", {"url": u}, timeout=1.5)
-                    else:
-                        _awdesk_post("/commands/run", {"id": "browser.open"}, timeout=1.5)
-                    return True
+        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/health", timeout=timeout) as resp:
+            if not (200 <= resp.status < 300):
+                return False
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return bool(isinstance(data, dict) and str(data.get("service") or "").strip().lower() == "awdesk-shell")
     except Exception:
-        pass
+        return False
+
+
+def _focus_rust_awdesk_shell_if_mapped() -> bool:
+    if not shutil.which("hyprctl") and _awnix_wm is None:
+        return False
+    clients = _hypr_json(["clients"]) or []
+    existing = _find_rust_awdesk_shell_window(clients)
+    if existing and existing.get("address"):
+        _focus_window(existing)
+        return True
+    return False
+
+
+def _launch_rust_awdesk_shell_browser(
+    rust_bin: str,
+    urls: List[str],
+    *,
+    want_new_tab: bool = False,
+    want_new_window: bool = False,
+    home_url: str = DEFAULT_BROWSER_HOME_URL,
+    wait_timeout_s: float = 4.0,
+) -> bool:
+    """Launch or focus native Rust awdesk-shell browser cleanly without dropping URLs or duplicating tabs.
+
+    - Warm focus (`not urls and not want_new_window and not want_new_tab`): focuses an existing mapped
+      `awdesk-shell` Hyprland window directly without posting a duplicate `browser.open` tab.
+    - Warm bridge with URLs / `--new-tab`: posts `POST /browser/open` and focuses the mapped window.
+    - Cold start with URLs: spawns `rust_bin`, polls `:47931/health` up to `wait_timeout_s` for
+      `service == "awdesk-shell"`, forwards every URL via `POST /browser/open`, and focuses the window.
+      If `:47931` does not come up as `awdesk-shell` (e.g. Electron already owns `:47931`), returns
+      `False` so `main()` falls through to Chromium and NEVER drops the clicked URL.
+    """
+    # 1. Warm window focus when reopening openAW with no URL / new-tab / new-window request
+    if not urls and not want_new_window and not want_new_tab:
+        clients = _hypr_json(["clients"]) or []
+        existing = _find_rust_awdesk_shell_window(clients)
+        if existing and existing.get("address"):
+            _focus_window(existing)
+            return True
+
+    # 2. Warm awdesk-shell bridge on :47931
+    if _rust_awdesk_bridge_alive():
+        ok = False
+        if urls:
+            for u in urls:
+                if _awdesk_post("/browser/open", {"url": u}, timeout=1.5):
+                    ok = True
+        elif want_new_tab:
+            ok = _awdesk_post("/browser/open", {"url": home_url}, timeout=1.5)
+        else:
+            ok = _awdesk_post("/commands/run", {"id": "browser.open"}, timeout=1.5)
+        if not ok:
+            return False
+        _focus_rust_awdesk_shell_if_mapped()
+        return True
+
+    # 3. Cold start: if URLs must be forwarded and another service (e.g. Electron) already owns :47931,
+    # fall through cleanly to Chromium instead of silently dropping positional URLs.
+    if urls and _awdesk_alive():
+        return False
+
     _spawn([rust_bin])
+    if not urls:
+        return True
+
+    deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
+    ready = _rust_awdesk_bridge_alive(timeout=0.4)
+    while not ready and time.monotonic() < deadline:
+        time.sleep(0.15)
+        ready = _rust_awdesk_bridge_alive(timeout=0.4)
+    if not ready:
+        return False
+
+    forwarded = False
+    for u in urls:
+        if _awdesk_post("/browser/open", {"url": u}, timeout=1.5):
+            forwarded = True
+    if not forwarded:
+        return False
+    _focus_rust_awdesk_shell_if_mapped()
     return True
 
 
@@ -793,7 +884,13 @@ def main(argv: List[str]) -> int:
         rust_bin = _probe_rust_awdesk_shell_ready()
         if rust_bin:
             dismiss_active_special_workspace()
-            if _launch_rust_awdesk_shell_browser(rust_bin, urls):
+            if _launch_rust_awdesk_shell_browser(
+                rust_bin,
+                urls,
+                want_new_tab=want_new_tab,
+                want_new_window=want_new_window,
+                home_url=home_url,
+            ):
                 return 0
 
     if want_new_window:
