@@ -27,6 +27,7 @@ from __future__ import annotations
 import array
 import base64
 import fcntl
+import ipaddress
 import json
 import math
 import operator
@@ -2982,6 +2983,256 @@ _AUTOFIX_DIRECTIVE_RE = re.compile(
 )
 
 
+_FIX_DISPATCH_KEYS = frozenset({
+    "investigate", "dispatch", "dispatch_fix", "fix", "autofix", "auto_fix", "repair",
+})
+_FIX_DISPATCH_LABEL_RE = re.compile(
+    r"(?i)\b(?:dispatch\s+(?:a\s+)?fix(?:\s+agent)?|fix\s+agent|auto[- ]?fix|"
+    r"investigate\s+and\s+(?:repair|fix)|repair\s+(?:this|target|now))\b"
+)
+_TAILNET_HOST_CACHE_LOCK = threading.Lock()
+_TAILNET_HOST_CACHE: Tuple[float, Dict[str, str]] = (0.0, {})
+_TAILNET_HOST_CACHE_TTL_S = 60.0
+_TAILNET_HOST_EMPTY_TTL_S = 15.0
+
+
+def _extract_mesh_ip(raw: Any) -> str:
+    """Return a validated non-loopback IP address extracted from an IP, host:port, or URL."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if "://" in s:
+        try:
+            s = (urllib.parse.urlparse(s).hostname or "").strip()
+        except Exception:
+            return ""
+    elif s.startswith("[") and "]" in s:
+        s = s[1:s.index("]")].strip()
+    elif ":" in s and s.count(":") == 1:
+        s = s.split(":", 1)[0].strip()
+    s = s.strip().rstrip(".")
+    if not s:
+        return ""
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return ""
+    if addr.is_loopback or addr.is_unspecified:
+        return ""
+    return str(addr)
+
+
+def _index_host_ip(
+    mapping: Dict[str, str],
+    raw_name: Any,
+    ip: str,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Index a normalized hostname/alias (and short DNS label) to a validated IP."""
+    if not ip:
+        return
+    name = str(raw_name or "").strip().lower().rstrip(".")
+    if not name or _extract_mesh_ip(name):
+        return
+    keys = [name]
+    if "." in name:
+        short = name.split(".", 1)[0].strip()
+        if short and short != name:
+            keys.append(short)
+    for k in keys:
+        if overwrite or k not in mapping:
+            mapping[k] = ip
+
+
+def _parse_host_ip_overrides(raw: str) -> Dict[str, str]:
+    """Parse JSON object or comma-separated `host=ip` overrides into a lowercase map."""
+    out: Dict[str, str] = {}
+    text = str(raw or "").strip()
+    if not text:
+        return out
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict):
+                for k, v in doc.items():
+                    ip = _extract_mesh_ip(v)
+                    if ip:
+                        _index_host_ip(out, k, ip, overwrite=True)
+                return out
+        except Exception:
+            return out
+    for part in text.split(","):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        ip = _extract_mesh_ip(v)
+        if ip:
+            _index_host_ip(out, k, ip, overwrite=True)
+    return out
+
+
+def _read_tailscale_host_ips(*, force: bool = False) -> Dict[str, str]:
+    """Dynamically map tailnet Self/Peer HostName and DNSName entries to Tailscale IPs."""
+    global _TAILNET_HOST_CACHE
+    if not force and os.environ.get("AITHER_TEST_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        return {}
+    now = time.monotonic()
+    with _TAILNET_HOST_CACHE_LOCK:
+        ts, cached = _TAILNET_HOST_CACHE
+        ttl = _TAILNET_HOST_CACHE_TTL_S if cached else _TAILNET_HOST_EMPTY_TTL_S
+        if not force and ts > 0.0 and (now - ts) < ttl:
+            return dict(cached)
+
+    mapping: Dict[str, str] = {}
+    try:
+        raw = subprocess.check_output(
+            ["tailscale", "status", "--json"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+        )
+        st = json.loads(raw)
+        if isinstance(st, dict):
+            entries: List[Dict[str, Any]] = []
+            me = st.get("Self")
+            if isinstance(me, dict):
+                entries.append(me)
+            peers = st.get("Peer")
+            if isinstance(peers, dict):
+                entries.extend(p for p in peers.values() if isinstance(p, dict))
+            for entry in entries:
+                raw_ips = [str(x).strip() for x in (entry.get("TailscaleIPs") or []) if str(x).strip()]
+                valid_ips = [ip for ip in (_extract_mesh_ip(x) for x in raw_ips) if ip]
+                if not valid_ips:
+                    continue
+                chosen_ip = next((ip for ip in valid_ips if ":" not in ip), valid_ips[0])
+                _index_host_ip(mapping, entry.get("HostName"), chosen_ip)
+                _index_host_ip(mapping, entry.get("DNSName"), chosen_ip)
+    except Exception:
+        pass
+
+    with _TAILNET_HOST_CACHE_LOCK:
+        _TAILNET_HOST_CACHE = (now, dict(mapping))
+    return mapping
+
+
+def _load_configured_host_tailnet_ips(
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Load hostname->IP mappings from awnix_mesh_config files and environment variables."""
+    mapping: Dict[str, str] = {}
+    env_src: Dict[str, str] = dict(os.environ if env is None else env)
+    cfg: Dict[str, Any] = {}
+    try:
+        from awnix_mesh_config import load_mesh_config
+
+        cfg = load_mesh_config(home=home, env=env_src)
+    except Exception:
+        cfg = {}
+
+    def _peer_ip(item: Dict[str, Any]) -> str:
+        for key in ("tailnet_ip", "tailscale_ip", "wireguard_ip", "ip", "address", "url", "host"):
+            ip = _extract_mesh_ip(item.get(key))
+            if ip:
+                return ip
+        return ""
+
+    for node in cfg.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        ip = _peer_ip(node)
+        if not ip:
+            continue
+        for k in ("id", "name", "hostname", "host_name", "dns_name", "label"):
+            _index_host_ip(mapping, node.get(k), ip)
+
+    for peer in cfg.get("peers") or []:
+        if not isinstance(peer, dict):
+            continue
+        ip = _peer_ip(peer)
+        if not ip:
+            continue
+        for k in ("id", "name", "hostname", "host_name", "dns_name", "label"):
+            _index_host_ip(mapping, peer.get(k), ip)
+        aliases = peer.get("aliases")
+        if isinstance(aliases, list):
+            for alias in aliases:
+                _index_host_ip(mapping, alias, ip)
+
+    hosts_doc = cfg.get("hosts")
+    if isinstance(hosts_doc, dict):
+        for host_key, val in hosts_doc.items():
+            if isinstance(val, dict):
+                ip = _peer_ip(val)
+                if ip:
+                    _index_host_ip(mapping, host_key, ip, overwrite=True)
+                    aliases = val.get("aliases")
+                    if isinstance(aliases, list):
+                        for alias in aliases:
+                            _index_host_ip(mapping, alias, ip, overwrite=True)
+            else:
+                ip = _extract_mesh_ip(val)
+                if ip:
+                    _index_host_ip(mapping, host_key, ip, overwrite=True)
+
+    mesh_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+    for source in (mesh_env, env_src):
+        for env_key in ("AWNIX_HOST_TAILNET_IPS", "AITHER_HOST_TAILNET_IPS"):
+            raw = str(source.get(env_key) or "").strip()
+            if raw:
+                mapping.update(_parse_host_ip_overrides(raw))
+    return mapping
+
+
+def _resolve_host_tailnet_ip(
+    host: str,
+    card_ctx: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """Dynamically resolve a peer hostname to its AitherMesh/tailnet IP (zero hardcoded hosts)."""
+    if isinstance(card_ctx, dict):
+        for key in ("tailnet_ip", "origin_ip", "host_ip", "ip"):
+            direct = _extract_mesh_ip(card_ctx.get(key))
+            if direct:
+                return direct
+
+    host_ip = _extract_mesh_ip(host)
+    if host_ip:
+        return host_ip
+
+    key = str(host or "").strip().lower().rstrip(".")
+    if not key:
+        return ""
+    short_key = key.split(".", 1)[0].strip() if "." in key else ""
+
+    configured = _load_configured_host_tailnet_ips(home=home, env=env)
+    if key in configured:
+        return configured[key]
+    if short_key and short_key in configured:
+        return configured[short_key]
+
+    ts_map = _read_tailscale_host_ips()
+    if key in ts_map:
+        return ts_map[key]
+    if short_key and short_key in ts_map:
+        return ts_map[short_key]
+    return ""
+
+
+def _is_fix_dispatch_choice(choice_key: str, choice_label: str = "") -> bool:
+    """Return True when a selected Decision Card option means 'dispatch a live fix agent'."""
+    ck = str(choice_key or "").strip().lower()
+    if ck in _FIX_DISPATCH_KEYS:
+        return True
+    lbl = str(choice_label or "").strip()
+    return bool(lbl and _FIX_DISPATCH_LABEL_RE.search(lbl))
+
+
 def _is_autofix_directive(msg: str) -> bool:
     """Return True when the user's card reply is an imperative autonomous-fix directive."""
     text = (msg or "").strip()
@@ -2998,6 +3249,7 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
     source = str(card_ctx.get("source") or "").strip()
     host = str(card_ctx.get("host") or NODE_ID).strip()
     facts = [str(f).strip() for f in (card_ctx.get("facts") or []) if str(f).strip()]
+    origin_ip = _resolve_host_tailnet_ip(host, card_ctx)
 
     lines = [
         "AUTONOMOUS FIX DISPATCH FROM DECISION CARD",
@@ -3007,8 +3259,13 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
         f"- id: {cid or 'n/a'}",
         f"- title: {title or 'n/a'}",
         f"- source: {source or 'n/a'}",
-        f"- host: {host}",
+        f"- host: {host}" + (f" (AitherMesh IP {origin_ip})" if origin_ip and origin_ip != host else ""),
     ]
+    if origin_ip and host.lower() != str(NODE_ID or "").strip().lower():
+        lines.append(
+            f"- remote_note: Target originated on {host} ({origin_ip}), NOT local {NODE_ID}; "
+            f"probe and repair on {origin_ip} (SSH/mesh) rather than only localhost."
+        )
     if summary:
         lines.append(f"- summary: {summary[:1000]}")
     if facts:
@@ -3049,6 +3306,44 @@ def _select_autonomous_harness(msg: str, installed: List[str]) -> str:
     return norm[0]
 
 
+def _submit_harness_turn(
+    port: int,
+    sid: str,
+    prompt: str,
+    headers: Dict[str, str],
+    *,
+    timeout: float = 12.0,
+) -> Tuple[bool, str]:
+    """Deliver ``prompt`` as a real submitted turn on harness session ``sid`` (fail-closed)."""
+    q_sid = urllib.parse.quote(sid, safe="")
+    attempts = (
+        (f"http://127.0.0.1:{port}/sessions/{q_sid}/submit", {"text": prompt}),
+        (f"http://127.0.0.1:{port}/sessions/{q_sid}/input", {"text": prompt, "submit": True}),
+    )
+    last_err = ""
+    for ep, body in attempts:
+        try:
+            req = urllib.request.Request(
+                ep,
+                data=json.dumps(body).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if 200 <= r.status < 300:
+                    return True, ep.rsplit("/", 1)[-1]
+                last_err = f"HTTP {r.status}"
+        except urllib.error.HTTPError as exc:
+            last_err = f"HTTP {exc.code}"
+            if exc.code in (404, 405):
+                continue
+            return False, last_err
+        except Exception as exc:
+            last_err = str(exc)[:120]
+            continue
+    return False, last_err or "submit failed"
+
+
 def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, Any]:
     """Dispatch a real autonomous fix session to local harness (:8362/:10002), falling back to :10001/chat."""
     card_id = str(card_ctx.get("id") or "").strip()
@@ -3075,6 +3370,7 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
         sess_payload = json.dumps({
             "harness": harness,
             "title": f"Fix: {card_title[:48]}",
+            "prompt": prompt,
             "initial_prompt": prompt,
         }).encode("utf-8")
         try:
@@ -3088,20 +3384,46 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
                 if not (200 <= sr.status < 300):
                     continue
                 s_data = json.loads(sr.read().decode("utf-8", errors="replace") or "{}")
-            sid = str(s_data.get("id") or s_data.get("session_id") or "").strip() or "unknown"
+            sid = str(s_data.get("id") or s_data.get("session_id") or "").strip()
+            if not sid:
+                continue
+            already_submitted = bool(s_data.get("prompt_submitted"))
+            submit_via = "create"
+            if not already_submitted:
+                sub_ok, submit_via = _submit_harness_turn(port, sid, prompt, base_headers)
+                if not sub_ok:
+                    print(
+                        f"[awnix-fairy-voice] session {sid} on :{port} created but turn submit failed ({submit_via}); cleaning up",
+                        flush=True,
+                    )
+                    try:
+                        d_req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}/sessions/{urllib.parse.quote(sid, safe='')}",
+                            headers=base_headers,
+                            method="DELETE",
+                        )
+                        urllib.request.urlopen(d_req, timeout=2.0).close()
+                    except Exception:
+                        pass
+                    continue
             if card_id:
                 _submit_steer(card_id, f"Dispatched autonomous fix session {sid}: {msg}")
             reply = (
                 f"Dispatched autonomous fix session {sid} on :{port} "
                 "(Fusion + local/platform agents -> Issue -> Code Fix -> PR -> Review -> Notify)"
             )
-            print(f"[awnix-fairy-voice] autofix dispatched sid={sid} port={port} harness={harness}", flush=True)
+            print(
+                f"[awnix-fairy-voice] autofix dispatched sid={sid} port={port} harness={harness} via={submit_via}",
+                flush=True,
+            )
             return {
                 "ok": True,
                 "backend": "harness",
                 "port": port,
                 "harness": harness,
                 "session_id": sid,
+                "submitted": True,
+                "submit_via": submit_via,
                 "reply": reply,
             }
         except Exception as exc:
@@ -6733,6 +7055,8 @@ def _run_streaming_bubble(
             def _worker():
                 ok = False
                 err_msg = ""
+                fix_sid = ""
+                fix_dispatched = False
                 thread_url = f"http://127.0.0.1:9446/threads?id={urllib.parse.quote(eff_cid, safe='')}" if eff_cid else ""
                 try:
                     if eff_cid:
@@ -6752,8 +7076,19 @@ def _run_streaming_bubble(
                             t_res = _notify_command_center_thread(c_ctx, choice=opt_key, reply_text=f"Selected: {opt_lbl}")
                             if t_res.get("thread_url"):
                                 thread_url = str(t_res["thread_url"])
+                            if _is_fix_dispatch_choice(opt_key, opt_lbl):
+                                fix_res = _dispatch_autonomous_fix(
+                                    f"Owner clicked '{opt_lbl}' ({opt_key}) on card {eff_cid}: investigate root cause, fix it, verify live, and report back.",
+                                    c_ctx,
+                                )
+                                if isinstance(fix_res, dict) and fix_res.get("ok"):
+                                    fix_dispatched = True
+                                    fix_sid = str(fix_res.get("session_id") or "")
                             _mark_cards_announced([eff_cid])
-                            _spawn_detached_ack(f"Got it — {short_lbl} submitted.", agent=ap_agent)
+                            if fix_dispatched and fix_sid:
+                                _spawn_detached_ack(f"Got it — dispatched live fix agent {fix_sid[:8]}.", agent=ap_agent)
+                            else:
+                                _spawn_detached_ack(f"Got it — {short_lbl} submitted.", agent=ap_agent)
                     else:
                         err_msg = "missing card_id"
                 except Exception as exc:
@@ -6763,8 +7098,14 @@ def _run_streaming_bubble(
                     def _done():
                         st["busy"] = False
                         if ok:
-                            ack_l.set_text(f"{cur_sp_lbl}: Got it — '{opt_lbl}' submitted and tracking in Command Center.")
-                            status_l.set_text("✓ Submitted")
+                            if fix_dispatched and fix_sid:
+                                ack_l.set_text(
+                                    f"{cur_sp_lbl}: Dispatched live fix agent session {fix_sid} (turn submitted) for '{opt_lbl}'."
+                                )
+                                status_l.set_text(f"✓ Fix agent {fix_sid[:8]} running")
+                            else:
+                                ack_l.set_text(f"{cur_sp_lbl}: Got it — '{opt_lbl}' submitted and tracking in Command Center.")
+                                status_l.set_text("✓ Submitted")
                             open_thread_btn.set_visible(True)
                             st["thread_url"] = thread_url
                             st["answered"] = True
@@ -10996,12 +11337,22 @@ def main(argv: List[str]) -> int:
             ok = _submit_answer(cid, str(opt["key"]), txt)
             subj = clean_for_speech(str(top.get("title") or cid), max_chars=44)
             if ok:
-                lbl = clean_for_speech(str(opt.get("label") or opt["key"]), max_chars=55)
+                opt_k = str(opt["key"])
+                opt_l = str(opt.get("label") or opt_k)
+                lbl = clean_for_speech(opt_l, max_chars=55)
+                fix_note = ""
+                if _is_fix_dispatch_choice(opt_k, opt_l):
+                    fix_res = _dispatch_autonomous_fix(
+                        f"Owner verbally selected '{opt_l}' ({opt_k}) on card {cid}: {txt}",
+                        top,
+                    )
+                    if isinstance(fix_res, dict) and fix_res.get("ok") and fix_res.get("session_id"):
+                        fix_note = f" Dispatched live fix agent {str(fix_res['session_id'])[:8]}."
                 active_card_id = ""
                 convo_until = 0.0
                 convo_history.pop(cid, None)
                 try:
-                    speech_q.put_nowait(("aither", f"Got it — {lbl} on {subj}."))
+                    speech_q.put_nowait(("aither", f"Got it — {lbl} on {subj}.{fix_note}"))
                 except queue.Full:
                     pass
                 time.sleep(1.0)
@@ -11038,10 +11389,26 @@ def main(argv: List[str]) -> int:
                 ck = str(turn["choice_key"])
                 ok = _submit_answer(cid, ck, txt)
                 if ok:
+                    matched_lbl = next(
+                        (
+                            str(o.get("label") or "")
+                            for o in (top.get("options") or [])
+                            if isinstance(o, dict) and str(o.get("key") or "").lower() == ck.lower()
+                        ),
+                        "",
+                    )
+                    fix_suffix = ""
+                    if _is_fix_dispatch_choice(ck, matched_lbl):
+                        fix_res = _dispatch_autonomous_fix(
+                            f"Owner confirmed '{matched_lbl or ck}' ({ck}) on card {cid}: {txt}",
+                            top,
+                        )
+                        if isinstance(fix_res, dict) and fix_res.get("ok") and fix_res.get("session_id"):
+                            fix_suffix = f" Live fix session {str(fix_res['session_id'])[:8]} is running."
                     active_card_id = ""
                     convo_until = 0.0
                     convo_history.pop(cid, None)
-                    msg = reply or f"Done — recorded {ck}."
+                    msg = (reply or f"Done — recorded {ck}.") + fix_suffix
                 else:
                     msg = f"Couldn't submit {ck} — the decisions server did not respond."
                 try:

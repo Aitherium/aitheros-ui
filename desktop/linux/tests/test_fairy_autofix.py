@@ -86,11 +86,21 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
             self.end_headers()
 
         def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
             if self.path == "/sessions":
                 captured["session_auth"] = self.headers.get("Authorization")
-                length = int(self.headers.get("Content-Length") or 0)
-                captured["session_body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured["session_body"] = json.loads(raw)
                 body = json.dumps({"id": "sess-autofix-42", "status": "running"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/sessions/sess-autofix-42/submit":
+                captured["submit_auth"] = self.headers.get("Authorization")
+                captured["submit_body"] = json.loads(raw)
+                body = json.dumps({"ok": True, "turn": 1, "seq": 1}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -124,15 +134,20 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
         assert res["port"] == port
         assert res["harness"] == "awdk"
         assert res["session_id"] == "sess-autofix-42"
+        assert res["submitted"] is True
+        assert res["submit_via"] == "submit"
         assert f"Dispatched autonomous fix session sess-autofix-42 on :{port}" in res["reply"]
         assert "Fusion + local/platform agents -> Issue -> Code Fix -> PR -> Review -> Notify" in res["reply"]
 
         assert captured["health_auth"] == "Bearer tok-secret-123"
         assert captured["session_auth"] == "Bearer tok-secret-123"
+        assert captured["submit_auth"] == "Bearer tok-secret-123"
         body = captured["session_body"]
         assert body["harness"] == "awdk"
         assert body["title"].startswith("Fix: Waybar crashes after suspend")
-        prompt = body["initial_prompt"]
+        prompt = captured["submit_body"]["text"]
+        assert body["initial_prompt"] == prompt
+        assert body["prompt"] == prompt
         for expected in (
             "Copilot Fusion",
             "Demiurge",
@@ -145,12 +160,174 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
             "card-991",
             "exit_code=139",
         ):
-            assert expected in prompt, f"missing contract term {expected!r} in initial_prompt"
+            assert expected in prompt, f"missing contract term {expected!r} in submitted turn"
 
         assert steers == [("card-991", "Dispatched autonomous fix session sess-autofix-42: go fix it")]
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_fix_dispatch_choice_detector_and_submit_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AITHER_HOST_TAILNET_IPS", "remote-gpu-node=198.51.100.42")
+    mod = _load_fairy_module()
+    assert mod._is_fix_dispatch_choice("investigate", "Dispatch fix agent") is True
+    assert mod._is_fix_dispatch_choice("dispatch", "Dispatch fix agent") is True
+    assert mod._is_fix_dispatch_choice("custom_opt", "Investigate and repair this target") is True
+    assert mod._is_fix_dispatch_choice("dismiss", "Dismiss") is False
+    assert mod._is_fix_dispatch_choice("defer", "Defer to next 12h scout") is False
+
+    # Remote origin hint is dynamically resolved so fix agent targets the actual origin node
+    prompt = mod._build_autonomous_fix_prompt(
+        "Owner clicked 'Dispatch fix agent'",
+        {
+            "id": "d-g9qp",
+            "title": "Eusyra watchdog: darkmatter unrecoverable",
+            "host": "REMOTE-GPU-NODE",
+            "facts": ["target=darkmatter", "health_url=http://127.0.0.1:8480/healthz"],
+        },
+    )
+    assert "198.51.100.42" in prompt and "REMOTE-GPU-NODE" in prompt
+    assert "- remote_note:" in prompt
+
+    # If POST /sessions succeeds without prompt_submitted AND /submit+/input fail, fail closed to fallback
+    class _BrokenSubmitHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "harnesses_installed": ["awdk"]}).encode("utf-8"))
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path == "/sessions":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": "sess-orphan-1"}).encode("utf-8"))
+                return
+            self.send_response(409)
+            self.end_headers()
+
+        def do_DELETE(self):
+            self.send_response(200)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BrokenSubmitHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with mock.patch.object(mod, "HARNESS_PORTS", (port,)), \
+             mock.patch.object(mod, "_read_token", return_value="tok-x"), \
+             mock.patch.object(mod, "_submit_steer", return_value=True), \
+             mock.patch.object(mod, "_ask_aither_agent", return_value={"reply": "fallback handled"}):
+            res = mod._dispatch_autonomous_fix("go fix it", {"id": "d-fail", "title": "Broken"})
+        assert res["backend"] == "chat-fallback"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_resolve_host_tailnet_ip_dynamic_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITHER_HOST_TAILNET_IPS", raising=False)
+    monkeypatch.delenv("AWNIX_HOST_TAILNET_IPS", raising=False)
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    mod = _load_fairy_module()
+    mod._TAILNET_HOST_CACHE = (0.0, {})
+
+    # 1. Standalone unconfigured host has zero hardcoded owner/tailnet defaults
+    assert not hasattr(mod, "_KNOWN_HOST_TAILNET_IPS")
+    assert mod._resolve_host_tailnet_ip("unconfigured-peer", home=tmp_path) == ""
+
+    # 2. Explicit tailnet_ip on card_ctx wins immediately
+    assert (
+        mod._resolve_host_tailnet_ip(
+            "any-peer",
+            {"tailnet_ip": "198.51.100.9"},
+            home=tmp_path,
+        )
+        == "198.51.100.9"
+    )
+
+    # 3. awnix_mesh_config (~/.aither/mesh.json + ~/.aither/fleet_nodes.json) resolves peers & skips loopback
+    aither_dir = tmp_path / ".aither"
+    aither_dir.mkdir(parents=True)
+    (aither_dir / "mesh.json").write_text(
+        json.dumps(
+            {
+                "hosts": {
+                    "render-box": "198.51.100.11",
+                    "loopback-box": "127.0.0.1",
+                },
+                "peers": [
+                    {
+                        "id": "compute-node",
+                        "url": "https://198.51.100.12:8362",
+                        "aliases": ["compute-alias"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (aither_dir / "fleet_nodes.json").write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"id": "edge-node", "label": "Edge", "url": "http://198.51.100.13:8362"},
+                    {"id": "local-self", "label": "Local", "url": "http://127.0.0.1:8362"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod._resolve_host_tailnet_ip("render-box", home=tmp_path) == "198.51.100.11"
+    assert mod._resolve_host_tailnet_ip("compute-alias", home=tmp_path) == "198.51.100.12"
+    assert mod._resolve_host_tailnet_ip("edge-node", home=tmp_path) == "198.51.100.13"
+    assert mod._resolve_host_tailnet_ip("loopback-box", home=tmp_path) == ""
+    assert mod._resolve_host_tailnet_ip("local-self", home=tmp_path) == ""
+
+    # 4. Env overrides (JSON or CSV) take precedence over mesh.json
+    monkeypatch.setenv("AITHER_HOST_TAILNET_IPS", json.dumps({"render-box": "198.51.100.99"}))
+    assert mod._resolve_host_tailnet_ip("render-box", home=tmp_path) == "198.51.100.99"
+    monkeypatch.delenv("AITHER_HOST_TAILNET_IPS", raising=False)
+
+    # 5. Live `tailscale status --json` fallback maps Self + Peer HostName & DNSName (IPv4 preferred)
+    monkeypatch.delenv("AITHER_TEST_OFFLINE", raising=False)
+    mod._TAILNET_HOST_CACHE = (0.0, {})
+    fake_ts = json.dumps(
+        {
+            "Self": {
+                "HostName": "local-laptop",
+                "DNSName": "local-laptop.example.ts.net.",
+                "TailscaleIPs": ["fd7a:115c:a1e0::1", "198.51.100.20"],
+            },
+            "Peer": {
+                "peer-1": {
+                    "HostName": "WORKSTATION-A",
+                    "DNSName": "workstation-a.example.ts.net.",
+                    "TailscaleIPs": ["198.51.100.21", "fd7a:115c:a1e0::2"],
+                }
+            },
+        }
+    )
+    with mock.patch.object(mod.subprocess, "check_output", return_value=fake_ts) as mocked_ts:
+        assert mod._resolve_host_tailnet_ip("workstation-a", home=tmp_path) == "198.51.100.21"
+        assert mod._resolve_host_tailnet_ip("workstation-a.example.ts.net", home=tmp_path) == "198.51.100.21"
+        assert mod._resolve_host_tailnet_ip("local-laptop", home=tmp_path) == "198.51.100.20"
+        assert mocked_ts.call_count == 1  # cached across lookups
 
 
 def test_dispatch_autonomous_fix_falls_back_to_chat_when_harness_unreachable():
