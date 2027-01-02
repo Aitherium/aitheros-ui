@@ -145,14 +145,14 @@ def test_minimize_antigravity_on_ws3_visible_in_topbar_stage_and_persistence(
     assert "Desktop 3 (Current)" in pill["tooltip"]
 
     # 4. Even with 4 visible + 1 minimized on WS 3 (5 total -> Antigravity on page 2):
-    #    - waybar-unified.jsonc places custom/minimized BEFORE custom/win-0 (never clipped!)
-    #    - custom/nav-right shows amber `+1⬇ ▶` badge naming Antigravity
+    #    - waybar-unified.jsonc hands modules-left to native awnix-stage Stage Top Bar (which ALWAYS
+    #      includes minimized Antigravity in current_apps + desktop/stage hover pop-outs)
+    #    - fallback custom/nav-right shows amber `+1⬇ ▶` badge naming Antigravity
     #    - layer=="stage" STILL retains WS 3's minimized Antigravity
     uni_cfg = json.loads((LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8"))
-    left_mods = uni_cfg["modules-left"]
-    assert left_mods.index("custom/minimized") < left_mods.index("custom/win-0"), (
-        f"custom/minimized must precede custom/win-0..3 so wide window tabs never clip it: {left_mods}"
-    )
+    assert uni_cfg["modules-left"] == [] and "custom/minimized" in uni_cfg
+    tb_m = st.build_stage_topbar_model(clients_3vis_1min, active_ws_id=3, active_win_addr="0xsh3", stage_mode="tile", homes=homes)
+    assert any(w["address"] == "0xagy3" and w["state"] == "minimized" for w in tb_m["current_apps"])
 
     clients_4vis_1min = clients_3vis_1min + [
         {"address": "0xcap3b", "class": "chrome-127.0.0.1__capture-studio-Default", "title": "Capture 2", "mapped": True, "floating": False, "workspace": {"id": 3, "name": "3"}, "at": [1447, 43], "size": [462, 1146]},

@@ -107,7 +107,9 @@ def test_dynamic_addreserved_and_topbar_sync():
         assert mode == "single"
         synced_single = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
         assert synced_single["height"] == 32
-        assert "custom/win-0" in synced_single["modules-left"]
+        # Unified single bar delegates modules-left to native awnix-stage Stage Top Bar while retaining fallback module defs
+        assert synced_single["modules-left"] == []
+        assert "custom/win-0" in synced_single
         assert (th_dir / "waybar.css").read_text(encoding="utf-8") == (th_dir / "waybar-unified.css").read_text(encoding="utf-8")
 
         cfg["top_bar_mode"] = "dual"
@@ -124,8 +126,9 @@ def test_waybar_configs_parity_and_click_handlers():
 
     assert dual["height"] == 30
     assert uni["height"] == 32
+    assert uni["modules-left"] == [], "Unified single bar hands modules-left to native awnix-stage Stage Top Bar"
     for slot in ("custom/nav-left", "custom/win-0", "custom/win-1", "custom/win-2", "custom/win-3", "custom/nav-right"):
-        assert slot in uni["modules-left"]
+        assert slot in uni
     for overflow_slot in ("custom/win-4", "custom/win-5"):
         assert overflow_slot not in uni["modules-left"]
     assert "--unified" in uni["custom/nav-left"]["exec"]
@@ -395,9 +398,8 @@ def test_dual_topbar_zen_mode_switches_to_unified_inline_taskbar_and_restores_du
         assert res_zen["effective_top_bar_mode"] == "single"
         wb_zen = json.loads((wb_dir / "config.jsonc").read_text(encoding="utf-8"))
         assert wb_zen["height"] == 32
-        assert "custom/win-0" in wb_zen["modules-left"]
-        assert "custom/ws-add" in wb_zen["modules-left"]
-        assert "custom/minimized" in wb_zen["modules-left"]
+        assert wb_zen["modules-left"] == []
+        assert "custom/win-0" in wb_zen and "custom/ws-add" in wb_zen and "custom/minimized" in wb_zen
         assert wb_zen["custom/menu"]["format"] == "◈ GargBot"
         assert ["systemctl", "--user", "restart", "awnix-waybar-top.service"] in calls
 

@@ -97,6 +97,9 @@ def _is_desk_overlay(c: Dict[str, Any]) -> bool:
 
 ICON_MAP = (
     ("antigravity", "⚡"),
+    ("openaw", "◎"),
+    ("aeon", "◈"),
+    ("command center", "◈"),
     ("aithershell", "󰆍"),
     ("aitherbrowser", "󰊯"),
     ("aither browser", "󰊯"),
@@ -1642,19 +1645,22 @@ def main(argv: List[str]) -> int:
         total_pages = max(1, (len(wins) + max_slots - 1) // max_slots)
         cur_page = min(total_pages, (off // max_slots) + 1)
         stage_on = _stage_mode_active()
+        # Truthful Stage label: NEVER claim "◧ Staged" while Stage Manager is OFF!
+        eff_layer = "ws" if (layer == "stage" and not stage_on) else layer
         min_here = [w for w in wins if w.get("minimized")]
-        lyr_badge = {
-            "ws": "◫",
-            "stage": "◧ Staged",
-            "all": "◎ All",
-        }.get(layer, "◫")
-        lyr_desc = {
-            "ws": f"This Desktop (WS {cur_ws})" if cur_ws > 0 else "This Desktop",
-            "stage": "Staged Windows",
-            "all": "All Desktops",
-        }.get(layer, "This Desktop")
+        stg_here = [w for w in wins if w.get("staged")]
+        if eff_layer == "all":
+            lyr_badge = "◎ All"
+            lyr_desc = "All Desktops"
+        elif stage_on:
+            staged_cnt = len(stg_here) + len(min_here)
+            lyr_badge = f"◧ Stage · {staged_cnt}" if staged_cnt > 0 else "◧ Stage"
+            lyr_desc = "Staged Windows" if eff_layer == "stage" else (f"This Desktop (WS {cur_ws})" if cur_ws > 0 else "This Desktop")
+        else:
+            lyr_badge = "◫ Stage"
+            lyr_desc = f"This Desktop (WS {cur_ws})" if cur_ws > 0 else "This Desktop"
         pg_s = f" {cur_page}/{total_pages}" if total_pages > 1 else ""
-        cls = ["nav", "active"] if (layer != "ws" or stage_on) else ["nav"]
+        cls = ["nav", "active"] if (stage_on or eff_layer == "all") else ["nav"]
         min_line = ""
         if min_here:
             m_names = ", ".join(_clean_title(w["class"], w["title"], 18) for w in min_here[:4])

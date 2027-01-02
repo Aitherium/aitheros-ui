@@ -52,6 +52,11 @@ try:
 except Exception:
     _awnix_wm = None
 
+try:
+    import awnix_app_icons as _awnix_app_icons
+except Exception:
+    _awnix_app_icons = None
+
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
 SOCK_PATH = RUNTIME_DIR / "awnix-desktop-scrubber.sock"
 STAGE_SOCK = RUNTIME_DIR / "awnix-stage.sock"
@@ -461,6 +466,8 @@ def build_desktop_cards(
         entry = {
             "address": addr,
             "class": cls,
+            "initial_class": str(c.get("initialClass") or ""),
+            "raw_title": raw_title,
             "icon": icon_for_class(cls),
             "title": clean_title(raw_title, cls),
             "fullscreen": int(c.get("fullscreen") or 0) > 0,
@@ -1226,9 +1233,28 @@ def _run_daemon() -> int:
                         wb = Gtk.Button()
                         wb.add_css_class("win-btn")
                         wb.set_hexpand(True)
-                        wl = Gtk.Label(label=f"{w['icon']} {w['title']}{tag}", xalign=0.0)
+                        w_inner = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                        w_ico_wdg = None
+                        if _awnix_app_icons is not None and hasattr(_awnix_app_icons, "make_gtk_icon_widget"):
+                            try:
+                                w_ico_wdg = _awnix_app_icons.make_gtk_icon_widget(
+                                    str(w.get("class") or ""),
+                                    title=str(w.get("raw_title") or w.get("title") or ""),
+                                    size=16,
+                                    initial_class=str(w.get("initial_class") or ""),
+                                )
+                            except Exception:
+                                w_ico_wdg = None
+                        if w_ico_wdg is not None:
+                            w_ico_wdg.set_valign(Gtk.Align.CENTER)
+                            w_inner.append(w_ico_wdg)
+                            wl = Gtk.Label(label=f"{w['title']}{tag}", xalign=0.0)
+                        else:
+                            wl = Gtk.Label(label=f"{w['icon']} {w['title']}{tag}", xalign=0.0)
                         wl.set_ellipsize(Pango.EllipsizeMode.END)
-                        wb.set_child(wl)
+                        wl.set_hexpand(True)
+                        w_inner.append(wl)
+                        wb.set_child(w_inner)
                         wb.connect("clicked", lambda _b, item=w, cd=card: _focus_window(item, cd))
                         row.append(wb)
 
