@@ -1329,8 +1329,333 @@ pub fn register_default_browser_hkcu(exe_path: &str) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// 5b. awnix0-Parity Browser Layout, Agent Sign-In Allowlist, Stages & Suggest
+// 5b. awnix0-Parity Browser Layout, openAW Max-3-Pane Posture, 14 AGY Roster & Stages
 // ---------------------------------------------------------------------------
+
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub const OPENAW_HOME_URL: &str = "https://www.openaw.org/";
+pub const AGY_HUB_URL: &str = "https://aitherium.com/agents";
+pub const EUSYRA_URL: &str = "https://eusyra.com";
+
+/// Canonical `aitherium.com` AGY routes that render their own left navigation chrome.
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub const AGY_SELF_CHROME_PATHS: &[&str] = &[
+    "/agy",
+    "/agents",
+    "/workforce",
+    "/atlas",
+    "/themis",
+    "/lyra",
+    "/vera",
+    "/hera",
+    "/saga",
+    "/plutus",
+    "/prospero",
+    "/demiurge",
+    "/code",
+    "/hydra",
+    "/microsec",
+    "/athena",
+    "/prometheus",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgyWorkbenchEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub role: &'static str,
+    pub department: &'static str,
+    pub url: &'static str,
+    pub badge: &'static str,
+}
+
+/// Primary openAW & AGY Hub destinations surfaced above the 14 canonical AGY Workbenches.
+pub const AGY_HUB_LINKS: &[(&str, &str, &str)] = &[
+    ("openaw", "openAW", "https://www.openaw.org"),
+    ("agy-hub", "AGY Hub", AGY_HUB_URL),
+];
+
+/// All 14 canonical AGY Agent Workbenches (Iris folded cleanly into `Eusyra (Iris)` -> `https://eusyra.com`).
+pub const AGY_WORKBENCH_ROSTER: &[AgyWorkbenchEntry] = &[
+    AgyWorkbenchEntry {
+        id: "aither",
+        name: "Aither",
+        role: "HomeOS Prime & Living OS Shell",
+        department: "executive",
+        url: "https://aitherium.com/agy",
+        badge: "AI",
+    },
+    AgyWorkbenchEntry {
+        id: "atlas",
+        name: "Atlas",
+        role: "Platform Brain & Executive Orchestrator",
+        department: "executive",
+        url: "https://aitherium.com/atlas",
+        badge: "AT",
+    },
+    AgyWorkbenchEntry {
+        id: "themis",
+        name: "Themis",
+        role: "Governance, Legal & Decision Cards",
+        department: "executive",
+        url: "https://aitherium.com/themis",
+        badge: "TH",
+    },
+    AgyWorkbenchEntry {
+        id: "lyra",
+        name: "Lyra",
+        role: "Research & Knowledge Synthesis Lead",
+        department: "research",
+        url: "https://aitherium.com/lyra",
+        badge: "LY",
+    },
+    AgyWorkbenchEntry {
+        id: "vera",
+        name: "Vera",
+        role: "Technical Documentation & Release Writer",
+        department: "research",
+        url: "https://aitherium.com/vera",
+        badge: "VR",
+    },
+    AgyWorkbenchEntry {
+        id: "iris",
+        name: "Eusyra (Iris)",
+        role: "Visual Artisan & Eusyra Creative Director",
+        department: "growth",
+        url: EUSYRA_URL,
+        badge: "EU",
+    },
+    AgyWorkbenchEntry {
+        id: "hera",
+        name: "Hera",
+        role: "Chief Marketing Officer & Newsroom Wire",
+        department: "growth",
+        url: "https://aitherium.com/hera",
+        badge: "HR",
+    },
+    AgyWorkbenchEntry {
+        id: "saga",
+        name: "Saga",
+        role: "Storytelling, Narrative & World Director",
+        department: "growth",
+        url: "https://aitherium.com/saga",
+        badge: "SG",
+    },
+    AgyWorkbenchEntry {
+        id: "plutus",
+        name: "Plutus",
+        role: "Chief Finance Officer & Financial Governance",
+        department: "revenue",
+        url: "https://aitherium.com/plutus",
+        badge: "PL",
+    },
+    AgyWorkbenchEntry {
+        id: "prospero",
+        name: "Prospero",
+        role: "VP Sales & Revenue Pipeline",
+        department: "revenue",
+        url: "https://aitherium.com/prospero",
+        badge: "PR",
+    },
+    AgyWorkbenchEntry {
+        id: "demiurge",
+        name: "Demiurge",
+        role: "Code Architect & Software Craftsman",
+        department: "engineering",
+        url: "https://aitherium.com/demiurge",
+        badge: "DM",
+    },
+    AgyWorkbenchEntry {
+        id: "hydra",
+        name: "Hydra",
+        role: "QA & Code Review Guardian",
+        department: "engineering",
+        url: "https://aitherium.com/hydra",
+        badge: "HY",
+    },
+    AgyWorkbenchEntry {
+        id: "athena",
+        name: "Athena",
+        role: "Security & Compliance Oracle (MicroSec SOC)",
+        department: "security",
+        url: "https://aitherium.com/microsec",
+        badge: "AN",
+    },
+    AgyWorkbenchEntry {
+        id: "prometheus",
+        name: "Prometheus",
+        role: "Infrastructure & DevOps Titan",
+        department: "security",
+        url: "https://aitherium.com/prometheus",
+        badge: "PM",
+    },
+];
+
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+fn extract_http_host_and_path(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let rest = if let Some(r) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    {
+        r
+    } else {
+        let low = trimmed.to_ascii_lowercase();
+        if let Some(idx) = low.find("://") {
+            let scheme = &low[..idx];
+            if scheme == "http" || scheme == "https" {
+                &trimmed[idx + 3..]
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    };
+    let (authority, path_and_more) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host_raw = if host_port.starts_with('[') {
+        host_port
+            .trim_start_matches('[')
+            .split(']')
+            .next()
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    let path_only = if path_and_more.starts_with('/') {
+        path_and_more.split(['?', '#']).next().unwrap_or("/")
+    } else {
+        "/"
+    };
+    let trimmed_path = path_only.trim_end_matches('/').to_ascii_lowercase();
+    let norm_path = if trimmed_path.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed_path
+    };
+    Some((host, norm_path))
+}
+
+/// True when `url` is `openaw.org` (including `www.openaw.org` and subdomains).
+/// Used to auto-hide the right `awcopilot` sidecar so `openaw.org` tabs never stack duplicate chat boxes.
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub fn is_openaw_url(url: &str) -> bool {
+    let Some((host, _)) = extract_http_host_and_path(url) else {
+        return false;
+    };
+    host == "openaw.org" || host.ends_with(".openaw.org")
+}
+
+/// True when `url` renders its own internal left sidebar navigation:
+/// `openaw.org`, `eusyra.com`, and the canonical `aitherium.com` AGY workbench routes.
+/// Used to auto-collapse the browser's left destination rail so AitherBrowser NEVER stacks two left sidebars.
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub fn is_self_chrome_app_url(url: &str) -> bool {
+    if is_openaw_url(url) {
+        return true;
+    }
+    let Some((host, path)) = extract_http_host_and_path(url) else {
+        return false;
+    };
+    if host == "eusyra.com" || host.ends_with(".eusyra.com") {
+        return true;
+    }
+    if host == "aitherium.com" || host == "www.aitherium.com" {
+        return AGY_SELF_CHROME_PATHS.iter().any(|route| {
+            path == *route
+                || (path.len() > route.len()
+                    && path.starts_with(*route)
+                    && path.as_bytes()[route.len()] == b'/')
+        });
+    }
+    false
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartPaneOverride {
+    Auto,
+    Open,
+    Closed,
+}
+
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SmartPanePosture {
+    pub self_chrome_app: bool,
+    pub is_openaw: bool,
+    pub rail_open: bool,
+    pub rail_auto_collapsed: bool,
+    pub sidecar_open: bool,
+    pub sidecar_auto_hidden: bool,
+}
+
+/// Pure max-3-pane `openAW`-first posture resolver for `awdesk-shell`:
+/// - Left `rail` auto-collapses (`rail_open = false`) on `openaw.org`, `eusyra.com`, and all 14 canonical
+///   `aitherium.com` AGY routes unless explicitly opened for the session (`SmartPaneOverride::Open`).
+/// - Right `sidecar` (`awcopilot`) auto-hides (`sidecar_open = false`) on `openaw.org` tabs unless
+///   explicitly toggled open by the user (`SmartPaneOverride::Open`).
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub fn resolve_smart_pane_posture(
+    url: &str,
+    pref_rail_open: bool,
+    pref_sidecar_open: bool,
+    rail_override: SmartPaneOverride,
+    sidecar_override: SmartPaneOverride,
+) -> SmartPanePosture {
+    let self_chrome_app = is_self_chrome_app_url(url);
+    let is_openaw = is_openaw_url(url);
+
+    let (rail_open, rail_auto_collapsed) = if self_chrome_app {
+        match rail_override {
+            SmartPaneOverride::Open => (true, false),
+            SmartPaneOverride::Auto | SmartPaneOverride::Closed => (false, true),
+        }
+    } else {
+        let open = match rail_override {
+            SmartPaneOverride::Open => true,
+            SmartPaneOverride::Closed => false,
+            SmartPaneOverride::Auto => pref_rail_open,
+        };
+        (open, false)
+    };
+
+    let (sidecar_open, sidecar_auto_hidden) = if is_openaw {
+        match sidecar_override {
+            SmartPaneOverride::Open => (true, false),
+            SmartPaneOverride::Auto | SmartPaneOverride::Closed => (false, true),
+        }
+    } else {
+        let open = match sidecar_override {
+            SmartPaneOverride::Open => true,
+            SmartPaneOverride::Closed => false,
+            SmartPaneOverride::Auto => pref_sidecar_open,
+        };
+        (open, false)
+    };
+
+    SmartPanePosture {
+        self_chrome_app,
+        is_openaw,
+        rail_open,
+        rail_auto_collapsed,
+        sidecar_open,
+        sidecar_auto_hidden,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserLayoutConfig {
@@ -1658,7 +1983,11 @@ pub fn suggest_urls(query: &str) -> Vec<Value> {
             }
         }
     }
-    let builtins = [
+    let mut builtins: Vec<(&str, &str)> = AGY_HUB_LINKS
+        .iter()
+        .map(|(_, title, url)| (*url, *title))
+        .collect();
+    builtins.extend([
         ("aither://start", "Obsidian Start"),
         ("aither://bookmarks", "Bookmarks"),
         ("aither://history", "History"),
@@ -1667,10 +1996,12 @@ pub fn suggest_urls(query: &str) -> Vec<Value> {
         ("aither://extensions", "Extensions"),
         ("aither://engines", "Engines (Chuzz / Obscura)"),
         ("aither://pins", "Pins & Boards"),
-        ("https://www.openaw.org", "openAW"),
         ("https://app.aitherium.com/one", "AitherOne"),
         ("http://127.0.0.1:9446", "Mission Control"),
-    ];
+    ]);
+    for agent in AGY_WORKBENCH_ROSTER {
+        builtins.push((agent.url, agent.name));
+    }
     for (u, t) in builtins {
         if seen.len() >= 12 {
             break;
@@ -3022,7 +3353,7 @@ pub const AITHER_BROWSER_TERMINAL_HTML: &str = r##"<!doctype html>
     <button class="tbtn" data-q="gpu">gpu</button>
     <button class="tbtn" data-q="mesh">mesh</button>
     <span class="sp"></span>
-    <button class="tbtn" id="openWtBtn" title="Open full Windows Terminal">Popout wt</button>
+    <button class="tbtn" id="openWtBtn" title="Open full external terminal">Popout Terminal</button>
     <button class="tbtn" id="clearBtn">Clear</button>
     <button class="tbtn" id="closeBtn" title="Hide Terminal">✕</button>
   </div>
@@ -3075,7 +3406,7 @@ pub const AITHER_BROWSER_TERMINAL_HTML: &str = r##"<!doctype html>
     }
   }
 
-  appendLine("AitherOS Bottom Terminal ready — type a command or click Popout wt for full Windows Terminal.", "");
+  appendLine("AitherOS Bottom Terminal ready — type a command or click Popout Terminal for an external shell.", "");
   inp.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       const v = inp.value;
@@ -3235,11 +3566,24 @@ pub const AITHER_BROWSER_RAIL_HTML: &str = r##"<!doctype html>
       </div>
     </div>
     <div class="sec-wrap" data-sec="agents">
-      <button class="sec-hdr" type="button"><span>Agents</span><span>▾</span></button>
+      <button class="sec-hdr" type="button"><span>AGY Agents (14)</span><span>▾</span></button>
       <div class="sec-list">
-        <button class="r-item" data-url="http://127.0.0.1:9446/agents" title="Managed Agents"><span class="r-ic">AG</span><span class="r-txt">Agents</span></button>
-        <button class="r-item" data-url="http://127.0.0.1:9446/swarms" title="Swarms"><span class="r-ic">SW</span><span class="r-txt">Swarms</span></button>
-        <button class="r-item" data-url="http://127.0.0.1:9446/decisions" title="Decision Cards"><span class="r-ic">DC</span><span class="r-txt">Decisions</span></button>
+        <button class="r-item" data-url="https://www.openaw.org" title="openAW — Open Agentic Web"><span class="r-ic">AW</span><span class="r-txt">openAW</span></button>
+        <button class="r-item" data-url="https://aitherium.com/agents" title="AGY Hub — All 14 Canonical Agent Workbenches"><span class="r-ic">AG</span><span class="r-txt">AGY Hub</span></button>
+        <button class="r-item" data-agent="aither" data-url="https://aitherium.com/agy" title="Aither — HomeOS Prime &amp; Living OS Shell"><span class="r-ic">AI</span><span class="r-txt">Aither</span></button>
+        <button class="r-item" data-agent="atlas" data-url="https://aitherium.com/atlas" title="Atlas — Platform Brain &amp; Executive Orchestrator"><span class="r-ic">AT</span><span class="r-txt">Atlas</span></button>
+        <button class="r-item" data-agent="themis" data-url="https://aitherium.com/themis" title="Themis — Governance, Legal &amp; Decision Cards"><span class="r-ic">TH</span><span class="r-txt">Themis</span></button>
+        <button class="r-item" data-agent="lyra" data-url="https://aitherium.com/lyra" title="Lyra — Research &amp; Knowledge Synthesis Lead"><span class="r-ic">LY</span><span class="r-txt">Lyra</span></button>
+        <button class="r-item" data-agent="vera" data-url="https://aitherium.com/vera" title="Vera — Technical Documentation &amp; Release Writer"><span class="r-ic">VR</span><span class="r-txt">Vera</span></button>
+        <button class="r-item" data-agent="iris" data-url="https://eusyra.com" title="Eusyra (Iris) — Visual Artisan &amp; Creative Director"><span class="r-ic">EU</span><span class="r-txt">Eusyra (Iris)</span></button>
+        <button class="r-item" data-agent="hera" data-url="https://aitherium.com/hera" title="Hera — Chief Marketing Officer &amp; Newsroom Wire"><span class="r-ic">HR</span><span class="r-txt">Hera</span></button>
+        <button class="r-item" data-agent="saga" data-url="https://aitherium.com/saga" title="Saga — Storytelling, Narrative &amp; World Director"><span class="r-ic">SG</span><span class="r-txt">Saga</span></button>
+        <button class="r-item" data-agent="plutus" data-url="https://aitherium.com/plutus" title="Plutus — Chief Finance Officer &amp; Financial Governance"><span class="r-ic">PL</span><span class="r-txt">Plutus</span></button>
+        <button class="r-item" data-agent="prospero" data-url="https://aitherium.com/prospero" title="Prospero — VP Sales &amp; Revenue Pipeline"><span class="r-ic">PR</span><span class="r-txt">Prospero</span></button>
+        <button class="r-item" data-agent="demiurge" data-url="https://aitherium.com/demiurge" title="Demiurge — Code Architect &amp; Software Craftsman"><span class="r-ic">DM</span><span class="r-txt">Demiurge</span></button>
+        <button class="r-item" data-agent="hydra" data-url="https://aitherium.com/hydra" title="Hydra — QA &amp; Code Review Guardian"><span class="r-ic">HY</span><span class="r-txt">Hydra</span></button>
+        <button class="r-item" data-agent="athena" data-url="https://aitherium.com/microsec" title="Athena — Security &amp; Compliance Oracle (MicroSec SOC)"><span class="r-ic">AN</span><span class="r-txt">Athena</span></button>
+        <button class="r-item" data-agent="prometheus" data-url="https://aitherium.com/prometheus" title="Prometheus — Infrastructure &amp; DevOps Titan"><span class="r-ic">PM</span><span class="r-txt">Prometheus</span></button>
       </div>
     </div>
     <div class="sec-wrap" data-sec="talk">
@@ -3885,5 +4229,192 @@ mod tests {
         assert!(!sugg.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn self_chrome_app_url_matches_openaw_eusyra_and_all_17_agy_routes() {
+        // openAW (root, www, subdomains, deep paths)
+        assert!(is_openaw_url(OPENAW_HOME_URL));
+        for u in [
+            "https://openaw.org",
+            OPENAW_HOME_URL,
+            "https://www.openaw.org/workforce?agent=atlas",
+            "https://app.openaw.org/home",
+            "HTTP://OPENAW.ORG/chat",
+        ] {
+            assert!(is_openaw_url(u), "expected openAW URL: {u}");
+            assert!(is_self_chrome_app_url(u), "expected self-chrome URL: {u}");
+        }
+
+        // Eusyra (Iris folded cleanly into eusyra.com)
+        for u in [
+            "https://eusyra.com",
+            "https://eusyra.com/",
+            "https://studio.eusyra.com/canvas",
+        ] {
+            assert!(!is_openaw_url(u), "eusyra must not be classified as openaw: {u}");
+            assert!(is_self_chrome_app_url(u), "expected self-chrome URL: {u}");
+        }
+
+        // All 17 canonical aitherium.com AGY routes (exact + nested paths + www)
+        assert_eq!(AGY_SELF_CHROME_PATHS.len(), 17);
+        for route in AGY_SELF_CHROME_PATHS {
+            let exact = format!("https://aitherium.com{route}");
+            let trailing = format!("https://www.aitherium.com{route}/");
+            let nested = format!("https://aitherium.com{route}/session/42?tab=live");
+            for u in [&exact, &trailing, &nested] {
+                assert!(!is_openaw_url(u), "aitherium route is not openaw: {u}");
+                assert!(is_self_chrome_app_url(u), "expected AGY self-chrome route: {u}");
+            }
+        }
+
+        // External sites, non-AGY paths, prefix collisions & non-HTTP schemes must NOT match
+        for u in [
+            "",
+            "aither://start",
+            "aither://bookmarks",
+            "javascript:alert(1)",
+            "https://github.com/Aitherium/aitheros-ui",
+            "http://127.0.0.1:9446/agents",
+            "https://app.aitherium.com/one",
+            "https://aitherium.com/",
+            "https://aitherium.com/blog",
+            "https://aitherium.com/atlasx",
+            "https://notopenaw.org/",
+            "https://openaw.org.evil.example/",
+            "https://noteusyra.com/",
+        ] {
+            assert!(!is_openaw_url(u), "false positive openaw URL: {u}");
+            assert!(!is_self_chrome_app_url(u), "false positive self-chrome URL: {u}");
+        }
+    }
+
+    #[test]
+    fn smart_pane_posture_auto_collapses_rail_and_hides_openaw_sidecar_with_override() {
+        // 1. openAW tab: auto-collapses left rail AND auto-hides right awcopilot sidecar (max-3-pane, zero duplicate chat!)
+        let openaw = resolve_smart_pane_posture(
+            "https://www.openaw.org/",
+            true,
+            true,
+            SmartPaneOverride::Auto,
+            SmartPaneOverride::Auto,
+        );
+        assert!(openaw.self_chrome_app && openaw.is_openaw);
+        assert!(!openaw.rail_open && openaw.rail_auto_collapsed);
+        assert!(!openaw.sidecar_open && openaw.sidecar_auto_hidden);
+
+        // 2. Explicit user override opens rail or sidecar even on openAW
+        let openaw_override = resolve_smart_pane_posture(
+            "https://www.openaw.org/workforce",
+            true,
+            false,
+            SmartPaneOverride::Open,
+            SmartPaneOverride::Open,
+        );
+        assert!(openaw_override.rail_open && !openaw_override.rail_auto_collapsed);
+        assert!(openaw_override.sidecar_open && !openaw_override.sidecar_auto_hidden);
+
+        // 3. Canonical AGY workbench (e.g. Atlas, Eusyra): auto-collapses left rail (zero double sidebars), respects sidecar pref
+        let atlas = resolve_smart_pane_posture(
+            "https://aitherium.com/atlas",
+            true,
+            false,
+            SmartPaneOverride::Auto,
+            SmartPaneOverride::Auto,
+        );
+        assert!(atlas.self_chrome_app && !atlas.is_openaw);
+        assert!(!atlas.rail_open && atlas.rail_auto_collapsed);
+        assert!(!atlas.sidecar_open && !atlas.sidecar_auto_hidden);
+
+        let eusyra = resolve_smart_pane_posture(
+            "https://eusyra.com",
+            true,
+            true,
+            SmartPaneOverride::Auto,
+            SmartPaneOverride::Auto,
+        );
+        assert!(eusyra.self_chrome_app && !eusyra.is_openaw);
+        assert!(!eusyra.rail_open && eusyra.rail_auto_collapsed);
+        assert!(eusyra.sidecar_open && !eusyra.sidecar_auto_hidden);
+
+        // 4. External web tab (e.g. GitHub): preserves saved rail & sidecar preferences, respects explicit Closed override
+        let ext = resolve_smart_pane_posture(
+            "https://github.com/Aitherium",
+            true,
+            true,
+            SmartPaneOverride::Auto,
+            SmartPaneOverride::Auto,
+        );
+        assert!(!ext.self_chrome_app && !ext.is_openaw);
+        assert!(ext.rail_open && !ext.rail_auto_collapsed);
+        assert!(ext.sidecar_open && !ext.sidecar_auto_hidden);
+
+        let ext_closed = resolve_smart_pane_posture(
+            "https://github.com/Aitherium",
+            true,
+            true,
+            SmartPaneOverride::Closed,
+            SmartPaneOverride::Closed,
+        );
+        assert!(!ext_closed.rail_open && !ext_closed.rail_auto_collapsed);
+        assert!(!ext_closed.sidecar_open && !ext_closed.sidecar_auto_hidden);
+    }
+
+    #[test]
+    fn canonical_14_agy_workbenches_roster_and_rail_parity() {
+        assert_eq!(AGY_WORKBENCH_ROSTER.len(), 14, "must expose exactly 14 canonical AGY workbenches");
+        let expected_ids = [
+            "aither",
+            "atlas",
+            "themis",
+            "lyra",
+            "vera",
+            "iris",
+            "hera",
+            "saga",
+            "plutus",
+            "prospero",
+            "demiurge",
+            "hydra",
+            "athena",
+            "prometheus",
+        ];
+        let got_ids: Vec<&str> = AGY_WORKBENCH_ROSTER.iter().map(|a| a.id).collect();
+        assert_eq!(got_ids, expected_ids);
+
+        // Iris is folded into `Eusyra (Iris)` -> `https://eusyra.com` (zero duplicate standalone Iris route)
+        let iris_entry = AGY_WORKBENCH_ROSTER.iter().find(|a| a.id == "iris").unwrap();
+        assert_eq!(iris_entry.name, "Eusyra (Iris)");
+        assert_eq!(iris_entry.url, "https://eusyra.com");
+        assert!(
+            !AGY_WORKBENCH_ROSTER.iter().any(|a| a.url.contains("/iris")),
+            "standalone /iris workbench route must be retired"
+        );
+
+        // Every roster entry & hub link must classify as a self-chrome app URL and appear in AITHER_BROWSER_RAIL_HTML
+        let rail = AITHER_BROWSER_RAIL_HTML;
+        assert!(rail.contains("https://www.openaw.org"));
+        assert!(rail.contains("https://aitherium.com/agents"));
+        assert!(rail.contains("AGY Hub"));
+        assert!(rail.contains("Eusyra (Iris)"));
+        assert!(!rail.contains("https://aitherium.com/iris"));
+        for agent in AGY_WORKBENCH_ROSTER {
+            assert!(
+                is_self_chrome_app_url(agent.url),
+                "workbench {} ({}) must trigger rail auto-collapse",
+                agent.name,
+                agent.url
+            );
+            assert!(
+                rail.contains(agent.url) && rail.contains(agent.name),
+                "rail HTML missing workbench {} ({})",
+                agent.name,
+                agent.url
+            );
+        }
+
+        // Terminal HTML has zero Windows-only labels on Linux
+        assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("Windows Terminal"));
+        assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("Popout wt"));
     }
 }

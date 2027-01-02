@@ -203,14 +203,13 @@ fn parse_obscura_tabs(text: &str) -> Vec<Value> {
 
 pub fn resolve_obscura_bin() -> Option<PathBuf> {
     let home = user_home();
-    find_executable(
-        &["obscura"],
-        &[
-            std::env::var("OBSCURA_BIN").map(PathBuf::from).unwrap_or_default(),
-            PathBuf::from(r"C:\AitherOS-Data\obscura\obscura.exe"),
-            home.join(".local").join("bin").join("obscura"),
-        ],
-    )
+    let extras = vec![
+        std::env::var("OBSCURA_BIN").map(PathBuf::from).unwrap_or_default(),
+        home.join(".local").join("bin").join("obscura"),
+        #[cfg(windows)]
+        PathBuf::from(r"C:\AitherOS-Data\obscura\obscura.exe"),
+    ];
+    find_executable(&["obscura"], &extras)
 }
 
 pub fn obscura_start() -> Value {
@@ -219,9 +218,14 @@ pub fn obscura_start() -> Value {
         return json!({ "ok": true, "alreadyRunning": true, "url": base });
     }
     let Some(bin) = resolve_obscura_bin() else {
+        let hint = if cfg!(windows) {
+            r"obscura binary not found (install C:\AitherOS-Data\obscura\obscura.exe or ~/.local/bin/obscura)"
+        } else {
+            "obscura binary not found (install ~/.local/bin/obscura or add obscura to PATH)"
+        };
         return json!({
             "ok": false,
-            "error": "obscura binary not found (install C:\\AitherOS-Data\\obscura\\obscura.exe or ~/.local/bin/obscura)"
+            "error": hint
         });
     };
     let mut cmd = Command::new(&bin);
@@ -426,34 +430,33 @@ fn user_home() -> PathBuf {
 
 fn resolve_chuzz_bins() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
     let home = user_home();
-    let gui = find_executable(
-        &["chuzz-gui", "chuzz"],
-        &[
-            std::env::var("CHUZZ_GUI_BIN").map(PathBuf::from).unwrap_or_default(),
-            home.join(".local").join("bin").join("chuzz-gui"),
-            PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-gui.exe"),
-            home.join("dev").join("chuzz").join("target-gui").join("release").join("chuzz-gui"),
-            home.join("dev").join("chuzz").join("target").join("release").join("chuzz-gui"),
-        ],
-    );
-    let headless = find_executable(
-        &["chuzz-headless"],
-        &[
-            std::env::var("CHUZZ_HEADLESS_BIN").map(PathBuf::from).unwrap_or_default(),
-            home.join(".local").join("bin").join("chuzz-headless"),
-            PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-headless.exe"),
-            home.join("dev").join("chuzz").join("target").join("release").join("chuzz-headless"),
-        ],
-    );
-    let agent = find_executable(
-        &["chuzz-agent"],
-        &[
-            std::env::var("CHUZZ_AGENT_BIN").map(PathBuf::from).unwrap_or_default(),
-            home.join(".local").join("bin").join("chuzz-agent"),
-            PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-agent.exe"),
-            home.join("dev").join("chuzz").join("target").join("release").join("chuzz-agent"),
-        ],
-    );
+    let gui_extras = vec![
+        std::env::var("CHUZZ_GUI_BIN").map(PathBuf::from).unwrap_or_default(),
+        home.join(".local").join("bin").join("chuzz-gui"),
+        #[cfg(windows)]
+        PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-gui.exe"),
+        home.join("dev").join("chuzz").join("target-gui").join("release").join("chuzz-gui"),
+        home.join("dev").join("chuzz").join("target").join("release").join("chuzz-gui"),
+    ];
+    let gui = find_executable(&["chuzz-gui", "chuzz"], &gui_extras);
+
+    let headless_extras = vec![
+        std::env::var("CHUZZ_HEADLESS_BIN").map(PathBuf::from).unwrap_or_default(),
+        home.join(".local").join("bin").join("chuzz-headless"),
+        #[cfg(windows)]
+        PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-headless.exe"),
+        home.join("dev").join("chuzz").join("target").join("release").join("chuzz-headless"),
+    ];
+    let headless = find_executable(&["chuzz-headless"], &headless_extras);
+
+    let agent_extras = vec![
+        std::env::var("CHUZZ_AGENT_BIN").map(PathBuf::from).unwrap_or_default(),
+        home.join(".local").join("bin").join("chuzz-agent"),
+        #[cfg(windows)]
+        PathBuf::from(r"C:\AitherOS-Data\chuzz\chuzz-agent.exe"),
+        home.join("dev").join("chuzz").join("target").join("release").join("chuzz-agent"),
+    ];
+    let agent = find_executable(&["chuzz-agent"], &agent_extras);
     (gui, headless, agent)
 }
 
@@ -518,9 +521,14 @@ pub fn chuzz_status() -> Value {
 pub fn chuzz_open(url: &str, compare_engines: bool) -> Value {
     let (gui, _, _) = resolve_chuzz_bins();
     let Some(bin) = gui else {
+        let hint = if cfg!(windows) {
+            r"chuzz-gui binary not found (install chuzz-gui in PATH, ~/.local/bin, or C:\AitherOS-Data\chuzz\chuzz-gui.exe)"
+        } else {
+            "chuzz-gui binary not found (install chuzz-gui in PATH or ~/.local/bin/chuzz-gui)"
+        };
         return json!({
             "ok": false,
-            "error": "chuzz-gui binary not found (install chuzz-gui in PATH, ~/.local/bin, or C:\\AitherOS-Data\\chuzz\\chuzz-gui.exe)"
+            "error": hint
         });
     };
     let clean_raw = url.trim();
@@ -648,13 +656,23 @@ impl Default for BrowserLibrary {
             default_engine: default_engine(),
             bookmarks: vec![
                 BookmarkEntry {
-                    url: "https://app.aitherium.com/one".to_string(),
-                    title: "AitherOne".to_string(),
+                    url: "https://www.openaw.org".to_string(),
+                    title: "openAW".to_string(),
                     added_at: 0,
                 },
                 BookmarkEntry {
-                    url: "https://www.openaw.org".to_string(),
-                    title: "openAW".to_string(),
+                    url: "https://aitherium.com/agents".to_string(),
+                    title: "AGY Hub".to_string(),
+                    added_at: 0,
+                },
+                BookmarkEntry {
+                    url: "https://eusyra.com".to_string(),
+                    title: "Eusyra (Iris)".to_string(),
+                    added_at: 0,
+                },
+                BookmarkEntry {
+                    url: "https://app.aitherium.com/one".to_string(),
+                    title: "AitherOne".to_string(),
                     added_at: 0,
                 },
                 BookmarkEntry {
@@ -811,6 +829,21 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
         "engines" => "AitherBrowser — Engines",
         _ => "AitherBrowser — History",
     };
+    let native_engine_label = if cfg!(windows) {
+        "WebView2 (Human / Agent / InPrivate)"
+    } else {
+        "WebKitGTK / WebView2 (Human / Agent / InPrivate)"
+    };
+    let chuzz_install_hint = if cfg!(windows) {
+        r"Install C:\\AitherOS-Data\\chuzz\\chuzz-gui.exe"
+    } else {
+        "Install ~/.local/bin/chuzz-gui"
+    };
+    let awconnect_path_hint = if cfg!(windows) {
+        r"%USERPROFILE%\\.aither\\awconnect\\current"
+    } else {
+        "~/.aither/awconnect/current"
+    };
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -891,6 +924,9 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
       if (p.startsWith("extensions")) return API + "/aither-page/extensions";
       if (p.startsWith("engines") || p.startsWith("settings")) return API + "/aither-page/engines";
       if (p.startsWith("start") || p.startsWith("newtab")) return API + "/aither-page/start";
+      if (p.startsWith("openaw")) return "https://www.openaw.org/";
+      if (p.startsWith("agy") || p.startsWith("agents")) return "https://aitherium.com/agents";
+      if (p.startsWith("eusyra") || p.startsWith("iris")) return "https://eusyra.com";
       if (p.startsWith("mission")) return "http://127.0.0.1:9446";
       if (p.startsWith("one")) return "https://app.aitherium.com/one";
       if (p.startsWith("studio")) return "https://app.aitherium.com/studio?mode=media";
@@ -933,7 +969,7 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
     const rows = [
       {{
         id: "webview2",
-        name: "WebView2 (Human / Agent / InPrivate)",
+        name: "{native_engine_label}",
         status: "LIVE",
         badgeCls: "live",
         sub: "Active daily-driver engine inside awdesk-shell with isolated WebContexts",
@@ -944,7 +980,7 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
         name: "Chuzz (Native Rust / Blitz)",
         status: ch.installed ? (ch.running ? "RUNNING" : "INSTALLED") : "NOT INSTALLED",
         badgeCls: ch.installed ? "live" : "off",
-        sub: (ch.binaries && (ch.binaries.gui || ch.binaries.headless)) || "Install C:\\AitherOS-Data\\chuzz\\chuzz-gui.exe",
+        sub: (ch.binaries && (ch.binaries.gui || ch.binaries.headless)) || "{chuzz_install_hint}",
         extra: ch.installed ? [() => {{
           const openBtn = document.createElement("button");
           openBtn.textContent = "Launch Chuzz";
@@ -952,7 +988,7 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
             await fetch(API + "/chuzz/open", {{
               method: "POST",
               headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{ url: "https://app.aitherium.com/one" }})
+              body: JSON.stringify({{ url: "https://www.openaw.org" }})
             }});
             setTimeout(load, 900);
           }});
@@ -1011,7 +1047,7 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
       awcActs.push(extBtn);
       frag.appendChild(makeCard(
         "awconnect Companion Extension",
-        awc.path || "C:\\Users\\wzns\\.aither\\awconnect\\current",
+        awc.path || "{awconnect_path_hint}",
         awcActs
       ));
     }}
@@ -1050,10 +1086,11 @@ pub fn render_internal_page(section: &str, port: u16) -> String {
     root.appendChild(hPinned);
 
     const pins = [
-      ["AitherOne", "https://app.aitherium.com/one"],
       ["openAW", "https://www.openaw.org"],
+      ["AGY Hub (14 Agents)", "https://aitherium.com/agents"],
+      ["Eusyra (Iris)", "https://eusyra.com"],
+      ["AitherOne", "https://app.aitherium.com/one"],
       ["Mission Control", "http://127.0.0.1:9446"],
-      ["Aither Studio", "https://app.aitherium.com/studio?mode=media"],
       ["Extensions & awconnect", API + "/aither-page/extensions"],
       ["Encrypted Vault", API + "/aither-page/passwords"]
     ];
@@ -1204,6 +1241,16 @@ mod tests {
         assert!(start.contains("Chuzz"));
         assert!(start.contains("Obscura"));
         assert!(start.contains("awconnect"));
+        assert!(start.contains("https://www.openaw.org"));
+        assert!(start.contains("https://aitherium.com/agents"));
+        assert!(start.contains("https://eusyra.com"));
+        assert!(!start.contains(r"C:\Users\"), "internal page must never hardcode user home paths");
+        #[cfg(not(windows))]
+        {
+            assert!(!start.contains(r"C:\AitherOS-Data"), "Linux start page must not leak Windows C:\\ paths");
+            assert!(start.contains("WebKitGTK"));
+            assert!(start.contains("~/.aither/awconnect/current"));
+        }
     }
 
     #[test]

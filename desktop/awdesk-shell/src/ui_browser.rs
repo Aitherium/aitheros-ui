@@ -12,8 +12,15 @@ use crate::daemon::{aither_home, now_unix, BrowserApiState, BrowserTabMeta};
 use crate::ui_gui::{
     base_webview_zoom, build_aither_window_icon, build_window_webview, ManagedSurface, UserEvent,
 };
+#[cfg(windows)]
 use crate::win32_ops;
 use serde_json::{json, Value};
+
+#[allow(unused_imports)]
+pub(crate) use crate::browser_parity::{
+    is_openaw_url, is_self_chrome_app_url, resolve_smart_pane_posture, SmartPaneOverride,
+    SmartPanePosture,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +58,9 @@ pub(crate) struct NativeBrowserWindow {
     pub(crate) chrome: WebView,
     pub(crate) rail: Option<WebView>,
     pub(crate) rail_open: bool,
+    pub(crate) pref_rail_open: bool,
+    pub(crate) rail_auto_collapsed: bool,
+    pub(crate) rail_session_override: browser_parity::SmartPaneOverride,
     pub(crate) rail_collapsed: bool,
     pub(crate) rail_width_dip: u32,
     pub(crate) sidecar_width_dip: u32,
@@ -68,6 +78,9 @@ pub(crate) struct NativeBrowserWindow {
     pub(crate) menu_mode: String,
     pub(crate) menu_opened_at: Option<Instant>,
     pub(crate) sidecar_open: bool,
+    pub(crate) pref_sidecar_open: bool,
+    pub(crate) sidecar_auto_hidden: bool,
+    pub(crate) sidecar_session_override: browser_parity::SmartPaneOverride,
     pub(crate) split_open: bool,
     pub(crate) split_tab_id: Option<u64>,
     pub(crate) sidecar_ctx: Option<WebContext>,
@@ -127,6 +140,12 @@ pub(crate) fn resolve_aither_url(raw: &str, port: u16) -> String {
             return format!("http://127.0.0.1:{port}/aither-page/engines");
         } else if p.starts_with("start") || p.starts_with("newtab") || p.is_empty() {
             return format!("http://127.0.0.1:{port}/aither-page/start");
+        } else if p.starts_with("openaw") {
+            return browser_parity::OPENAW_HOME_URL.to_string();
+        } else if p.starts_with("agy") || p.starts_with("agents") {
+            return browser_parity::AGY_HUB_URL.to_string();
+        } else if p.starts_with("eusyra") || p.starts_with("iris") {
+            return browser_parity::EUSYRA_URL.to_string();
         } else if p.starts_with("one") {
             return "https://app.aitherium.com/one".to_string();
         } else if p.starts_with("mission") {
@@ -332,9 +351,43 @@ impl NativeBrowserWindow {
         }
     }
 
+    fn active_tab_url(&self) -> &str {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .map(|t| t.url.as_str())
+            .unwrap_or("")
+    }
+
+    pub(crate) fn apply_smart_pane_posture(&mut self, api: &Arc<Mutex<BrowserApiState>>) -> bool {
+        let active_url = self.active_tab_url().to_string();
+        let posture = browser_parity::resolve_smart_pane_posture(
+            &active_url,
+            self.pref_rail_open,
+            self.pref_sidecar_open,
+            self.rail_session_override,
+            self.sidecar_session_override,
+        );
+        let changed = self.rail_open != posture.rail_open
+            || self.sidecar_open != posture.sidecar_open
+            || self.rail_auto_collapsed != posture.rail_auto_collapsed
+            || self.sidecar_auto_hidden != posture.sidecar_auto_hidden;
+        self.rail_open = posture.rail_open;
+        self.rail_auto_collapsed = posture.rail_auto_collapsed;
+        self.sidecar_open = posture.sidecar_open;
+        self.sidecar_auto_hidden = posture.sidecar_auto_hidden;
+        if self.rail_open {
+            self.ensure_rail();
+        }
+        if self.sidecar_open {
+            self.ensure_sidecar(api);
+        }
+        changed
+    }
+
     fn persist_layout(&self) {
         let mut cfg = browser_parity::load_browser_layout();
-        cfg.rail_open = self.rail_open;
+        cfg.rail_open = self.pref_rail_open;
         cfg.rail_collapsed = self.rail_collapsed;
         cfg.rail_width = self.rail_width_dip.clamp(180, 420);
         cfg.sidecar_width = self.sidecar_width_dip.clamp(280, 640);
@@ -503,10 +556,13 @@ impl NativeBrowserWindow {
             "tabs": tab_vals,
             "activeTabId": self.active_tab_id,
             "railOpen": self.rail_open,
+            "railAutoCollapsed": self.rail_auto_collapsed,
             "railCollapsed": self.rail_collapsed,
             "railWidth": self.rail_width_dip,
             "bookmarksBarOpen": self.bookmarks_bar_open,
             "sidecarOpen": self.sidecar_open,
+            "sidecarAutoHidden": self.sidecar_auto_hidden,
+            "selfChromeApp": browser_parity::is_self_chrome_app_url(self.active_tab_url()),
             "splitOpen": self.split_open && self.resolved_split_tab().is_some(),
             "terminalOpen": self.terminal_open,
             "railsDocked": self.rails_docked,
@@ -641,6 +697,7 @@ impl NativeBrowserWindow {
             if self.split_open && self.split_tab_id.is_none() && prev_active != id {
                 self.split_tab_id = Some(prev_active);
             }
+            self.apply_smart_pane_posture(api);
             self.snapshot_active_stage();
             self.layout(sz.width, sz.height);
             self.sync_state(api);
@@ -834,6 +891,7 @@ impl NativeBrowserWindow {
                 self.split_tab_id = Some(self.active_tab_id);
             }
             self.active_tab_id = id;
+            self.apply_smart_pane_posture(api);
             let sz = self.window.inner_size();
             self.layout(sz.width, sz.height);
             if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
@@ -868,6 +926,7 @@ impl NativeBrowserWindow {
                 self.split_open = false;
                 self.split_tab_id = None;
             }
+            self.apply_smart_pane_posture(api);
             let sz = self.window.inner_size();
             self.layout(sz.width, sz.height);
             self.sync_state(api);
@@ -883,6 +942,10 @@ impl NativeBrowserWindow {
                 browser_engines::record_history(&t.url, &t.title, &t.profile);
             }
             let _ = t.webview.load_url(&resolved);
+        }
+        if self.apply_smart_pane_posture(api) {
+            let sz = self.window.inner_size();
+            self.layout(sz.width, sz.height);
         }
         self.sync_state(api);
     }
@@ -982,7 +1045,19 @@ impl NativeBrowserWindow {
     }
 
     pub(crate) fn toggle_sidecar(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
-        self.sidecar_open = !self.sidecar_open;
+        let next = !self.sidecar_open;
+        self.sidecar_open = next;
+        self.sidecar_auto_hidden = false;
+        if browser_parity::is_openaw_url(self.active_tab_url()) {
+            self.sidecar_session_override = if next {
+                browser_parity::SmartPaneOverride::Open
+            } else {
+                browser_parity::SmartPaneOverride::Auto
+            };
+        } else {
+            self.pref_sidecar_open = next;
+            self.sidecar_session_override = browser_parity::SmartPaneOverride::Auto;
+        }
         if self.sidecar_open {
             self.ensure_sidecar(api);
         }
@@ -1068,11 +1143,23 @@ impl NativeBrowserWindow {
     }
 
     pub(crate) fn toggle_rail(&mut self, api: &Arc<Mutex<BrowserApiState>>) {
-        self.rail_open = !self.rail_open;
+        let next = !self.rail_open;
+        self.rail_open = next;
+        self.rail_auto_collapsed = false;
+        if browser_parity::is_self_chrome_app_url(self.active_tab_url()) {
+            self.rail_session_override = if next {
+                browser_parity::SmartPaneOverride::Open
+            } else {
+                browser_parity::SmartPaneOverride::Auto
+            };
+        } else {
+            self.pref_rail_open = next;
+            self.rail_session_override = browser_parity::SmartPaneOverride::Auto;
+            self.persist_layout();
+        }
         if self.rail_open {
             self.ensure_rail();
         }
-        self.persist_layout();
         let sz = self.window.inner_size();
         self.layout(sz.width, sz.height);
         self.sync_state(api);
@@ -1082,6 +1169,13 @@ impl NativeBrowserWindow {
         if !self.rail_open {
             self.rail_open = true;
             self.rail_collapsed = false;
+            self.rail_auto_collapsed = false;
+            if browser_parity::is_self_chrome_app_url(self.active_tab_url()) {
+                self.rail_session_override = browser_parity::SmartPaneOverride::Open;
+            } else {
+                self.pref_rail_open = true;
+                self.rail_session_override = browser_parity::SmartPaneOverride::Auto;
+            }
             self.ensure_rail();
         } else {
             self.rail_collapsed = !self.rail_collapsed;
@@ -1651,6 +1745,9 @@ pub(crate) fn spawn_native_browser(
         chrome,
         rail: None,
         rail_open: layout_cfg.rail_open,
+        pref_rail_open: layout_cfg.rail_open,
+        rail_auto_collapsed: false,
+        rail_session_override: browser_parity::SmartPaneOverride::Auto,
         rail_collapsed: layout_cfg.rail_collapsed,
         rail_width_dip: layout_cfg.rail_width,
         sidecar_width_dip: layout_cfg.sidecar_width,
@@ -1668,6 +1765,9 @@ pub(crate) fn spawn_native_browser(
         menu_mode: String::new(),
         menu_opened_at: None,
         sidecar_open: false,
+        pref_sidecar_open: false,
+        sidecar_auto_hidden: false,
+        sidecar_session_override: browser_parity::SmartPaneOverride::Auto,
         split_open: false,
         split_tab_id: None,
         sidecar_ctx: None,
@@ -1691,9 +1791,7 @@ pub(crate) fn spawn_native_browser(
         port,
         proxy,
     };
-    if nb.rail_open {
-        nb.ensure_rail();
-    }
+    nb.apply_smart_pane_posture(api);
     nb.layout(w as u32, h as u32);
     nb.sync_state(api);
     Ok(nb)
@@ -2060,6 +2158,10 @@ pub(crate) fn handle_browser_ipc(
                     let _ = nb.chrome.evaluate_script(&format!(
                         "window.__setBrowserUrl && window.__setBrowserUrl({url_json});"
                     ));
+                    if nb.apply_smart_pane_posture(browser_arc) {
+                        let sz = nb.window.inner_size();
+                        nb.layout(sz.width, sz.height);
+                    }
                 }
                 nb.sync_state(browser_arc);
             }
@@ -2088,6 +2190,10 @@ pub(crate) fn handle_browser_ipc(
                     let _ = nb.chrome.evaluate_script(&format!(
                         "window.__setBrowserUrl && window.__setBrowserUrl({url_json});"
                     ));
+                    if nb.apply_smart_pane_posture(browser_arc) {
+                        let sz = nb.window.inner_size();
+                        nb.layout(sz.width, sz.height);
+                    }
                 }
                 nb.sync_state(browser_arc);
             }
@@ -2197,6 +2303,15 @@ mod tests {
         let start = resolve_aither_url("aither://start", 47931);
         assert_eq!(start, "http://127.0.0.1:47931/aither-page/start");
         assert_eq!(tab_title_from_url(&start), "Obsidian Start");
+
+        assert_eq!(resolve_aither_url("aither://openaw", 47931), "https://www.openaw.org/");
+        assert_eq!(resolve_aither_url("aither://agy", 47931), "https://aitherium.com/agents");
+        assert_eq!(resolve_aither_url("aither://eusyra", 47931), "https://eusyra.com");
+        assert_eq!(resolve_aither_url("aither://iris", 47931), "https://eusyra.com");
+        assert!(is_self_chrome_app_url("https://www.openaw.org/"));
+        assert!(is_self_chrome_app_url("https://aitherium.com/atlas"));
+        assert!(is_self_chrome_app_url("https://eusyra.com"));
+        assert!(!is_self_chrome_app_url("https://github.com/Aitherium"));
     }
 
     #[test]
