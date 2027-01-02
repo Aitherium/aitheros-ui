@@ -1,7 +1,10 @@
 #!/bin/sh
 # awdesk -- native CLI + GUI launcher for AitherDesktop (awdesk :47931).
-# Prefers user-writable overlay (~/.local/share/awdesk/current) over /opt/awdesk,
-# and routes CLI verbs (status, open, overlay, terminal, browser, avatar, ask,
+# Automatically prefers native Rust awdesk-shell (~/.local/bin/awdesk-shell)
+# whenever installed and its dynamic deps (libwebkit2gtk-4.1.so.0) resolve cleanly,
+# falling back gracefully to Electron (~/.local/share/awdesk/current or /opt/awdesk)
+# on older bootc images. Override with AWDESK_RUNTIME=rust|electron|auto.
+# Routes CLI verbs (status, runtime, open, overlay, terminal, browser, avatar, ask,
 # decide, routines/wakes, settings, rails, decisions, fleet, phone, speak) cleanly
 # to the running loopback bridge + unified aw* stack with zero `foot` spawns.
 set -u
@@ -66,6 +69,7 @@ Usage:
   awdesk overlay              Request the Living Desktop overlay via :47931
   awdesk status | health [--json]
                               Query live bridge health and desktop surface status
+  awdesk runtime [--json]     Inspect selected runtime (native Rust awdesk-shell vs Electron; override via AWDESK_RUNTIME=auto|rust|electron)
   awdesk terminal [--awsh|--bash|--aither|--pwsh|--agent <name>|--attach <id>|--cwd <dir>|--cmd <cmd>|--new-tab]
                               Open native Electron AitherShell (:8362 multi-tab terminal — zero foot)
   awdesk browser [<url>|--new-tab|--private|--chuzz|--obscura|--status|--sync-session|--sync-chrome|--default <aitherbrowser|chuzz|chromium>]
@@ -90,7 +94,7 @@ Usage:
   awdesk phone [open|status|qr|apps|launch <pkg>]
                               Control Aither Virtual Phone Twin & Phone Link (:47931 / :47938)
   awdesk speak <text...>      Speak a message through the Desk avatar / AitherVoice
-  awdesk start [args...]      Launch the Electron binary directly (e.g. --background)
+  awdesk start [args...]      Launch the selected awdesk runtime directly (Rust awdesk-shell or Electron)
   awdesk --help | -h          Show this help
 EOF
 }
@@ -128,13 +132,37 @@ _bridge_alive() {
     _bridge_call GET /health >/dev/null 2>&1
 }
 
-_find_desk_bin() {
+_find_rust_bin() {
+    cand="${AWDESK_SHELL_BIN:-$HOME/.local/bin/awdesk-shell}"
+    if [ -f "$cand" ] && [ -x "$cand" ]; then
+        printf '%s\n' "$cand"
+        return 0
+    fi
+    return 1
+}
+
+_rust_ldd_check() {
+    rust_target="$1"
+    ldd_cmd="${AWDESK_LDD_BIN:-ldd}"
+    if ! command -v "$ldd_cmd" >/dev/null 2>&1 && [ ! -x "$ldd_cmd" ]; then
+        return 1
+    fi
+    ldd_out="$(LC_ALL=C "$ldd_cmd" "$rust_target" 2>&1)" || return 1
+    printf '%s\n' "$ldd_out" | grep -Eq 'libwebkit2gtk-4\.1\.so\.0[[:space:]]*=>[[:space:]]*/' || return 1
+    if printf '%s\n' "$ldd_out" | grep -Eq '=>[[:space:]]*not found'; then
+        return 1
+    fi
+    return 0
+}
+
+_find_electron_bin() {
+    opt_dir="${AWDESK_OPT_DIR:-/opt/awdesk}"
     for cand in \
         "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/aitheros" \
         "${XDG_DATA_HOME:-$HOME/.local/share}/awdesk/current/desk" \
-        /opt/awdesk/desk \
-        /opt/awdesk/AppRun; do
-        if [ -x "$cand" ]; then
+        "${opt_dir}/desk" \
+        "${opt_dir}/AppRun"; do
+        if [ -f "$cand" ] && [ -x "$cand" ]; then
             printf '%s\n' "$cand"
             return 0
         fi
@@ -142,18 +170,96 @@ _find_desk_bin() {
     return 1
 }
 
+AWDESK_SELECTED_RUNTIME=""
+AWDESK_SELECTED_BIN=""
+AWDESK_SELECTED_REASON=""
+
+_resolve_runtime() {
+    AWDESK_SELECTED_RUNTIME=""
+    AWDESK_SELECTED_BIN=""
+    AWDESK_SELECTED_REASON=""
+    rt_pref="$(printf '%s' "${AWDESK_RUNTIME:-auto}" | tr '[:upper:]' '[:lower:]')"
+    [ -n "$rt_pref" ] || rt_pref="auto"
+
+    case "$rt_pref" in
+        electron)
+            elec_bin="$(_find_electron_bin || true)"
+            if [ -n "$elec_bin" ]; then
+                AWDESK_SELECTED_RUNTIME="electron"
+                AWDESK_SELECTED_BIN="$elec_bin"
+                AWDESK_SELECTED_REASON="override_electron"
+                return 0
+            fi
+            AWDESK_SELECTED_REASON="electron_binary_missing"
+            return 1
+            ;;
+        rust)
+            rust_bin="$(_find_rust_bin || true)"
+            if [ -n "$rust_bin" ]; then
+                AWDESK_SELECTED_RUNTIME="rust"
+                AWDESK_SELECTED_BIN="$rust_bin"
+                AWDESK_SELECTED_REASON="override_rust"
+                return 0
+            fi
+            AWDESK_SELECTED_REASON="rust_binary_missing"
+            return 1
+            ;;
+        auto)
+            rust_bin="$(_find_rust_bin || true)"
+            if [ -n "$rust_bin" ] && _rust_ldd_check "$rust_bin"; then
+                AWDESK_SELECTED_RUNTIME="rust"
+                AWDESK_SELECTED_BIN="$rust_bin"
+                AWDESK_SELECTED_REASON="rust_auto_ready"
+                return 0
+            fi
+            elec_bin="$(_find_electron_bin || true)"
+            if [ -n "$elec_bin" ]; then
+                AWDESK_SELECTED_RUNTIME="electron"
+                AWDESK_SELECTED_BIN="$elec_bin"
+                if [ -n "$rust_bin" ]; then
+                    AWDESK_SELECTED_REASON="fallback_electron_missing_deps"
+                else
+                    AWDESK_SELECTED_REASON="fallback_electron_no_rust_bin"
+                fi
+                return 0
+            fi
+            AWDESK_SELECTED_REASON="no_runtime_available"
+            return 1
+            ;;
+        *)
+            echo "awdesk: invalid AWDESK_RUNTIME='$rt_pref' (expected auto|rust|electron)" >&2
+            exit 2
+            ;;
+    esac
+}
+
+_find_desk_bin() {
+    if _resolve_runtime; then
+        printf '%s\n' "$AWDESK_SELECTED_BIN"
+        return 0
+    fi
+    return 1
+}
+
 _ensure_bridge() {
     if _bridge_alive; then
         return 0
     fi
-    desk_bin="$(_find_desk_bin || true)"
-    if [ -z "$desk_bin" ]; then
-        return 1
-    fi
-    if command -v systemd-run >/dev/null 2>&1; then
-        systemd-run --user --scope --quiet --collect -- "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+    _resolve_runtime || return 1
+    desk_bin="$AWDESK_SELECTED_BIN"
+    if [ "$AWDESK_SELECTED_RUNTIME" = "rust" ]; then
+        _wk_dmabuf="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+        if command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --user --scope --quiet --collect -- env WEBKIT_DISABLE_DMABUF_RENDERER="$_wk_dmabuf" "$desk_bin" >/dev/null 2>&1 &
+        else
+            nohup env WEBKIT_DISABLE_DMABUF_RENDERER="$_wk_dmabuf" "$desk_bin" >/dev/null 2>&1 &
+        fi
     else
-        nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+        if command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --user --scope --quiet --collect -- "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+        else
+            nohup "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
+        fi
     fi
     i=0
     while [ "$i" -lt 30 ]; do
@@ -165,12 +271,25 @@ _ensure_bridge() {
 }
 
 _launch_gui() {
-    desk_bin="$(_find_desk_bin || true)"
-    if [ -z "$desk_bin" ]; then
-        echo "awdesk: no executable found under ~/.local/share/awdesk/current or /opt/awdesk" >&2
+    if ! _resolve_runtime; then
+        case "$AWDESK_SELECTED_REASON" in
+            rust_binary_missing)
+                echo "awdesk: AWDESK_RUNTIME=rust requested, but ${AWDESK_SHELL_BIN:-$HOME/.local/bin/awdesk-shell} is missing or not executable" >&2
+                ;;
+            electron_binary_missing)
+                echo "awdesk: AWDESK_RUNTIME=electron requested, but no executable found under ~/.local/share/awdesk/current or ${AWDESK_OPT_DIR:-/opt/awdesk}" >&2
+                ;;
+            *)
+                echo "awdesk: no usable runtime found (checked ~/.local/bin/awdesk-shell, ~/.local/share/awdesk/current, and ${AWDESK_OPT_DIR:-/opt/awdesk})" >&2
+                ;;
+        esac
         exit 1
     fi
-    exec "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
+    if [ "$AWDESK_SELECTED_RUNTIME" = "rust" ]; then
+        export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+        exec "$AWDESK_SELECTED_BIN" "$@"
+    fi
+    exec "$AWDESK_SELECTED_BIN" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
 }
 
 _focus_aitherdesk_window() {
@@ -222,7 +341,9 @@ def find_desk_browser(clients):
             continue
         cls = str(c.get("class") or "").strip().lower()
         title = str(c.get("title") or "").strip().lower()
-        if cls == "desk" and ("browser" in title or "aither browser" in title or "aitherbrowser" in title):
+        if cls in ("desk", "awdesk-shell", "aitheros") and (
+            "browser" in title or "aither browser" in title or "aitherbrowser" in title or "openaw" in title
+        ):
             matches.append(c)
     if not matches:
         return None
@@ -289,6 +410,37 @@ case "$cmd" in
     -h|--help|help)
         _usage
         exit 0
+        ;;
+    runtime)
+        shift || true
+        want_json=0
+        [ "${1:-}" = "--json" ] && want_json=1
+        _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+        python3 - "$_self_dir" "$want_json" <<'PY'
+import json, os, sys
+from pathlib import Path
+
+self_dir, want_json = sys.argv[1], sys.argv[2] == "1"
+for cand in (self_dir, str(Path.home() / ".local" / "bin")):
+    if cand and cand not in sys.path:
+        sys.path.insert(0, cand)
+
+import awnix_awdesk_shell as aas
+
+info = aas.resolve_awdesk_runtime(Path.home())
+if want_json:
+    print(json.dumps(info, indent=2))
+else:
+    if info.get("ok"):
+        print(f"awdesk runtime: {info['runtime']} ({info['binary']}) [{info['reason']}]")
+    else:
+        err = info.get("error") or info.get("reason") or "unavailable"
+        print(f"awdesk runtime: {err}", file=sys.stderr)
+if info.get("reason") == "invalid_runtime_override":
+    sys.exit(2)
+sys.exit(0 if info.get("ok") else 1)
+PY
+        exit $?
         ;;
     status|health)
         shift || true

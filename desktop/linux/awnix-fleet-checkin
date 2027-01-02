@@ -79,6 +79,8 @@ DEFAULT_DESK_NIGHTLY_MANIFEST_URL = (
 DEFAULT_DESK_STABLE_MANIFEST_URL = (
     "https://github.com/Aitherium/aitheros-ui/releases/download/desk-stable-latest/awdesk-overlay.json"
 )
+DEFAULT_AWDESK_SHELL_REPO = "Aitherium/aitheros-ui"
+DEFAULT_AWDESK_SHELL_ASSET = "awdesk-shell-linux-x86_64-webview"
 FLEET_CHECKIN_CONFIG_SCHEMA = 2
 RING_DEFAULT_DESK_CHANNELS: Dict[str, str] = {
     "staging": "nightly",
@@ -176,6 +178,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_win_controls.py",
     "awnix_agy_roster.py",
     "awnix_app_icons.py",
+    "awnix_awdesk_shell.py",
     "awnix_wm.py",
     "awnix_workspace_sync.py",
     "awnix-layout-mode",
@@ -2604,6 +2607,11 @@ def load_config(
         "desk_asset_enabled": True,
         "desk_channel": "auto",
         "desk_manifest_url": "",
+        "awdesk_shell_enabled": True,
+        "awdesk_shell_repo": DEFAULT_AWDESK_SHELL_REPO,
+        "awdesk_shell_tag": "",
+        "awdesk_shell_base_url": "",
+        "awdesk_shell_local_dir": "",
         "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
     }
 
@@ -2642,6 +2650,11 @@ def load_config(
             "desk_asset_enabled",
             "desk_channel",
             "desk_manifest_url",
+            "awdesk_shell_enabled",
+            "awdesk_shell_repo",
+            "awdesk_shell_tag",
+            "awdesk_shell_base_url",
+            "awdesk_shell_local_dir",
         ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
@@ -2676,6 +2689,11 @@ def load_config(
         "desk_asset_enabled",
         "desk_channel",
         "desk_manifest_url",
+        "awdesk_shell_enabled",
+        "awdesk_shell_repo",
+        "awdesk_shell_tag",
+        "awdesk_shell_base_url",
+        "awdesk_shell_local_dir",
     ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
@@ -2716,6 +2734,20 @@ def load_config(
         cfg["desk_channel"] = os.environ["AITHER_DESK_CHANNEL"].strip().lower()
     if os.environ.get("AITHER_DESK_MANIFEST_URL"):
         cfg["desk_manifest_url"] = os.environ["AITHER_DESK_MANIFEST_URL"].strip()
+
+    env_rs_en = (os.environ.get("AITHER_AWDESK_SHELL_ENABLED") or "").strip().lower()
+    if env_rs_en in ("0", "false", "no", "off"):
+        cfg["awdesk_shell_enabled"] = False
+    elif env_rs_en in ("1", "true", "yes", "on"):
+        cfg["awdesk_shell_enabled"] = True
+    if os.environ.get("AITHER_AWDESK_SHELL_REPO"):
+        cfg["awdesk_shell_repo"] = os.environ["AITHER_AWDESK_SHELL_REPO"].strip()
+    if os.environ.get("AITHER_AWDESK_SHELL_TAG"):
+        cfg["awdesk_shell_tag"] = os.environ["AITHER_AWDESK_SHELL_TAG"].strip()
+    if os.environ.get("AITHER_AWDESK_SHELL_BASE_URL"):
+        cfg["awdesk_shell_base_url"] = os.environ["AITHER_AWDESK_SHELL_BASE_URL"].strip()
+    if os.environ.get("AITHER_AWDESK_SHELL_LOCAL_DIR"):
+        cfg["awdesk_shell_local_dir"] = os.environ["AITHER_AWDESK_SHELL_LOCAL_DIR"].strip()
 
     if os.environ.get("AITHER_UI_REPO"):
         cfg["repo_url"] = os.environ["AITHER_UI_REPO"].strip()
@@ -2858,6 +2890,11 @@ def load_config(
     cfg["desk_channel"] = raw_desk_ch
     cfg["desk_channel_resolved"] = resolve_desk_channel(cfg["ring"], raw_desk_ch)
     cfg["desk_manifest_url"] = str(cfg.get("desk_manifest_url") or "").strip()
+    cfg["awdesk_shell_enabled"] = bool(cfg.get("awdesk_shell_enabled", True))
+    cfg["awdesk_shell_repo"] = str(cfg.get("awdesk_shell_repo") or DEFAULT_AWDESK_SHELL_REPO).strip()
+    cfg["awdesk_shell_tag"] = str(cfg.get("awdesk_shell_tag") or "").strip()
+    cfg["awdesk_shell_base_url"] = str(cfg.get("awdesk_shell_base_url") or "").strip()
+    cfg["awdesk_shell_local_dir"] = str(cfg.get("awdesk_shell_local_dir") or "").strip()
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
     cfg["tenant"] = tenant_slug
     cfg["tenant_id"] = tenant_id
@@ -5601,6 +5638,86 @@ def sync_desk_asset(
             shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _load_awdesk_shell_helper(
+    home: Path,
+    source_linux_dir: Optional[Path] = None,
+) -> Optional[Any]:
+    """Load sibling ``awnix_awdesk_shell.py`` from *source_linux_dir*, script dir, or ``~/.local/bin``."""
+    import importlib.util as _iu
+
+    candidates: List[Path] = []
+    if source_linux_dir is not None:
+        candidates.append(Path(source_linux_dir) / "awnix_awdesk_shell.py")
+    candidates.append(Path(__file__).resolve().parent / "awnix_awdesk_shell.py")
+    candidates.append(_home(home) / ".local" / "bin" / "awnix_awdesk_shell.py")
+
+    for cand in candidates:
+        if not cand.is_file():
+            continue
+        try:
+            spec = _iu.spec_from_file_location("awnix_awdesk_shell_checkin", str(cand))
+            if spec is not None and spec.loader is not None:
+                mod = _iu.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception:
+            continue
+    return None
+
+
+def sync_awdesk_shell_linux(
+    home: Path,
+    *,
+    source_linux_dir: Optional[Path] = None,
+    enabled: bool = True,
+    dry_run: bool = False,
+    allow_remote: bool = True,
+    repo: str = DEFAULT_AWDESK_SHELL_REPO,
+    tag: str = "",
+    release_base_url: str = "",
+    local_dir: Optional[Path] = None,
+    timeout_s: int = 45,
+    http_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    git_ls_remote_fn: Optional[Callable[[str, str, float], Tuple[int, str, str]]] = None,
+    host_arch: Optional[str] = None,
+    is_wsl: Optional[bool] = None,
+    ldd_runner: Optional[Callable[[Path], Tuple[int, str, str]]] = None,
+) -> Dict[str, Any]:
+    """Converge native Rust ``awdesk-shell-linux-x86_64-webview`` into ``~/.local/bin/awdesk-shell``."""
+    h = _home(home)
+    if not enabled:
+        return {
+            "status": "disabled",
+            "dest": str(h / ".local" / "bin" / "awdesk-shell"),
+            "asset": DEFAULT_AWDESK_SHELL_ASSET,
+            "changed": False,
+        }
+    helper = _load_awdesk_shell_helper(h, source_linux_dir=source_linux_dir)
+    if helper is None:
+        return {
+            "status": "helper_missing",
+            "dest": str(h / ".local" / "bin" / "awdesk-shell"),
+            "asset": DEFAULT_AWDESK_SHELL_ASSET,
+            "changed": False,
+        }
+    return helper.sync_awdesk_shell_linux(
+        h,
+        enabled=enabled,
+        dry_run=dry_run,
+        allow_remote=allow_remote,
+        repo=repo,
+        tag=tag,
+        release_base_url=release_base_url,
+        local_dir=local_dir,
+        timeout_s=timeout_s,
+        http_opener=http_opener,
+        git_ls_remote_fn=git_ls_remote_fn,
+        host_arch=host_arch,
+        is_wsl=is_wsl,
+        ldd_runner=ldd_runner,
+    )
+
+
 def _sync_dir_atomic(src_root: Path, dst_root: Path, *, dry_run: bool = False) -> Tuple[List[str], int]:
     """Copy plain non-symlink files from *src_root* to *dst_root* with LF normalization."""
     changed: List[str] = []
@@ -8252,6 +8369,9 @@ def run_checkin(
     uprizeos_web_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     artcraft_native_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
     desk_asset_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    awdesk_shell_opener: Optional[Callable[[urllib.request.Request, float], Any]] = None,
+    awdesk_shell_git_ls_remote_fn: Optional[Callable[[str, str, float], Tuple[int, str, str]]] = None,
+    awdesk_shell_ldd_runner: Optional[Callable[[Path], Tuple[int, str, str]]] = None,
     desk_restart_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
     desk_verify_fn: Optional[Callable[[Path], bool]] = None,
     awzeal_probe_fn: Optional[Callable[[int], Tuple[bool, Dict[str, Any]]]] = None,
@@ -8332,6 +8452,16 @@ def run_checkin(
             dry_run=True,
             allow_remote=False,
         )
+        awdesk_shell_snap = sync_awdesk_shell_linux(
+            h,
+            enabled=bool(cfg.get("awdesk_shell_enabled", True)),
+            dry_run=True,
+            allow_remote=False,
+            repo=str(cfg.get("awdesk_shell_repo") or DEFAULT_AWDESK_SHELL_REPO),
+            tag=str(cfg.get("awdesk_shell_tag") or ""),
+            release_base_url=str(cfg.get("awdesk_shell_base_url") or ""),
+            ldd_runner=awdesk_shell_ldd_runner,
+        )
         receipt = {
             "ok": True,
             "status": "approval_required",
@@ -8359,6 +8489,7 @@ def run_checkin(
             "uprizeos_web": uprizeos_web_snap,
             "artcraft_native": artcraft_native_snap,
             "desk_asset": desk_asset_snap,
+            "awdesk_shell": awdesk_shell_snap,
             "packs": packs_snap,
             "skills": skills_snap,
             "awzeal": awzeal_snap,
@@ -9433,11 +9564,57 @@ def run_checkin(
     if desk_asset_sync.get("restarted"):
         reloaded_units.append("awdesk")
 
+    allow_remote_awdesk_shell = bool(
+        cfg.get("awdesk_shell_enabled", True)
+        and (
+            (source_dir is None and is_remote_checkin)
+            or bool(os.environ.get("AITHER_AWDESK_SHELL_BASE_URL"))
+            or bool(os.environ.get("AITHER_AWDESK_SHELL_TAG"))
+            or awdesk_shell_opener is not None
+            or awdesk_shell_git_ls_remote_fn is not None
+        )
+    )
+    local_awdesk_shell_dir = (
+        Path(str(cfg["awdesk_shell_local_dir"])).expanduser()
+        if str(cfg.get("awdesk_shell_local_dir") or "").strip()
+        else None
+    )
+    if (
+        is_homeos_isolated
+        and local_awdesk_shell_dir is None
+        and awdesk_shell_opener is None
+        and awdesk_shell_git_ls_remote_fn is None
+        and not os.environ.get("AITHER_AWDESK_SHELL_BASE_URL")
+    ):
+        awdesk_shell_sync = {
+            "status": "skipped_homeos_isolation",
+            "dest": str(h / ".local" / "bin" / "awdesk-shell"),
+            "asset": DEFAULT_AWDESK_SHELL_ASSET,
+            "changed": False,
+        }
+    else:
+        awdesk_shell_sync = sync_awdesk_shell_linux(
+            h,
+            source_linux_dir=source_linux,
+            enabled=bool(cfg.get("awdesk_shell_enabled", True)),
+            dry_run=dry_run,
+            allow_remote=allow_remote_awdesk_shell,
+            repo=str(cfg.get("awdesk_shell_repo") or DEFAULT_AWDESK_SHELL_REPO),
+            tag=str(cfg.get("awdesk_shell_tag") or ""),
+            release_base_url=str(cfg.get("awdesk_shell_base_url") or ""),
+            local_dir=local_awdesk_shell_dir,
+            timeout_s=int(cfg.get("git_timeout_s") or 45),
+            http_opener=awdesk_shell_opener,
+            git_ls_remote_fn=awdesk_shell_git_ls_remote_fn,
+            ldd_runner=awdesk_shell_ldd_runner,
+        )
+
     any_plane_changed = bool(
         changed_files
         or uprizeos_web_sync.get("changed")
         or artcraft_native_sync.get("changed")
         or desk_asset_sync.get("changed")
+        or awdesk_shell_sync.get("changed")
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
         or bootc_lane.get("switched")
@@ -9477,6 +9654,7 @@ def run_checkin(
         "uprizeos_web": uprizeos_web_sync,
         "artcraft_native": artcraft_native_sync,
         "desk_asset": desk_asset_sync,
+        "awdesk_shell": awdesk_shell_sync,
         "packs": packs_sync,
         "skills": skills_sync,
         "awzeal": awzeal_posture,
