@@ -9,8 +9,14 @@ import time
 from pathlib import Path
 from unittest import mock
 
-import cairo
 import pytest
+
+try:
+    import cairo  # type: ignore
+except ImportError:  # pragma: no cover - optional on headless ubuntu CI without pycairo
+    cairo = None  # type: ignore
+
+_NEED_CAIRO = pytest.mark.skipif(cairo is None, reason="pycairo not installed")
 
 
 LINUX_DIR = Path(__file__).resolve().parent.parent
@@ -69,6 +75,7 @@ def test_capture_monitor_png_uses_grim_l0_with_graceful_fallback(tmp_path: Path,
     assert seen_default == [["grim", "-o", "eDP-1", str(out3)]]
 
 
+@_NEED_CAIRO
 def test_prescaled_overlay_cache_dimensions_dimming_and_fast_frame_time():
     cap = _load_capture("awnix_capture_perf_cache_test")
     img_w, img_h = 2560, 1600
@@ -123,6 +130,7 @@ def test_prescaled_overlay_cache_dimensions_dimming_and_fast_frame_time():
     assert avg_ms < 16.0, f"Expected <16ms/frame for 60fps overlay, got {avg_ms:.2f}ms"
 
 
+@_NEED_CAIRO
 def test_fast_loupe_bounded_scratch_reuse_edge_clamping_and_alignment():
     cap = _load_capture("awnix_capture_perf_loupe_test")
     img_w, img_h = 320, 200
@@ -218,6 +226,7 @@ def test_frame_draw_coalescer_60fps_burst_and_clean_cancel():
     assert len(timers) == 0
 
 
+@_NEED_CAIRO
 def test_in_memory_cairo_crop_and_compact_full_png(tmp_path: Path):
     cap = _load_capture("awnix_capture_perf_crop_test")
     surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 640, 480)
