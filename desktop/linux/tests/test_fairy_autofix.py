@@ -86,11 +86,21 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
             self.end_headers()
 
         def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length).decode("utf-8") if length else "{}"
             if self.path == "/sessions":
                 captured["session_auth"] = self.headers.get("Authorization")
-                length = int(self.headers.get("Content-Length") or 0)
-                captured["session_body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured["session_body"] = json.loads(raw)
                 body = json.dumps({"id": "sess-autofix-42", "status": "running"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/sessions/sess-autofix-42/submit":
+                captured["submit_auth"] = self.headers.get("Authorization")
+                captured["submit_body"] = json.loads(raw)
+                body = json.dumps({"ok": True, "turn": 1, "seq": 1}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -124,15 +134,20 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
         assert res["port"] == port
         assert res["harness"] == "awdk"
         assert res["session_id"] == "sess-autofix-42"
+        assert res["submitted"] is True
+        assert res["submit_via"] == "submit"
         assert f"Dispatched autonomous fix session sess-autofix-42 on :{port}" in res["reply"]
         assert "Fusion + local/platform agents -> Issue -> Code Fix -> PR -> Review -> Notify" in res["reply"]
 
         assert captured["health_auth"] == "Bearer tok-secret-123"
         assert captured["session_auth"] == "Bearer tok-secret-123"
+        assert captured["submit_auth"] == "Bearer tok-secret-123"
         body = captured["session_body"]
         assert body["harness"] == "awdk"
         assert body["title"].startswith("Fix: Waybar crashes after suspend")
-        prompt = body["initial_prompt"]
+        prompt = captured["submit_body"]["text"]
+        assert body["initial_prompt"] == prompt
+        assert body["prompt"] == prompt
         for expected in (
             "Copilot Fusion",
             "Demiurge",
@@ -145,9 +160,77 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
             "card-991",
             "exit_code=139",
         ):
-            assert expected in prompt, f"missing contract term {expected!r} in initial_prompt"
+            assert expected in prompt, f"missing contract term {expected!r} in submitted turn"
 
         assert steers == [("card-991", "Dispatched autonomous fix session sess-autofix-42: go fix it")]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fix_dispatch_choice_detector_and_submit_fail_closed():
+    mod = _load_fairy_module()
+    assert mod._is_fix_dispatch_choice("investigate", "Dispatch fix agent") is True
+    assert mod._is_fix_dispatch_choice("dispatch", "Dispatch fix agent") is True
+    assert mod._is_fix_dispatch_choice("custom_opt", "Investigate and repair this target") is True
+    assert mod._is_fix_dispatch_choice("dismiss", "Dismiss") is False
+    assert mod._is_fix_dispatch_choice("defer", "Defer to next 12h scout") is False
+
+    # Remote origin hint is included so fix agent targets the actual origin node
+    prompt = mod._build_autonomous_fix_prompt(
+        "Owner clicked 'Dispatch fix agent'",
+        {
+            "id": "d-g9qp",
+            "title": "Eusyra watchdog: darkmatter unrecoverable",
+            "host": "DESKTOP-EG38V5F",
+            "facts": ["target=darkmatter", "health_url=http://127.0.0.1:8480/healthz"],
+        },
+    )
+    assert "100.64.0.2" in prompt and "DESKTOP-EG38V5F" in prompt
+
+    # If POST /sessions succeeds without prompt_submitted AND /submit+/input fail, fail closed to fallback
+    class _BrokenSubmitHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "harnesses_installed": ["awdk"]}).encode("utf-8"))
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path == "/sessions":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"id": "sess-orphan-1"}).encode("utf-8"))
+                return
+            self.send_response(409)
+            self.end_headers()
+
+        def do_DELETE(self):
+            self.send_response(200)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BrokenSubmitHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with mock.patch.object(mod, "HARNESS_PORTS", (port,)), \
+             mock.patch.object(mod, "_read_token", return_value="tok-x"), \
+             mock.patch.object(mod, "_submit_steer", return_value=True), \
+             mock.patch.object(mod, "_ask_aither_agent", return_value={"reply": "fallback handled"}):
+            res = mod._dispatch_autonomous_fix("go fix it", {"id": "d-fail", "title": "Broken"})
+        assert res["backend"] == "chat-fallback"
     finally:
         srv.shutdown()
         srv.server_close()
