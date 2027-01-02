@@ -65,7 +65,7 @@ def test_is_autofix_directive_classifier():
         assert mod._is_autofix_directive(msg) is False, f"expected plain Q&A for: {msg!r}"
 
 
-def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
+def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers(tmp_path: Path):
     mod = _load_fairy_module()
     captured = {"health_auth": None, "session_auth": None, "session_body": None}
 
@@ -123,11 +123,14 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
             "facts": ["exit_code=139", "unit=waybar.service"],
         }
         steers = []
+        receipt_log = tmp_path / "fix-dispatches.jsonl"
         with mock.patch.object(mod, "HARNESS_PORTS", (port,)), \
+             mock.patch.object(mod, "_find_awrun_bin", return_value=""), \
+             mock.patch.object(mod, "FIX_DISPATCH_LOG", receipt_log), \
              mock.patch.object(mod, "_read_token", return_value="tok-secret-123"), \
              mock.patch.object(mod, "_submit_steer", side_effect=lambda cid, note: steers.append((cid, note)) or True), \
              mock.patch.object(mod, "_ask_aither_agent", side_effect=AssertionError("should not fall back to :10001/chat")):
-            res = mod._dispatch_autonomous_fix("go fix it", card_ctx)
+            res = mod._dispatch_autonomous_fix("go fix it", card_ctx, home=tmp_path)
 
         assert res["ok"] is True
         assert res["backend"] == "harness"
@@ -229,10 +232,14 @@ def test_fix_dispatch_choice_detector_and_submit_fail_closed(monkeypatch: pytest
     t.start()
     try:
         with mock.patch.object(mod, "HARNESS_PORTS", (port,)), \
+             mock.patch.object(mod, "_find_awrun_bin", return_value=""), \
+             mock.patch.object(mod, "FIX_DISPATCH_LOG", tmp_path / "fix-dispatches.jsonl"), \
              mock.patch.object(mod, "_read_token", return_value="tok-x"), \
              mock.patch.object(mod, "_submit_steer", return_value=True), \
              mock.patch.object(mod, "_ask_aither_agent", return_value={"reply": "fallback handled"}):
-            res = mod._dispatch_autonomous_fix("go fix it", {"id": "d-fail", "title": "Broken"})
+            res = mod._dispatch_autonomous_fix(
+                "go fix it", {"id": "d-fail", "title": "Broken"}, home=tmp_path
+            )
         assert res["backend"] == "chat-fallback"
     finally:
         srv.shutdown()
@@ -330,7 +337,7 @@ def test_resolve_host_tailnet_ip_dynamic_sources(monkeypatch: pytest.MonkeyPatch
         assert mocked_ts.call_count == 1  # cached across lookups
 
 
-def test_dispatch_autonomous_fix_falls_back_to_chat_when_harness_unreachable():
+def test_dispatch_autonomous_fix_falls_back_to_chat_when_harness_unreachable(tmp_path: Path):
     mod = _load_fairy_module()
     card_ctx = {
         "id": "card-500",
@@ -347,10 +354,12 @@ def test_dispatch_autonomous_fix_falls_back_to_chat_when_harness_unreachable():
         return {"reply": "Diagnosed via :10001/chat fallback and restarted redis."}
 
     with mock.patch.object(mod, "HARNESS_PORTS", (1,)), \
+         mock.patch.object(mod, "_find_awrun_bin", return_value=""), \
+         mock.patch.object(mod, "FIX_DISPATCH_LOG", tmp_path / "fix-dispatches.jsonl"), \
          mock.patch.object(mod, "_read_token", return_value="tok-x"), \
          mock.patch.object(mod, "_submit_steer", return_value=True), \
          mock.patch.object(mod, "_ask_aither_agent", side_effect=fake_chat):
-        res = mod._dispatch_autonomous_fix("fix it", card_ctx)
+        res = mod._dispatch_autonomous_fix("fix it", card_ctx, home=tmp_path)
 
     assert res["ok"] is True
     assert res["backend"] == "chat-fallback"
@@ -896,6 +905,356 @@ def test_agent_chat_fallback_reports_timeout_truthfully():
     mod._LAST_AGENT_CHAT_ERROR["msg"] = ""
     msg2 = mod._format_agent_chat_fallback("Could not reach local agent (:10001/chat) — try Chat.")
     assert msg2 == "Could not reach local agent (:10001/chat) — try Chat."
+
+
+def test_dispatch_autonomous_fix_awrun_http_dedupes_50_flapping_alerts(tmp_path: Path):
+    mod = _load_fairy_module()
+    state = {"runs": [], "submit_calls": 0, "last_submit": None}
+
+    class _FakeAwrunHarness(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "harnesses_installed": ["awdk"]}).encode())
+                return
+            if self.path.startswith("/awrun/queue"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"runs": list(state["runs"])}).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if self.path == "/awrun/submit":
+                state["submit_calls"] += 1
+                state["last_submit"] = body
+                item = {
+                    "id": f"r-fix{state['submit_calls']:04d}",
+                    "kind": body.get("kind"),
+                    "status": "queued",
+                    "spec": body.get("spec") or {},
+                }
+                state["runs"].append(item)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(item).encode())
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeAwrunHarness)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    receipt_log = tmp_path / ".aither" / "ops" / "fix-dispatches.jsonl"
+    card_ctx = {
+        "id": "d-flap-1",
+        "title": "Eusyra watchdog: darkmatter unrecoverable",
+        "host": "DESKTOP-EG38V5F",
+        "source": "eusyra-watchdog",
+        "facts": ["target=darkmatter", "unit=aither-darkmatter-core.service"],
+    }
+    decisions_sent = []
+    try:
+        def wm_low(**_kw):
+            return {"reachable": True, "ok": True, "low_risk": True, "mean_surprise": 0.2}
+
+        with mock.patch.object(mod, "HARNESS_PORTS", (port,)), \
+             mock.patch.object(mod, "_find_awrun_bin", return_value=""), \
+             mock.patch.object(mod, "_read_token", return_value="tok-awrun"), \
+             mock.patch.object(mod, "_submit_steer", return_value=True), \
+             mock.patch.object(
+                 mod,
+                 "_emit_decisions_receipt",
+                 side_effect=lambda line, **_kw: decisions_sent.append(line) or True,
+             ):
+            outs = [
+                mod._dispatch_autonomous_fix(
+                    "Watchdog auto-heal darkmatter",
+                    card_ctx,
+                    autonomous=True,
+                    home=tmp_path,
+                    dispatch_log=receipt_log,
+                    world_model_probe=wm_low,
+                )
+                for _ in range(50)
+            ]
+
+        assert state["submit_calls"] == 1
+        assert outs[0]["ok"] is True
+        assert outs[0]["backend"] == "awrun"
+        assert outs[0]["deduped"] is False
+        assert outs[0]["dedupe_key"] == "fix:desktop-eg38v5f:darkmatter"
+        assert outs[0]["tier"] == 0
+        assert outs[0]["run_id"] == "r-fix0001"
+        assert len(decisions_sent) == 1
+        assert "fix:desktop-eg38v5f:darkmatter" in decisions_sent[0]
+        assert all(o["deduped"] is True and o["run_id"] == "r-fix0001" for o in outs[1:])
+
+        lines = [json.loads(x) for x in receipt_log.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 50
+        assert sum(1 for x in lines if x["deduped"]) == 49
+        assert sum(1 for x in lines if not x["deduped"]) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_dispatch_autonomous_fix_awrun_cli_and_race_dedupe(tmp_path: Path):
+    mod = _load_fairy_module()
+    receipt_log = tmp_path / "fix-dispatches.jsonl"
+    card_ctx = {
+        "id": "d-cli-1",
+        "title": "Eusyra watchdog: stage unrecoverable",
+        "host": "DESKTOP-EG38V5F",
+        "facts": ["target=stage"],
+    }
+    calls = []
+
+    def fake_run(argv, **_kw):
+        calls.append(list(argv))
+        if argv[1] == "queue":
+            if len(calls) == 1:
+                return mock.Mock(returncode=0, stdout="[]", stderr="")
+            return mock.Mock(
+                returncode=0,
+                stdout=json.dumps([
+                    {"id": "r-race99", "name": "fix.desktop-eg38v5f.stage", "status": "queued"}
+                ]),
+                stderr="",
+            )
+        if argv[1] == "submit":
+            if len([c for c in calls if c[1] == "submit"]) == 1:
+                assert "--name" in argv
+                assert "fix.desktop-eg38v5f.stage" in argv
+                assert "--lineage" in argv
+                assert "intent=fix:desktop-eg38v5f:stage" in argv
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"id": "r-cli01", "status": "queued"}),
+                    stderr="",
+                )
+            return mock.Mock(
+                returncode=2,
+                stdout="",
+                stderr="ERROR: an open run is already named 'fix.desktop-eg38v5f.stage'",
+            )
+        return mock.Mock(returncode=1, stdout="", stderr="unexpected")
+
+    def wm_low(**_kw):
+        return {"reachable": True, "ok": True, "low_risk": True, "mean_surprise": 0.1}
+
+    with mock.patch.object(mod, "HARNESS_PORTS", ()), \
+         mock.patch.object(mod, "_find_awrun_bin", return_value="/fake/awrun"), \
+         mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
+         mock.patch.object(mod, "_submit_steer", return_value=True):
+        res1 = mod._dispatch_autonomous_fix(
+            "Heal stage",
+            card_ctx,
+            home=tmp_path,
+            dispatch_log=receipt_log,
+            world_model_probe=wm_low,
+        )
+        assert res1["ok"] is True
+        assert res1["backend"] == "awrun"
+        assert res1["transport"] == "cli"
+        assert res1["run_id"] == "r-cli01"
+        assert res1["deduped"] is False
+
+        # Second call sees active run in queue -> deduped without calling submit
+        res2 = mod._dispatch_autonomous_fix(
+            "Heal stage",
+            card_ctx,
+            home=tmp_path,
+            dispatch_log=receipt_log,
+            world_model_probe=wm_low,
+        )
+        assert res2["ok"] is True
+        assert res2["deduped"] is True
+        assert res2["run_id"] == "r-race99"
+
+    # Simulate race where queue returned [] then submit returned "already named"
+    race_calls = []
+
+    def fake_race_run(argv, **_kw):
+        race_calls.append(list(argv))
+        if argv[1] == "queue":
+            if len(race_calls) == 1:
+                return mock.Mock(returncode=0, stdout="[]", stderr="")
+            return mock.Mock(
+                returncode=0,
+                stdout=json.dumps([
+                    {"id": "r-winner", "name": "fix.desktop-eg38v5f.stage", "status": "queued"}
+                ]),
+                stderr="",
+            )
+        return mock.Mock(
+            returncode=2,
+            stdout="",
+            stderr="ERROR: an open run is already named 'fix.desktop-eg38v5f.stage'",
+        )
+
+    with mock.patch.object(mod, "HARNESS_PORTS", ()), \
+         mock.patch.object(mod, "_find_awrun_bin", return_value="/fake/awrun"), \
+         mock.patch.object(mod.subprocess, "run", side_effect=fake_race_run), \
+         mock.patch.object(mod, "_submit_steer", return_value=True):
+        res3 = mod._dispatch_autonomous_fix(
+            "Heal stage",
+            card_ctx,
+            home=tmp_path,
+            dispatch_log=receipt_log,
+            world_model_probe=wm_low,
+        )
+        assert res3["ok"] is True
+        assert res3["deduped"] is True
+        assert res3["run_id"] == "r-winner"
+
+
+def test_autonomy_policy_three_tiers_world_model_and_fail_closed(tmp_path: Path):
+    mod = _load_fairy_module()
+
+    def wm_low(**_kw):
+        return {"reachable": True, "ok": True, "low_risk": True, "mean_surprise": 0.25}
+
+    def wm_high(**_kw):
+        return {
+            "reachable": True,
+            "ok": True,
+            "low_risk": False,
+            "mean_surprise": 3.4,
+            "detail": "high surprise",
+        }
+
+    # 1. Tier 0 allowlisted safe service + low-risk WorldModel -> auto-eligible
+    d0 = mod._evaluate_autonomy_policy(
+        "Watchdog heal darkmatter",
+        {"host": "desktop-eg38v5f", "facts": ["target=darkmatter"]},
+        explicit_human_approval=False,
+        world_model_probe=wm_low,
+        home=tmp_path,
+    )
+    assert d0["tier"] == 0
+    assert d0["allowed"] is True
+    assert d0["auto_eligible"] is True
+    assert d0["dedupe_key"] == "fix:desktop-eg38v5f:darkmatter"
+
+    # 2. Tier 0 target when WorldModel flags high risk -> escalates fail-closed to Tier 2
+    d0_high = mod._evaluate_autonomy_policy(
+        "Watchdog heal darkmatter",
+        {"host": "desktop-eg38v5f", "facts": ["target=darkmatter"]},
+        explicit_human_approval=False,
+        world_model_probe=wm_high,
+        home=tmp_path,
+    )
+    assert d0_high["tier"] == 2
+    assert d0_high["allowed"] is False
+    assert d0_high["requires_human_approval"] is True
+
+    # 3. Tier 1 code/config fix -> requires approval by default, auto-eligible when opted in
+    d1_default = mod._evaluate_autonomy_policy(
+        "Patch parser bug and open PR",
+        {"host": "awnix0", "source": "ci", "target": "parser-unit"},
+        explicit_human_approval=False,
+        home=tmp_path,
+    )
+    assert d1_default["tier"] == 1
+    assert d1_default["allowed"] is False
+
+    pol_file = tmp_path / ".aither" / "autonomy-policy.json"
+    pol_file.parent.mkdir(parents=True)
+    pol_file.write_text(json.dumps({"auto_dispatch_tier1": True}), encoding="utf-8")
+    d1_optin = mod._evaluate_autonomy_policy(
+        "Patch parser bug and open PR",
+        {"host": "awnix0", "source": "ci", "target": "parser-unit"},
+        explicit_human_approval=False,
+        home=tmp_path,
+    )
+    assert d1_optin["tier"] == 1
+    assert d1_optin["allowed"] is True
+
+    # 4. Tier 2 (prod release / billing / destructive / unknown) -> ALWAYS blocked unattended
+    for bad_msg, bad_ctx in (
+        ("Promote prod release", {"host": "awnix0", "ring": "prod", "target": "darkmatter"}),
+        ("Fix stripe billing webhook", {"host": "awnix0", "target": "billing"}),
+        ("Run rm -rf on cache", {"host": "awnix0", "target": "darkmatter"}),
+        ("Mystery alert", {"host": "awnix0", "target": "unknown-mystery-svc"}),
+    ):
+        d2 = mod._evaluate_autonomy_policy(
+            bad_msg,
+            bad_ctx,
+            explicit_human_approval=False,
+            world_model_probe=wm_low,
+            home=tmp_path,
+        )
+        assert d2["tier"] == 2, f"expected Tier 2 for {bad_msg!r}, got {d2}"
+        assert d2["allowed"] is False
+        assert d2["requires_human_approval"] is True
+
+    # 5. Corrupt autonomy-policy.json fails closed even for Tier 0 allowlisted targets
+    pol_file.write_text("{broken json", encoding="utf-8")
+    d_corrupt = mod._evaluate_autonomy_policy(
+        "Heal darkmatter",
+        {"host": "desktop-eg38v5f", "facts": ["target=darkmatter"]},
+        explicit_human_approval=False,
+        world_model_probe=wm_low,
+        home=tmp_path,
+    )
+    assert d_corrupt["tier"] == 2
+    assert d_corrupt["allowed"] is False
+    assert d_corrupt["policy_valid"] is False
+
+
+def test_awrun_agent_validation_and_visible_receipt_warnings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    mod = _load_fairy_module()
+
+    # Rejects flag injection, traversal, spaces, and falls back to safe "aither"
+    for bad in ("--exec=rm", "-v", "../evil", "bad name", "aither;id", "x" * 70):
+        resolved = mod._resolve_awrun_agent(
+            {"awrun_agent": bad}, {"awrun_agent": ""}, home=tmp_path
+        )
+        assert resolved == "aither", f"should reject unsafe agent {bad!r}, got {resolved!r}"
+
+    assert (
+        mod._resolve_awrun_agent({"awrun_agent": "Atlas-01.ops"}, home=tmp_path) == "atlas-01.ops"
+    )
+
+    # Receipt write logs warning to stderr on failure rather than silently swallowing
+    bad_path = tmp_path / "as_dir"
+    bad_path.mkdir()
+    assert mod._record_fix_dispatch_receipt({"ok": True}, log_path=bad_path) is None
+    err = capsys.readouterr().err
+    assert "fix dispatch receipt write failed" in err
+
+    # Respects AITHER_FIX_DISPATCH_LOG override
+    env_log = tmp_path / "custom-ops" / "receipts.jsonl"
+    monkeypatch.setenv("AITHER_FIX_DISPATCH_LOG", str(env_log))
+    written = mod._record_fix_dispatch_receipt({"dedupe_key": "fix:n1:stage", "ok": True})
+    assert written == env_log and env_log.is_file()
+
+    # _emit_decisions_receipt warns on stderr on non-zero awrelay exit
+    fake_awrelay = tmp_path / ".local" / "bin" / "awrelay"
+    fake_awrelay.parent.mkdir(parents=True)
+    fake_awrelay.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_awrelay.chmod(0o755)
+    with mock.patch.object(
+        mod.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="", stderr="offline")
+    ):
+        assert mod._emit_decisions_receipt("test receipt", home=tmp_path) is False
+    err2 = capsys.readouterr().err
+    assert "awrelay #decisions receipt failed" in err2
+
 
 
 
