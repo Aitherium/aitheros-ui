@@ -358,6 +358,49 @@ def install_aither_app_icons(
     }
 
 
+def install_agy_agent_launchers(
+    *,
+    home: Optional[Path] = None,
+    source_linux: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Install ``awnix_agy_roster.py`` and sync all 14 canonical AGY Workbench ``.desktop`` entries."""
+    h = home or Path.home()
+    src_root = source_linux or Path(__file__).resolve().parent
+    src_helper = src_root / "awnix_agy_roster.py"
+    dst_helper = h / ".local" / "bin" / "awnix_agy_roster.py"
+    apps_dir = h / ".local" / "share" / "applications"
+
+    helper_copied = False
+    if src_helper.is_file():
+        if not dry_run:
+            dst_helper.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_helper, dst_helper)
+            os.chmod(dst_helper, 0o755)
+        helper_copied = True
+
+    sync_res: Dict[str, Any] = {"ok": True, "count": 0, "written": [], "unchanged": [], "folded": []}
+    if src_helper.is_file() and not dry_run:
+        import importlib.util as _iu
+
+        spec = _iu.spec_from_file_location("awnix_agy_roster_install", str(src_helper))
+        if spec is not None and spec.loader is not None:
+            rmod = _iu.module_from_spec(spec)
+            spec.loader.exec_module(rmod)
+            sync_res = rmod.sync_agy_desktop_entries(
+                apps_dir,
+                fold_duplicates=True,
+                refresh_db=(h.resolve() == Path.home().resolve()),
+            )
+    return {
+        "ok": bool(sync_res.get("ok", True)),
+        "dry_run": dry_run,
+        "helper_installed": helper_copied,
+        "applications_dir": str(apps_dir),
+        "sync": sync_res,
+    }
+
+
 def quadlet_dir(home: Optional[Path] = None) -> Path:
     d = (home or Path.home()) / ".config" / "containers" / "systemd"
     d.mkdir(parents=True, exist_ok=True)
@@ -1311,6 +1354,12 @@ def self_test() -> int:
         assert gh_res["ok"] is True
         lg = home / ".local/bin/lazygit"
         assert lg.is_file() and os.access(lg, os.X_OK)
+        agy_res = install_agy_agent_launchers(home=home)
+        assert agy_res["ok"] is True
+        if (Path(__file__).resolve().parent / "awnix_agy_roster.py").is_file():
+            assert agy_res["helper_installed"] is True
+            assert agy_res["sync"]["count"] == 14
+            assert (home / ".local/share/applications/awnix-agy-eusyra.desktop").is_file()
 
     print("awnix-install self-test: PASS")
     return 0
@@ -1322,12 +1371,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--lane", default="auto", choices=VALID_LANES, help="force installation lane")
     ap.add_argument("--dry-run", action="store_true", help="resolve plan and print commands without mutating system")
     ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--sync-agy", action="store_true", help="install awnix_agy_roster.py and sync all 14 AGY Workbench launchers")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("args", nargs="*", help="[search|list|remove] <target>")
     ns = ap.parse_args(argv)
 
     if ns.self_test:
         return self_test()
+    if ns.sync_agy:
+        res = install_agy_agent_launchers(dry_run=ns.dry_run)
+        print(json.dumps(res, indent=2) if ns.json else f"AGY launchers synced: {res['sync'].get('count', 0)} ({res['applications_dir']})")
+        return 0 if res.get("ok") else 1
     if ns.gui or not ns.args:
         if not ns.args and not ns.gui:
             return _run_gui()

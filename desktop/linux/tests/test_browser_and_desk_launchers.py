@@ -80,48 +80,50 @@ def test_palette_rolodex_and_hot_actions_route_aitherbrowser_to_awdesk():
         cmd = pal.rolodex_cmd_for_item({"id": target, "kind": "app", "target": target})
         assert "8132" not in cmd
         assert "awnix-open-app" not in cmd
-        assert "awnix-open-browser" in cmd and "--aitherbrowser" in cmd
+        assert "awnix-open-browser" in cmd
+        assert "--legacy-aitherbrowser" not in cmd
 
     hits = {r["id"]: r for r in pal.headless_search("aitherbrowser")}
     assert "ctrl-aitherbrowser" in hits
-    assert "awnix-open-browser --aitherbrowser" in hits["ctrl-aitherbrowser"]["cmd"]
+    assert "awnix-open-browser" in hits["ctrl-aitherbrowser"]["cmd"]
+    assert "--legacy-aitherbrowser" not in hits["ctrl-aitherbrowser"]["cmd"]
 
-    # Hot action bar browser button must also target native AitherBrowser explicitly.
+    # Hot action bar browser button routes to crash-isolated openAW Chromium via awnix-open-browser.
     pal_txt = PALETTE_BIN.read_text(encoding="utf-8")
-    assert '"id": "browser", "short": "Browser", "label": "AitherBrowser (Obscura)"' in pal_txt
-    assert '"cmd": "~/.local/bin/awnix-open-browser --aitherbrowser"' in pal_txt
+    assert '"id": "browser", "short": "Browser", "label": "Browser / openAW (Crash-Isolated)"' in pal_txt
+    assert '"cmd": "~/.local/bin/awnix-open-browser"' in pal_txt
 
 
 def test_desktop_extension_hotbar_uprize_and_awkit_launch_aitherbrowser():
-    # .desktop entry
+    # .desktop entry launches crash-isolated openAW Chromium (decoupled from aither-desktop.service)
     b_desk = BROWSER_DESKTOP.read_text(encoding="utf-8")
-    assert "Exec=awnix-open-browser --aitherbrowser %U" in b_desk
+    assert "Exec=awnix-open-browser %U" in b_desk
+    assert "StartupWMClass=chromium-browser" in b_desk
     assert "8132" not in b_desk
 
     # Extension manifest
     ext = json.loads(BROWSER_EXT.read_text(encoding="utf-8"))
     assert ext["id"] == "aither-browser"
-    assert ext["entry"] == "awnix-open-browser --aitherbrowser"
+    assert ext["entry"] == "awnix-open-browser"
 
-    # Uprize bridge resolves aitherbrowser / aither-browser to awnix-open-browser --aitherbrowser
+    # Uprize bridge resolves aitherbrowser / aither-browser to awnix-open-browser
     up = _load_script("awnix_uprize_browser_reg", UPRIZE_BIN)
     for app_id in ("aitherbrowser", "aither-browser"):
         argv = up.resolve_bridge_action("app.open", {"app": app_id})
         assert argv is not None
         assert argv[0].endswith("awnix-open-browser")
-        assert "--aitherbrowser" in argv
         assert not any("8132" in a for a in argv)
 
     # MMO Hotbar + shared manifest
     manifest = json.loads(HOTBAR_MANIFEST.read_text(encoding="utf-8"))
     browser_slots = [s for s in manifest["layers"]["apps_1"] if s["id"] == "slot_browser"]
     assert len(browser_slots) == 1
-    assert browser_slots[0]["linux_cmd"] == "~/.local/bin/awnix-open-browser --aitherbrowser"
+    assert "awnix-open-browser" in browser_slots[0]["linux_cmd"]
     assert browser_slots[0]["match"] != "chromium-browser"
 
     hb_txt = HOTBAR_BIN.read_text(encoding="utf-8")
     assert '"id": "dk_browser"' in hb_txt
-    assert '"cmd": "~/.local/bin/awnix-open-browser --aitherbrowser"' in hb_txt
+    assert "awnix-open-browser" in hb_txt
 
     # awkit-shell launcher uses browser.open (NOT console.open / Living Desktop in Chromium)
     launcher_txt = AWKIT_LAUNCHER.read_text(encoding="utf-8")
@@ -140,9 +142,17 @@ def test_explicit_aitherbrowser_never_falls_back_to_chuzz_or_chromium(monkeypatc
     monkeypatch.setattr(ob, "_spawn", lambda cmd: spawned.append(cmd))
     monkeypatch.setattr(ob.shutil, "which", lambda name: None)
 
-    rc = ob.main(["awnix-open-browser", "--aitherbrowser"])
+    # Explicit --legacy-aitherbrowser MUST NEVER fall back to Chuzz/Chromium when awdesk is unreachable
+    rc = ob.main(["awnix-open-browser", "--legacy-aitherbrowser"])
     assert rc == 1
-    assert spawned == [], f"Explicit --aitherbrowser must NEVER fall back to Chuzz/Chromium: {spawned}"
+    assert spawned == [], f"Explicit --legacy-aitherbrowser must NEVER fall back to Chuzz/Chromium: {spawned}"
+
+    # Normal default / --aitherbrowser routes directly to crash-isolated openAW Chromium
+    rc_def = ob.main(["awnix-open-browser", "--aitherbrowser"])
+    assert rc_def == 0
+    assert len(spawned) == 1
+    assert spawned[0][0] in ob.NORMAL_BROWSER_CLASSES
+    assert ob.DEFAULT_BROWSER_HOME_URL in spawned[0]
 
 
 def test_awdesk_open_raises_aitherdesk_never_gobbonet():

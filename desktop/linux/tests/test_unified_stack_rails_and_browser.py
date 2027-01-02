@@ -43,12 +43,17 @@ def test_desk_window_classification_separates_aithershell_and_browser_from_avata
 def test_open_browser_defaults_to_aitherbrowser_and_supports_chuzz(tmp_path):
     ob = _load_script("awnix-open-browser")
     cfg = ob.read_browser_config(cfg_path=tmp_path / "missing.json")
-    assert cfg["default"] == "aitherbrowser"
+    assert cfg["default"] == "openaw"
+    assert cfg["home_url"] == "https://www.openaw.org/"
     assert cfg["agent_engine"] == "obscura"
     assert cfg["secondary"] == "chuzz"
 
-    cmd = ob.build_browser_launch_cmd(["https://aitherium.com"], exe="aitherbrowser")
-    assert cmd[1:3] == ["browser", "https://aitherium.com"]
+    cmd = ob.build_browser_launch_cmd(["https://aitherium.com"], exe="openaw", home=tmp_path, env={})
+    assert Path(cmd[0]).name in ob.NORMAL_BROWSER_CLASSES
+    assert "https://aitherium.com" in cmd
+
+    legacy_cmd = ob.build_browser_launch_cmd(["https://aitherium.com"], exe="legacy-aitherbrowser", home=tmp_path, env={})
+    assert legacy_cmd[1:3] == ["browser", "https://aitherium.com"]
 
     chuzz_cmd = ob.build_browser_launch_cmd(["--new-window", "https://example.com"], exe="/opt/test-user/.local/bin/chuzz-gui")
     assert chuzz_cmd == ["/opt/test-user/.local/bin/chuzz-gui", "https://example.com"]
@@ -89,10 +94,10 @@ def test_open_browser_reentry_guard_and_opened_false_rejection(monkeypatch):
 def test_palette_exposes_distinct_working_browser_entries():
     txt = (LINUX_DIR / "awnix-palette").read_text(encoding="utf-8")
     assert '"id": "ctrl-aitherbrowser"' in txt
-    assert 'awnix-open-browser --aitherbrowser' in txt
-    assert "Obscura stealth (:3000), Chuzz & Proton" in txt
+    assert '"cmd": "~/.local/bin/awnix-open-browser"' in txt
+    assert "Obscura stealth (:3000) & Chuzz" in txt
     assert txt.count('"id": "ctrl-aitherbrowser"') == 1
-    # Deduplicated palette keeps a single sovereign AitherBrowser entry without redundant browser clones
+    # Deduplicated palette keeps a single crash-isolated Browser / openAW entry without redundant browser clones
     assert '"id": "ctrl-chuzz"' not in txt
     assert '"id": "ctrl-chromium"' not in txt
     assert '"id": "ctrl-aitherbrowser-pilot"' not in txt
