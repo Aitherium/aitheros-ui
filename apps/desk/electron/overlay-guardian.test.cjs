@@ -110,3 +110,42 @@ test("bridge-server serves GET /shell/overlays and POST /shell/overlays/clear-st
     await bridge.close();
   }
 });
+
+test("clearStuckOverlays detects and destroys empty about:blank Assistant panel zombie with 0 child views (#511)", async () => {
+  let destroyed = false;
+  let allWs = true;
+  let aot = true;
+  const zombie = {
+    ...makeWin({
+      id: 40,
+      title: "Assistant panel — Aither",
+      url: "about:blank",
+      alwaysOnTop: true,
+      backgroundColor: "#0f1218",
+    }),
+    contentView: { children: [] },
+    setVisibleOnAllWorkspaces(v) { allWs = v; },
+    setAlwaysOnTop(v) { aot = v; },
+    destroy() { destroyed = true; },
+  };
+  const livePanel = {
+    ...makeWin({
+      id: 41,
+      title: "Assistant panel — Aither",
+      url: "file:///app/browser-popout-bar.html",
+      alwaysOnTop: false,
+      backgroundColor: "#0f1218",
+    }),
+    contentView: { children: [{}] },
+    destroy() { throw new Error("live panel with child view must not be destroyed"); },
+  };
+  const FakeBW = { getAllWindows: () => [zombie, livePanel] };
+  const res = await guardian.clearStuckOverlays({ BrowserWindow: FakeBW, probeDom: false });
+  assert.equal(res.clearedCount, 1);
+  assert.equal(res.cleared[0].id, 40);
+  assert.equal(res.cleared[0].reason, "zombie-assistant-panel");
+  assert.equal(destroyed, true);
+  assert.equal(allWs, false);
+  assert.equal(aot, false);
+  assert.equal(livePanel.hidden, false);
+});

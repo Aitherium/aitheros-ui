@@ -66,6 +66,7 @@ const pageErrors = require("./browser-page-errors.cjs");
 const { createDownloads } = require("./browser-downloads.cjs");
 const agentsPanel = require("./agents-panel.cjs");
 const rail = require("./browser-rail.cjs");
+const agyShell = require("./browser-agy-shell.cjs");
 const launchModes = require("./launch-modes.cjs");
 const taskbar = require("./browser-taskbar.cjs");
 const extensions = require("./browser-extensions.cjs");
@@ -216,15 +217,23 @@ let editingLayout = false;
 let stagingMenu = false;
 /** The Tab Manager / Search popover (#tabmanager) is open: page views step aside so it stays above them. */
 let tabManagerOpen = false;
+/** An AGY inspector popover (Audit Log / Snapshot & Inspect / Library Tools) is open: page views step aside cleanly. */
+let agyPopoverOpen = false;
+/** Per-session user pane toggle overrides (`"open"` | `"closed"` | `null`) for Rule A & Rule B smart auto-collapse. */
+let sessionPaneOverrides = { rail: null, panel: null };
+/** Safe data: favicons per tab id, captured from Chromium's page-favicon-updated event. */
+const tabFavicons = new Map();
 /**
  * A tab is being dragged onto the page area to split it (browser-chrome.html's tab
  * drag). The page views step aside for the gesture -- a view under the cursor would
  * swallow the drop -- and the chrome page draws the left/right drop zones.
  */
 let stageDragging = false;
-/** Page views give the chrome page the whole window (a drag, edit-layout, a split drag, the stage/tab manager panel). */
+/** Page views give the chrome page the whole window (a drag, edit-layout, a split drag, the stage/tab manager/AGY popover). */
 function viewsAside() {
-  return dragging || editingLayout || stageDragging || stagingMenu || (typeof tabManagerOpen !== "undefined" && tabManagerOpen);
+  return dragging || editingLayout || stageDragging || stagingMenu
+    || (typeof tabManagerOpen !== "undefined" && tabManagerOpen)
+    || (typeof agyPopoverOpen !== "undefined" && agyPopoverOpen);
 }
 
 /**
@@ -299,6 +308,9 @@ function ensureAwconnect() {
   awconnectLoading = extensions.loadAwconnect(ses).then((result) => {
     awconnect = result;
     awconnectLoading = null;
+    if (result && result.ok && getPrefs().shellMode === "agy" && alive(panelView) && panelSurfaceMode === "connect") {
+      void dockAwcopilotInRightPane(panelView, result).catch(() => {});
+    }
     pushState();
     return result;
   });
@@ -335,9 +347,35 @@ function openExtensionUi(id) {
   return opened.ok ? { ok: true } : { ok: false, error: opened.error };
 }
 
-/** Open awconnect's own UI as a tab of yours (reusing one that is open). */
-async function openAwconnect() {
+/**
+ * Open awconnect / awcopilot's UI.
+ * In unified AGY 3-Pane mode (`shellMode === "agy"`), docks `chrome-extension://<id>/sidepanel.html`
+ * directly inside the right `.agy-resizer` companion WebContentsView beside the active web tab
+ * (falling back cleanly to loopback `/copilot/` or the built-in AGY Companion view when unstaged).
+ * In Classic mode (or `asTab: true`), preserves `openExtensionUi(loaded.id)` tab opening cleanly.
+ */
+async function openAwconnect({ asTab = false } = {}) {
   const loaded = awconnect.ok ? awconnect : await ensureAwconnect();
+  if (getPrefs().shellMode === "agy" && !asTab && win && !win.isDestroyed() && alive(panelView)) {
+    sessionPaneOverrides.panel = "open";
+    if (getPrefs().panelCollapsed) setPrefs({ panelCollapsed: false });
+    if (paneDetached("panel")) attachPane("panel");
+    const docked = await dockAwcopilotInRightPane(panelView, loaded);
+    layout();
+    pushState();
+    if (alive(panelView)) {
+      try { panelView.webContents.focus(); } catch { /* ignore */ }
+    }
+    if (docked && docked.ok) return docked;
+    // Built-in AGY Companion view stays live in panelView even when extension isn't staged.
+    return {
+      ok: true,
+      docked: true,
+      mode: panelSurfaceMode,
+      fallback: true,
+      note: (loaded && loaded.error) || "awcopilot extension not staged; using built-in AGY Companion",
+    };
+  }
   if (!loaded || !loaded.ok) return { ok: false, error: (loaded && loaded.error) || "awconnect is not loaded" };
   return openExtensionUi(loaded.id);
 }
@@ -545,6 +583,7 @@ function tabList() {
       agentTarget: t.id === snap.agentTarget,
       url,
       title: view ? view.webContents.getTitle() : (discarded.get(t.id) || {}).title || "",
+      favicon: tabFavicons.get(t.id) || "",
       loading: view ? view.webContents.isLoading() : false,
       audible,
       popped: popped.has(t.id),
@@ -588,6 +627,7 @@ function state() {
     bookmarksBar: getPrefs().bookmarksBar ? libraryMod.barModel(getLibrary().bookmarks()) : null,
     downloads: downloads.list(),
     rail: railState(),
+    agy: agyState(),
     // The split, if there is one: each pane's rect and the dividers between them
     // (content coordinates, the same space the chrome page draws in), with the
     // page area beside it so a tab dragged to an edge can size its drop zones.
@@ -2168,6 +2208,7 @@ function forgetTabExtras(id) {
   findResults.delete(id);
   pwFilled.delete(id);
   pwKeys.delete(id);
+  tabFavicons.delete(id);
 }
 
 /** An InPrivate tab: the in-memory partition, hardened like the others, no history. */
@@ -2692,6 +2733,15 @@ function runBrowserAction(action, arg, id = tabs.active) {
     case "permissions":
     case "clear-data": return openInternal(action, null) !== false;
     case "bookmarks-bar": setBookmarksBar(!getPrefs().bookmarksBar); return true;
+    case "toggle-sidebar": {
+      const posture = currentSmartPosture();
+      const nextCollapsed = !posture.leftCollapsed;
+      sessionPaneOverrides.rail = nextCollapsed ? "closed" : "open";
+      setPrefs({ railCollapsed: nextCollapsed });
+      layout();
+      pushState();
+      return true;
+    }
     case "translate": void translatePage(id); return true;
     case "read-aloud": void readAloud(); return true;
     case "open-edge": return openInEdge(wc ? wc.getURL() : "").ok;
@@ -2981,14 +3031,70 @@ function setRailsState({ railCollapsed, panelCollapsed, dockOpen, shellMode } = 
 }
 
 let panelSurfaceMode = "connect";
+let panelDockedExtensionUrl = null;
 
 /**
- * Upgrade the right-hand assistant panel to the real full awcopilot UI
- * (:9446 on awnix, or awdesk's own :47931/copilot/ cross-platform bridge) while
- * keeping ASSISTANT_PANEL as the instant zero-dependency fallback.
+ * Dock the auto-loaded unpacked `awcopilot` MV3 extension's sidepanel (`chrome-extension://<id>/sidepanel.html`)
+ * directly inside the right `.agy-resizer` companion WebContentsView beside the active web tab.
+ */
+async function dockAwcopilotInRightPane(view = panelView, loadedHint = null) {
+  if (!alive(view)) return { ok: false, mode: panelSurfaceMode, error: "companion pane not ready" };
+  const loaded = (loadedHint && loadedHint.ok) ? loadedHint : (awconnect.ok ? awconnect : await ensureAwconnect());
+  if (!loaded || !loaded.ok || !loaded.id) {
+    return { ok: false, mode: panelSurfaceMode, error: (loaded && loaded.error) || "awcopilot extension not staged" };
+  }
+  const extUrl = extensions.uiUrl(loaded.id, loaded.ui || extensions.UI_PAGE);
+  if (!extUrl) return { ok: false, mode: panelSurfaceMode, error: "invalid awcopilot extension URL" };
+  const host = require("./copilot-panel-host.cjs");
+  const wc = view.webContents;
+  const currentUrl = typeof wc.getURL === "function" ? String(wc.getURL() || "") : "";
+  wc.removeAllListeners("will-navigate");
+  wc.on("will-navigate", (event, nextUrl) => {
+    if (extensions.isExtensionPage(nextUrl, loaded.id) || host.isCopilotPanelUrl(nextUrl)) return;
+    event.preventDefault();
+    if (/^https?:\/\//i.test(String(nextUrl || ""))) openTab("you", nextUrl, { activate: true });
+  });
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(String(url || ""))) openTab("you", url, { activate: true });
+    return { action: "deny" };
+  });
+  if (extensions.isExtensionPage(currentUrl, loaded.id)) {
+    panelSurfaceMode = "awcopilot-extension";
+    panelDockedExtensionUrl = currentUrl;
+    pushState();
+    return { ok: true, docked: true, mode: "awcopilot-extension", url: currentUrl, reused: true };
+  }
+  const copilotZoom = resolveBrowserBaseZoom() > 1.05 ? 1.05 : 1.0;
+  const applyZoom = () => {
+    try { if (!wc.isDestroyed()) wc.setZoomFactor(copilotZoom); } catch { /* closing */ }
+  };
+  wc.on("dom-ready", applyZoom);
+  try {
+    await wc.loadURL(extUrl);
+    applyZoom();
+    panelSurfaceMode = "awcopilot-extension";
+    panelDockedExtensionUrl = extUrl;
+    pushState();
+    return { ok: true, docked: true, mode: "awcopilot-extension", url: extUrl };
+  } catch (error) {
+    panelDockedExtensionUrl = null;
+    return { ok: false, mode: panelSurfaceMode, error: String((error && error.message) || error) };
+  }
+}
+
+/**
+ * Upgrade the right-hand assistant panel to the real full awcopilot UI:
+ *   1. In AGY mode, dock the auto-loaded MV3 extension (`chrome-extension://<id>/sidepanel.html`)
+ *      directly inside the right `.agy-resizer` pane (zero extra tab stealing focus).
+ *   2. Fallback to loopback `:9446/copilot/` or `:47931/copilot/` when MV3 isn't staged.
+ *   3. Keep ASSISTANT_PANEL as the instant zero-dependency built-in AGY Companion fallback.
  */
 async function mountAwcopilotPanel(view) {
   if (!alive(view)) return { ok: false, mode: "connect" };
+  if (getPrefs().shellMode === "agy" && String(process.env.DESK_SIMPLE_PANEL || "") !== "1") {
+    const dockedExt = await dockAwcopilotInRightPane(view).catch(() => null);
+    if (dockedExt && dockedExt.ok) return dockedExt;
+  }
   const host = require("./copilot-panel-host.cjs");
   const bridgePort = Number(process.env.DESK_BRIDGE_PORT || 47931);
   const targetUrl = await host.resolveAwcopilotUrl({ env: process.env, bridgePort }).catch(() => null);
@@ -3015,6 +3121,7 @@ async function mountAwcopilotPanel(view) {
     await wc.loadURL(targetUrl);
     applyZoom();
     panelSurfaceMode = "awcopilot";
+    pushState();
     return { ok: true, mode: "awcopilot", url: targetUrl };
   } catch {
     panelSurfaceMode = "connect";
@@ -3177,6 +3284,16 @@ function browserMenu() {
       { label: "Reset to 100%", accelerator: "CmdOrCtrl+0", registerAccelerator: false, click: () => runBrowserAction("zoom-reset") },
     ] },
     { label: `UI Size (${uiDensityMetrics().label})`, submenu: uiDensityMenuItems() },
+    { label: `Shell Mode (${getPrefs().shellMode === "classic" ? "Classic" : "AGY 3-Pane"})`, submenu: [
+      { label: "AGY 3-Pane (Default)", type: "radio", checked: getPrefs().shellMode !== "classic", click: () => setShellMode("agy") },
+      { label: "Classic", type: "radio", checked: getPrefs().shellMode === "classic", click: () => setShellMode("classic") },
+    ] },
+    { label: `AGY Surface (${agyShell.surfaceTokens(getPrefs().agySurface).label})`, submenu: agyShell.AGY_SURFACES.map((sid) => ({
+      label: agyShell.AGY_SURFACE_TOKENS[sid].label,
+      type: "radio",
+      checked: getPrefs().agySurface === sid,
+      click: () => setAgySurface(sid),
+    })) },
     { label: "Find on page", accelerator: "CmdOrCtrl+F", registerAccelerator: false, click: () => runBrowserAction("find") },
     { label: "Print…", accelerator: "CmdOrCtrl+P", registerAccelerator: false, click: () => runBrowserAction("print") },
     { label: "Translate page", click: () => runBrowserAction("translate") },
@@ -3769,6 +3886,7 @@ function uiDensityMenuItems() {
 }
 
 function chromeHeight() {
+  if (getPrefs().shellMode === "agy") return agyShell.agyTopbarHeight(Boolean(getPrefs().bookmarksBar));
   return rail.chromeHeightForDensity(uiDensityMetrics(), Boolean(getPrefs().bookmarksBar));
 }
 
@@ -3960,9 +4078,42 @@ function winAutoHideBottomInset() {
   return 0;
 }
 
+function activeTabUrl() {
+  const view = activeView();
+  if (view) return view.webContents.getURL() || "";
+  const tab = tabs.get(tabs.active);
+  return (tab && tab.viewSpec && tab.viewSpec.url) || "";
+}
+
+function currentSmartPosture() {
+  const p = getPrefs();
+  return agyShell.resolveSmartPanePosture({
+    url: activeTabUrl(),
+    prefs: p,
+    sessionOverrides: sessionPaneOverrides,
+    panelDetached: paneDetached("panel"),
+    shellMode: p.shellMode,
+  });
+}
+
 function currentRectsFor(bounds, docked) {
   const p = getPrefs();
   const panes = p.desk.panes;
+  if (p.shellMode === "agy") {
+    const posture = currentSmartPosture();
+    return agyShell.agyLayout(bounds, {
+      leftSidebarWidth: p.agyLeftWidth,
+      leftCollapsed: posture.leftCollapsed,
+      rightPaneWidth: p.panelWidth,
+      rightCollapsed: posture.rightCollapsed,
+      chromeHeight: chromeHeight(),
+      bookmarksBar: Boolean(p.bookmarksBar),
+      taskbarHeight: stripShown() && !paneDetached("taskbar") ? rail.TASKBAR_HEIGHT : 0,
+      dockHeight: dockShown() && !paneDetached("dock") ? rail.dockHeightFor(p) : 0,
+      bottomInset: winAutoHideBottomInset(),
+      dockSide: panes.dock.side,
+    });
+  }
   // A detached pane takes no room here: its window holds it.
   return rail.railLayout(bounds, {
     collapsed: p.railCollapsed, docked, chromeHeight: chromeHeight(), railWidth: p.railWidth,
@@ -4345,6 +4496,245 @@ function withAwconnectRow(sections, active) {
   return sections;
 }
 
+/** Switch between unified AGY 3-Pane shell ("agy", default) and optional "classic" shell. */
+function setShellMode(mode) {
+  const next = agyShell.normalizeShellMode(mode);
+  setPrefs({ shellMode: next });
+  layout();
+  pushState();
+  return { ok: true, shellMode: next };
+}
+
+/** Persist one of the 4 authentic @aither/agy-shell neutral surfaces (obsidian | grey | papyrus | white). */
+function setAgySurface(surface) {
+  const next = agyShell.normalizeSurface(surface);
+  setPrefs({ agySurface: next });
+  if (win && !win.isDestroyed() && typeof win.setBackgroundColor === "function") {
+    try { win.setBackgroundColor(agyShell.surfaceTokens(next).chrome); } catch { /* ignore */ }
+  }
+  pushState();
+  return { ok: true, surface: next };
+}
+
+/** Open or focus any of the 14 canonical AGY Agent Workbenches or AGY Hub / openAW in a real live Chromium tab. */
+function openAgyTarget(idOrAlias) {
+  const target = agyShell.resolveAgyTarget(idOrAlias);
+  if (!target) return { ok: false, error: `unknown AGY target: ${String(idOrAlias || "")}` };
+  if (agyShell.findAgyAgent(target.id)) {
+    setPrefs({ agyActiveAgent: target.id });
+  }
+  const existing = agyShell.findTabForAgyTarget(tabList(), target.url);
+  if (existing) {
+    showTab(existing.id);
+    return { ok: true, id: target.id, url: target.url, tabId: existing.id, reused: true };
+  }
+  const opened = openTab("you", target.url, { activate: true, label: target.name });
+  if (!opened || !opened.ok) {
+    return { ok: false, error: (opened && opened.error) || "could not open AGY workbench tab" };
+  }
+  return { ok: true, id: target.id, url: target.url, tabId: opened.id, reused: false };
+}
+
+/** Execute a Folded AitherBrowser Power Dock utility action cleanly through existing browser-*.cjs IPCs. */
+async function runAgyDockAction(actionId) {
+  const id = String(actionId || "").trim().toLowerCase();
+  switch (id) {
+    case "bookmarks":
+      return { ok: runBrowserAction("bookmarks") !== false, action: id, url: "aither://bookmarks/" };
+    case "history":
+      return { ok: runBrowserAction("history") !== false, action: id, url: "aither://history/" };
+    case "downloads":
+      return { ok: runBrowserAction("downloads") !== false, action: id, url: "aither://downloads/" };
+    case "adblock":
+      return shieldMenu();
+    case "extensions":
+      return openInternal("extensions", null)
+        ? { ok: true, action: id, url: "aither://extensions/" }
+        : { ok: false, error: "extensions page is unavailable" };
+    case "awconnect":
+      return openAwconnect();
+    case "edge-import": {
+      const edgeRes = await browserCommand("browser.import-edge");
+      if (edgeRes && edgeRes.ok) return { ...edgeRes, action: id };
+      let chromiumProfiles = [];
+      try { chromiumProfiles = require("./browser-edge-import.cjs").chromiumProfileDirs(); } catch { /* none */ }
+      if (chromiumProfiles.length) {
+        const chromRes = await importFromChromiumProfile({ profileDir: chromiumProfiles[0].dir, importCookies: true, importPasswords: true });
+        return { ...(chromRes || { ok: false }), action: id, source: "chromium" };
+      }
+      return edgeRes || { ok: false, error: "no Edge or Chromium profiles found" };
+    }
+    case "canvas":
+      return openInternal("canvas", null)
+        ? { ok: true, action: id, url: "aither://canvas/" }
+        : { ok: false, error: "canvas page is unavailable" };
+    case "audit": {
+      try {
+        const ws = getWorkspace();
+        const audit = ws && ws.audit;
+        const rows = audit && typeof audit.read === "function" ? audit.read({ limit: 40 }) : [];
+        const stats = audit && typeof audit.stats === "function" ? audit.stats() : { written: 0, dropped: 0, queued: 0 };
+        return { ok: true, action: id, rows, stats };
+      } catch (error) {
+        return { ok: false, action: id, error: String((error && error.message) || error), rows: [], stats: { written: 0, dropped: 0, queued: 0 } };
+      }
+    }
+    case "audit-chronicle":
+      return openInternal("chronicle", null)
+        ? { ok: true, action: id, url: "aither://chronicle/" }
+        : { ok: false, error: "chronicle page is unavailable" };
+    default:
+      return { ok: false, error: `unknown AGY dock action: ${id}` };
+  }
+}
+
+/** Execute a Right AGY Agent Companion quick action chip. */
+async function runAgyCompanionAction(actionId) {
+  const id = String(actionId || "").trim().toLowerCase();
+  const view = activeView();
+  const url = view ? view.webContents.getURL() : "";
+  const title = view ? view.webContents.getTitle() : "";
+  switch (id) {
+    case "snapshot": {
+      const snap = await runInPage("snapshot", {}, "owner").catch((error) => ({
+        ok: false,
+        error: String((error && error.message) || error),
+      }));
+      if (!snap || snap.ok === false) {
+        return { ok: false, action: id, error: (snap && snap.error) || "could not snapshot this page", url, title };
+      }
+      const items = Array.isArray(snap.items) ? snap.items.slice(0, 40) : [];
+      return {
+        ok: true,
+        action: id,
+        url: snap.url || url,
+        title: snap.title || title,
+        count: Number(snap.count) || items.length,
+        items,
+      };
+    }
+    case "ask": {
+      sessionPaneOverrides.panel = "open";
+      if (getPrefs().panelCollapsed) setPrefs({ panelCollapsed: false });
+      layout();
+      pushState();
+      if (alive(panelView)) {
+        try { panelView.webContents.focus(); } catch { /* ignore */ }
+      }
+      return { ok: true, action: id, url, title };
+    }
+    case "search-a30": {
+      let query = title;
+      if (!query && url) {
+        try { query = new URL(url).hostname.replace(/^www\./, ""); } catch { query = ""; }
+      }
+      const targetUrl = agyShell.buildA30SearchUrl(query);
+      const opened = openTab("you", targetUrl, { activate: true, label: "a30.sh Search" });
+      return opened && opened.ok ? { ok: true, action: id, url: targetUrl, tabId: opened.id }
+        : { ok: false, action: id, error: (opened && opened.error) || "could not open a30.sh" };
+    }
+    case "eusyra":
+      return openAgyTarget("iris");
+    case "mcp": {
+      const res = await openAwconnect();
+      if (res && res.ok) return { ...res, action: id };
+      return openInternal("extensions", null)
+        ? { ok: true, action: id, url: "aither://extensions/" }
+        : (res || { ok: false, error: "MCP / Connect is unavailable" });
+    }
+    default:
+      return { ok: false, error: `unknown AGY companion action: ${id}` };
+  }
+}
+
+/** Unified AGY 3-Pane shell state shipped on every desk:browser-state push. */
+function agyState() {
+  const p = getPrefs();
+  const isAgy = p.shellMode === "agy";
+  const view = activeView();
+  const activeTab = tabs.get(tabs.active) || {};
+  const wc = view ? view.webContents : null;
+  const url = wc ? wc.getURL() : "";
+  const rawRects = win && !win.isDestroyed() ? currentRects() : null;
+  const contentBounds = win && !win.isDestroyed() ? effectiveContentBounds() : { x: 0, y: 0, width: 0, height: 0 };
+  const fullscreen = htmlFullscreen.tab() != null && htmlFullscreen.tab() === tabs.active;
+  const rects = rawRects ? htmlFullscreen.rects(rawRects, contentBounds, tabs.active) : null;
+  const ab = adblockImpl;
+  const blockedCount = ab && wc ? ab.blockedOn(wc.id) : 0;
+  let auditWritten = 0;
+  try {
+    const ws = workspaceImpl;
+    if (ws && ws.audit && typeof ws.audit.stats === "function") auditWritten = Number(ws.audit.stats().written) || 0;
+  } catch { /* best-effort */ }
+  const dlCount = downloads.list().length;
+  const scope = stageScope();
+  const profile = activeTab.private
+    ? "InPrivate"
+    : activeTab.by === "agent"
+      ? "Agent"
+      : (scope && scope.live && scope.workspace)
+        ? `Work · ${scope.workspace}`
+        : "Owner";
+  const posture = currentSmartPosture();
+  return {
+    shellMode: p.shellMode,
+    surface: p.agySurface,
+    surfaces: agyShell.AGY_SURFACES.map((id) => ({
+      id,
+      label: agyShell.AGY_SURFACE_TOKENS[id].label,
+      swatch: agyShell.AGY_SURFACE_TOKENS[id].swatch,
+      scheme: agyShell.AGY_SURFACE_TOKENS[id].scheme,
+    })),
+    activeAgent: p.agyActiveAgent,
+    leftWidth: rects ? rects.rail.width : (posture.leftCollapsed ? 0 : p.agyLeftWidth),
+    leftCollapsed: posture.leftCollapsed,
+    rightWidth: rects ? rects.panel.width : (posture.rightCollapsed ? 0 : p.panelWidth),
+    rightCollapsed: posture.rightCollapsed,
+    posture,
+    companionHeaderHeight: isAgy && rects && rects.companionHeader && !fullscreen ? rects.companionHeader.height : 0,
+    fullscreen,
+    departments: agyShell.getAgyByDepartment(),
+    agents: agyShell.AGY_AGENTS,
+    hubs: agyShell.AGY_HUB_LINKS,
+    collapsedDepts: p.agyCollapsedDepts || [],
+    dock: agyShell.AGY_POWER_DOCK.map((item) => ({
+      ...item,
+      badge: item.id === "adblock" ? blockedCount
+        : item.id === "downloads" ? dlCount
+          : item.id === "audit" ? auditWritten
+            : 0,
+      active: item.id === "extensions" ? Boolean(awconnect.ok)
+        : item.id === "adblock" ? Boolean(ab && ab.enabled())
+          : false,
+    })),
+    chips: agyShell.AGY_COMPANION_CHIPS,
+    engineBadges: {
+      obscuraAvailable: Boolean(engineBridges.obscura),
+      chuzzAvailable: Boolean(engineBridges.chuzz),
+      stealth: Boolean(activeTab.private || engineBridges.obscura),
+      profile,
+      inPrivate: Boolean(activeTab.private),
+      web: activeTab.kind === "web" && /^https?:/i.test(url),
+    },
+    contextPush: lastContextPush,
+    contextPushEnabled: p.agyContextPushEnabled !== false,
+    panelSurface: panelSurfaceMode,
+    panelDockedExtensionUrl,
+    rects: rects && isAgy ? {
+      left: fullscreen ? { x: 0, y: 0, width: 0, height: 0 } : rects.left,
+      leftResizer: fullscreen ? { x: 0, y: 0, width: 0, height: 0 } : rects.leftResizer,
+      topbar: fullscreen ? { x: 0, y: 0, width: 0, height: 0 } : rects.topbar,
+      stageFrame: fullscreen ? rects.page : rects.stageFrame,
+      page: rects.page,
+      resizer: fullscreen ? { x: 0, y: 0, width: 0, height: 0 } : rects.resizer,
+      companionHeader: fullscreen ? { x: 0, y: 0, width: 0, height: 0 } : rects.companionHeader,
+      panel: rects.panel,
+      dock: rects.dock,
+      taskbar: rects.taskbar,
+    } : null,
+  };
+}
+
 /** What the rail shows: sections of pages and apps, the layer strip, collapsed or not. */
 function railState() {
   const active = tabs.get(tabs.active);
@@ -4352,12 +4742,15 @@ function railState() {
   try { overlayVisible = Boolean(shellHost && shellHost.overlayVisible()); } catch { /* off */ }
   const docked = hostDocked();
   const p = getPrefs();
+  const posture = currentSmartPosture();
   const rects = win && !win.isDestroyed() ? currentRects() : null;
+  const effRailCollapsed = p.shellMode === "agy" ? posture.leftCollapsed : p.railCollapsed;
+  const effPanelCollapsed = p.shellMode === "agy" ? posture.rightCollapsed : p.panelCollapsed;
   return {
-    collapsed: p.railCollapsed,
-    width: rects ? rects.rail.width : rail.railWidth(p.railCollapsed, p.railWidth),
+    collapsed: effRailCollapsed,
+    width: rects ? rects.rail.width : (p.shellMode === "agy" ? (effRailCollapsed ? 0 : p.agyLeftWidth) : rail.railWidth(p.railCollapsed, p.railWidth)),
     gutter: rail.GUTTER,
-    panel: rects ? { x: rects.panel.x, width: rects.panel.width, collapsed: p.panelCollapsed } : null,
+    panel: rects ? { x: rects.panel.x, width: rects.panel.width, collapsed: effPanelCollapsed } : null,
     taskbar: { on: p.taskbar, status: taskbarStatus, height: rects ? rects.taskbar.height : 0, owner: currentStripOwner() },
     dock: { on: p.dock, open: p.dockOpen, status: dockStatus, rect: rects ? rects.dock : null },
     collapsedSections: p.collapsedSections,
@@ -5281,6 +5674,9 @@ function showTab(id) {
   const shown = tabs.activate(id);
   if (shown.ok) {
     layout();
+    if (getPrefs().shellMode === "agy" && !currentSmartPosture().rightCollapsed && alive(panelView) && panelSurfaceMode === "connect" && awconnect.ok) {
+      void dockAwcopilotInRightPane(panelView).catch(() => {});
+    }
     pushState();
     const v = viewOf(id);
     if (win && !win.isDestroyed() && win.isFocused() && v && !viewsAside() && !popped.has(id)) {
@@ -5351,7 +5747,15 @@ function wirePage(wc, id) {
   });
   wc.on("will-attach-webview", (event) => event.preventDefault());
   for (const name of ["did-navigate", "did-navigate-in-page", "page-title-updated", "did-start-loading", "did-stop-loading"]) {
-    wc.on(name, () => pushState());
+    wc.on(name, () => {
+      if ((name === "did-navigate" || name === "did-navigate-in-page") && id === tabs.active && getPrefs().shellMode === "agy") {
+        layout();
+        if (!currentSmartPosture().rightCollapsed && alive(panelView) && panelSurfaceMode === "connect" && awconnect.ok) {
+          void dockAwcopilotInRightPane(panelView).catch(() => {});
+        }
+      }
+      pushState();
+    });
   }
   // Onto an AitherOS Online page: mark it data-host="desk" so ITS taskbar drops, the strip stays (one taskbar).
   wc.on("did-navigate", () => { pageTaskbarCss.delete(wc); if (overlay) overlay.forget(wc); }); // a new document drops both
@@ -5398,6 +5802,14 @@ function wirePage(wc, id) {
     }
   });
   for (const name of ["dom-ready", "did-navigate-in-page"]) wc.on(name, () => syncPageTaskbar(wc));
+  wc.on("page-favicon-updated", (_e, favicons) => {
+    const safe = (Array.isArray(favicons) ? favicons : [])
+      .find((u) => typeof u === "string" && /^data:image\/(?:png|jpeg|jpg|webp|svg\+xml|x-icon|gif);base64,/i.test(u) && u.length <= 16_384);
+    if (safe && tabFavicons.get(id) !== safe) {
+      tabFavicons.set(id, safe);
+      pushState();
+    }
+  });
   wc.on("did-stop-loading", () => scheduleContextPush(id));
   // History: the finished page, remembered with WHO opened its tab.
   wc.on("did-stop-loading", () => {
@@ -5496,6 +5908,7 @@ function agentSignIn(url, on) {
  */
 function scheduleContextPush(id) {
   if (!contextPush.enabled() || id !== tabs.active) return;
+  if (getPrefs().agyContextPushEnabled === false) return;
   // Only WEB pages are "what the user is browsing"; a console page or the signed-in
   // desktop is the desk itself.
   if ((tabs.get(id) || {}).kind !== "web") return;
@@ -5583,7 +5996,7 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     minHeight: 620,
     show: false,
     title: deskTenant.decorateTitle("Aither Browser", deskTenant.currentTenant()),
-    backgroundColor: "#0f1218",
+    backgroundColor: agyShell.surfaceTokens(getPrefs().agySurface).chrome,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "browser-chrome-preload.cjs"),
@@ -5620,6 +6033,10 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   splitGeometry = null;
   stageDragging = false;
   tabManagerOpen = false;
+  agyPopoverOpen = false;
+  sessionPaneOverrides = { rail: null, panel: null };
+  tabFavicons.clear();
+  sweepZombieAssistantPanels({ keepWindow: null });
   panelView = createAssistantPanel(WebContentsView);
   win.contentView.addChildView(panelView);
   void mountAwcopilotPanel(panelView);
@@ -5641,6 +6058,7 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     });
   }
   win.once("ready-to-show", () => {
+    sweepZombieAssistantPanels();
     // Reconcile initial rail visibility with awnix OS layout mode (Command vs Zen) so
     // launching AitherBrowser in Command mode never duplicates the OS Left/Right rails.
     if (process.platform === "linux") {
@@ -5658,8 +6076,15 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     ensureDock();
     ensureTaskbar();
     warmTenantEntitlement();
-    // Panes the owner left in their own windows come back there, where they were.
+    // Never auto-re-detach the Assistant panel on startup (especially into Linux edge-pinned mode);
+    // dock it cleanly inside AitherBrowser by default and clear stale detached.panel.open state.
+    const savedPanel = getPrefs().desk.detached && getPrefs().desk.detached.panel;
+    if (savedPanel && savedPanel.open) {
+      setPrefs({ desk: deskLayout.withDetached(getPrefs().desk, "panel", { open: false }) });
+    }
+    // Non-panel panes the owner left in their own windows come back there, where they were.
     for (const pane of deskLayout.DETACHABLE) {
+      if (pane === "panel") continue;
       const was = getPrefs().desk.detached[pane];
       if (was && was.open) detachPane(pane);
     }
@@ -5677,8 +6102,9 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     if (workspaceImpl) workspaceImpl.windowClosed();
     // Pane windows close with the browser, but stay "open" in the layout for next time.
     closingBrowser = true;
-    for (const [, w] of paneWindows) if (w && !w.isDestroyed()) w.destroy();
+    for (const [, w] of paneWindows) destroyDetachedPaneWindow(w);
     paneWindows.clear();
+    sweepZombieAssistantPanels({ keepWindow: null });
     paneSurfaces.reconcile(Object.fromEntries(deskLayout.DETACHABLE.map((pane) => [pane, false])));
     closingBrowser = false;
     editingLayout = false;
@@ -5711,6 +6137,12 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
     stage = null;
     splitGeometry = null;
     stageDragging = false;
+    tabManagerOpen = false;
+    agyPopoverOpen = false;
+    sessionPaneOverrides = { rail: null, panel: null };
+    tabFavicons.clear();
+    panelSurfaceMode = "connect";
+    panelDockedExtensionUrl = null;
     win = null;
     panelView = null;
     gate.release();
@@ -5724,7 +6156,15 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
   // back first, then the page this open asked for. Nothing saved: the home page.
   const restored = getPrefs().restoreSession === false ? 0 : restoreSession();
   if (target && target.ok) openTab("you", target.url);
-  else if (home && !restored) openTab("you", homeUrl());
+  else if (home && !restored) {
+    const initialHome = agyShell.startupHomeUrl({
+      shellMode: getPrefs().shellMode,
+      env: process.env,
+      fallbackHomeUrl: homeUrl(),
+    });
+    const isOpenAwHome = agyShell.isOpenAwUrl(initialHome);
+    openTab("you", initialHome, isOpenAwHome ? { pinned: true, label: "openAW" } : {});
+  }
   // Rooms comes back where the owner left it (browser-layout.json roomsOpen).
   if (getPrefs().roomsOpen) { ensureRoomsView(); layout(); }
   // Sync runs while the browser is open, and only if the owner turned it on.
@@ -5745,6 +6185,7 @@ function createBrowserWindow({ askAgent: ask = null, url = null, home = true } =
 function createAssistantPanel(WebContentsView, panel = ASSISTANT_PANEL) {
   const view = new WebContentsView({
     webPreferences: {
+      partition: PARTITION,
       preload: path.join(__dirname, panel.preload),
       contextIsolation: true,
       nodeIntegration: false,
@@ -6162,10 +6603,23 @@ function wireIpc() {
   });
   ipcMain.handle("desk:browser-tab-dock", (event, id) => (fromChrome(event) ? dockTab(Number(id)) : { ok: false }));
   ipcMain.handle("desk:browser-popout-dock", (event) => {
+    const pane = detachedPaneForSender(event.sender);
+    if (pane) return attachPane(pane);
     const id = poppedTabIdForSender(event.sender);
     return id == null ? { ok: false } : dockTab(id);
   });
   ipcMain.handle("desk:browser-popout-close", (event) => {
+    const pane = detachedPaneForSender(event.sender);
+    if (pane) {
+      attachPane(pane);
+      if (pane === "panel") {
+        sessionPaneOverrides.panel = "closed";
+        setPrefs({ panelCollapsed: true });
+        layout();
+        pushState();
+      }
+      return { ok: true };
+    }
     const id = poppedTabIdForSender(event.sender);
     return id == null ? { ok: false } : closeTab(id, "you");
   });
@@ -6210,11 +6664,22 @@ function wireIpc() {
   ipcMain.handle("desk:browser-rail", (event, action, arg) => {
     if (!fromChrome(event)) return { ok: false, error: "not the browser's own chrome" };
     const relayout = () => { layout(); pushState(); return { ok: true }; };
-    if (action === "collapse") return setPrefs({ railCollapsed: Boolean(arg) }) && relayout();
+    if (action === "collapse") {
+      const wantCollapsed = Boolean(arg);
+      sessionPaneOverrides.rail = wantCollapsed ? "closed" : "open";
+      setPrefs({ railCollapsed: wantCollapsed });
+      return relayout();
+    }
     if (action === "panel") {
+      const wantCollapsed = Boolean(arg);
       // Hiding a panel that floats in its own window brings it home first.
-      if (arg && paneDetached("panel")) attachPane("panel");
-      return setPrefs({ panelCollapsed: Boolean(arg) }) && relayout();
+      if (wantCollapsed && paneDetached("panel")) attachPane("panel");
+      sessionPaneOverrides.panel = wantCollapsed ? "closed" : "open";
+      setPrefs({ panelCollapsed: wantCollapsed });
+      if (!wantCollapsed && getPrefs().shellMode === "agy" && alive(panelView) && panelSurfaceMode === "connect") {
+        void mountAwcopilotPanel(panelView).catch(() => {});
+      }
+      return relayout();
     }
     if (action === "overlay") {
       // Back from the desktop (or off): the desk's overlay window steps down first.
@@ -6238,6 +6703,53 @@ function wireIpc() {
       return relayout();
     }
     if (action === "ui-density") return setUiDensity(arg);
+    if (action === "shell-mode") return setShellMode(arg);
+    if (action === "agy-surface") return setAgySurface(arg);
+    if (action === "agy-agent") return openAgyTarget(arg);
+    if (action === "agy-active-agent") {
+      setPrefs({ agyActiveAgent: agyShell.normalizeAgentId(arg) });
+      pushState();
+      return { ok: true, activeAgent: getPrefs().agyActiveAgent };
+    }
+    if (action === "agy-dept") {
+      const id = String(arg || "").trim().toLowerCase();
+      const set = new Set(getPrefs().agyCollapsedDepts || []);
+      if (set.has(id)) set.delete(id); else set.add(id);
+      setPrefs({ agyCollapsedDepts: [...set] });
+      pushState();
+      return { ok: true, collapsedDepts: getPrefs().agyCollapsedDepts };
+    }
+    if (action === "agy-left-width") {
+      sessionPaneOverrides.rail = "open";
+      return setPrefs({ agyLeftWidth: agyShell.clampLeftWidth(arg), railCollapsed: false }) && relayout();
+    }
+    if (action === "agy-dock") return runAgyDockAction(arg);
+    if (action === "agy-companion") return runAgyCompanionAction(arg);
+    if (action === "agy-context-toggle") {
+      const next = getPrefs().agyContextPushEnabled === false;
+      setPrefs({ agyContextPushEnabled: next });
+      if (next && tabs.active != null) scheduleContextPush(tabs.active);
+      pushState();
+      return { ok: true, enabled: next };
+    }
+    if (action === "agy-popover") {
+      const want = arg === true || arg === "true";
+      if (want !== agyPopoverOpen) {
+        agyPopoverOpen = want;
+        layout();
+      }
+      return { ok: true, open: agyPopoverOpen };
+    }
+    if (action === "agy-obscura") {
+      const view = activeView();
+      const curUrl = view ? view.webContents.getURL() : "";
+      if (engineBridges.obscura && policy.isNavigable(curUrl)) {
+        return engineBridges.obscura.call("browser_navigate", { url: curUrl });
+      }
+      return runBrowserAction("inprivate", policy.isNavigable(curUrl) ? curUrl : undefined)
+        ? { ok: true, mode: "inprivate" }
+        : { ok: false, error: "could not open stealth tab" };
+    }
     if (action === "section") {
       const name = String(arg || "");
       const folded = new Set(getPrefs().collapsedSections);
@@ -6278,8 +6790,14 @@ function wireIpc() {
       dragging = Boolean(arg);
       return relayout();
     }
-    if (action === "rail-width") return setPrefs({ railWidth: Number(arg), railCollapsed: false }) && relayout();
-    if (action === "panel-width") return setPrefs({ panelWidth: Number(arg), panelCollapsed: false }) && relayout();
+    if (action === "rail-width") {
+      sessionPaneOverrides.rail = "open";
+      return setPrefs({ railWidth: Number(arg), railCollapsed: false }) && relayout();
+    }
+    if (action === "panel-width") {
+      sessionPaneOverrides.panel = "open";
+      return setPrefs({ panelWidth: Number(arg), panelCollapsed: false }) && relayout();
+    }
     if (action === "page") {
       // Main may send a door somewhere else (space-home.cjs: Inbox/Fleet -> BeadSpace
       // when overlay.spaceHome is on). null = the pane itself, exactly as before.
@@ -6373,6 +6891,18 @@ function wireIpc() {
     // The OWNER typing aither://<pane> into the address bar opens that console page.
     // Only here: sanitizeUrl (what agents and links pass through) still refuses it.
     const typed = typeof input === "string" ? input.trim() : "";
+    const a30Query = agyShell.parseA30OmniboxQuery(typed);
+    if (a30Query) {
+      const a30Url = agyShell.buildA30SearchUrl(a30Query);
+      const view = activeView();
+      const active = tabs.get(tabs.active);
+      if (view && (!active || internal.navigationVerdict(active.kind, a30Url) === "allow")) {
+        void loadInView(view, a30Url).catch(() => {});
+        return { ok: true, url: a30Url };
+      }
+      const opened = openTab("you", a30Url);
+      return opened.ok ? { ok: true, url: a30Url, tab: opened.id } : { ok: false, reason: opened.error };
+    }
     const page = internal.parseInternalUrl(typed);
     if (page) {
       // A deep link (aither://space/?at=<id>) keeps its validated keys; nothing else rides.
@@ -6787,6 +7317,63 @@ function computePanelModeBounds(mode, workArea, savedBounds, fallback, { fromEdg
   return deskLayout.fitBounds(savedBounds, candidateAreas, fallback || inset);
 }
 
+const ASSISTANT_PANEL_WINDOW_TITLE = "Assistant panel — Aither";
+
+/**
+ * On Linux/Hyprland, `setVisibleOnAllWorkspaces(true)` turns a detached panel into a
+ * `pin=True` inescapable wall across every desktop/app. Only allow all-workspace pinning
+ * on non-Linux hosts.
+ */
+function mayPinDetachedPanelOnAllWorkspaces(platform = process.platform) {
+  return platform !== "linux";
+}
+
+/**
+ * Unpin, clear always-on-top, hide, and hard-destroy a detached pane BrowserWindow so an
+ * empty `#0f1218` `about:blank` frame can NEVER survive if `close()` stalls (#511).
+ */
+function destroyDetachedPaneWindow(w) {
+  if (!w || (typeof w.isDestroyed === "function" && w.isDestroyed())) return false;
+  try { if (typeof w.setVisibleOnAllWorkspaces === "function") w.setVisibleOnAllWorkspaces(false); } catch { /* ignore */ }
+  try { if (typeof w.setAlwaysOnTop === "function") w.setAlwaysOnTop(false); } catch { /* ignore */ }
+  try { if (typeof w.hide === "function") w.hide(); } catch { /* ignore */ }
+  try {
+    if (typeof w.destroy === "function") w.destroy();
+    else if (typeof w.close === "function") w.close();
+  } catch { /* ignore */ }
+  return true;
+}
+
+/**
+ * Sweep any stray `"Assistant panel — Aither"` BrowserWindows that are not the active
+ * tracked `paneWindows.get("panel")` window -> unpin & destroy immediately (#511).
+ */
+function sweepZombieAssistantPanels({ BrowserWindow: BW = null, keepWindow = paneWindows.get("panel") } = {}) {
+  let ctor = BW;
+  if (!ctor) {
+    try { ctor = electron().BrowserWindow; } catch { return 0; }
+  }
+  if (!ctor || typeof ctor.getAllWindows !== "function") return 0;
+  let swept = 0;
+  for (const cand of ctor.getAllWindows()) {
+    if (!cand || cand === keepWindow || cand === win) continue;
+    if (typeof cand.isDestroyed === "function" && cand.isDestroyed()) continue;
+    let title = "";
+    try { title = String(cand.getTitle?.() || "").trim(); } catch { /* ignore */ }
+    if (title !== ASSISTANT_PANEL_WINDOW_TITLE) continue;
+    if (destroyDetachedPaneWindow(cand)) swept += 1;
+  }
+  return swept;
+}
+
+function detachedPaneForSender(sender) {
+  if (!sender) return null;
+  for (const [pane, w] of paneWindows) {
+    if (w && !w.isDestroyed() && w.webContents === sender) return pane;
+  }
+  return null;
+}
+
 function getPanelMode() {
   return paneDetached("panel") ? panelDetachMode : "desk";
 }
@@ -6797,9 +7384,9 @@ function getPanelMode() {
  * still the one main checks. Its bounds are remembered per pane and reused next time
  * -- unless that monitor is gone (desk-layout.fitBounds).
  *
- * For `panel`, accepts `"panel"`, `"panel:float"`, or `"panel:edge"` so Windows, macOS,
- * and Linux all get real Edge (right-edge always-on-top strip) vs Float (inset draggable
- * window) transitions without needing an external WM daemon.
+ * For `panel`, accepts `"panel"`, `"panel:float"`, or `"panel:edge"` and ALWAYS renders
+ * a visible `Dock back` + `× Close` header bar (`browser-popout-bar.html`) so the user
+ * is never trapped in a frameless floating panel. On Linux, never pins across all workspaces.
  */
 function detachPane(paneArg, opts = {}) {
   const [pane, rawMode] = String(paneArg || "").trim().toLowerCase().split(":");
@@ -6812,7 +7399,10 @@ function detachPane(paneArg, opts = {}) {
   if (!win || win.isDestroyed()) return { ok: false, error: "The Aither Browser is not open." };
   if (pane === "dock") { if (!getPrefs().dock) setPrefs({ dock: true }); ensureDock(); }
   if (pane === "taskbar") { if (!getPrefs().taskbar) setPrefs({ taskbar: true }); ensureTaskbar(); }
-  if (pane === "panel" && getPrefs().panelCollapsed) setPrefs({ panelCollapsed: false });
+  if (pane === "panel") {
+    sweepZombieAssistantPanels({ keepWindow: paneWindows.get("panel") });
+    if (getPrefs().panelCollapsed) setPrefs({ panelCollapsed: false });
+  }
   const view = paneView(pane);
   if (!alive(view)) return { ok: false, error: `${deskLayout.PANE_LABELS[pane]} is not running` };
   const { BrowserWindow, screen } = electron();
@@ -6840,7 +7430,11 @@ function detachPane(paneArg, opts = {}) {
         }
         existing.setBounds(computePanelModeBounds("edge", workArea, null, fallback, { areas }));
         try { existing.setAlwaysOnTop(true, "floating"); } catch { /* platform optional */ }
-        try { existing.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* platform optional */ }
+        if (mayPinDetachedPanelOnAllWorkspaces()) {
+          try { existing.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* platform optional */ }
+        } else {
+          try { existing.setVisibleOnAllWorkspaces(false); } catch { /* platform optional */ }
+        }
         panelDetachMode = "edge";
       } else {
         try { existing.setAlwaysOnTop(false); } catch { /* platform optional */ }
@@ -6859,6 +7453,7 @@ function detachPane(paneArg, opts = {}) {
   const bounds = pane === "panel"
     ? computePanelModeBounds(mode, workArea, saved && saved.bounds, fallback, { areas })
     : deskLayout.fitBounds(saved && saved.bounds, areas, fallback);
+  const usePopoutBar = pane === "panel";
   const w = new BrowserWindow({
     ...bounds,
     minWidth: pane === "panel" ? 360 : 240,
@@ -6866,13 +7461,29 @@ function detachPane(paneArg, opts = {}) {
     title: `${deskLayout.PANE_LABELS[pane]} — Aither`,
     alwaysOnTop: pane === "panel" && mode === "edge",
     autoHideMenuBar: true, backgroundColor: "#0f1218",
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: {
+      ...(usePopoutBar ? { preload: path.join(__dirname, "browser-popout-preload.cjs") } : {}),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
   });
   if (pane === "panel" && mode === "edge") {
     try { w.setAlwaysOnTop(true, "floating"); } catch { /* platform optional */ }
-    try { w.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* platform optional */ }
+    if (mayPinDetachedPanelOnAllWorkspaces()) {
+      try { w.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch { /* platform optional */ }
+    } else {
+      try { w.setVisibleOnAllWorkspaces(false); } catch { /* platform optional */ }
+    }
   }
-  w.loadURL("about:blank").catch(() => {});
+  if (usePopoutBar) {
+    w.loadFile(path.join(__dirname, "browser-popout-bar.html")).catch(() => {});
+    w.webContents.once("did-finish-load", () => {
+      try { if (!w.isDestroyed()) w.webContents.send("desk:browser-popout-title", "awcopilot — Assistant panel"); } catch { /* ignore */ }
+    });
+  } else {
+    w.loadURL("about:blank").catch(() => {});
+  }
   try { win.contentView.removeChildView(view); } catch { /* not a child */ }
   w.contentView.addChildView(view);
   let saveTimer = null;
@@ -6884,7 +7495,7 @@ function detachPane(paneArg, opts = {}) {
       setPrefs({ desk: deskLayout.withDetached(getPrefs().desk, pane, { bounds: w.getBounds() }) });
     }, 300);
   };
-  attachChildWindowResizer(w, view, { onResize: remember });
+  attachChildWindowResizer(w, view, { onResize: remember, topInset: usePopoutBar ? POPOUT_BAR_HEIGHT : 0 });
   w.on("move", remember);
   // Closed from its own title bar: the pane comes home (the window is the oracle).
   w.on("closed", () => { clearTimeout(saveTimer); attachPane(pane, { closing: true }); });
@@ -6905,8 +7516,8 @@ function detachPane(paneArg, opts = {}) {
   return { ok: true, ...(pane === "panel" ? { mode: panelDetachMode } : {}) };
 }
 
-/** Bring a detached pane back into the browser and close its window. */
-function attachPane(pane, { closing = false } = {}) {
+/** Bring a detached pane back into the browser and hard-destroy its detached window (#511). */
+function attachPane(pane) {
   if (!deskLayout.DETACHABLE.includes(pane)) return { ok: false, error: `${pane} is not a detachable pane` };
   if (pane === "panel") panelDetachMode = "desk";
   const w = paneWindows.get(pane);
@@ -6915,15 +7526,18 @@ function attachPane(pane, { closing = false } = {}) {
   if (w && !w.isDestroyed() && alive(view)) {
     try { w.contentView.removeChildView(view); } catch { /* already gone */ }
   }
+  if (pane === "panel") {
+    sweepZombieAssistantPanels({ keepWindow: null });
+  }
   if (alive(view) && win && !win.isDestroyed() && !closingBrowser) {
     forgetPlacement(view);
     win.contentView.addChildView(view);
     // The taskbar stays on top (its menus open upward over the page).
     if (pane !== "taskbar" && alive(taskbarView) && !paneDetached("taskbar")) win.contentView.addChildView(taskbarView);
   }
-  // A browser that is closing keeps "open": the pane comes back detached next time.
+  // A browser that is closing keeps "open": non-panel panes come back detached next time.
   if (!closingBrowser) setPrefs({ desk: deskLayout.withDetached(getPrefs().desk, pane, { open: false }) });
-  if (w && !closing && !w.isDestroyed()) w.close();
+  if (w && !w.isDestroyed()) destroyDetachedPaneWindow(w);
   observePanes();
   layout();
   pushState();
@@ -7913,4 +8527,19 @@ module.exports = {
   setRailsState,
   importFromChromiumProfile,
   getActiveTabInfo,
+  agyShell,
+  getPrefs,
+  setPrefs,
+  currentRectsFor,
+  setShellMode,
+  setAgySurface,
+  openAgyTarget,
+  runAgyDockAction,
+  runAgyCompanionAction,
+  openAwconnect,
+  dockAwcopilotInRightPane,
+  ASSISTANT_PANEL_WINDOW_TITLE,
+  mayPinDetachedPanelOnAllWorkspaces,
+  destroyDetachedPaneWindow,
+  sweepZombieAssistantPanels,
 };

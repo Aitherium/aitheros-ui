@@ -129,9 +129,22 @@ async function inspectSingleWindow(win, { probeDom = true, probeTimeoutMs = 450 
   const ignoringMouse = Boolean(win._aitherIgnoringMouse);
   const isPersistentChrome = PERSISTENT_CHROME_TITLES.has(title) && Boolean(url && url !== "about:blank");
 
-  let isEmptyOrFaded = opacity <= 0.02 || !url || url === "about:blank";
+  let childViewCount = null;
+  try {
+    if (win.contentView && Array.isArray(win.contentView.children)) {
+      childViewCount = win.contentView.children.length;
+    }
+  } catch { /* ignore */ }
 
-  if (probeDom && visible && alwaysOnTop && !ignoringMouse && !isPersistentChrome && !isEmptyOrFaded) {
+  let isEmptyOrFaded = opacity <= 0.02 || !url || url === "about:blank";
+  // An orphaned detached Assistant panel window with 0 child views (e.g. after re-attaching
+  // panelView back into AitherBrowser) is a solid-black zombie click-blocker (#511).
+  const isZombieAssistantPanel = visible
+    && title === "Assistant panel — Aither"
+    && childViewCount === 0
+    && (!url || url === "about:blank" || /browser-popout-bar\.html/i.test(url));
+
+  if (probeDom && visible && alwaysOnTop && !ignoringMouse && !isPersistentChrome && !isEmptyOrFaded && !isZombieAssistantPanel) {
     const domProbe = await probeWindowDom(win, probeTimeoutMs);
     if (domProbe.probed && domProbe.emptyOrFaded) {
       isEmptyOrFaded = true;
@@ -139,7 +152,11 @@ async function inspectSingleWindow(win, { probeDom = true, probeTimeoutMs = 450 
   }
 
   let stuckReason = "";
-  if (visible && alwaysOnTop && !ignoringMouse && !isPersistentChrome) {
+  let destroyOnClear = false;
+  if (isZombieAssistantPanel) {
+    stuckReason = "zombie-assistant-panel";
+    destroyOnClear = true;
+  } else if (visible && alwaysOnTop && !ignoringMouse && !isPersistentChrome) {
     if (title === "Desk") stuckReason = "untitled-desk-overlay";
     else if (opacity <= 0.02) stuckReason = "zero-opacity";
     else if (!url || url === "about:blank") stuckReason = "blank-url";
@@ -158,9 +175,11 @@ async function inspectSingleWindow(win, { probeDom = true, probeTimeoutMs = 450 
     skipTaskbar,
     opacity,
     ignoringMouse,
+    childViewCount,
     isEmptyOrFaded,
     stuckClickBlocker: Boolean(stuckReason),
     stuckReason: stuckReason || null,
+    destroyOnClear,
   };
 }
 
@@ -192,10 +211,17 @@ async function clearStuckOverlays({ BrowserWindow, probeDom = true, probeTimeout
     overlays.push(info);
     if (info.stuckClickBlocker) {
       try {
-        if (info.transparent && typeof win.setIgnoreMouseEvents === "function") {
-          win.setIgnoreMouseEvents(true);
+        if (info.destroyOnClear) {
+          if (typeof win.setVisibleOnAllWorkspaces === "function") win.setVisibleOnAllWorkspaces(false);
+          if (typeof win.setAlwaysOnTop === "function") win.setAlwaysOnTop(false);
+          if (typeof win.hide === "function") win.hide();
+          if (typeof win.destroy === "function") win.destroy();
+        } else {
+          if (info.transparent && typeof win.setIgnoreMouseEvents === "function") {
+            win.setIgnoreMouseEvents(true);
+          }
+          if (typeof win.hide === "function") win.hide();
         }
-        if (typeof win.hide === "function") win.hide();
         info.visible = false;
         info.stuckClickBlocker = false;
         cleared.push({
@@ -204,6 +230,7 @@ async function clearStuckOverlays({ BrowserWindow, probeDom = true, probeTimeout
           url: info.url,
           bounds: info.bounds,
           reason: info.stuckReason,
+          destroyed: Boolean(info.destroyOnClear),
         });
       } catch { /* ignore */ }
     }

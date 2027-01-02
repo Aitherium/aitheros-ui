@@ -14,7 +14,30 @@
      string is rendered with textContent. -->
 <style>
   * { box-sizing: border-box; }
+  html[data-surface="obsidian"] {
+    --panel: #09090B; --bg: #0D0D10; --btn: #17171C; --fg: #ECECEF; --muted: #84848F;
+    --line: rgba(255, 255, 255, 0.085); --brand: #38BDF8; --agent-purple: #38BDF8;
+    --warning: #E6B84C; --destructive: #F06A76; color-scheme: dark;
+  }
+  html[data-surface="grey"] {
+    --panel: #111317; --bg: #15181E; --btn: #1B1F27; --fg: #F5F6FA; --muted: #939DB0;
+    --line: rgba(255, 255, 255, 0.11); --brand: #38BDF8; --agent-purple: #38BDF8;
+    --warning: #E6B84C; --destructive: #F06A76; color-scheme: dark;
+  }
+  html[data-surface="papyrus"] {
+    --panel: #E9E2D2; --bg: #FAF7F0; --btn: #EFE8D9; --fg: #171614; --muted: #686054;
+    --line: rgba(24, 22, 18, 0.12); --brand: #0284C7; --agent-purple: #0284C7;
+    --warning: #9A5B08; --destructive: #B42318; color-scheme: light;
+  }
+  html[data-surface="white"] {
+    --panel: #F7F7F9; --bg: #FFFFFF; --btn: #F2F3F6; --fg: #111113; --muted: #636773;
+    --line: rgba(17, 17, 19, 0.10); --brand: #0284C7; --agent-purple: #0284C7;
+    --warning: #9A5B08; --destructive: #B42318; color-scheme: light;
+  }
   html, body { margin: 0; height: 100%; background: var(--panel); color: var(--fg); font: 13px/1.45 var(--font-sans); }
+  button:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--brand, #38BDF8); outline-offset: 2px; }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
+  [data-reduce-motion="true"] *, [data-reduce-motion="true"] *::before, [data-reduce-motion="true"] *::after { transition: none !important; animation: none !important; }
   body { display: flex; flex-direction: column; border-left: 1px solid var(--line); }
   header { padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
   .row { display: flex; align-items: center; gap: 8px; }
@@ -540,6 +563,9 @@ It works in its own tab with a purple dot. Captchas, passwords, payments and the
   // State from main
   function render(s) {
     if (!s) return;
+    if (s.agy && s.agy.surface) {
+      document.documentElement.dataset.surface = s.agy.surface;
+    }
     if (s.url !== current.url) {
       // A new page is a new conversation: answers about the last one would mislead.
       history = [];
