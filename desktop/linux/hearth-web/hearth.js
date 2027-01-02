@@ -11998,6 +11998,7 @@
     }
     parts.push(`<div class="hearth-ctx-sep"></div>`);
 
+    parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="display"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">▣</span>Display &amp; Screen Size…</span></button>`);
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="theme"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">◐</span>Theme Studio &amp; Wallpaper</span></button>`);
     parts.push(`<button type="button" class="hearth-ctx-item" data-ctx="edition-upgrade"><span class="hearth-ctx-left"><span class="hearth-ctx-ico">✦</span>Upgrade Edition / Unlock OS</span></button>`);
     if (!isHome) {
@@ -12136,6 +12137,8 @@
         openBrainDrawer();
       } else if (act === "fairies-hpc") {
         window.location.href = "./hpc";
+      } else if (act === "display") {
+        invokeNativeAction("app.open", { app: "display" });
       } else if (act === "theme") {
         invokeNativeAction("app.open", { app: "theme-studio" });
       } else if (act === "edition-upgrade") {

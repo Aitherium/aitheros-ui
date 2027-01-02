@@ -48,7 +48,7 @@ SETTINGS_SECTIONS: Tuple[Dict[str, str], ...] = (
     {
         "id": "display",
         "title": "Display & Sound",
-        "subtitle": "Brightness, Night Light, volume, and time zone",
+        "subtitle": "Screen size, resolution, brightness, sound, and time zone",
         "icon": "☀",
     },
     {
@@ -161,6 +161,8 @@ SETTINGS_DESCRIPTIONS: Dict[str, str] = {
     "reduce_motion": "Simplifies animations and transitions across windows and menus for calmer motion.",
     "dnd": "Silences spoken Aither alerts and notification banners without muting voice calls.",
     "top_bar": "Choose a single compact top bar or an expanded two-row bar with window tabs.",
+    "display_size": "Pick a comfortable UI size — larger scales make text, buttons, and windows easier to read.",
+    "display_resolution": "Choose a physical resolution and refresh rate supported by your display.",
     "night_light": "Warms screen colors to reduce eye strain during evening work.",
     "auto_timezone": "Automatically keeps your system clock matched to your current city.",
     "stay_awake": "Prevents automatic sleep while builds, renders, or presentations run.",
@@ -1178,6 +1180,141 @@ def run_settings_ui(initial_section: str = "care") -> int:
                 content_box.append(bar_card)
 
             elif sec_id == "display":
+                # ── Display Resolution & UI Size card (front-and-center at top of Display & Sound) ──
+                disp_card = _make_card()
+                disp_hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                disp_hdr_left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                disp_hdr_left.set_hexpand(True)
+                disp_t = Gtk.Label(label="Display Resolution & UI Size")
+                disp_t.add_css_class("st-row-title")
+                disp_t.set_xalign(0.0)
+                disp_d = Gtk.Label(label=SETTINGS_DESCRIPTIONS["display_size"])
+                disp_d.add_css_class("st-row-desc")
+                disp_d.set_xalign(0.0)
+                disp_d.set_wrap(True)
+                disp_hdr_left.append(disp_t)
+                disp_hdr_left.append(disp_d)
+                disp_dlg_btn = Gtk.Button(label="Open Full Display Settings…")
+                disp_dlg_btn.add_css_class("st-pill")
+                disp_dlg_btn.set_valign(Gtk.Align.CENTER)
+                disp_dlg_btn.set_tooltip_text("Open awnix-display dialog with 12-second Keep/Revert safety")
+                disp_dlg_btn.connect(
+                    "clicked",
+                    lambda *_: _launch_detached([shutil.which("awnix-display") or "/usr/bin/awnix-display", "dialog"]),
+                )
+                disp_hdr_row.append(disp_hdr_left)
+                disp_hdr_row.append(disp_dlg_btn)
+                disp_card.append(disp_hdr_row)
+
+                st_mons: List[Dict[str, Any]] = []
+                if cc:
+                    rc_m, out_m = cc._run_cmd(["hyprctl", "monitors", "-j"], timeout=1.2)
+                    if rc_m == 0 and out_m.strip():
+                        st_mons = cc.parse_hypr_monitors(out_m)
+
+                if st_mons and cc:
+                    presets_src = getattr(cc, "DISPLAY_SIZE_PRESETS", ())
+                    for mon in st_mons[:2]:
+                        mon_name = str(mon.get("name") or "eDP-1")
+                        mon_w = int(mon.get("width") or 0)
+                        mon_h = int(mon.get("height") or 0)
+                        mon_sc = float(mon.get("scale") or 1.0)
+                        mon_mode = cc.normalize_display_mode(str(mon.get("current_mode") or "preferred"))
+                        lw, lh = cc.compute_logical_resolution(mon_w, mon_h, mon_sc)
+                        rr_txt = cc.format_scale_str(mon.get("refresh") or 60)
+                        mon_meta = Gtk.Label(
+                            label=(
+                                f"{mon_name} · {mon_w}×{mon_h} @ {rr_txt} Hz · Effective UI {lw}×{lh} ({int(round(mon_sc * 100))}%)"
+                                if mon_w and mon_h
+                                else f"{mon_name} · {mon_mode} ({int(round(mon_sc * 100))}%)"
+                            )
+                        )
+                        mon_meta.add_css_class("st-muted")
+                        mon_meta.set_xalign(0.0)
+                        disp_card.append(mon_meta)
+
+                        # 2x3 UI Size preset grid
+                        sz_grid = Gtk.Grid()
+                        sz_grid.set_column_homogeneous(True)
+                        sz_grid.set_column_spacing(8)
+                        sz_grid.set_row_spacing(8)
+                        for pidx, preset in enumerate(presets_src):
+                            p_sc = float(preset["scale"])
+                            p_main, p_sub = cc.format_ui_size_preset_caption(preset, mon_w, mon_h)
+                            pb = Gtk.Button()
+                            pb.add_css_class("st-pill")
+                            if abs(p_sc - mon_sc) < 0.03:
+                                pb.add_css_class("accent")
+                            if preset.get("recommended"):
+                                pb.set_tooltip_text("Recommended for most users")
+                            pbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                            pbox.set_halign(Gtk.Align.CENTER)
+                            pl1 = Gtk.Label(label=p_main)
+                            pl1.add_css_class("st-row-title")
+                            pl2 = Gtk.Label(label=p_sub)
+                            pl2.add_css_class("st-muted")
+                            pbox.append(pl1)
+                            pbox.append(pl2)
+                            pb.set_child(pbox)
+
+                            def _apply_st_scale(
+                                _b: Any,
+                                _mn: str = mon_name,
+                                _md: str = mon_mode,
+                                _sc: float = p_sc,
+                                _lb: str = p_main,
+                            ) -> None:
+                                cc.apply_display_mode_and_scale(_mn, _md, _sc)
+                                _show_toast(f"Screen size updated to {_lb}.")
+                                GLib.timeout_add(450, lambda: (_render_section(), False)[1])
+
+                            pb.connect("clicked", _apply_st_scale)
+                            sz_grid.attach(pb, pidx % 3, pidx // 3, 1, 1)
+                        disp_card.append(sz_grid)
+
+                        # Resolution & Refresh Rate dropdown
+                        avail_modes = cc.dedupe_available_modes(mon.get("available_modes") or [], current_mode=mon_mode)
+                        if avail_modes:
+                            m_labels = [cc.format_display_mode_label(md) for md in avail_modes]
+                            m_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                            m_dd = Gtk.DropDown.new_from_strings(m_labels)
+                            if mon_mode in avail_modes:
+                                m_dd.set_selected(avail_modes.index(mon_mode))
+                            m_dd.set_hexpand(True)
+                            m_btn = Gtk.Button(label="Apply")
+                            m_btn.add_css_class("st-pill")
+                            m_btn.add_css_class("accent")
+
+                            def _apply_st_mode(
+                                _b: Any,
+                                _dd: Gtk.DropDown = m_dd,
+                                _modes: List[str] = avail_modes,
+                                _mn: str = mon_name,
+                                _sc: float = mon_sc,
+                            ) -> None:
+                                idx_m = int(_dd.get_selected())
+                                chosen = _modes[idx_m] if 0 <= idx_m < len(_modes) else _modes[0]
+                                cc.apply_display_mode_and_scale(_mn, chosen, _sc)
+                                _show_toast(f"Resolution set to {cc.format_display_mode_label(chosen)}.")
+                                GLib.timeout_add(450, lambda: (_render_section(), False)[1])
+
+                            m_btn.connect("clicked", _apply_st_mode)
+                            m_ctrl.append(m_dd)
+                            m_ctrl.append(m_btn)
+                            disp_card.append(
+                                _make_setting_row(
+                                    f"Resolution & Refresh Rate ({mon_name})",
+                                    SETTINGS_DESCRIPTIONS["display_resolution"],
+                                    m_ctrl,
+                                )
+                            )
+                else:
+                    no_m = Gtk.Label(label="Connect a display or click Open Full Display Settings… to configure resolution and scale.")
+                    no_m.add_css_class("st-row-desc")
+                    no_m.set_xalign(0.0)
+                    disp_card.append(no_m)
+                content_box.append(disp_card)
+
                 card = _make_card()
                 disp = state["dispatcher"]
                 # Brightness slider

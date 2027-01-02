@@ -35,7 +35,7 @@ import time
 import urllib.request
 from datetime import datetime, timezone as _dt_timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 try:
     from zoneinfo import ZoneInfo, available_timezones as _available_timezones
 except Exception:
@@ -1770,6 +1770,328 @@ def parse_wpctl_status_devices(raw: str) -> Tuple[List[Dict[str, Any]], List[Dic
     return sinks, sources
 
 
+DISPLAY_SIZE_PRESETS: Tuple[Dict[str, Any], ...] = (
+    {"id": "xl", "label": "Extra Large", "pct": "200%", "scale": 2.0, "recommended": False},
+    {"id": "large", "label": "Large", "pct": "175%", "scale": 1.75, "recommended": False},
+    {"id": "comfortable", "label": "Comfortable", "pct": "150%", "scale": 1.5, "recommended": True},
+    {"id": "crisp", "label": "Crisp", "pct": "133%", "scale": 1.33, "recommended": False},
+    {"id": "compact", "label": "Compact", "pct": "125%", "scale": 1.25, "recommended": False},
+    {"id": "native", "label": "Native", "pct": "100%", "scale": 1.0, "recommended": False},
+)
+
+DESKTOP_BACKDROP_NAMESPACE = "awnix-desktop-backdrop"
+DESKTOP_CTX_MENU_NAMESPACE = "awnix-desktop-ctx-menu"
+
+DESKTOP_BACKDROP_CONTRACT: Dict[str, Any] = {
+    "namespace": DESKTOP_BACKDROP_NAMESPACE,
+    "layer": "BACKGROUND",
+    "keyboard_mode": "NONE",
+    "exclusive_zone": -1,
+    "anchors": ("TOP", "BOTTOM", "LEFT", "RIGHT"),
+}
+
+DESKTOP_CTX_MENU_CONTRACT: Dict[str, Any] = {
+    "namespace": DESKTOP_CTX_MENU_NAMESPACE,
+    "layer": "OVERLAY",
+    "keyboard_mode": "ON_DEMAND",
+    "exclusive_zone": -1,
+    "anchors": ("TOP", "BOTTOM", "LEFT", "RIGHT"),
+}
+
+_MODE_PARSE_RE = re.compile(r"^\s*(\d{3,5})x(\d{3,5})(?:@(\d+(?:\.\d+)?)(?:hz)?)?\s*$", re.IGNORECASE)
+
+
+def format_scale_str(scale: Any) -> str:
+    """Format a display scale float cleanly (e.g. 1.5 -> '1.5', 2.0 -> '2', 1.33 -> '1.33')."""
+    try:
+        val = round(float(scale), 2)
+    except Exception:
+        val = 1.0
+    txt = f"{val:.2f}".rstrip("0").rstrip(".")
+    return txt or "1"
+
+
+def normalize_display_mode(mode: str) -> str:
+    """Normalize Hyprland mode string (e.g. '2560x1600@165.00Hz') into awnix-display '--mode' form ('2560x1600@165')."""
+    raw = str(mode or "").strip()
+    if not raw:
+        return "preferred"
+    if raw.lower() == "preferred":
+        return "preferred"
+    m = _MODE_PARSE_RE.match(raw)
+    if not m:
+        return "preferred"
+    w, h, rr = m.group(1), m.group(2), m.group(3)
+    if rr:
+        try:
+            rr_f = round(float(rr), 2)
+            rr_txt = f"{rr_f:.2f}".rstrip("0").rstrip(".")
+            return f"{w}x{h}@{rr_txt or '60'}"
+        except Exception:
+            return f"{w}x{h}"
+    return f"{w}x{h}"
+
+
+def format_display_mode_label(mode: str) -> str:
+    """Format a display mode into a human-friendly dropdown label (e.g. '2560 × 1600 · 165 Hz')."""
+    norm = normalize_display_mode(mode)
+    if norm == "preferred":
+        return "Preferred (Auto)"
+    m = _MODE_PARSE_RE.match(norm)
+    if not m:
+        return norm
+    w, h, rr = m.group(1), m.group(2), m.group(3)
+    return f"{w} × {h} · {rr} Hz" if rr else f"{w} × {h}"
+
+
+def dedupe_available_modes(modes: Sequence[str], current_mode: str = "", limit: int = 24) -> List[str]:
+    """Normalize and deduplicate Hyprland availableModes into clean WxH@Hz specs accepted by awnix-display."""
+    seen: set[str] = set()
+    out: List[str] = []
+    for raw in modes or ():
+        if not isinstance(raw, str):
+            continue
+        norm = normalize_display_mode(raw)
+        if norm == "preferred" or norm in seen:
+            continue
+        seen.add(norm)
+        out.append(norm)
+        if len(out) >= limit:
+            break
+    cur_norm = normalize_display_mode(current_mode) if current_mode else ""
+    if cur_norm and cur_norm != "preferred" and cur_norm not in seen:
+        out.insert(0, cur_norm)
+    return out
+
+
+def compute_logical_resolution(width: int, height: int, scale: float) -> Tuple[int, int]:
+    """Compute effective logical desktop resolution for a physical mode and HiDPI scale."""
+    w = max(0, int(width or 0))
+    h = max(0, int(height or 0))
+    try:
+        sc = float(scale)
+    except Exception:
+        sc = 1.0
+    if sc <= 0.0:
+        sc = 1.0
+    # Hyprland reports 4/3 fractional scale as 1.33; preserve exact 4:3 logical size (e.g. 2560x1600 -> 1920x1200).
+    div = (4.0 / 3.0) if abs(sc - 1.33) < 0.005 else sc
+    return (int(round(w / div)), int(round(h / div)))
+
+
+def format_ui_size_preset_caption(preset: Dict[str, Any], width: int, height: int) -> Tuple[str, str]:
+    """Return (primary_label, secondary_resolution_label) for a DISPLAY_SIZE_PRESETS entry."""
+    lbl = str(preset.get("label") or "")
+    pct = str(preset.get("pct") or "")
+    rec = bool(preset.get("recommended", False))
+    sc = float(preset.get("scale") or 1.0)
+    primary = f"{lbl} ({pct})" + (" ★" if rec else "")
+    if width > 0 and height > 0:
+        lw, lh = compute_logical_resolution(width, height, sc)
+        secondary = f"{lw}×{lh}" + (" · Recommended" if rec else "")
+    else:
+        secondary = "Recommended" if rec else f"scale {format_scale_str(sc)}"
+    return primary, secondary
+
+
+def build_display_set_cmd(
+    monitor: str,
+    mode: str,
+    scale: Any,
+    *,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> List[str]:
+    """Build exact flag-based `awnix-display set --monitor M --mode WxH@R --scale S` command (never positional args)."""
+    mon = str(monitor or "").strip() or "eDP-1"
+    mode_spec = normalize_display_mode(mode)
+    scale_str = format_scale_str(scale)
+    resolver = which_fn if which_fn is not None else shutil.which
+    disp_bin = resolver("awnix-display")
+    if not disp_bin and which_fn is None and Path("/usr/bin/awnix-display").is_file():
+        disp_bin = "/usr/bin/awnix-display"
+    if disp_bin:
+        return [disp_bin, "set", "--monitor", mon, "--mode", mode_spec, "--scale", scale_str]
+    return ["hyprctl", "keyword", "monitor", f"{mon},{mode_spec},auto,{scale_str}"]
+
+
+def apply_display_mode_and_scale(
+    monitor: str,
+    mode: str,
+    scale: Any,
+    *,
+    refresh_bars: bool = True,
+    launch_fn: Optional[Callable[[List[str]], Any]] = None,
+) -> List[str]:
+    """Apply monitor mode & UI scale via awnix-display and gently refresh Waybar + Stage Top Bar geometry."""
+    cmd = build_display_set_cmd(monitor, mode, scale)
+    if launch_fn is not None:
+        launch_fn(cmd)
+        return cmd
+
+    def _bg_apply() -> None:
+        _run_cmd(cmd, timeout=6.0)
+        if not refresh_bars:
+            return
+        time.sleep(0.25)
+        bars_sync = _resolve_bin("awnix-bars-sync")
+        if Path(bars_sync).is_file() or shutil.which(bars_sync):
+            _launch_detached([bars_sync])
+        elif shutil.which("pkill"):
+            _run_cmd(["pkill", "-USR2", "-x", "waybar"], timeout=1.5)
+
+    threading.Thread(target=_bg_apply, name="awnix-display-apply", daemon=True).start()
+    return cmd
+
+
+def clamp_context_menu_pos(
+    x: float,
+    y: float,
+    menu_w: int,
+    menu_h: int,
+    mon_w: int,
+    mon_h: int,
+    *,
+    top_inset: int = 36,
+    margin: int = 10,
+) -> Tuple[int, int]:
+    """Clamp desktop context menu (x, y) strictly inside monitor bounds and clear of the 32px top bar."""
+    mw = max(120, int(menu_w or 276))
+    mh = max(120, int(menu_h or 440))
+    sw = max(mw + margin * 2, int(mon_w or 1920))
+    sh = max(mh + top_inset + margin, int(mon_h or 1200))
+    cx = max(margin, min(int(round(float(x))), sw - mw - margin))
+    cy = max(top_inset, min(int(round(float(y))), sh - mh - margin))
+    return cx, cy
+
+
+def read_active_os_mode(home: Optional[Path] = None) -> str:
+    """Return active desktop OS mode slug ('hearth'|'aitheros'|'uprizeos'|'fairies'|'zen')."""
+    h = home if home is not None else Path.home()
+    for p in (h / ".config/awnix/desktop.json", h / ".config/aither/desktop.json"):
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(doc, dict):
+                layout = str(doc.get("layout_mode") or "").strip().lower()
+                if layout in ("zen", "minimal"):
+                    return "zen"
+                shell = str(doc.get("ui_shell") or "aitheros").strip().lower()
+                if shell in ("hearth", "homeos", "home", "family", "seed", "aither-hearth"):
+                    return "hearth"
+                if shell in ("uprizeos", "uprize", "activity"):
+                    return "uprizeos"
+                if shell in ("fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "awnix-hpc"):
+                    return "fairies"
+                return "aitheros"
+        except Exception:
+            continue
+    return "zen"
+
+
+def build_desktop_context_menu_spec(
+    monitors: Optional[Sequence[Dict[str, Any]]] = None,
+    *,
+    active_mode: Optional[str] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Build canonical data spec for the universal GTK4 LayerShell desktop right-click context menu."""
+    mon_list = list(monitors or [])
+    focused = next((m for m in mon_list if isinstance(m, dict) and m.get("focused")), None)
+    primary = focused or (mon_list[0] if mon_list and isinstance(mon_list[0], dict) else None)
+    mon_name = str((primary or {}).get("name") or "eDP-1")
+    cur_mode = normalize_display_mode(str((primary or {}).get("current_mode") or "preferred"))
+    cur_scale = float((primary or {}).get("scale") or 1.33)
+    mode_now = active_mode or read_active_os_mode()
+
+    disp_resolver = which_fn if which_fn is not None else shutil.which
+    disp_bin = disp_resolver("awnix-display") or ("/usr/bin/awnix-display" if which_fn is None and Path("/usr/bin/awnix-display").is_file() else "awnix-display")
+
+    ui_size_row = [
+        {
+            "id": "size-175",
+            "label": "Larger (175%)",
+            "scale": 1.75,
+            "active": abs(cur_scale - 1.75) < 0.03,
+            "cmd": build_display_set_cmd(mon_name, cur_mode, 1.75, which_fn=which_fn),
+            "display_apply": (mon_name, cur_mode, 1.75),
+        },
+        {
+            "id": "size-150",
+            "label": "Comfortable (150%)",
+            "scale": 1.5,
+            "active": abs(cur_scale - 1.5) < 0.03,
+            "cmd": build_display_set_cmd(mon_name, cur_mode, 1.5, which_fn=which_fn),
+            "display_apply": (mon_name, cur_mode, 1.5),
+        },
+        {
+            "id": "size-133",
+            "label": "Crisp (133%)",
+            "scale": 1.33,
+            "active": abs(cur_scale - 1.33) < 0.03,
+            "cmd": build_display_set_cmd(mon_name, cur_mode, 1.33, which_fn=which_fn),
+            "display_apply": (mon_name, cur_mode, 1.33),
+        },
+    ]
+
+    display_dialog_item = {
+        "id": "display-dialog",
+        "icon": "▣",
+        "label": "Display & Resolution…",
+        "hint": "12s Safe",
+        "cmd": [disp_bin, "dialog"],
+    }
+
+    launch_items = [
+        {"id": "terminal", "icon": ">_", "label": "Open Terminal", "hint": "Super+↵", "cmd": [_resolve_bin("awdesk"), "terminal"]},
+        {"id": "browser", "icon": "◈", "label": "Open Browser (openAW)", "hint": "", "cmd": [_resolve_bin("awnix-open-browser")]},
+        {"id": "files", "icon": "▤", "label": "Open Files", "hint": "", "cmd": [_resolve_bin("awnix-strata-files")]},
+        {"id": "palette", "icon": "✦", "label": "Command Palette", "hint": "Super+␣", "cmd": [_resolve_bin("awnix-palette")]},
+    ]
+
+    window_items = [
+        {"id": "overview", "icon": "⊞", "label": "Mission Overview (3F Up)", "hint": "Super+O", "cmd": [_resolve_bin("awnix-desktop-scrubber"), "toggle"]},
+        {"id": "show-all", "icon": "◫", "label": "Show All Windows", "hint": "", "cmd": [_resolve_bin("awnix-stage"), "restore-all"]},
+        {"id": "stage-toggle", "icon": "◧", "label": "Toggle Stage Manager", "hint": "", "cmd": [_resolve_bin("awnix-stage"), "toggle"]},
+    ]
+
+    capture_items = [
+        {"id": "screenshot", "icon": "◎", "label": "Take Screenshot", "hint": "Print", "cmd": [_resolve_bin("awnix-capture"), "bar"]},
+        {"id": "theme-studio", "icon": "◐", "label": "Theme & Wallpaper Studio", "hint": "", "cmd": [_resolve_bin("awnix-theme-studio")]},
+    ]
+
+    os_modes_row = [
+        {"id": "hearth", "label": "HomeOS", "active": mode_now == "hearth", "cmd": [_resolve_bin("aither-desktop"), "set-ui", "hearth", "--open"]},
+        {"id": "aitheros", "label": "AitherOS", "active": mode_now == "aitheros", "cmd": [_resolve_bin("aither-desktop"), "set-ui", "aitheros"]},
+        {"id": "uprizeos", "label": "UprizeOS", "active": mode_now == "uprizeos", "cmd": [_resolve_bin("aither-desktop"), "set-ui", "uprizeos", "--open"]},
+        {"id": "fairies", "label": "FAIRIES", "active": mode_now == "fairies", "cmd": [_resolve_bin("aither-desktop"), "set-ui", "fairies", "--open"]},
+        {"id": "zen", "label": "Zen", "active": mode_now == "zen", "cmd": [_resolve_bin("aither-desktop"), "set-layout", "zen"]},
+    ]
+
+    system_items = [
+        {"id": "control-center", "icon": "⚙", "label": "Control Center", "hint": "", "cmd": [_resolve_bin("awnix-control-center"), "--show"], "internal": "show_cc"},
+        {"id": "settings", "icon": "☰", "label": "System Settings", "hint": "Super+,", "cmd": [_resolve_bin("awnix-settings")]},
+    ]
+
+    return {
+        "monitor": mon_name,
+        "current_mode": cur_mode,
+        "current_scale": cur_scale,
+        "active_mode": mode_now,
+        "backdrop_contract": dict(DESKTOP_BACKDROP_CONTRACT),
+        "menu_contract": dict(DESKTOP_CTX_MENU_CONTRACT),
+        "ui_size_row": ui_size_row,
+        "display_dialog": display_dialog_item,
+        "sections": [
+            {"id": "launch", "title": "WORKSPACE & APPS", "items": launch_items},
+            {"id": "windows", "title": "WINDOWS & STAGE", "items": window_items},
+            {"id": "capture", "title": "CAPTURE & APPEARANCE", "items": capture_items},
+            {"id": "system", "title": "SYSTEM", "items": system_items},
+        ],
+        "os_modes_row": os_modes_row,
+    }
+
+
 def parse_hypr_monitors(raw: str) -> List[Dict[str, Any]]:
     try:
         items = json.loads(raw or "[]")
@@ -1784,17 +2106,28 @@ def parse_hypr_monitors(raw: str) -> List[Dict[str, Any]]:
         w = int(m.get("width") or 0)
         h = int(m.get("height") or 0)
         rr = float(m.get("refreshRate") or 60.0)
-        modes = [str(x) for x in (m.get("availableModes") or []) if isinstance(x, str)]
+        sc = round(float(m.get("scale") or 1.0), 2)
+        raw_cur = f"{w}x{h}@{rr:.2f}Hz" if w and h else ""
+        mode_spec = normalize_display_mode(raw_cur) if raw_cur else "preferred"
+        modes = dedupe_available_modes(
+            [str(x) for x in (m.get("availableModes") or []) if isinstance(x, str)],
+            current_mode=raw_cur,
+            limit=24,
+        )
+        lw, lh = compute_logical_resolution(w, h, sc)
         out.append({
             "name": str(m.get("name") or ""),
             "description": str(m.get("description") or ""),
             "width": w,
             "height": h,
             "refresh": round(rr, 2),
-            "scale": round(float(m.get("scale") or 1.0), 2),
+            "scale": sc,
             "focused": bool(m.get("focused", False)),
-            "current_mode": f"{w}x{h}@{rr:.2f}Hz" if w and h else "",
-            "available_modes": modes[:12],
+            "current_mode": mode_spec if raw_cur else "",
+            "mode_spec": mode_spec,
+            "logical_width": lw,
+            "logical_height": lh,
+            "available_modes": modes,
         })
     return out
 
@@ -5853,6 +6186,119 @@ def build_css(theme: Dict[str, Any]) -> bytes:
     scrollbar slider:hover {{
         background-color: rgba({ar}, {ag}, {ab}, 0.50);
     }}
+    button.cc-scale-btn {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 8px;
+        padding: 6px 8px;
+        color: {fg};
+    }}
+    button.cc-scale-btn:hover {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba({ar}, {ag}, {ab}, 0.45);
+    }}
+    button.cc-scale-btn.accent {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.16);
+        border-color: rgba({ar}, {ag}, {ab}, 0.58);
+    }}
+    .cc-scale-lbl {{
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    .cc-scale-sub {{
+        color: #94A3B8;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9px;
+    }}
+    button.cc-scale-btn.accent .cc-scale-sub {{
+        color: {accent};
+    }}
+    .ctx-backdrop-catcher {{
+        background-color: transparent;
+    }}
+    .ctx-card {{
+        background-color: rgba({dr}, {dg}, {db}, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.11);
+        border-top: 2px solid rgba({ar}, {ag}, {ab}, 0.78);
+        border-radius: 12px;
+        padding: 8px 8px 8px 8px;
+        color: {fg};
+        font-family: "Inter", system-ui, sans-serif;
+    }}
+    .ctx-sec {{
+        color: #7B8BA1;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9px;
+        font-weight: 700;
+        letter-spacing: 1.1px;
+        padding: 4px 6px 2px 6px;
+    }}
+    .ctx-sep {{
+        background-color: rgba(255, 255, 255, 0.08);
+        min-height: 1px;
+        margin: 4px 4px;
+    }}
+    button.ctx-item {{
+        background-color: transparent;
+        background-image: none;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        padding: 5px 8px;
+        min-height: 24px;
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 12px;
+    }}
+    button.ctx-item:hover,
+    button.ctx-item:focus {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.14);
+        border-color: rgba({ar}, {ag}, {ab}, 0.40);
+    }}
+    .ctx-item-ico {{
+        color: {accent};
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 11px;
+        min-width: 18px;
+    }}
+    .ctx-item-lbl {{
+        color: #F1F5F9;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 12px;
+        font-weight: 500;
+    }}
+    .ctx-item-hint {{
+        color: #7B8BA1;
+        font-family: "JetBrains Mono", ui-monospace, monospace;
+        font-size: 9.5px;
+    }}
+    button.ctx-size-btn,
+    button.ctx-mode-btn {{
+        background-color: rgba({sr}, {sg}, {sb}, 0.94);
+        background-image: none;
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 6px;
+        padding: 4px 6px;
+        min-height: 22px;
+        color: #CBD5E1;
+        font-family: "Inter", system-ui, sans-serif;
+        font-size: 10.5px;
+        font-weight: 600;
+    }}
+    button.ctx-size-btn:hover,
+    button.ctx-mode-btn:hover {{
+        background-color: rgba({er}, {eg}, {eb}, 0.96);
+        border-color: rgba({ar}, {ag}, {ab}, 0.45);
+        color: #F1F5F9;
+    }}
+    button.ctx-size-btn.accent,
+    button.ctx-mode-btn.accent {{
+        background-color: rgba({ar}, {ag}, {ab}, 0.18);
+        border-color: rgba({ar}, {ag}, {ab}, 0.62);
+        color: {accent};
+    }}
     """.encode("utf-8")
 
 
@@ -9056,6 +9502,117 @@ def run_control_center(
                 brow.append(nl_btn)
                 body_box.append(brow)
 
+                _section_lbl("DISPLAY SIZE & RESOLUTION")
+                mons_list = dp.get("monitors") or []
+                if mons_list:
+                    for mon in mons_list[:2]:
+                        mon_name = str(mon.get("name") or "eDP-1")
+                        mon_w = int(mon.get("width") or 0)
+                        mon_h = int(mon.get("height") or 0)
+                        mon_sc = float(mon.get("scale") or 1.0)
+                        mon_mode = normalize_display_mode(str(mon.get("current_mode") or "preferred"))
+                        lw, lh = compute_logical_resolution(mon_w, mon_h, mon_sc)
+                        pct_now = int(round(mon_sc * 100))
+                        rr_txt = format_scale_str(mon.get("refresh") or 60)
+                        ml = Gtk.Label(
+                            label=(
+                                f"{mon_name} · {mon_w}×{mon_h} @ {rr_txt} Hz · UI {lw}×{lh} ({pct_now}%)"
+                                if mon_w and mon_h
+                                else f"{mon_name} · {mon_mode} · {pct_now}%"
+                            )
+                        )
+                        ml.set_xalign(0.0)
+                        ml.add_css_class("cc-sub")
+                        body_box.append(ml)
+
+                        # 2x3 human-friendly UI Size preset grid with logical resolution preview
+                        sc_grid = Gtk.Grid()
+                        sc_grid.set_column_homogeneous(True)
+                        sc_grid.set_column_spacing(5)
+                        sc_grid.set_row_spacing(5)
+                        for pidx, preset in enumerate(DISPLAY_SIZE_PRESETS):
+                            p_scale = float(preset["scale"])
+                            p_main, p_sub = format_ui_size_preset_caption(preset, mon_w, mon_h)
+                            sb = Gtk.Button()
+                            sb.add_css_class("cc-scale-btn")
+                            if abs(p_scale - mon_sc) < 0.03:
+                                sb.add_css_class("accent")
+                            if preset.get("recommended"):
+                                sb.set_tooltip_text("Recommended for most users — crisp & easy to read")
+                            sbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                            sbox.set_halign(Gtk.Align.CENTER)
+                            sl_main = Gtk.Label(label=p_main)
+                            sl_main.add_css_class("cc-scale-lbl")
+                            sl_sub = Gtk.Label(label=p_sub)
+                            sl_sub.add_css_class("cc-scale-sub")
+                            sbox.append(sl_main)
+                            sbox.append(sl_sub)
+                            sb.set_child(sbox)
+
+                            def _set_preset(
+                                _b: Any,
+                                _mn: str = mon_name,
+                                _md: str = mon_mode,
+                                _sc: float = p_scale,
+                                _lbl: str = p_main,
+                                _res: str = p_sub,
+                            ) -> None:
+                                apply_display_mode_and_scale(_mn, _md, _sc)
+                                _flash_toast(f"✓ Screen size: {_lbl} ({_res})", "good")
+                                GLib.timeout_add(450, lambda: (cache.refresh_async(), False)[1])
+
+                            sb.connect("clicked", _set_preset)
+                            sc_grid.attach(sb, pidx % 2, pidx // 2, 1, 1)
+                        body_box.append(sc_grid)
+
+                        # 1-click Resolution & Refresh Rate dropdown populated from available_modes
+                        avail_modes = dedupe_available_modes(mon.get("available_modes") or [], current_mode=mon_mode)
+                        if avail_modes:
+                            mode_labels = [format_display_mode_label(md) for md in avail_modes]
+                            m_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                            m_dd = Gtk.DropDown.new_from_strings(mode_labels)
+                            if mon_mode in avail_modes:
+                                m_dd.set_selected(avail_modes.index(mon_mode))
+                            m_dd.set_hexpand(True)
+                            m_apply = Gtk.Button(label="Apply Mode")
+                            m_apply.add_css_class("cc-pill")
+                            m_apply.add_css_class("accent")
+
+                            def _apply_sel_mode(
+                                _b: Any,
+                                _dd: Gtk.DropDown = m_dd,
+                                _modes: List[str] = avail_modes,
+                                _mn: str = mon_name,
+                                _sc: float = mon_sc,
+                            ) -> None:
+                                idx_m = int(_dd.get_selected())
+                                chosen_m = _modes[idx_m] if 0 <= idx_m < len(_modes) else _modes[0]
+                                apply_display_mode_and_scale(_mn, chosen_m, _sc)
+                                _flash_toast(f"✓ Resolution: {format_display_mode_label(chosen_m)}", "good")
+                                GLib.timeout_add(450, lambda: (cache.refresh_async(), False)[1])
+
+                            m_apply.connect("clicked", _apply_sel_mode)
+                            m_row.append(m_dd)
+                            m_row.append(m_apply)
+                            body_box.append(m_row)
+                else:
+                    no_mon_lbl = Gtk.Label(label="No active Hyprland monitor reported yet — open full display settings.")
+                    no_mon_lbl.set_xalign(0.0)
+                    no_mon_lbl.add_css_class("cc-sub")
+                    body_box.append(no_mon_lbl)
+
+                full_disp_btn = Gtk.Button(label="▣ Open Full Display Settings… (12s Keep/Revert)")
+                full_disp_btn.add_css_class("cc-pill")
+                full_disp_btn.set_tooltip_text("Launch awnix-display dialog with live preview and automatic 12-second safety revert")
+                full_disp_btn.connect(
+                    "clicked",
+                    lambda *_: (
+                        _launch_detached([shutil.which("awnix-display") or "/usr/bin/awnix-display", "dialog"]),
+                        _hide_window(),
+                    ),
+                )
+                body_box.append(full_disp_btn)
+
                 kbd = dp.get("kbd_backlight") or {}
                 if kbd.get("available"):
                     _section_lbl("KEYBOARD BACKLIGHT")
@@ -9211,32 +9768,6 @@ def run_control_center(
                     b.connect("clicked", lambda _b, _m=mode_id: (_launch_detached([_resolve_bin("aither-desktop"), "set-topbar", _m]), GLib.timeout_add(400, lambda: (cache.refresh_async(), False)[1])))
                     tb_row.append(b)
                 body_box.append(tb_row)
-
-                if dp["monitors"]:
-                    _section_lbl("DISPLAY & HIDPI SCALE")
-                    for mon in dp["monitors"][:2]:
-                        ml = Gtk.Label(label=f"{mon['name']}: {mon['current_mode']} · scale {mon['scale']}")
-                        ml.set_xalign(0.0)
-                        ml.add_css_class("cc-sub")
-                        body_box.append(ml)
-                        srow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-                        srow.set_homogeneous(True)
-                        for sc_s in SCALES:
-                            sb = Gtk.Button(label=sc_s)
-                            sb.add_css_class("cc-pill")
-                            if abs(float(sc_s) - mon["scale"]) < 0.02:
-                                sb.add_css_class("accent")
-
-                            def _set_sc(_b: Any, _mn: str = mon["name"], _md: str = mon["current_mode"], _sc: str = sc_s) -> None:
-                                if shutil.which("awnix-display"):
-                                    _launch_detached(["awnix-display", "set", _mn, _md, _sc])
-                                else:
-                                    _launch_detached(["hyprctl", "keyword", "monitor", f"{_mn},{_md},auto,{_sc}"])
-                                GLib.timeout_add(400, lambda: (cache.refresh_async(), False)[1])
-
-                            sb.connect("clicked", _set_sc)
-                            srow.append(sb)
-                        body_box.append(srow)
 
                 _section_lbl("DESKTOP MODES · HOME ↔ PRO ↔ SPATIAL ↔ FAIRIES ↔ ZEN")
                 dcfg_cc: Dict[str, Any] = {}
@@ -10118,9 +10649,313 @@ def run_control_center(
             cache.set_visible(False, refresh=False)
             support_timer.stop()
 
+            # ── Universal Desktop Right-Click Context Menu (Layer.BACKGROUND catcher + Layer.OVERLAY menu) ──
+            ctx_state: Dict[str, Any] = {
+                "backdrops": {},
+                "menu_win": None,
+                "menu_card": None,
+                "menu_backdrop": None,
+            }
+            state["ctx_state"] = ctx_state
+
+            def _hide_ctx_menu() -> None:
+                mw = ctx_state.get("menu_win")
+                if mw is None:
+                    return
+                if LayerShell is not None and LayerShell.is_supported():
+                    try:
+                        LayerShell.set_keyboard_mode(mw, LayerShell.KeyboardMode.NONE)
+                    except Exception:
+                        pass
+                mw.set_visible(False)
+
+            def _ensure_ctx_menu_window() -> Optional[Gtk.Window]:
+                if ctx_state.get("menu_win") is not None:
+                    return ctx_state["menu_win"]
+                if LayerShell is None or not LayerShell.is_supported():
+                    return None
+                mw = Gtk.Window()
+                mw.set_decorated(False)
+                mw.set_title("AitherOS Desktop Menu")
+                LayerShell.init_for_window(mw)
+                LayerShell.set_namespace(mw, DESKTOP_CTX_MENU_NAMESPACE)
+                LayerShell.set_layer(mw, LayerShell.Layer.OVERLAY)
+                LayerShell.set_keyboard_mode(mw, LayerShell.KeyboardMode.NONE)
+                LayerShell.set_exclusive_zone(mw, -1)
+                for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+                    LayerShell.set_anchor(mw, edge, True)
+
+                m_bg = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                m_bg.set_hexpand(True)
+                m_bg.set_vexpand(True)
+                m_bg.add_css_class("ctx-backdrop-catcher")
+
+                m_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                m_card.add_css_class("ctx-card")
+                m_card.set_halign(Gtk.Align.START)
+                m_card.set_valign(Gtk.Align.START)
+                m_card.set_hexpand(False)
+                m_card.set_vexpand(False)
+                m_card.set_size_request(292, -1)
+                m_bg.append(m_card)
+
+                def _on_m_bg_left(_g: Any, _n: int, px: float, py: float) -> None:
+                    ok_b, rect_b = m_card.compute_bounds(m_bg)
+                    if ok_b:
+                        inside = (
+                            rect_b.origin.x <= px <= rect_b.origin.x + rect_b.size.width
+                            and rect_b.origin.y <= py <= rect_b.origin.y + rect_b.size.height
+                        )
+                        if inside:
+                            return
+                    _hide_ctx_menu()
+
+                m_left = Gtk.GestureClick.new()
+                m_left.set_button(1)
+                m_left.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+                m_left.connect("pressed", _on_m_bg_left)
+                m_bg.add_controller(m_left)
+
+                def _on_m_bg_right(_g: Any, _n: int, px: float, py: float) -> None:
+                    ok_b, rect_b = m_card.compute_bounds(m_bg)
+                    if ok_b:
+                        inside = (
+                            rect_b.origin.x <= px <= rect_b.origin.x + rect_b.size.width
+                            and rect_b.origin.y <= py <= rect_b.origin.y + rect_b.size.height
+                        )
+                        if inside:
+                            return
+                    _open_ctx_menu(px, py, ctx_state.get("last_monitor"))
+
+                m_right = Gtk.GestureClick.new()
+                m_right.set_button(3)
+                m_right.set_propagation_phase(Gtk.PropagationPhase.BUBBLE)
+                m_right.connect("pressed", _on_m_bg_right)
+                m_bg.add_controller(m_right)
+
+                def _on_m_key(_c: Any, keyval: int, _kc: int, _mod: Any) -> bool:
+                    if keyval == Gdk.KEY_Escape:
+                        _hide_ctx_menu()
+                        return True
+                    return False
+
+                m_keys = Gtk.EventControllerKey.new()
+                m_keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+                m_keys.connect("key-pressed", _on_m_key)
+                mw.add_controller(m_keys)
+                mw.connect("close-request", lambda *_: (_hide_ctx_menu(), True)[1])
+                mw.set_child(m_bg)
+                mw.set_visible(False)
+
+                ctx_state["menu_win"] = mw
+                ctx_state["menu_card"] = m_card
+                ctx_state["menu_backdrop"] = m_bg
+                return mw
+
+            def _open_ctx_menu(click_x: float, click_y: float, gdk_mon: Any = None) -> None:
+                mw = _ensure_ctx_menu_window()
+                m_card = ctx_state.get("menu_card")
+                if mw is None or m_card is None:
+                    return
+                if win.get_visible():
+                    _hide_window()
+
+                # Populate fresh Obsidian Dark Glass menu items
+                child = m_card.get_first_child()
+                while child is not None:
+                    nxt = child.get_next_sibling()
+                    m_card.remove(child)
+                    child = nxt
+
+                snap_now = cache.snapshot()
+                mons_now = (snap_now.get("display") or {}).get("monitors") or []
+                if not mons_now:
+                    rc_m, out_m = _run_cmd(["hyprctl", "monitors", "-j"], timeout=0.8)
+                    if rc_m == 0:
+                        mons_now = parse_hypr_monitors(out_m)
+                spec = build_desktop_context_menu_spec(monitors=mons_now)
+
+                def _add_ctx_sec(title: str) -> None:
+                    lbl = Gtk.Label(label=title)
+                    lbl.add_css_class("ctx-sec")
+                    lbl.set_xalign(0.0)
+                    m_card.append(lbl)
+
+                def _add_ctx_sep() -> None:
+                    sep = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+                    sep.add_css_class("ctx-sep")
+                    m_card.append(sep)
+
+                def _add_ctx_item(item: Dict[str, Any]) -> None:
+                    btn = Gtk.Button()
+                    btn.add_css_class("ctx-item")
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    ico = Gtk.Label(label=str(item.get("icon") or "◈"))
+                    ico.add_css_class("ctx-item-ico")
+                    ico.set_xalign(0.5)
+                    lbl = Gtk.Label(label=str(item.get("label") or ""))
+                    lbl.add_css_class("ctx-item-lbl")
+                    lbl.set_xalign(0.0)
+                    lbl.set_hexpand(True)
+                    row.append(ico)
+                    row.append(lbl)
+                    hint_txt = str(item.get("hint") or "")
+                    if hint_txt:
+                        hl = Gtk.Label(label=hint_txt)
+                        hl.add_css_class("ctx-item-hint")
+                        row.append(hl)
+                    btn.set_child(row)
+
+                    def _on_click(_b: Any, _it: Dict[str, Any] = item) -> None:
+                        _hide_ctx_menu()
+                        if _it.get("internal") == "show_cc":
+                            _show_tab("wifi")
+                        else:
+                            _launch_detached(list(_it["cmd"]))
+
+                    btn.connect("clicked", _on_click)
+                    m_card.append(btn)
+
+                # Quick UI Size row + Display & Resolution…
+                _add_ctx_sec("SCREEN SIZE & DISPLAY")
+                sz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                sz_row.set_homogeneous(True)
+                for sz in spec["ui_size_row"]:
+                    sb = Gtk.Button(label=str(sz["label"]))
+                    sb.add_css_class("ctx-size-btn")
+                    if sz.get("active"):
+                        sb.add_css_class("accent")
+
+                    def _on_sz(_b: Any, _da: Tuple[str, str, float] = sz["display_apply"]) -> None:
+                        _hide_ctx_menu()
+                        apply_display_mode_and_scale(_da[0], _da[1], _da[2])
+                        GLib.timeout_add(450, lambda: (cache.refresh_async(), False)[1])
+
+                    sb.connect("clicked", _on_sz)
+                    sz_row.append(sb)
+                m_card.append(sz_row)
+                _add_ctx_item(spec["display_dialog"])
+                _add_ctx_sep()
+
+                # Launch, Windows & Stage, Capture sections
+                for sec in spec["sections"][:3]:
+                    _add_ctx_sec(str(sec["title"]))
+                    for it in sec["items"]:
+                        _add_ctx_item(it)
+                    _add_ctx_sep()
+
+                # Switch OS Mode 5-pill row
+                _add_ctx_sec("SWITCH OS MODE")
+                modes_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=3)
+                modes_box.set_homogeneous(True)
+                for md in spec["os_modes_row"]:
+                    mb = Gtk.Button(label=str(md["label"]))
+                    mb.add_css_class("ctx-mode-btn")
+                    if md.get("active"):
+                        mb.add_css_class("accent")
+                    mb.connect("clicked", lambda _b, _c=list(md["cmd"]): (_hide_ctx_menu(), _launch_detached(_c)))
+                    modes_box.append(mb)
+                m_card.append(modes_box)
+                _add_ctx_sep()
+
+                # System section (Control Center + System Settings)
+                for it in spec["sections"][3]["items"]:
+                    _add_ctx_item(it)
+
+                mon_use = gdk_mon or _focused_gdk_monitor(Gdk.Display.get_default())
+                ctx_state["last_monitor"] = mon_use
+                mon_w, mon_h = 1920, 1200
+                if mon_use is not None:
+                    try:
+                        LayerShell.set_monitor(mw, mon_use)
+                        geo = mon_use.get_geometry()
+                        if geo.width > 0 and geo.height > 0:
+                            mon_w, mon_h = int(geo.width), int(geo.height)
+                    except Exception:
+                        pass
+
+                cx, cy = clamp_context_menu_pos(click_x, click_y, 296, 560, mon_w, mon_h)
+                m_card.set_margin_start(cx)
+                m_card.set_margin_top(cy)
+                try:
+                    LayerShell.set_keyboard_mode(mw, LayerShell.KeyboardMode.ON_DEMAND)
+                except Exception:
+                    pass
+                mw.set_visible(True)
+                mw.present()
+
+            def _sync_desktop_backdrops(*_args: Any) -> None:
+                if LayerShell is None or not LayerShell.is_supported():
+                    return
+                disp_obj = Gdk.Display.get_default()
+                if disp_obj is None:
+                    return
+                try:
+                    mon_model = disp_obj.get_monitors()
+                    n_mons = mon_model.get_n_items()
+                except Exception:
+                    return
+                live_keys: set[int] = set()
+                for idx_m in range(n_mons):
+                    gmon = mon_model.get_item(idx_m)
+                    if gmon is None:
+                        continue
+                    key = id(gmon)
+                    live_keys.add(key)
+                    if key in ctx_state["backdrops"]:
+                        continue
+                    try:
+                        bw = Gtk.Window()
+                        bw.set_decorated(False)
+                        bw.set_title("AitherOS Desktop Backdrop")
+                        LayerShell.init_for_window(bw)
+                        LayerShell.set_monitor(bw, gmon)
+                        LayerShell.set_namespace(bw, DESKTOP_BACKDROP_NAMESPACE)
+                        LayerShell.set_layer(bw, LayerShell.Layer.BACKGROUND)
+                        LayerShell.set_keyboard_mode(bw, LayerShell.KeyboardMode.NONE)
+                        LayerShell.set_exclusive_zone(bw, -1)
+                        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+                            LayerShell.set_anchor(bw, edge, True)
+                        catcher = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                        catcher.set_hexpand(True)
+                        catcher.set_vexpand(True)
+                        catcher.add_css_class("ctx-backdrop-catcher")
+
+                        rclick = Gtk.GestureClick.new()
+                        rclick.set_button(3)
+                        rclick.connect("pressed", lambda _g, _n, x, y, _gm=gmon: _open_ctx_menu(x, y, _gm))
+                        catcher.add_controller(rclick)
+
+                        lclick = Gtk.GestureClick.new()
+                        lclick.set_button(1)
+                        lclick.connect("pressed", lambda *_a: _hide_ctx_menu())
+                        catcher.add_controller(lclick)
+
+                        bw.set_child(catcher)
+                        bw.present()
+                        ctx_state["backdrops"][key] = bw
+                    except Exception:
+                        pass
+                for stale_k in [k for k in list(ctx_state["backdrops"]) if k not in live_keys]:
+                    bw_old = ctx_state["backdrops"].pop(stale_k, None)
+                    if bw_old is not None:
+                        try:
+                            bw_old.close()
+                        except Exception:
+                            pass
+
+            _sync_desktop_backdrops()
+            try:
+                _disp_bg = Gdk.Display.get_default()
+                if _disp_bg is not None:
+                    _disp_bg.get_monitors().connect("items-changed", _sync_desktop_backdrops)
+            except Exception:
+                pass
+
             def _handle_cmd(action: str, tab: str, ack: Optional[threading.Event]) -> None:
                 def _apply() -> bool:
                     try:
+                        _hide_ctx_menu()
                         if action == "hide":
                             _hide_window()
                         elif action in ("show", "bench"):
@@ -10160,6 +10995,19 @@ def run_control_center(
             state["cache"].stop()
         if state["sock_srv"] is not None:
             state["sock_srv"].stop()
+        _cs = state.get("ctx_state")
+        if isinstance(_cs, dict):
+            _mw = _cs.get("menu_win")
+            if _mw is not None:
+                try:
+                    _mw.close()
+                except Exception:
+                    pass
+            for _bw in list((_cs.get("backdrops") or {}).values()):
+                try:
+                    _bw.close()
+                except Exception:
+                    pass
     return 0
 
 
@@ -10220,6 +11068,21 @@ def run_self_test() -> int:
         assert visible_sovereign_engine_ids("uprizeos") == ["openaw", "opencopilot", "a30"]
         assert visible_sovereign_engine_ids("fairies") == ["openaw", "opencopilot", "a30"]
         assert resolve_sovereign_engine_launch_cmd("openaw", home=h, which_fn=lambda _: None)[-1].startswith("https://www.openaw.org")
+    # Display size/resolution & universal desktop context menu self-tests
+    assert normalize_display_mode("2560x1600@165.00Hz") == "2560x1600@165"
+    assert compute_logical_resolution(2560, 1600, 1.5) == (1707, 1067)
+    assert compute_logical_resolution(2560, 1600, 1.33) == (1920, 1200)
+    cmd_disp = build_display_set_cmd("eDP-1", "2560x1600@165.00Hz", 1.5, which_fn=lambda n: "/usr/bin/awnix-display" if n == "awnix-display" else None)
+    assert cmd_disp == ["/usr/bin/awnix-display", "set", "--monitor", "eDP-1", "--mode", "2560x1600@165", "--scale", "1.5"]
+    cx, cy = clamp_context_menu_pos(1900, 1180, 296, 560, 1920, 1200)
+    assert 10 <= cx <= 1920 - 296 - 10 and 36 <= cy <= 1200 - 560 - 10
+    ctx_spec = build_desktop_context_menu_spec(
+        [{"name": "eDP-1", "width": 2560, "height": 1600, "scale": 1.33, "focused": True, "current_mode": "2560x1600@165"}],
+        active_mode="zen",
+    )
+    assert ctx_spec["backdrop_contract"]["layer"] == "BACKGROUND"
+    assert ctx_spec["backdrop_contract"]["keyboard_mode"] == "NONE"
+    assert len(ctx_spec["ui_size_row"]) == 3 and len(ctx_spec["os_modes_row"]) == 5
     print("awnix-control-center --self-test: PASS")
     return 0
 
