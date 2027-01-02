@@ -8157,8 +8157,9 @@ DREAM_CYCLE_JOB_NAME = "dream-cycle-nightly"
 DREAM_CYCLE_STAGGER_BASE_MIN = 2 * 60 + 30  # 02:30 UTC
 DREAM_CYCLE_STAGGER_SPAN_MIN = 90  # 02:30 - 03:59 UTC
 DREAM_FLEET_SYNC_SUBDIR = Path(".aither") / "dream" / "fleet-sync"
-DEFAULT_SYSTEM_DREAM_CYCLE_CANDIDATES: Tuple[Path, ...] = (
-    Path("/var/mnt/c/AitherOS-Fresh/AitherOS/lib/memory/dream_cycle.py"),
+DEFAULT_SYSTEM_MOUNT_ROOTS: Tuple[Path, ...] = (
+    Path("/var/mnt"),
+    Path("/mnt"),
 )
 _DREAM_SYNC_PEER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$")
 _DREAM_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
@@ -8249,22 +8250,38 @@ def _find_dream_cycle_script(
     monorepo_dir: Optional[Path] = None,
     allow_system_paths: bool = True,
     extra_candidates: Sequence[Path] = (),
+    system_mount_roots: Sequence[Path] = DEFAULT_SYSTEM_MOUNT_ROOTS,
 ) -> Optional[Path]:
-    """Locate canonical AitherOS `dream_cycle.py` across user and anchor checkout paths."""
+    """Locate canonical AitherOS `dream_cycle.py` across user, env, and mounted checkouts."""
     candidates: List[Path] = list(extra_candidates)
+    env_script = (os.environ.get("AITHER_DREAM_CYCLE_SCRIPT") or "").strip()
+    if env_script:
+        candidates.append(Path(env_script).expanduser())
     if monorepo_dir is not None:
         candidates.append(monorepo_dir / "AitherOS" / "lib" / "memory" / "dream_cycle.py")
     candidates.append(
         home / "dev" / "AitherOS" / "AitherOS" / "lib" / "memory" / "dream_cycle.py"
     )
-    if allow_system_paths:
-        candidates.extend(DEFAULT_SYSTEM_DREAM_CYCLE_CANDIDATES)
     for cand in candidates:
         try:
             if cand.is_file():
                 return cand
         except OSError:
             continue
+
+    if allow_system_paths:
+        for root in system_mount_roots:
+            try:
+                if not root.is_dir():
+                    continue
+                for drive in sorted(root.iterdir()):
+                    if len(drive.name) != 1 or not drive.name.isalpha() or not drive.is_dir():
+                        continue
+                    for match in sorted(drive.glob("AitherOS*/AitherOS/lib/memory/dream_cycle.py")):
+                        if match.is_file():
+                            return match
+            except OSError:
+                continue
     return None
 
 
@@ -8738,10 +8755,17 @@ def _exchange_dream_bundles_with_peer(
         return {"peer": peer, "ok": False, "status": "unreachable", "pushed": False, "pulled": []}
 
     pushed = False
-    if local_bundle.is_file():
-        remote_dst = f"{peer}:.aither/dream/fleet-sync/{local_bundle.name}"
-        rc_push, _, _ = run_cmd(["scp", "-q", *ssh_opts, str(local_bundle), remote_dst], timeout=8)
-        pushed = rc_push == 0
+    if local_bundle.is_file() and _DREAM_BUNDLE_NAME_RE.match(local_bundle.name):
+        remote_tmp = f".aither/dream/fleet-sync/.{local_bundle.name}.tmp"
+        remote_dst = f".aither/dream/fleet-sync/{local_bundle.name}"
+        rc_push, _, _ = run_cmd(
+            ["scp", "-q", *ssh_opts, str(local_bundle), f"{peer}:{remote_tmp}"],
+            timeout=8,
+        )
+        if rc_push == 0:
+            mv_cmd = ["ssh", *ssh_opts, peer, f"mv -f ~/{remote_tmp} ~/{remote_dst}"]
+            rc_mv, _, _ = run_cmd(mv_cmd, timeout=6)
+            pushed = rc_mv == 0
 
     pulled: List[str] = []
     for raw_name in out_ls.splitlines():
@@ -8950,7 +8974,7 @@ def audit_eusyra_watchdog_convergence(
 ) -> Dict[str, Any]:
     """Non-destructive convergence audit for `aither-eusyra-watchdog.service`.
 
-    Audit result (DESKTOP-EG38V5F / 100.64.0.2): `gauntlet_agent/watchdog.py` is
+    Audit result (Eusyra broadcast anchor hosts): `gauntlet_agent/watchdog.py` is
     self-contained (zero imports from sibling `gauntlet_agent` modules) but currently
     runs from a local-only untracked scratch repo with no git remote
     (`/.gemini/antigravity/scratch/nvidia-agent-gauntlet`) via hand-installed

@@ -777,45 +777,78 @@ def test_dream_cycle_system_fallback_and_peer_ssh_exchange(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     mod = _load_checkin_module("fc_dream_sys_fallback")
+    monkeypatch.delenv("AITHER_DREAM_CYCLE_SCRIPT", raising=False)
     fake_home = tmp_path / "home"
+    mnt_root = tmp_path / "mnt_root"
     wsl_dream = (
-        tmp_path / "mnt_c" / "AitherOS-Fresh" / "AitherOS" / "lib" / "memory" / "dream_cycle.py"
+        mnt_root / "c" / "AitherOS-Checkout" / "AitherOS" / "lib" / "memory" / "dream_cycle.py"
     )
     wsl_dream.parent.mkdir(parents=True, exist_ok=True)
-    wsl_dream.write_text("# wsl dream_cycle\n", encoding="utf-8")
-    monkeypatch.setattr(mod, "DEFAULT_SYSTEM_DREAM_CYCLE_CANDIDATES", (wsl_dream,))
+    wsl_dream.write_text("# mounted dream_cycle\n", encoding="utf-8")
 
-    assert mod._find_dream_cycle_script(fake_home, allow_system_paths=False) is None
-    assert mod._find_dream_cycle_script(fake_home, allow_system_paths=True) == wsl_dream
+    assert (
+        mod._find_dream_cycle_script(
+            fake_home, allow_system_paths=False, system_mount_roots=(mnt_root,)
+        )
+        is None
+    )
+    assert (
+        mod._find_dream_cycle_script(
+            fake_home, allow_system_paths=True, system_mount_roots=(mnt_root,)
+        )
+        == wsl_dream
+    )
+
+    # Explicit AITHER_DREAM_CYCLE_SCRIPT env override takes precedence cleanly.
+    env_dream = tmp_path / "custom" / "dream_cycle.py"
+    env_dream.parent.mkdir(parents=True, exist_ok=True)
+    env_dream.write_text("# env dream_cycle\n", encoding="utf-8")
+    monkeypatch.setenv("AITHER_DREAM_CYCLE_SCRIPT", str(env_dream))
+    assert (
+        mod._find_dream_cycle_script(
+            fake_home, allow_system_paths=False, system_mount_roots=(mnt_root,)
+        )
+        == env_dream
+    )
+    monkeypatch.delenv("AITHER_DREAM_CYCLE_SCRIPT", raising=False)
 
     sync_dir = fake_home / ".aither" / "dream" / "fleet-sync"
     sync_dir.mkdir(parents=True, exist_ok=True)
-    local_bundle = sync_dir / "awnix0.json"
-    local_bundle.write_text('{"host":"awnix0","rows":[]}', encoding="utf-8")
+    local_bundle = sync_dir / "node-alpha.json"
+    local_bundle.write_text('{"host":"node-alpha","rows":[]}', encoding="utf-8")
+
+    ssh_calls: List[List[str]] = []
 
     def fake_ssh_scp(
         argv: Sequence[str], timeout: int = 10, env: Any = None
     ) -> Tuple[int, str, str]:
-        if argv[0] == "ssh":
-            return (0, "awnix0.json\ndgx-spark.json\n../evil.json\n", "")
+        ssh_calls.append(list(argv))
+        if argv[0] == "ssh" and "ls -1" in argv[-1]:
+            return (0, "node-alpha.json\npeer-beta.json\n../evil.json\n", "")
         if argv[0] == "scp" and str(argv[-2]) == str(local_bundle):
+            assert str(argv[-1]).endswith(".aither/dream/fleet-sync/.node-alpha.json.tmp")
             return (0, "", "")
-        if argv[0] == "scp" and str(argv[-2]).endswith("dgx-spark.json"):
-            Path(argv[-1]).write_text('{"host":"dgx-spark","rows":[]}', encoding="utf-8")
+        if argv[0] == "ssh" and argv[-1].startswith("mv -f "):
+            assert ".node-alpha.json.tmp" in argv[-1]
+            assert "~/.aither/dream/fleet-sync/node-alpha.json" in argv[-1]
             return (0, "", "")
-        return (1, "", "unexpected")
+        if argv[0] == "scp" and str(argv[-2]).endswith("peer-beta.json"):
+            Path(argv[-1]).write_text('{"host":"peer-beta","rows":[]}', encoding="utf-8")
+            return (0, "", "")
+        return (1, "", f"unexpected: {argv}")
 
     ex = mod._exchange_dream_bundles_with_peer(
-        "wzns@100.64.0.1",
+        "ops@198.51.100.10",
         local_bundle,
         sync_dir,
         run_cmd=fake_ssh_scp,
     )
     assert ex["ok"] is True
     assert ex["pushed"] is True
-    assert ex["pulled"] == ["dgx-spark.json"]
-    assert (sync_dir / "dgx-spark.json").is_file()
+    assert ex["pulled"] == ["peer-beta.json"]
+    assert (sync_dir / "peer-beta.json").is_file()
     assert not (sync_dir / "evil.json").exists()
+    assert any(c[0] == "ssh" and c[-1].startswith("mv -f ") for c in ssh_calls)
 
     # Invalid peer spec is rejected before invoking ssh.
     bad = mod._exchange_dream_bundles_with_peer(
