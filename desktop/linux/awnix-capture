@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
@@ -962,12 +963,23 @@ def crop_png_rect(
     return encode_png_rgba(cw, ch, bytes(cropped), dst_png)
 
 
-def capture_monitor_png(mon: Dict[str, Any], out_png: Path) -> bool:
+def capture_monitor_png(mon: Dict[str, Any], out_png: Path, *, compression: Optional[int] = 0) -> bool:
     if not shutil.which("grim"):
         return False
     out_png.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["grim", "-o", str(mon.get("name") or "eDP-1"), str(out_png)]
-    res = subprocess.run(cmd, env=_hypr_env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=4.0)
+    mon_name = str(mon.get("name") or "eDP-1")
+    env = _hypr_env()
+    if compression is not None:
+        fast_cmd = ["grim", "-l", str(int(compression)), "-o", mon_name, str(out_png)]
+        res = subprocess.run(fast_cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=4.0)
+        if res.returncode == 0 and out_png.is_file():
+            return True
+        try:
+            out_png.unlink(missing_ok=True)
+        except OSError:
+            pass
+    cmd = ["grim", "-o", mon_name, str(out_png)]
+    res = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=4.0)
     return res.returncode == 0 and out_png.is_file()
 
 
@@ -1812,6 +1824,188 @@ def _sample_surface_hex(data: Any, stride: int, w: int, h: int, px: int, py: int
     return f"#{r:02X}{g:02X}{b:02X}"
 
 
+def _build_scaled_overlay_cache(
+    surf: Any,
+    logical_w: int,
+    logical_h: int,
+    deep_rgb: Tuple[float, float, float],
+    dim_alpha: float = 0.44,
+) -> Tuple[Any, Any]:
+    """Pre-scale frozen monitor frame once into 1:1 (bg_bright, bg_dimmed) Cairo surfaces.
+
+    Eliminates per-frame bilinear rescaling on HiDPI monitors so on_draw() can blit 1:1 via
+    cairo.OPERATOR_SOURCE (~1-2ms/frame instead of ~150ms/frame).
+    """
+    import cairo
+
+    w = max(1, int(logical_w))
+    h = max(1, int(logical_h))
+    img_w = max(1, int(surf.get_width()))
+    img_h = max(1, int(surf.get_height()))
+    sx = w / float(img_w)
+    sy = h / float(img_h)
+
+    bg_bright = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    bc = cairo.Context(bg_bright)
+    bc.set_operator(cairo.OPERATOR_SOURCE)
+    bc.scale(sx, sy)
+    bc.set_source_surface(surf, 0, 0)
+    bc.get_source().set_filter(cairo.FILTER_BILINEAR)
+    bc.paint()
+
+    bg_dimmed = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    dc = cairo.Context(bg_dimmed)
+    dc.set_operator(cairo.OPERATOR_SOURCE)
+    dc.set_source_surface(bg_bright, 0, 0)
+    dc.paint()
+    dc.set_operator(cairo.OPERATOR_OVER)
+    dc.set_source_rgba(deep_rgb[0], deep_rgb[1], deep_rgb[2], dim_alpha)
+    dc.paint()
+    return bg_bright, bg_dimmed
+
+
+def _draw_loupe_fast(
+    ctx: Any,
+    surf: Any,
+    lx: float,
+    ly: float,
+    px_x: int,
+    px_y: int,
+    deep_rgb: Tuple[float, float, float],
+    *,
+    loupe_r: int = 56,
+    zoom: float = 4.0,
+    scratch_surf: Any = None,
+) -> Any:
+    """Render a bounded 4x nearest-neighbor zoom loupe using a tiny reusable scratch surface.
+
+    Copies only the ~(30x30) source pixel neighborhood around (px_x, px_y) instead of
+    painting the full high-res monitor surface through a scaled clip.
+    """
+    import cairo
+
+    half_src = int(math.ceil(loupe_r / float(zoom))) + 1
+    patch_sz = half_src * 2
+    if (
+        scratch_surf is None
+        or int(scratch_surf.get_width()) != patch_sz
+        or int(scratch_surf.get_height()) != patch_sz
+    ):
+        scratch_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, patch_sz, patch_sz)
+
+    src_x0 = int(px_x) - half_src
+    src_y0 = int(px_y) - half_src
+    pc = cairo.Context(scratch_surf)
+    pc.set_operator(cairo.OPERATOR_SOURCE)
+    pc.set_source_rgb(deep_rgb[0], deep_rgb[1], deep_rgb[2])
+    pc.paint()
+    pc.set_operator(cairo.OPERATOR_OVER)
+    pc.set_source_surface(surf, -src_x0, -src_y0)
+    pc.paint()
+
+    ctx.save()
+    ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
+    ctx.clip()
+    ctx.translate(lx, ly)
+    ctx.scale(zoom, zoom)
+    ctx.translate(-half_src, -half_src)
+    ctx.set_source_surface(scratch_surf, 0, 0)
+    ctx.get_source().set_filter(cairo.FILTER_NEAREST)
+    ctx.rectangle(0, 0, patch_sz, patch_sz)
+    ctx.fill()
+    ctx.restore()
+    return scratch_surf
+
+
+def _crop_cairo_surface_to_png(
+    surf: Any,
+    dst_png: Path,
+    rect_px: Optional[Tuple[int, int, int, int]] = None,
+) -> Path:
+    """Write a compact zlib-compressed PNG directly from an in-memory Cairo ImageSurface."""
+    import cairo
+
+    dst_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_png.with_suffix(".png.tmp")
+    if rect_px is None:
+        surf.write_to_png(str(tmp))
+        tmp.replace(dst_png)
+        return dst_png
+
+    img_w = max(1, int(surf.get_width()))
+    img_h = max(1, int(surf.get_height()))
+    rx, ry, rw, rh = rect_px
+    x1 = max(0, min(img_w - 1, int(rx)))
+    y1 = max(0, min(img_h - 1, int(ry)))
+    x2 = max(x1 + 1, min(img_w, int(rx + rw)))
+    y2 = max(y1 + 1, min(img_h, int(ry + rh)))
+    cw = max(1, x2 - x1)
+    ch = max(1, y2 - y1)
+
+    cropped = cairo.ImageSurface(cairo.FORMAT_ARGB32, cw, ch)
+    cc = cairo.Context(cropped)
+    cc.set_operator(cairo.OPERATOR_SOURCE)
+    cc.set_source_surface(surf, -x1, -y1)
+    cc.paint()
+    cropped.write_to_png(str(tmp))
+    tmp.replace(dst_png)
+    return dst_png
+
+
+class _FrameDrawCoalescer:
+    """Coalesce high-frequency pointer/drag motion events to <=60fps with 0ms leading edge."""
+
+    def __init__(
+        self,
+        queue_draw_fn: Callable[[], Any],
+        timeout_add_fn: Callable[[int, Callable[[], bool]], int],
+        source_remove_fn: Callable[[int], Any],
+        *,
+        interval_ms: int = 16,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._queue_draw = queue_draw_fn
+        self._timeout_add = timeout_add_fn
+        self._source_remove = source_remove_fn
+        self._interval_ms = max(1, int(interval_ms))
+        self._clock = clock_fn
+        self._timer_id: Optional[int] = None
+        self._dirty: bool = False
+        self._last_draw: float = -1e9
+
+    def request(self) -> None:
+        self._dirty = True
+        if self._timer_id is not None:
+            return
+        now = self._clock()
+        if (now - self._last_draw) >= (self._interval_ms / 1000.0):
+            self._dirty = False
+            self._last_draw = now
+            self._queue_draw()
+            self._timer_id = self._timeout_add(self._interval_ms, self._on_tick)
+        else:
+            self._timer_id = self._timeout_add(self._interval_ms, self._on_tick)
+
+    def _on_tick(self) -> bool:
+        self._timer_id = None
+        if self._dirty:
+            self._dirty = False
+            self._last_draw = self._clock()
+            self._queue_draw()
+            self._timer_id = self._timeout_add(self._interval_ms, self._on_tick)
+        return False
+
+    def cancel(self) -> None:
+        self._dirty = False
+        tid = self._timer_id
+        self._timer_id = None
+        if tid is not None:
+            try:
+                self._source_remove(tid)
+            except Exception:
+                pass
+
+
 def _run_bar_overlay() -> int:
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
     pid_file = rt / "awnix-capture-bar.pid"
@@ -1875,20 +2069,23 @@ def _run_bar_overlay() -> int:
     def _finish_with_crop(action: str, rect_logical: Optional[Tuple[int, int, int, int]]) -> Optional[Path]:
         out_png = rt / "awnix-capture-out.png"
         if rect_logical is None:
-            out_png.write_bytes(freeze_png.read_bytes())
-            return out_png
+            try:
+                return _crop_cairo_surface_to_png(surf, out_png, None)
+            except Exception:
+                out_png.write_bytes(freeze_png.read_bytes())
+                return out_png
         rx, ry, rw, rh = rect_logical
         cw, ch = state.get("canvas_size") or (mon["logical_width"], mon["logical_height"])
         sx_inv = img_w / float(max(1, cw))
         sy_inv = img_h / float(max(1, ch))
-        return crop_png_rect(
-            freeze_png,
-            out_png,
-            int(round(rx * sx_inv)),
-            int(round(ry * sy_inv)),
-            max(1, int(round(rw * sx_inv))),
-            max(1, int(round(rh * sy_inv))),
-        )
+        px_x = int(round(rx * sx_inv))
+        px_y = int(round(ry * sy_inv))
+        px_w = max(1, int(round(rw * sx_inv)))
+        px_h = max(1, int(round(rh * sy_inv)))
+        try:
+            return _crop_cairo_surface_to_png(surf, out_png, (px_x, px_y, px_w, px_h))
+        except Exception:
+            return crop_png_rect(freeze_png, out_png, px_x, px_y, px_w, px_h)
 
     def on_activate(a: Any) -> None:
         dg_bar = _resolve_capture_darkglass()
@@ -1948,8 +2145,21 @@ def _run_bar_overlay() -> int:
         deep_r = dg_bar["dr"] / 255.0
         deep_g = dg_bar["dg"] / 255.0
         deep_b = dg_bar["db"] / 255.0
+        deep_rgb = (deep_r, deep_g, deep_b)
+
+        bg_cache: Dict[str, Any] = {"size": None, "bright": None, "dimmed": None, "loupe": None}
+        draw_coalescer = _FrameDrawCoalescer(
+            canvas.queue_draw,
+            GLib.timeout_add,
+            GLib.source_remove,
+            interval_ms=16,
+        )
+
+        def _schedule_draw() -> None:
+            draw_coalescer.request()
 
         def _dismiss_overlay() -> None:
+            draw_coalescer.cancel()
             # Release LayerShell.OVERLAY exclusive keyboard & pointer grabs before any post-action launches
             try:
                 if layer_shell is not None and layer_shell.is_supported():
@@ -2105,20 +2315,25 @@ def _run_bar_overlay() -> int:
         _set_tool("region")
 
         def on_draw(_area: Any, ctx: cairo.Context, w: int, h: int) -> None:
+            if w <= 0 or h <= 0:
+                return
             state["canvas_size"] = (w, h)
-            # Draw frozen monitor frame scaled to full logical monitor area
-            ctx.save()
             sx = w / float(img_w)
             sy = h / float(img_h)
-            ctx.scale(sx, sy)
-            ctx.set_source_surface(surf, 0, 0)
-            ctx.paint()
-            ctx.restore()
+            if bg_cache["size"] != (w, h):
+                bg_bright, bg_dimmed = _build_scaled_overlay_cache(surf, w, h, deep_rgb, dim_alpha=0.44)
+                bg_cache["size"] = (w, h)
+                bg_cache["bright"] = bg_bright
+                bg_cache["dimmed"] = bg_dimmed
+            else:
+                bg_bright = bg_cache["bright"]
+                bg_dimmed = bg_cache["dimmed"]
 
-            # Dark dim overlay tinted to active DarkGlass background
-            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.44)
-            ctx.rectangle(0, 0, w, h)
-            ctx.fill()
+            # 1:1 pre-scaled & pre-dimmed monitor blit via OPERATOR_SOURCE (zero per-frame scaling)
+            ctx.set_operator(cairo.OPERATOR_SOURCE)
+            ctx.set_source_surface(bg_dimmed, 0, 0)
+            ctx.paint()
+            ctx.set_operator(cairo.OPERATOR_OVER)
 
             # Determine active preview rect (dragged rect or hovered window rect)
             preview_rect = state["rect"]
@@ -2136,8 +2351,8 @@ def _run_bar_overlay() -> int:
                 ctx.save()
                 ctx.rectangle(rx, ry, rw, rh)
                 ctx.clip()
-                ctx.scale(sx, sy)
-                ctx.set_source_surface(surf, 0, 0)
+                ctx.set_operator(cairo.OPERATOR_SOURCE)
+                ctx.set_source_surface(bg_bright, 0, 0)
                 ctx.paint()
                 ctx.restore()
 
@@ -2180,7 +2395,7 @@ def _run_bar_overlay() -> int:
                 ctx.move_to(tag_x + 8, tag_y + 14.5)
                 ctx.show_text(dim_txt)
 
-            # 4x Zoom Loupe near cursor
+            # Bounded 4x Zoom Loupe near cursor (reusable tiny scratch patch, never full-surface paint)
             hx, hy = state["hover"]
             loupe_r = 56
             lx = hx + 76 if hx + 150 < w else hx - 76
@@ -2189,16 +2404,18 @@ def _run_bar_overlay() -> int:
             px_y = max(0, min(img_h - 1, int(hy / sy)))
             hex_col = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
 
-            ctx.save()
-            ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
-            ctx.clip()
-            ctx.translate(lx, ly)
-            ctx.scale(4.0, 4.0)
-            ctx.translate(-px_x, -px_y)
-            ctx.set_source_surface(surf, 0, 0)
-            ctx.get_source().set_filter(cairo.FILTER_NEAREST)
-            ctx.paint()
-            ctx.restore()
+            bg_cache["loupe"] = _draw_loupe_fast(
+                ctx,
+                surf,
+                lx,
+                ly,
+                px_x,
+                px_y,
+                deep_rgb,
+                loupe_r=loupe_r,
+                zoom=4.0,
+                scratch_surf=bg_cache.get("loupe"),
+            )
 
             ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
             ctx.set_line_width(1.6)
@@ -2235,8 +2452,12 @@ def _run_bar_overlay() -> int:
 
         canvas.set_draw_func(on_draw)
 
+        def _on_motion(_m: Any, x: float, y: float) -> None:
+            state["hover"] = (x, y)
+            _schedule_draw()
+
         motion = Gtk.EventControllerMotion()
-        motion.connect("motion", lambda _m, x, y: (state.__setitem__("hover", (x, y)), canvas.queue_draw()))
+        motion.connect("motion", _on_motion)
         canvas.add_controller(motion)
 
         drag = Gtk.GestureDrag()
@@ -2261,7 +2482,7 @@ def _run_bar_overlay() -> int:
             state["start"] = (x, y)
             state["cur"] = (x, y)
             state["rect"] = (int(x), int(y), 1, 1)
-            canvas.queue_draw()
+            _schedule_draw()
 
         def on_drag_update(_g: Any, dx: float, dy: float) -> None:
             if not state["dragging"]:
@@ -2275,7 +2496,7 @@ def _run_bar_overlay() -> int:
             rw = max(1, int(abs(x1 - x0)))
             rh = max(1, int(abs(y1 - y0)))
             state["rect"] = (rx, ry, rw, rh)
-            canvas.queue_draw()
+            _schedule_draw()
 
         def on_drag_end(_g: Any, _dx: float, _dy: float) -> None:
             if not state["dragging"]:
@@ -2349,6 +2570,10 @@ def _run_bar_overlay() -> int:
         rc = int(app.run([]))
     finally:
         try:
+            freeze_png.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
             if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
                 pid_file.unlink(missing_ok=True)
         except Exception:
@@ -2372,7 +2597,7 @@ def _run_bar_overlay() -> int:
                 _notify(f"Screenshot in {rem}…", "Capturing focused screen after countdown")
                 time.sleep(1.0)
             delayed_png = rt / "awnix-capture-delayed.png"
-            if capture_monitor_png(mon, delayed_png):
+            if capture_monitor_png(mon, delayed_png, compression=None):
                 res = finalize_capture_output(delayed_png, title="Delayed Screen Capture")
                 if res["action"] == "studio_review":
                     launch_media_viewer(res["path"], review=True, staged=True, prompt_save=bool(res.get("prompt_save")), annotate=True)
@@ -2598,7 +2823,7 @@ def main(argv: Sequence[str]) -> int:
         return 0
 
     if mode == "screen":
-        if not capture_monitor_png(mon, tmp_png):
+        if not capture_monitor_png(mon, tmp_png, compression=None):
             return 1
         return _finish_cli_capture(tmp_png, "Screen Captured")
 
