@@ -432,13 +432,13 @@ _VISION_MODEL_PRIORITY: Tuple[str, ...] = (
 _HEAVY_MESH_MODEL_PRIORITY: Tuple[str, ...] = (
     "aitherzeal-35b-engineer-mixed",
     "aitherzeal-35b-engineer",
+    "aitherzeal-35b-v3",
+    "aitherzeal-35b",
+    "aither-awzeal-pool",
     "aitherzeal-35b-5070",
     "aitherzeal-35b-v2-128e",
-    "aitherzeal-35b",
-    "pool-284b",
-    "deepseek-v4-flash-pool",
+    "bonsai2.5-27b",
     "aither-orchestrator",
-    "bonsai2-27b-5090",
     "gemma4-12b",
     "aithercore-14b-omni",
 )

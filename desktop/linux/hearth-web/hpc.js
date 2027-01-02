@@ -125,7 +125,7 @@ const EST_PROFILES = {
     memPerNode: 32,
     fabric: "GDDR7 (1.79 TB/s) + 1/10 GbE LAN Mesh",
     batch1: "174.37 tok/s",
-    model: "AitherZeal-35B v2 (8.81 GiB) · Bonsai 2.5 27B",
+    model: "AitherZeal-35B v3 (8.81 GiB) · Bonsai 2.5 27B",
     slotsBase: 1,
     profileSlug: "blackwell-mesh",
   },

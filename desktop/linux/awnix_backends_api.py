@@ -184,6 +184,7 @@ _JUNK_DISCOVERED_MODELS: Set[str] = {
     "aither-vision",
     "aither-coding",
     "deepseek-v4-flash-pool",
+    "deepseek-v4.1-flash-pool",
 }
 
 

@@ -12226,8 +12226,8 @@
     silicon: {
       rtx5090: { ok: false, url: "http://127.0.0.1:8126", model: "AitherZeal-35B-PTQ1_0", active_slots: 0, gpu_name: "RTX 5090 (32 GiB)" },
       dgx_spark_35b: { ok: false, url: "http://127.0.0.1:8124", model: "aitherzeal-35b-engineer-mixed", active_slots: 0, gpu_name: "DGX Spark GB10 (128 GiB)" },
-      dgx_spark_284b: { ok: false, url: "http://127.0.0.1:8131", model: "aitherapex-284b", active_slots: 0, gpu_name: "DGX Spark Apex Lane" },
-      onyx_zero_local: { ok: false, url: "http://127.0.0.1:10000", model: "AitherZeal-35B-v2-MoTE", active_slots: 0, gpu_name: "Onyx Zero RTX 5070" },
+      dgx_spark_284b: { ok: false, url: "http://127.0.0.1:8131", model: "bonsai2.5-27b", active_slots: 0, gpu_name: "DGX Spark Bonsai Lane" },
+      onyx_zero_local: { ok: false, url: "http://127.0.0.1:10000", model: "AitherZeal-35B-v3-MoTE", active_slots: 0, gpu_name: "Onyx Zero RTX 5070" },
     },
     microsec: { ok: false, url: "http://127.0.0.1:8240", service: "aither-microsec", advisory_count: 42, rulepack_engines: ["awzeal-microsec-elf (15KB)", "awzeal-microsec-wasm (13KB)"] },
     lyra_brain: { ok: false, url: "http://127.0.0.1:8270", service: "lyra-brain", agent_available: false },
