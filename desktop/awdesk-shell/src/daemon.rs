@@ -6055,7 +6055,7 @@ mod tests {
     }
 
     #[test]
-    fn health_exposes_version_0_8_2_and_browser_only_flag() {
+    fn health_exposes_version_and_browser_only_flag() {
         let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
         let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
         let base = format!("http://127.0.0.1:{}", handle.port);
@@ -6067,7 +6067,8 @@ mod tests {
             .unwrap();
         assert_eq!(h0["ok"], true);
         assert_eq!(h0["service"], "awdesk-shell");
-        assert_eq!(h0["version"], "0.8.2");
+        assert_eq!(h0["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(h0["version"], "0.8.3");
         assert_eq!(h0["browserOnly"], false);
 
         handle.browser_only.store(true, Ordering::Relaxed);
@@ -6077,7 +6078,7 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(h1["browserOnly"], true);
-        assert_eq!(h1["version"], "0.8.2");
+        assert_eq!(h1["version"], "0.8.3");
     }
 
     #[test]
