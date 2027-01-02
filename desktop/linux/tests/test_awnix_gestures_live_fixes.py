@@ -285,10 +285,10 @@ def test_awnix_user_conf_smooth_3f_gesture_tuning() -> None:
     for line in (
         "workspace_swipe = true",
         "workspace_swipe_fingers = 3",
-        "workspace_swipe_distance = 240",
+        "workspace_swipe_distance = 180",
         "workspace_swipe_invert = false",
-        "workspace_swipe_min_speed_to_force = 12",
-        "workspace_swipe_cancel_ratio = 0.25",
+        "workspace_swipe_min_speed_to_force = 8",
+        "workspace_swipe_cancel_ratio = 0.20",
         "workspace_swipe_create_new = true",
         "workspace_swipe_forever = true",
         "workspace_swipe_use_r = true",

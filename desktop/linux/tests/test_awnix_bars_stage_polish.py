@@ -754,10 +754,11 @@ def test_stage_strip_autohide_default_and_rule9_schema_v1_to_v2_migration(
     stage_cfg = cfg_dir / "stage-manager.json"
     monkeypatch.setattr(st, "STAGE_CFG_FILE", stage_cfg)
 
-    # 1. Fresh install with unified Stage Top Bar active -> autohide=True, schema=2 (no stray file written)
+    # 1. Fresh install with unified Stage Top Bar active -> autohide=True, auto_park_on_open=False, schema=3 (no stray file written)
     fresh = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
-    assert fresh["schema"] == 2
+    assert fresh["schema"] == 3
     assert fresh["autohide"] is True
+    assert fresh["auto_park_on_open"] is False
     assert not stage_cfg.exists()
 
     # Fresh install in dual-bar command mode -> autohide=False (no Stage Top Bar pop-outs)
@@ -766,7 +767,7 @@ def test_stage_strip_autohide_default_and_rule9_schema_v1_to_v2_migration(
     fresh_dual = st.load_stage_config(stage_cfg, desktop_cfg=desk_dual, home=fake_home)
     assert fresh_dual["autohide"] is False
 
-    # 2. Legacy pre-schema (implicit v1) stage-manager.json with autohide=False migrates ONCE to schema=2 + autohide=True
+    # 2. Legacy pre-schema (implicit v1) stage-manager.json migrates ONCE to schema=3 + autohide=True + auto_park_on_open=False
     legacy_payload = {
         "autohide": False,
         "strip_width": 224,
@@ -778,26 +779,28 @@ def test_stage_strip_autohide_default_and_rule9_schema_v1_to_v2_migration(
     stage_cfg.write_text(json.dumps(legacy_payload, indent=2) + "\n", encoding="utf-8")
     st._invalidate_json_cache(stage_cfg)
     migrated = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
-    assert migrated["schema"] == 2
+    assert migrated["schema"] == 3
     assert migrated["autohide"] is True
+    assert migrated["auto_park_on_open"] is False
     assert migrated["strip_width"] == 224 and migrated["max_visible_cards"] == 8
     on_disk = json.loads(stage_cfg.read_text(encoding="utf-8"))
-    assert on_disk["schema"] == 2 and on_disk["autohide"] is True and on_disk["strip_width"] == 224
+    assert on_disk["schema"] == 3 and on_disk["autohide"] is True and on_disk["auto_park_on_open"] is False and on_disk["strip_width"] == 224
 
     # Explicit schema: 1 with autohide: False also migrates once cleanly
     stage_cfg.write_text(json.dumps({"schema": 1, "autohide": False, "strip_width": 208}), encoding="utf-8")
     st._invalidate_json_cache(stage_cfg)
     mig_v1 = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
-    assert mig_v1["schema"] == 2 and mig_v1["autohide"] is True
+    assert mig_v1["schema"] == 3 and mig_v1["autohide"] is True and mig_v1["auto_park_on_open"] is False
 
-    # 3. Explicit user opt-in to pin the strip under schema >= 2 (`awnix-stage autohide off`) is preserved forever
+    # 3. Explicit user opt-in under schema >= 3 (`awnix-stage autohide off` / `auto_park_on_open: True`) is preserved forever
     mig_v1["autohide"] = False
+    mig_v1["auto_park_on_open"] = True
     st.save_stage_config(mig_v1, cfg_path=stage_cfg)
-    saved_v2 = json.loads(stage_cfg.read_text(encoding="utf-8"))
-    assert saved_v2["schema"] == 2 and saved_v2["autohide"] is False
+    saved_v3 = json.loads(stage_cfg.read_text(encoding="utf-8"))
+    assert saved_v3["schema"] == 3 and saved_v3["autohide"] is False and saved_v3["auto_park_on_open"] is True
 
     reloaded = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
-    assert reloaded["schema"] == 2 and reloaded["autohide"] is False
+    assert reloaded["schema"] == 3 and reloaded["autohide"] is False and reloaded["auto_park_on_open"] is True
 
     # 4. work_area gives full 1920px width under autohide=True and reserves strip only when pinned (autohide=False)
     mon_uni = [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
