@@ -665,8 +665,10 @@ fn resolve_surface_role(
     sender_wid.and_then(|id| win_to_role.get(&id).cloned())
 }
 
-fn run_browser_only_gui(
+fn run_browser_host_gui(
     handle: &AwdeskDaemonHandle,
+    open_on_start: bool,
+    exit_on_browser_close: bool,
     initial_url: Option<&str>,
 ) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -689,8 +691,8 @@ fn run_browser_only_gui(
         .unwrap_or(crate::daemon::DEFAULT_OPENAW_BROWSER_URL)
         .to_string();
     crate::log_startup(&format!(
-        "Browser-only mode: starting AitherBrowser on port={} url={} work_area=({wa_x_phys},{wa_y_phys},{wa_w_phys}x{wa_h_phys}) scale={scale:.2}",
-        handle.port, start_url
+        "Browser host mode: port={} open_on_start={} exit_on_close={} url={} work_area=({wa_x_phys},{wa_y_phys},{wa_w_phys}x{wa_h_phys}) scale={scale:.2}",
+        handle.port, open_on_start, exit_on_browser_close, start_url
     ));
 
     // Coalesced 60ms ticker to drain HTTP /browser/* and /commands/run browser.* requests.
@@ -719,7 +721,7 @@ fn run_browser_only_gui(
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                if native_browser.is_none() {
+                if open_on_start && native_browser.is_none() {
                     browser_open(
                         &mut native_browser,
                         elwt,
@@ -750,7 +752,11 @@ fn run_browser_only_gui(
                 if let Some(ref mut nb) = native_browser {
                     if nb.window.id() == window_id {
                         nb.close_menu();
-                        *control_flow = ControlFlow::Exit;
+                        if exit_on_browser_close {
+                            *control_flow = ControlFlow::Exit;
+                        } else {
+                            nb.window.set_visible(false);
+                        }
                         return;
                     }
                     let before = nb.popouts.len();
@@ -809,11 +815,15 @@ fn run_browser_only_gui(
                     let cmd = item.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
                     let arg = item.get("arg");
                     match cmd {
-                        "browser.open" | "browser.agent-open" => {
-                            let default_prof = if cmd == "browser.agent-open" {
-                                "agent"
-                            } else {
-                                "human"
+                        "browser.open"
+                        | "browser.agent-open"
+                        | "browser.private-open"
+                        | "browser.tab.private"
+                        | "browser.tab.new" => {
+                            let default_prof = match cmd {
+                                "browser.agent-open" => "agent",
+                                "browser.private-open" | "browser.tab.private" => "private",
+                                _ => "human",
                             };
                             let u = arg
                                 .and_then(|a| {
@@ -876,9 +886,14 @@ fn run_browser_only_gui(
                         "browser.close" => {
                             if let Some(ref mut nb) = native_browser {
                                 nb.close_menu();
+                                if !exit_on_browser_close {
+                                    nb.window.set_visible(false);
+                                }
                             }
-                            *control_flow = ControlFlow::Exit;
-                            return;
+                            if exit_on_browser_close {
+                                *control_flow = ControlFlow::Exit;
+                                return;
+                            }
                         }
                         _ => {}
                     }
@@ -893,8 +908,13 @@ fn run_browser_only_gui(
                     {
                         if let Some(ref mut nb) = native_browser {
                             nb.close_menu();
+                            if !exit_on_browser_close {
+                                nb.window.set_visible(false);
+                            }
                         }
-                        *control_flow = ControlFlow::Exit;
+                        if exit_on_browser_close {
+                            *control_flow = ControlFlow::Exit;
+                        }
                         return;
                     }
                     let _ = handle_browser_ipc(
@@ -912,6 +932,13 @@ fn run_browser_only_gui(
     });
 }
 
+fn run_browser_only_gui(
+    handle: &AwdeskDaemonHandle,
+    initial_url: Option<&str>,
+) -> Result<(), String> {
+    run_browser_host_gui(handle, true, true, initial_url)
+}
+
 #[allow(dead_code)]
 pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     run_awdesk_gui_with_options(handle, handle.browser_only.load(Ordering::Relaxed), None)
@@ -924,6 +951,13 @@ pub fn run_awdesk_gui_with_options(
 ) -> Result<(), String> {
     if browser_only {
         return run_browser_only_gui(handle, initial_url);
+    }
+    #[cfg(target_os = "linux")]
+    if !crate::daemon::should_spawn_encasing_shell_surfaces() {
+        crate::log_startup(
+            "Linux encasing-shell surfaces disabled by default (native GTK4 LayerShell active; set AWDESK_LINUX_ENCASING_SHELL=1 to opt in); starting clean daemon + AitherBrowser host",
+        );
+        return run_browser_host_gui(handle, false, false, None);
     }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();

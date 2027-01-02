@@ -63,6 +63,35 @@ pub fn should_enable_global_hotkeys(
     true
 }
 
+/// Pure helper deciding whether Windows-style encasing-shell windows (`AitherOS Top Bar`,
+/// `Aither Left Drawer Tab`, `AitherOS Decision Bubble`, etc.) should be spawned.
+///
+/// - On Windows/macOS (`is_linux == false`): always `true` (100% unchanged).
+/// - On Linux (`is_linux == true`): `false` by default because native GTK4 LayerShell owns
+///   those surfaces on Hyprland/awnix; `true` ONLY when `AWDESK_LINUX_ENCASING_SHELL` is
+///   explicitly set to `"1"`, `"true"`, or `"yes"`.
+#[allow(dead_code)]
+pub fn should_spawn_encasing_shell_surfaces_from(
+    is_linux: bool,
+    opt_in_env: Option<&str>,
+) -> bool {
+    if !is_linux {
+        return true;
+    }
+    matches!(
+        opt_in_env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+#[allow(dead_code)]
+pub fn should_spawn_encasing_shell_surfaces() -> bool {
+    should_spawn_encasing_shell_surfaces_from(
+        cfg!(target_os = "linux"),
+        std::env::var("AWDESK_LINUX_ENCASING_SHELL").ok().as_deref(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionCard {
     pub id: String,
@@ -3195,28 +3224,74 @@ fn serve_file(path: &Path) -> Response<std::io::Cursor<Vec<u8>>> {
                 .with_header(Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap())
                 .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
         }
-        Err(_) => Response::from_string(format!("Not Found: {}", path.display()))
-            .with_status_code(StatusCode(404)),
+        Err(_) => {
+            let is_html = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+                .unwrap_or(false);
+            if is_html {
+                Response::from_string(
+                    "<!doctype html><html lang=\"en\" style=\"background:#07080b;color:#cbd5e1;font-family:system-ui,-apple-system,sans-serif\"><head><meta charset=\"utf-8\"><title>AitherOS</title></head><body style=\"margin:0;min-height:100vh;display:grid;place-items:center;background:#07080b;color:#cbd5e1\"><div style=\"padding:14px 18px;border-radius:10px;border:1px solid rgba(255,255,255,0.08);background:#0e1118;font-size:13px\">Surface unavailable</div></body></html>",
+                )
+                .with_status_code(StatusCode(404))
+                .with_header(
+                    Header::from_bytes("Content-Type", "text/html; charset=utf-8").unwrap(),
+                )
+                .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+            } else {
+                Response::from_string("Not Found")
+                    .with_status_code(StatusCode(404))
+                    .with_header(
+                        Header::from_bytes("Content-Type", "text/plain; charset=utf-8").unwrap(),
+                    )
+                    .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
+            }
+        }
     }
 }
 
-fn resolve_html(ui_dir: &Path, filename: &str) -> PathBuf {
+fn resolve_html_with_home(ui_dir: &Path, filename: &str, home_dir: Option<&Path>) -> PathBuf {
     let direct = ui_dir.join(filename);
     if direct.is_file() {
         return direct;
     }
-    let fallbacks = [
+    let mut fallbacks: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home_dir {
+        fallbacks.push(home.join(".local/share/awkit-shell/surfaces").join(filename));
+        fallbacks.push(
+            home.join(".local/share/aitheros-ui/repo/packages/awkit-shell/surfaces")
+                .join(filename),
+        );
+        fallbacks.push(
+            home.join(".local/share/aitheros-ui/repo/apps/desk/electron")
+                .join(filename),
+        );
+    }
+    fallbacks.push(PathBuf::from("/usr/share/awkit-shell/surfaces").join(filename));
+    if let Some(home) = home_dir {
+        fallbacks.push(
+            home.join(".local/share/awdesk/current/resources/app.asar.unpacked/electron")
+                .join(filename),
+        );
+    }
+    fallbacks.extend([
         PathBuf::from(r"D:\aitheros-ui\apps\desk\electron").join(filename),
         PathBuf::from("/var/mnt/d/aitheros-ui/apps/desk/electron").join(filename),
         PathBuf::from(r"D:\desk\electron").join(filename),
         PathBuf::from("/var/mnt/d/desk/electron").join(filename),
-    ];
+    ]);
     for f in fallbacks {
         if f.is_file() {
             return f;
         }
     }
     direct
+}
+
+fn resolve_html(ui_dir: &Path, filename: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_html_with_home(ui_dir, filename, home.as_deref())
 }
 
 fn html_resp(html: impl Into<String>) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -6068,7 +6143,7 @@ mod tests {
         assert_eq!(h0["ok"], true);
         assert_eq!(h0["service"], "awdesk-shell");
         assert_eq!(h0["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(h0["version"], "0.8.3");
+        assert_eq!(h0["version"], "0.8.4");
         assert_eq!(h0["browserOnly"], false);
 
         handle.browser_only.store(true, Ordering::Relaxed);
@@ -6078,7 +6153,114 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(h1["browserOnly"], true);
-        assert_eq!(h1["version"], "0.8.3");
+        assert_eq!(h1["version"], "0.8.4");
+    }
+
+    #[test]
+    fn encasing_shell_surfaces_disabled_by_default_on_linux_and_enabled_on_windows() {
+        // Windows/macOS always spawn encasing shell surfaces regardless of env
+        assert!(should_spawn_encasing_shell_surfaces_from(false, None));
+        assert!(should_spawn_encasing_shell_surfaces_from(false, Some("0")));
+        assert!(should_spawn_encasing_shell_surfaces_from(false, Some("false")));
+
+        // Linux disables Windows encasing shell surfaces by default
+        assert!(!should_spawn_encasing_shell_surfaces_from(true, None));
+        assert!(!should_spawn_encasing_shell_surfaces_from(true, Some("")));
+        assert!(!should_spawn_encasing_shell_surfaces_from(true, Some("0")));
+        assert!(!should_spawn_encasing_shell_surfaces_from(true, Some("false")));
+        assert!(!should_spawn_encasing_shell_surfaces_from(true, Some("no")));
+
+        // Explicit opt-in on Linux
+        assert!(should_spawn_encasing_shell_surfaces_from(true, Some("1")));
+        assert!(should_spawn_encasing_shell_surfaces_from(true, Some("true")));
+        assert!(should_spawn_encasing_shell_surfaces_from(true, Some("YES")));
+        assert!(should_spawn_encasing_shell_surfaces_from(true, Some("  true  ")));
+    }
+
+    #[test]
+    fn resolve_html_searches_linux_surface_directories() {
+        let base = std::env::temp_dir().join(format!(
+            "awdesk-resolve-html-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let ui_dir = base.join("empty-ui");
+        let home = base.join("home");
+        let _ = fs::create_dir_all(&ui_dir);
+
+        // Priority order: awkit-shell/surfaces -> repo/packages/awkit-shell/surfaces -> repo/apps/desk/electron -> unpacked electron
+        let d_unpacked = home.join(".local/share/awdesk/current/resources/app.asar.unpacked/electron");
+        let d_repo_elec = home.join(".local/share/aitheros-ui/repo/apps/desk/electron");
+        let d_repo_surf = home.join(".local/share/aitheros-ui/repo/packages/awkit-shell/surfaces");
+        let d_awkit_surf = home.join(".local/share/awkit-shell/surfaces");
+        fs::create_dir_all(&d_unpacked).unwrap();
+        let f_unpacked = d_unpacked.join("encasing-shell-bubble.html");
+        fs::write(&f_unpacked, "<html>unpacked</html>").unwrap();
+        assert_eq!(
+            resolve_html_with_home(&ui_dir, "encasing-shell-bubble.html", Some(&home)),
+            f_unpacked
+        );
+
+        fs::create_dir_all(&d_repo_elec).unwrap();
+        let f_repo_elec = d_repo_elec.join("encasing-shell-bubble.html");
+        fs::write(&f_repo_elec, "<html>repo-elec</html>").unwrap();
+        assert_eq!(
+            resolve_html_with_home(&ui_dir, "encasing-shell-bubble.html", Some(&home)),
+            f_repo_elec
+        );
+
+        fs::create_dir_all(&d_repo_surf).unwrap();
+        let f_repo_surf = d_repo_surf.join("encasing-shell-bubble.html");
+        fs::write(&f_repo_surf, "<html>repo-surf</html>").unwrap();
+        assert_eq!(
+            resolve_html_with_home(&ui_dir, "encasing-shell-bubble.html", Some(&home)),
+            f_repo_surf
+        );
+
+        fs::create_dir_all(&d_awkit_surf).unwrap();
+        let f_awkit_surf = d_awkit_surf.join("encasing-shell-bubble.html");
+        fs::write(&f_awkit_surf, "<html>awkit-surf</html>").unwrap();
+        assert_eq!(
+            resolve_html_with_home(&ui_dir, "encasing-shell-bubble.html", Some(&home)),
+            f_awkit_surf
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn serve_file_missing_html_returns_darkglass_404_without_path_disclosure() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "awdesk-missing-secret-dir-{}",
+            std::process::id()
+        ));
+        let missing_html = missing_dir.join("encasing-shell-bubble.html");
+        let resp = serve_file(&missing_html);
+        assert_eq!(resp.status_code(), StatusCode(404));
+        let ct = resp
+            .headers()
+            .iter()
+            .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Content-Type"))
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        assert!(ct.contains("text/html"), "unexpected Content-Type: {ct}");
+        let mut body = String::new();
+        resp.into_reader().read_to_string(&mut body).unwrap();
+        assert!(body.contains("#07080b"), "missing DarkGlass background: {body}");
+        assert!(body.contains("Surface unavailable"), "missing clean label: {body}");
+        assert!(
+            !body.contains("awdesk-missing-secret-dir") && !body.contains("encasing-shell-bubble.html"),
+            "404 HTML must NEVER disclose local filesystem paths: {body}"
+        );
+
+        // Non-HTML missing file also returns 404 without disclosing local filesystem paths
+        let missing_js = missing_dir.join("secret-asset.js");
+        let resp_js = serve_file(&missing_js);
+        assert_eq!(resp_js.status_code(), StatusCode(404));
+        let mut js_body = String::new();
+        resp_js.into_reader().read_to_string(&mut js_body).unwrap();
+        assert_eq!(js_body, "Not Found");
+        assert!(!js_body.contains("awdesk-missing-secret-dir"));
     }
 
     #[test]

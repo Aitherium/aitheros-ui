@@ -108,7 +108,8 @@ struct SingleInstanceGuard {
 impl SingleInstanceGuard {
     fn acquire(browser_only: bool) -> Option<Self> {
         let addr = if browser_only {
-            "127.0.0.1:47942"
+            // Avoid :47942 (reserved by awnix-hearth-desktop) and :47939 (full shell daemon)
+            "127.0.0.1:47949"
         } else {
             "127.0.0.1:47939"
         };
@@ -125,6 +126,7 @@ struct CliArgs {
     zen_override: Option<bool>,
     smoke_server: bool,
     browser_only: bool,
+    background: bool,
     initial_url: Option<String>,
     show_version: bool,
 }
@@ -140,6 +142,7 @@ where
     let mut zen_override = None;
     let mut smoke_server = false;
     let mut browser_only = false;
+    let mut background = false;
     let mut initial_url = None;
     let mut show_version = false;
 
@@ -169,6 +172,10 @@ where
             }
             "--browser-only" | "--browser" => {
                 browser_only = true;
+                i += 1;
+            }
+            "--background" => {
+                background = true;
                 i += 1;
             }
             "--url" if i + 1 < args.len() => {
@@ -204,6 +211,7 @@ where
         zen_override,
         smoke_server,
         browser_only,
+        background,
         initial_url,
         show_version,
     }
@@ -271,11 +279,12 @@ fn main() {
         Ok(h) => {
             h.browser_only.store(cli.browser_only, Ordering::Relaxed);
             log_startup(&format!(
-                "Started awdesk-shell v{} on 127.0.0.1:{} (owns_47931={}, browser_only={}, ui_dir={})",
+                "Started awdesk-shell v{} on 127.0.0.1:{} (owns_47931={}, browser_only={}, background={}, ui_dir={})",
                 env!("CARGO_PKG_VERSION"),
                 h.port,
                 h.owns_47931,
                 cli.browser_only,
+                cli.background,
                 h.ui_dir.display()
             ));
             h
@@ -383,5 +392,9 @@ mod tests {
         assert!(c4.show_version);
         assert!(c4.smoke_server);
         assert_eq!(c4.port, Some(0));
+
+        let c5 = parse_args_from(["awdesk-shell", "--background"]);
+        assert!(c5.background);
+        assert!(!c5.browser_only);
     }
 }
