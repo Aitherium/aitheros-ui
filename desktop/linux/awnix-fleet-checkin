@@ -174,6 +174,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_studio_native.py",
     "awnix_window_classify.py",
     "awnix_win_controls.py",
+    "awnix_agy_roster.py",
     "awnix_app_icons.py",
     "awnix_wm.py",
     "awnix_workspace_sync.py",
@@ -1105,14 +1106,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
             {
                 "aither-desktop",
                 "aither-desktop.service",
-                "awnix-bars-sync",
-                "awnix-layout-mode",
-                "awnix-shell-mode",
-                "awnix_os_control.py",
-                "awnix_sso.py",
-                "awnix_tier_profiles.py",
-                "shell-contract",
-                "themes_12.json",
+                "awdesk",
             }
         ),
     ),
@@ -1130,7 +1124,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
     ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
-    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_app_icons.py", "awnix_a30_search_bridge.py", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
+    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_agy_roster.py", "awnix_app_icons.py", "awnix_a30_search_bridge.py", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service", "awnix_window_classify.py", "awnix_wm.py"})),
@@ -3331,8 +3325,12 @@ def _collect_artifact_plan(
                             continue
                     plan.append((src, unit_dir / d_dir.name / src.name, 0o644, "systemd", f"systemd/{d_dir.name}/{src.name}"))
 
+    has_agy_roster = (source_linux_dir / "awnix_agy_roster.py").is_file()
     for src in sorted(source_linux_dir.glob(DESKTOP_GLOB)):
         if src.is_file():
+            if has_agy_roster and src.name == "iris-media-studio.desktop":
+                # Consolidated into awnix-agy-eusyra.desktop and folded with NoDisplay=true by sync_agy_desktop_entries().
+                continue
             plan.append((src, app_dir / src.name, 0o644, "desktop", f"desktop/{src.name}"))
 
     ui_src_dir = source_linux_dir / UI_SUBDIR
@@ -8553,6 +8551,53 @@ def run_checkin(
         if icon_cache_bin and hicolor_dir.is_dir():
             run_cmd([icon_cache_bin, "-f", "-t", str(hicolor_dir)], timeout=8)
 
+    # Sync all 14 canonical AGY Workbench .desktop launchers & keep iris-media-studio.desktop folded (NoDisplay=true)
+    # whenever awnix_agy_roster.py is part of the source tree.
+    roster_src = source_linux / "awnix_agy_roster.py"
+    if roster_src.is_file() and not dry_run:
+        try:
+            import importlib.util as _iu
+
+            _spec = _iu.spec_from_file_location("awnix_agy_roster_checkin", str(roster_src))
+            if _spec is not None and _spec.loader is not None:
+                _rmod = _iu.module_from_spec(_spec)
+                _spec.loader.exec_module(_rmod)
+                agy_res = _rmod.sync_agy_desktop_entries(
+                    h / ".local" / "share" / "applications",
+                    fold_duplicates=True,
+                    refresh_db=(h.resolve() == Path.home().resolve()),
+                )
+                for _fname in list(agy_res.get("written") or []) + list(agy_res.get("folded") or []):
+                    changed_files.append(f"desktop/{_fname}")
+                    changed_names.add(_fname)
+        except Exception:
+            pass
+
+    # One-time schema v1 -> v2 migration for ~/.config/awnix/browser.json:
+    # move legacy Electron "aitherbrowser" default onto crash-isolated "openaw" Chromium without
+    # overwriting later explicit user opt-ins ("chuzz", "chromium", or "legacy-aitherbrowser").
+    browser_cfg_p = h / ".config" / "awnix" / "browser.json"
+    if browser_cfg_p.is_file():
+        try:
+            braw = json.loads(browser_cfg_p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(braw, dict) and int(braw.get("schema") or 1) < 2:
+                bdef = str(braw.get("default") or "").strip().lower()
+                if bdef in ("", "aitherbrowser", "aither-browser"):
+                    braw["default"] = "openaw"
+                braw["schema"] = 2
+                braw.setdefault("home_url", "https://www.openaw.org/")
+                if not dry_run:
+                    _atomic_write_bytes(
+                        browser_cfg_p,
+                        (json.dumps(braw, indent=2) + "\n").encode("utf-8"),
+                        mode=0o644,
+                    )
+                    changed_files.append("awnix/browser.json")
+                else:
+                    changed_files.append("awnix/browser.json(would-migrate)")
+        except Exception:
+            pass
+
     ext_root_dir = h / ".local" / "share" / "awnix" / "extensions"
     ext_conf_file = h / ".config" / "hypr" / "conf.d" / "95-awnix-extensions.conf"
     has_user_exts = ext_root_dir.is_dir() and any(ext_root_dir.glob("*/extension.json"))
@@ -9152,6 +9197,7 @@ def run_checkin(
             ("awnix-shell-mode", r"awnix-shell-mode --(bottom-dock|left-rail|right-handle)"),
             ("awnix-mmo-hotbar", r"awnix-mmo-hotbar($| )"),
             ("awnix_activity_rings.py", r"awnix-mmo-hotbar($| )"),
+            ("awnix_agy_roster.py", r"awnix-mmo-hotbar($| )"),
             ("awnix-layout-mode", r"awnix-layout-mode watch"),
         ]
         if not scrubber_systemd_managed:
@@ -9163,7 +9209,8 @@ def run_checkin(
                 reloaded_units.append(f"pkill:{bin_name}")
                 killed_detached = True
         if killed_detached:
-            run_cmd(["systemctl", "--user", "restart", "aither-desktop.service"], timeout=15, env=s_env)
+            # Never restart aither-desktop.service for unrelated detached bar/hotbar/layout/scrubber
+            # script checkins — killing aither-desktop kills active Electron sessions.
             if run_cmd is _default_run_cmd:
                 # Ensure bash readline handles bracketed paste (\e[200~) cleanly so foot pastes never leak escape codes.
                 try:

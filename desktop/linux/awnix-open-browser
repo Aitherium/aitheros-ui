@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""awnix-open-browser — Sovereign Default Browser Dispatcher (AitherBrowser in awdesk + Obscura + Chuzz).
+"""awnix-open-browser — Crash-Isolated Default Browser Dispatcher (openAW Native Chromium + Chuzz + Legacy Opt-In).
 
-Default posture (persisted in ~/.config/awnix/browser.json):
-  - default:       "aitherbrowser" (native Electron AitherBrowser inside AitherDesk :47931)
+Default posture (persisted in ~/.config/awnix/browser.json, schema v2):
+  - default:       "openaw"        (crash-isolated native Chromium Wayland defaulting to https://www.openaw.org/
+                                    with pre-loaded awcopilot extension if present, decoupled from aither-desktop.service)
+  - home_url:      "https://www.openaw.org/"
   - agent_engine:  "obscura"       (stealth browser daemon :3000 bridged into awdesk :47931/obscura/*)
   - secondary:     "chuzz"         (native Rust Chuzz browser ~/.local/bin/chuzz-gui)
 
 Usage:
-  awnix-open-browser                         # Focus or launch default browser (AitherBrowser)
-  awnix-open-browser <url>                   # Open URL in AitherBrowser owner tab (or active default)
-  awnix-open-browser --new-tab [url]         # Open a new tab
-  awnix-open-browser --new-window [url]      # Open a new window
-  awnix-open-browser --incognito [url]       # Open a private/incognito tab
-  awnix-open-browser --aitherbrowser [url]   # Force AitherBrowser inside awdesk
-  awnix-open-browser --chuzz [url]           # Force native Rust Chuzz browser
-  awnix-open-browser --chromium [url]        # Force legacy Chromium Wayland browser
-  awnix-open-browser --set-default <engine>  # Persist default: aitherbrowser | chuzz | chromium
-  awnix-open-browser --status                # Print JSON status (default, Obscura, Chuzz)
+  awnix-open-browser                              # Focus or launch crash-isolated openAW Chromium browser
+  awnix-open-browser <url>                        # Open URL in crash-isolated Chromium browser
+  awnix-open-browser --new-tab [url]              # Open a new tab (defaults to https://www.openaw.org/)
+  awnix-open-browser --new-window [url]           # Open a new window (defaults to https://www.openaw.org/)
+  awnix-open-browser --incognito [url]            # Open a private/incognito window
+  awnix-open-browser --openaw [url]               # Explicit crash-isolated openAW Chromium browser
+  awnix-open-browser --chromium [url]             # Explicit crash-isolated Chromium Wayland browser
+  awnix-open-browser --chuzz [url]                # Force native Rust Chuzz browser
+  awnix-open-browser --legacy-aitherbrowser [url] # Explicit opt-in legacy Electron AitherBrowser in awdesk (:47931)
+  awnix-open-browser --set-default <engine>       # Persist default: openaw | chromium | chuzz | legacy-aitherbrowser
+  awnix-open-browser --status                     # Print JSON status (default, home_url, awcopilot_ext, Obscura, Chuzz)
 """
 from __future__ import annotations
 
@@ -39,32 +42,66 @@ try:
 except Exception:
     _awnix_wm = None
 
+DEFAULT_BROWSER_HOME_URL = "https://www.openaw.org/"
+BROWSER_CONFIG_SCHEMA = 2
+VALID_BROWSER_DEFAULTS = ("openaw", "chromium", "chuzz", "legacy-aitherbrowser")
 NORMAL_BROWSER_CLASSES = {"chromium-browser", "chromium", "google-chrome"}
 CHUZZ_BROWSER_NAMES = {"chuzz", "chuzz-gui"}
 AITHER_BROWSER_NAMES = {"aitherbrowser", "aither-browser", "awdesk", "desk"}
+LEGACY_AITHER_BROWSER_NAMES = {"legacy-aitherbrowser", "legacy_aitherbrowser", "aitherbrowser-legacy"}
 CHROMIUM_ONLY_ARGS = {"--new-window", "--new-tab", "--incognito", "chrome://newtab"}
 BROWSER_CFG_PATH = Path.home() / ".config/awnix/browser.json"
 AWDESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}"
 
 
-def read_browser_config(cfg_path: Optional[Path] = None) -> Dict[str, Any]:
-    """Load ~/.config/awnix/browser.json with sovereign AitherBrowser + Obscura + Chuzz defaults."""
+def read_browser_config(cfg_path: Optional[Path] = None, *, migrate: bool = True) -> Dict[str, Any]:
+    """Load ~/.config/awnix/browser.json with crash-isolated openAW Chromium defaults.
+
+    Performs a one-time schema v1 -> v2 migration that moves retiring ``default: "aitherbrowser"``
+    onto crash-isolated ``"openaw"`` (https://www.openaw.org/) without overwriting explicit later
+    user opt-ins (``chuzz``, ``chromium``, or ``legacy-aitherbrowser``).
+    """
     defaults: Dict[str, Any] = {
-        "default": "aitherbrowser",
+        "schema": BROWSER_CONFIG_SCHEMA,
+        "default": "openaw",
+        "home_url": DEFAULT_BROWSER_HOME_URL,
         "agent_engine": "obscura",
         "secondary": "chuzz",
         "obscura_url": os.environ.get("AWDESK_OBSCURA_URL", "http://127.0.0.1:3000"),
     }
     p = cfg_path if cfg_path is not None else BROWSER_CFG_PATH
-    if p.is_file():
+    had_file = p.is_file()
+    raw: Dict[str, Any] = {}
+    if had_file:
         try:
-            raw = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                defaults.update(raw)
+            parsed = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                raw = parsed
+                defaults.update(parsed)
         except Exception:
+            raw = {}
+
+    raw_schema = int(raw.get("schema") or 1) if raw else BROWSER_CONFIG_SCHEMA
+    raw_default = str(defaults.get("default") or "").strip().lower()
+    migrated = False
+    if raw_schema < BROWSER_CONFIG_SCHEMA:
+        if raw_default in ("", "aitherbrowser", "aither-browser"):
+            defaults["default"] = "openaw"
+        defaults["schema"] = BROWSER_CONFIG_SCHEMA
+        defaults.setdefault("home_url", DEFAULT_BROWSER_HOME_URL)
+        migrated = True
+
+    if str(defaults.get("default") or "").strip().lower() not in VALID_BROWSER_DEFAULTS:
+        defaults["default"] = "openaw"
+    if not str(defaults.get("home_url") or "").strip():
+        defaults["home_url"] = DEFAULT_BROWSER_HOME_URL
+    defaults["schema"] = BROWSER_CONFIG_SCHEMA
+
+    if migrate and had_file and migrated:
+        try:
+            save_browser_config(defaults, cfg_path=p)
+        except OSError:
             pass
-    if str(defaults.get("default") or "").lower() not in ("aitherbrowser", "chuzz", "chromium"):
-        defaults["default"] = "aitherbrowser"
     return defaults
 
 
@@ -213,26 +250,33 @@ def build_focus_batch_cmds(
     return cmds
 
 
-def _browser_bin(env: Optional[Dict[str, str]] = None, cfg_path: Optional[Path] = None) -> str:
-    e = env if env is not None else os.environ
-    explicit = str(e.get("AWNIX_BROWSER") or "").strip()
-    if explicit and Path(explicit).name not in ("awnix-browser", "awnix-open-browser"):
-        if explicit.lower() in AITHER_BROWSER_NAMES:
-            return "aitherbrowser"
-        if shutil.which(explicit) or Path(explicit).is_file():
-            return explicit
-    cfg = read_browser_config(cfg_path=cfg_path)
-    default_eng = str(cfg.get("default") or "aitherbrowser").strip().lower()
-    if default_eng == "aitherbrowser":
-        return "aitherbrowser"
-    if default_eng == "chuzz":
-        chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
-        if Path(chuzz).is_file():
-            return chuzz
+def _resolve_chromium_bin() -> str:
     for b in ("chromium-browser", "chromium", "google-chrome"):
         if shutil.which(b):
             return b
     return "chromium-browser"
+
+
+def _browser_bin(env: Optional[Dict[str, str]] = None, cfg_path: Optional[Path] = None) -> str:
+    e = env if env is not None else os.environ
+    explicit = str(e.get("AWNIX_BROWSER") or "").strip()
+    if explicit and Path(explicit).name not in ("awnix-browser", "awnix-open-browser"):
+        exp_l = explicit.lower()
+        if exp_l in LEGACY_AITHER_BROWSER_NAMES:
+            return "legacy-aitherbrowser"
+        if exp_l in ("openaw", "chromium") or exp_l in AITHER_BROWSER_NAMES:
+            return _resolve_chromium_bin()
+        if shutil.which(explicit) or Path(explicit).is_file():
+            return explicit
+    cfg = read_browser_config(cfg_path=cfg_path)
+    default_eng = str(cfg.get("default") or "openaw").strip().lower()
+    if default_eng in LEGACY_AITHER_BROWSER_NAMES:
+        return "legacy-aitherbrowser"
+    if default_eng == "chuzz":
+        chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
+        if Path(chuzz).is_file():
+            return chuzz
+    return _resolve_chromium_bin()
 
 
 def _resolve_awcopilot_ext_dir(
@@ -269,15 +313,16 @@ def build_browser_launch_cmd(
     profile: str = "Default",
     home: Optional[Path] = None,
     env: Optional[Dict[str, str]] = None,
+    home_url: Optional[str] = None,
 ) -> List[str]:
-    """Build browser launch command (AitherBrowser via awdesk, Chuzz, or legacy Chromium Wayland).
+    """Build browser launch command (crash-isolated openAW Chromium, Chuzz, or explicit legacy AitherBrowser).
 
     Never spawns bare unconfigured Chromium or triggers the 'Who's using Chromium?' profile picker.
     """
     bin_name = exe or _browser_bin(env=env)
     args = list(extra_args or [])
     base = Path(bin_name).name.lower()
-    if base in AITHER_BROWSER_NAMES:
+    if base in LEGACY_AITHER_BROWSER_NAMES:
         awdesk_bin = str((home or Path.home()) / ".local/bin/awdesk")
         if not Path(awdesk_bin).is_file():
             awdesk_bin = shutil.which("awdesk") or "awdesk"
@@ -292,6 +337,9 @@ def build_browser_launch_cmd(
             elif a:
                 cmd.append(a)
         return cmd
+    if base in AITHER_BROWSER_NAMES or base == "openaw":
+        bin_name = _resolve_chromium_bin()
+        base = Path(bin_name).name.lower()
     if base not in NORMAL_BROWSER_CLASSES:
         filtered = [a for a in args if a not in CHROMIUM_ONLY_ARGS]
         return [bin_name, *filtered]
@@ -311,6 +359,8 @@ def build_browser_launch_cmd(
     if resolved_ext is not None:
         cmd.append(f"--load-extension={resolved_ext}")
     cmd.extend(args)
+    if home_url and not any(a and not a.startswith("-") for a in args):
+        cmd.append(home_url)
     return cmd
 
 
@@ -499,6 +549,8 @@ def _focus_window(existing: Dict[str, Any]) -> None:
 
 
 def _self_test() -> int:
+    import tempfile
+
     assert _awnix_wm is not None, "awnix_wm kernel must be importable"
     win_reg = {"address": "0xabc", "class": "chromium-browser", "floating": True, "workspace": {"id": 2, "name": "2"}}
     win_sp = {"address": "0xdef", "class": "chromium-browser", "floating": True, "workspace": {"id": -66, "name": "special:hotbar"}}
@@ -512,7 +564,21 @@ def _self_test() -> int:
     desk_br = {"address": "0x2", "class": "Desk", "title": "Aither Browser", "size": [1200, 800], "mapped": True}
     found = find_aitherbrowser_window([desk_orb, desk_br])
     assert found is not None and found["address"] == "0x2"
-    print("awnix-open-browser --self-test: PASS (awnix_wm kernel, special-ws no-settiled guard, browser classifier verified)")
+
+    with tempfile.TemporaryDirectory(prefix="awnix-open-browser-st-") as td:
+        p = Path(td) / "browser.json"
+        cfg0 = read_browser_config(cfg_path=p)
+        assert cfg0["default"] == "openaw" and cfg0["home_url"] == DEFAULT_BROWSER_HOME_URL
+        p.write_text(json.dumps({"default": "aitherbrowser", "secondary": "chuzz"}), encoding="utf-8")
+        cfg_mig = read_browser_config(cfg_path=p)
+        assert cfg_mig["default"] == "openaw" and cfg_mig["schema"] == BROWSER_CONFIG_SCHEMA
+        cmd_def = build_browser_launch_cmd(["--new-window"], exe="openaw", home=Path(td), env={}, home_url=DEFAULT_BROWSER_HOME_URL)
+        assert Path(cmd_def[0]).name in NORMAL_BROWSER_CLASSES
+        assert DEFAULT_BROWSER_HOME_URL in cmd_def
+        cmd_leg = build_browser_launch_cmd(["https://aitherium.com"], exe="legacy-aitherbrowser", home=Path(td), env={})
+        assert cmd_leg[1:3] == ["browser", "https://aitherium.com"]
+
+    print("awnix-open-browser --self-test: PASS (crash-isolated openAW Chromium default, schema v2 migration, awnix_wm guard verified)")
     return 0
 
 
@@ -528,32 +594,44 @@ def main(argv: List[str]) -> int:
         except Exception:
             pass
         chuzz = shutil.which("chuzz-gui") or (str(Path.home() / ".local/bin/chuzz-gui") if (Path.home() / ".local/bin/chuzz-gui").is_file() else "")
-        print(json.dumps({**cfg, "chuzz_bin": chuzz, "obscura": obs}, indent=2))
+        ext_dir = _resolve_awcopilot_ext_dir()
+        print(
+            json.dumps(
+                {
+                    **cfg,
+                    "chromium_bin": _resolve_chromium_bin(),
+                    "awcopilot_ext": str(ext_dir) if ext_dir else "",
+                    "chuzz_bin": chuzz,
+                    "obscura": obs,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     if "--set-default" in argv:
         idx = argv.index("--set-default")
         val = argv[idx + 1].strip().lower() if idx + 1 < len(argv) else ""
-        if val not in ("aitherbrowser", "chuzz", "chromium"):
-            sys.stderr.write("Usage: awnix-open-browser --set-default <aitherbrowser|chuzz|chromium>\n")
+        if val not in VALID_BROWSER_DEFAULTS:
+            sys.stderr.write("Usage: awnix-open-browser --set-default <openaw|chromium|chuzz|legacy-aitherbrowser>\n")
             return 2
         cfg = read_browser_config()
+        cfg["schema"] = BROWSER_CONFIG_SCHEMA
         cfg["default"] = val
         save_browser_config(cfg)
         print(json.dumps(cfg, indent=2))
         return 0
 
+    cfg = read_browser_config()
+    home_url = str(cfg.get("home_url") or DEFAULT_BROWSER_HOME_URL).strip() or DEFAULT_BROWSER_HOME_URL
+
     forced_exe: Optional[str] = None
-    if "--aitherbrowser" in argv:
-        forced_exe = "aitherbrowser"
+    if "--legacy-aitherbrowser" in argv:
+        forced_exe = "legacy-aitherbrowser"
     elif "--chuzz" in argv:
         forced_exe = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
-    elif "--chromium" in argv:
-        for b in ("chromium-browser", "chromium", "google-chrome"):
-            if shutil.which(b):
-                forced_exe = b
-                break
-        forced_exe = forced_exe or "chromium-browser"
+    elif "--openaw" in argv or "--chromium" in argv or "--aitherbrowser" in argv:
+        forced_exe = _resolve_chromium_bin()
 
     exe = forced_exe or _browser_bin()
     urls = [a for a in argv[1:] if a and not a.startswith("-")]
@@ -561,7 +639,7 @@ def main(argv: List[str]) -> int:
     want_incognito = "--incognito" in argv or "--private" in argv
     want_new_tab = "--new-tab" in argv
 
-    if Path(exe).name.lower() in AITHER_BROWSER_NAMES:
+    if Path(exe).name.lower() in LEGACY_AITHER_BROWSER_NAMES:
         dismiss_active_special_workspace()
         if not urls and not want_new_tab and not want_incognito and not want_new_window:
             clients = _hypr_json(["clients"]) or []
@@ -571,8 +649,8 @@ def main(argv: List[str]) -> int:
                 return 0
         if _open_in_aitherbrowser(urls, new_tab=want_new_tab, private=want_incognito):
             return 0
-        # Explicit --aitherbrowser MUST NEVER silently spawn standalone Chuzz or bare Chromium.
-        if forced_exe == "aitherbrowser":
+        # Explicit --legacy-aitherbrowser MUST NEVER silently spawn standalone Chuzz or Chromium.
+        if forced_exe == "legacy-aitherbrowser":
             if shutil.which("notify-send"):
                 try:
                     subprocess.Popen(
@@ -582,23 +660,22 @@ def main(argv: List[str]) -> int:
                             "AitherBrowser",
                             "-t",
                             "4000",
-                            "AitherBrowser unavailable",
-                            "Could not reach AitherDesk (:47931). Start awdesk --background.",
+                            "Legacy AitherBrowser unavailable",
+                            "Could not reach AitherDesk (:47931). Start awdesk --background or use openAW browser.",
                         ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
                 except Exception:
                     pass
-            sys.stderr.write("awnix-open-browser: AitherBrowser inside AitherDesk (:47931) unavailable\n")
+            sys.stderr.write("awnix-open-browser: legacy AitherBrowser inside AitherDesk (:47931) unavailable\n")
             return 1
-        # Fallback only when implicit default and awdesk bridge binary is absent: Chuzz -> Chromium
-        chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
-        exe = chuzz if Path(chuzz).is_file() else (shutil.which("chromium-browser") or "chromium-browser")
+        # Fallback if legacy default is configured but awdesk bridge is absent: crash-isolated Chromium
+        exe = _resolve_chromium_bin()
 
     if want_new_window:
         dismiss_active_special_workspace()
-        _spawn(build_browser_launch_cmd(["--new-window", *urls], exe=exe))
+        _spawn(build_browser_launch_cmd(["--new-window", *urls], exe=exe, home_url=home_url))
         return 0
     if want_incognito:
         dismiss_active_special_workspace()
@@ -606,7 +683,7 @@ def main(argv: List[str]) -> int:
         return 0
     if want_new_tab:
         dismiss_active_special_workspace()
-        tab_args = ["--new-tab", *(urls or ["chrome://newtab"])]
+        tab_args = ["--new-tab", *(urls or [home_url])]
         _spawn(build_browser_launch_cmd(tab_args, exe=exe))
         return 0
     if urls:
@@ -621,7 +698,7 @@ def main(argv: List[str]) -> int:
         return 0
 
     dismiss_active_special_workspace()
-    _spawn(build_browser_launch_cmd(["--new-window"], exe=exe))
+    _spawn(build_browser_launch_cmd(["--new-window"], exe=exe, home_url=home_url))
     return 0
 
 
