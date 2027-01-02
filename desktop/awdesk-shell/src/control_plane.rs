@@ -225,6 +225,12 @@ const CANONICAL_COMMANDS: &[CommandSpec] = &[
         description: "Open a human-profile tab in AitherBrowser",
     },
     CommandSpec {
+        id: "browser.open_ui_app",
+        label: "Open Universal UI Host App",
+        category: "browser",
+        description: "Open an A2UI / MCP App / awkit GenUI surface in AitherBrowser",
+    },
+    CommandSpec {
         id: "browser.agent-open",
         label: "Open Agent Browser Tab",
         category: "browser",
@@ -531,6 +537,59 @@ pub fn handle_command_run(
                 "ok": true,
                 "id": cmd,
                 "queued": true,
+                "profile": profile,
+                "url": url,
+            })
+        }
+        "browser.open_ui_app" => {
+            let raw_id = arg
+                .as_str()
+                .or_else(|| arg.get("id").and_then(|x| x.as_str()))
+                .or_else(|| arg.get("surfaceId").and_then(|x| x.as_str()))
+                .or_else(|| arg.get("surface_id").and_then(|x| x.as_str()))
+                .or_else(|| body.get("surfaceId").and_then(|x| x.as_str()))
+                .or_else(|| body.get("surface_id").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .trim();
+            let clean_id = if raw_id.is_empty() {
+                String::new()
+            } else {
+                match crate::ui_host::sanitize_surface_id(raw_id) {
+                    Some(s) => s,
+                    None => {
+                        return json!({
+                            "ok": false,
+                            "error": "invalid_surface_id",
+                            "id": cmd,
+                        });
+                    }
+                }
+            };
+            let url = if clean_id.is_empty() {
+                "aither://ui-host".to_string()
+            } else {
+                format!("aither://ui-host?id={clean_id}")
+            };
+            let profile = sanitize_browser_profile(
+                arg.get("profile")
+                    .or_else(|| body.get("profile"))
+                    .and_then(|x| x.as_str()),
+                "human",
+            );
+            cp.enqueue_cmd(
+                "browser.open_ui_app",
+                json!({
+                    "id": clean_id,
+                    "surfaceId": clean_id,
+                    "profile": profile,
+                    "url": url,
+                }),
+            );
+            json!({
+                "ok": true,
+                "id": cmd,
+                "queued": true,
+                "surfaceId": clean_id,
                 "profile": profile,
                 "url": url,
             })

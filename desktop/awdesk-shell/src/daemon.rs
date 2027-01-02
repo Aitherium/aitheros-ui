@@ -13,6 +13,7 @@ use crate::browser_extensions;
 use crate::browser_parity;
 use crate::command_center;
 use crate::control_plane::{self, ControlPlaneState};
+use crate::ui_host;
 use crate::win32_ops;
 use crate::workspace_tools;
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,7 @@ pub struct AwdeskDaemonHandle {
     pub page_context: browser_parity::SharedPageContext,
     pub recorder: workspace_tools::RecorderState,
     pub latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>>,
+    pub ui_host: ui_host::UiHostState,
 }
 
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
@@ -3106,6 +3108,11 @@ fn is_sensitive_local_route(path: &str) -> bool {
         || path == "/api/awconnect/local-session"
         || path == "/api/debug/webview-metrics"
         || path == "/api/mc/exec"
+        || path == "/api/ui/surfaces"
+        || path.starts_with("/api/ui/surfaces/")
+        || path == "/api/ag-ui/action"
+        || path == "/api/ag-ui/actions"
+        || path == "/api/ag-ui/stream"
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -3462,6 +3469,7 @@ pub fn start_awdesk_daemon(
     let recorder = workspace_tools::new_recorder_state();
     let latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
     let webview_metrics: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let ui_host = ui_host::UiHostState::new();
     let browser_only = Arc::new(AtomicBool::new(false));
 
     control_plane.push_event(
@@ -3489,6 +3497,7 @@ pub fn start_awdesk_daemon(
         recorder: recorder.clone(),
         latest_voice_audio: latest_voice_audio.clone(),
         webview_metrics: webview_metrics.clone(),
+        ui_host: ui_host.clone(),
     });
 
     let (fast_tx, fast_rx) = mpsc::channel::<tiny_http::Request>();
@@ -3530,6 +3539,7 @@ pub fn start_awdesk_daemon(
     }
 
     let cp_accept = control_plane.clone();
+    let ui_host_accept = ui_host.clone();
     thread::spawn(move || {
         for req in server.incoming_requests() {
             let method = req.method().clone();
@@ -3557,6 +3567,78 @@ pub fn start_awdesk_daemon(
                         Header::from_bytes("Connection", "keep-alive").unwrap(),
                         Header::from_bytes("Access-Control-Allow-Origin", "*").unwrap(),
                     ];
+                    let resp = Response::new(StatusCode(200), headers, reader, None, None);
+                    let _ = req.respond(resp);
+                });
+                continue;
+            }
+
+            // Dedicated AG-UI v1 SSE stream (`GET /api/ag-ui/stream`) with strict loopback Origin enforcement.
+            if method == Method::Get && path_only == "/api/ag-ui/stream" {
+                let req_origin = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Origin"))
+                    .map(|h| h.value.as_str().trim().to_string());
+                if let Some(ref orig) = req_origin {
+                    if !is_loopback_origin(orig) {
+                        let _ = req.respond(json_resp_private(
+                            403,
+                            &json!({ "ok": false, "error": "cross_origin_forbidden" }),
+                            None,
+                        ));
+                        continue;
+                    }
+                }
+                let header_last_id = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("Last-Event-ID"))
+                    .and_then(|h| h.value.as_str().trim().parse::<u64>().ok());
+                let query_since = command_center::extract_query_param(&raw_url, "since")
+                    .parse::<u64>()
+                    .ok();
+                let last_id = query_since.or(header_last_id).unwrap_or(0);
+                let raw_sid = {
+                    let s1 = command_center::extract_query_param(&raw_url, "surface_id");
+                    if !s1.is_empty() {
+                        s1
+                    } else {
+                        command_center::extract_query_param(&raw_url, "id")
+                    }
+                };
+                let surface_id = if raw_sid.is_empty() {
+                    None
+                } else {
+                    match ui_host::sanitize_surface_id(&raw_sid) {
+                        Some(clean) => Some(clean),
+                        None => {
+                            let _ = req.respond(json_resp_private(
+                                400,
+                                &json!({ "ok": false, "error": "invalid_surface_id" }),
+                                req_origin.as_deref(),
+                            ));
+                            continue;
+                        }
+                    }
+                };
+                let oneshot = raw_url.contains("oneshot=1");
+                let host_sse = ui_host_accept.clone();
+                let valid_origin = req_origin.filter(|o| is_loopback_origin(o));
+                thread::spawn(move || {
+                    let reader = ui_host::AgUiSseReader::new(host_sse, surface_id, last_id, oneshot);
+                    let mut headers = vec![
+                        Header::from_bytes("Content-Type", "text/event-stream; charset=utf-8").unwrap(),
+                        Header::from_bytes("Cache-Control", "no-cache").unwrap(),
+                        Header::from_bytes("Connection", "keep-alive").unwrap(),
+                        Header::from_bytes("X-Accel-Buffering", "no").unwrap(),
+                        Header::from_bytes("Vary", "Origin").unwrap(),
+                    ];
+                    if let Some(orig) = valid_origin {
+                        if let Ok(h) = Header::from_bytes("Access-Control-Allow-Origin", orig.as_bytes()) {
+                            headers.push(h);
+                        }
+                    }
                     let resp = Response::new(StatusCode(200), headers, reader, None, None);
                     let _ = req.respond(resp);
                 });
@@ -3599,6 +3681,7 @@ pub fn start_awdesk_daemon(
         page_context,
         recorder,
         latest_voice_audio,
+        ui_host,
     })
 }
 
@@ -3617,10 +3700,20 @@ struct DaemonCtx {
     recorder: workspace_tools::RecorderState,
     latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>>,
     webview_metrics: Arc<Mutex<BTreeMap<String, Value>>>,
+    ui_host: ui_host::UiHostState,
 }
 
 fn is_fast_lane_route(method: &Method, path_only: &str) -> bool {
     if *method == Method::Options {
+        return true;
+    }
+    if path_only == "/aither-page/ui-host"
+        || path_only == "/api/ag-ui/capabilities"
+        || path_only == "/api/ag-ui/action"
+        || path_only == "/api/ag-ui/actions"
+        || path_only == "/api/ui/surfaces"
+        || path_only.starts_with("/api/ui/surfaces/")
+    {
         return true;
     }
     matches!(
@@ -5111,9 +5204,109 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                 (Method::Get, "/aither-page/passwords") => {
                     html_resp(browser_extensions::render_passwords_page(port))
                 }
+                (Method::Get, "/aither-page/ui-host") => {
+                    let raw_id = command_center::extract_query_param(&raw_url, "id");
+                    let clean_id = ui_host::sanitize_surface_id(&raw_id).unwrap_or_default();
+                    html_resp(ui_host::render_ui_host_page(port, &clean_id))
+                }
                 (Method::Get, p) if p.starts_with("/aither-page/") => {
                     let sec = p.trim_start_matches("/aither-page/");
                     html_resp(browser_engines::render_internal_page(sec, port))
+                }
+                (Method::Get, "/api/ag-ui/capabilities") => {
+                    json_resp(200, &ui_host::capabilities_json())
+                }
+                (Method::Get, "/api/ui/surfaces") | (Method::Get, "/api/ui/surfaces/") => {
+                    priv_json(200, &json!({
+                        "ok": true,
+                        "surfaces": ctx.ui_host.list_surfaces(),
+                    }))
+                }
+                (Method::Post, "/api/ui/surfaces") | (Method::Post, "/api/ui/surfaces/") => {
+                    let body = read_body_json(&mut req);
+                    let open_tab = body
+                        .get("open_tab")
+                        .or_else(|| body.get("openTab"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    match ctx.ui_host.upsert_surface(&body) {
+                        Ok(surf) => {
+                            let host_url = format!("http://127.0.0.1:{port}/aither-page/ui-host?id={}", surf.id);
+                            let mut opened_cmd = Value::Null;
+                            if open_tab {
+                                opened_cmd = control_plane::handle_command_run(
+                                    cp_clone,
+                                    browser_clone,
+                                    &json!({
+                                        "id": "browser.open_ui_app",
+                                        "arg": { "id": surf.id },
+                                    }),
+                                );
+                            }
+                            priv_json(200, &json!({
+                                "ok": true,
+                                "surface": surf,
+                                "url": host_url,
+                                "openedTab": open_tab,
+                                "command": opened_cmd,
+                            }))
+                        }
+                        Err(msg) => priv_json(400, &json!({ "ok": false, "error": msg })),
+                    }
+                }
+                (Method::Post, p) if p.starts_with("/api/ui/surfaces/") && p.ends_with("/patch") => {
+                    let id = p
+                        .strip_prefix("/api/ui/surfaces/")
+                        .and_then(|rest| rest.strip_suffix("/patch"))
+                        .unwrap_or("");
+                    let body = read_body_json(&mut req);
+                    let ops_opt = body
+                        .as_array()
+                        .or_else(|| body.get("ops").and_then(|v| v.as_array()))
+                        .or_else(|| body.get("patch").and_then(|v| v.as_array()))
+                        .or_else(|| body.get("delta").and_then(|v| v.as_array()));
+                    match ops_opt {
+                        Some(ops) => match ctx.ui_host.patch_surface(id, ops) {
+                            Ok(surf) => priv_json(200, &json!({
+                                "ok": true,
+                                "surface": surf,
+                                "delta": ops,
+                            })),
+                            Err((code, msg)) => priv_json(code, &json!({ "ok": false, "error": msg })),
+                        },
+                        None => priv_json(400, &json!({
+                            "ok": false,
+                            "error": "patch body must be a JSON array or object containing ops/patch/delta array",
+                        })),
+                    }
+                }
+                (Method::Get, p) if p.starts_with("/api/ui/surfaces/") => {
+                    let id = p.trim_start_matches("/api/ui/surfaces/").trim_matches('/');
+                    match ctx.ui_host.get_surface(id) {
+                        Some(surf) => priv_json(200, &json!({ "ok": true, "surface": surf })),
+                        None => priv_json(404, &json!({ "ok": false, "error": "surface_not_found" })),
+                    }
+                }
+                (Method::Post, "/api/ag-ui/action") => {
+                    let body = read_body_json(&mut req);
+                    match ctx.ui_host.record_action(&body) {
+                        Ok(action) => {
+                            cp_clone.push_event("ag_ui_action", action.clone());
+                            priv_json(200, &json!({ "ok": true, "action": action }))
+                        }
+                        Err(msg) => priv_json(400, &json!({ "ok": false, "error": msg })),
+                    }
+                }
+                (Method::Get, "/api/ag-ui/actions") => {
+                    let sid = command_center::extract_query_param(&raw_url, "surface_id");
+                    let sid_opt = if sid.is_empty() { None } else { Some(sid.as_str()) };
+                    let since = command_center::extract_query_param(&raw_url, "since")
+                        .parse::<u64>()
+                        .unwrap_or(0);
+                    priv_json(200, &json!({
+                        "ok": true,
+                        "actions": ctx.ui_host.list_actions(sid_opt, since),
+                    }))
                 }
                 (Method::Get, "/api/awconnect/status") | (Method::Get, "/api/awcopilot/status") => {
                     let mut st = browser_extensions::awconnect_status();
@@ -6143,7 +6336,7 @@ mod tests {
         assert_eq!(h0["ok"], true);
         assert_eq!(h0["service"], "awdesk-shell");
         assert_eq!(h0["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(h0["version"], "0.8.4");
+        assert_eq!(h0["version"], "0.8.5");
         assert_eq!(h0["browserOnly"], false);
 
         handle.browser_only.store(true, Ordering::Relaxed);
@@ -6153,7 +6346,7 @@ mod tests {
             .into_json()
             .unwrap();
         assert_eq!(h1["browserOnly"], true);
-        assert_eq!(h1["version"], "0.8.4");
+        assert_eq!(h1["version"], "0.8.5");
     }
 
     #[test]
@@ -6280,5 +6473,196 @@ mod tests {
         // Windows normal desktop shell preserves global hotkeys
         assert!(should_enable_global_hotkeys(false, None, None, false, true));
         assert!(should_enable_global_hotkeys(false, None, None, false, false));
+    }
+
+    #[test]
+    fn wave4_ui_host_endpoints_sse_patch_actions_and_open_ui_app_command() {
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        // 1. Capabilities discovery advertises A2UI v0.9, SEP-1865 MCP Apps, awkit GenUI, AG-UI v1 SSE
+        let caps: Value = ureq::get(&format!("{base}/api/ag-ui/capabilities"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(caps["ok"], true);
+        assert_eq!(caps["version"], "0.8.5");
+        assert_eq!(caps["protocols"]["a2ui"]["version"], "0.9");
+        assert_eq!(caps["protocols"]["mcpApps"]["spec"], "SEP-1865");
+        assert_eq!(caps["protocols"]["mcpApps"]["allowSameOrigin"], false);
+        assert_eq!(caps["protocols"]["awkit"]["supported"], true);
+        assert_eq!(caps["protocols"]["agUi"]["patchStandard"], "RFC-6902");
+
+        // 2. Register an A2UI surface with open_tab=true and verify command queued
+        let created: Value = ureq::post(&format!("{base}/api/ui/surfaces"))
+            .set("Origin", &base)
+            .send_json(json!({
+                "id": "fleet-check",
+                "title": "Fleet Readiness",
+                "protocol": "a2ui",
+                "open_tab": true,
+                "state": { "status": "warming", "nodes": ["awnix0"] },
+                "payload": {
+                    "messages": [
+                        { "createSurface": { "surfaceId": "fleet-check", "root": "root" } },
+                        { "updateComponents": { "components": [
+                            { "id": "root", "component": "Column", "children": ["h1", "t1"] },
+                            { "id": "h1", "component": "Text", "text": "Fleet Readiness", "usageHint": "h2" },
+                            { "id": "t1", "component": "TextField", "label": "Status", "value": { "path": "/status" } }
+                        ] } }
+                    ]
+                }
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["openedTab"], true);
+        assert_eq!(created["surface"]["id"], "fleet-check");
+        assert_eq!(created["surface"]["protocol"], "a2ui");
+        assert_eq!(created["surface"]["revision"], 1);
+        assert_eq!(
+            created["url"],
+            format!("http://127.0.0.1:{}/aither-page/ui-host?id=fleet-check", handle.port)
+        );
+        let queued_from_create = handle.control_plane.drain_cmds();
+        assert!(queued_from_create.iter().any(|c| {
+            c["cmd"] == "browser.open_ui_app"
+                && c["arg"]["url"] == "aither://ui-host?id=fleet-check"
+        }));
+
+        // 3. List & Get surface
+        let list_r: Value = ureq::get(&format!("{base}/api/ui/surfaces"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(list_r["ok"], true);
+        assert_eq!(list_r["surfaces"].as_array().unwrap().len(), 1);
+        let get_r: Value = ureq::get(&format!("{base}/api/ui/surfaces/fleet-check"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(get_r["surface"]["state"]["status"], "warming");
+
+        // 4. Patch surface state via RFC 6902 JSON Patch
+        let patch_r: Value = ureq::post(&format!("{base}/api/ui/surfaces/fleet-check/patch"))
+            .send_json(json!({
+                "ops": [
+                    { "op": "replace", "path": "/status", "value": "ready" },
+                    { "op": "add", "path": "/nodes/-", "value": "dgx-spark" }
+                ]
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(patch_r["ok"], true);
+        assert_eq!(patch_r["surface"]["revision"], 2);
+        assert_eq!(patch_r["surface"]["state"]["status"], "ready");
+        assert_eq!(patch_r["surface"]["state"]["nodes"][1], "dgx-spark");
+
+        // 5. Post user action + statePatch and verify action ring & state update
+        let act_r: Value = ureq::post(&format!("{base}/api/ag-ui/action"))
+            .send_json(json!({
+                "surfaceId": "fleet-check",
+                "action": "approve",
+                "payload": { "confirmed": true },
+                "statePatch": [
+                    { "op": "add", "path": "/approved", "value": true }
+                ]
+            }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(act_r["ok"], true);
+        assert_eq!(act_r["action"]["action"], "approve");
+        let actions_r: Value = ureq::get(&format!("{base}/api/ag-ui/actions?surface_id=fleet-check"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(actions_r["actions"].as_array().unwrap().len(), 1);
+        let after_act: Value = ureq::get(&format!("{base}/api/ui/surfaces/fleet-check"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(after_act["surface"]["state"]["approved"], true);
+
+        // 6. AG-UI v1 SSE stream (oneshot=1) delivers RUN_STARTED, STATE_SNAPSHOT, CUSTOM, RUN_FINISHED
+        let sse_resp = ureq::get(&format!("{base}/api/ag-ui/stream?surface_id=fleet-check&oneshot=1"))
+            .set("Origin", &base)
+            .call()
+            .unwrap();
+        assert_eq!(sse_resp.status(), 200);
+        assert!(sse_resp
+            .header("Content-Type")
+            .unwrap_or("")
+            .contains("text/event-stream"));
+        assert_eq!(sse_resp.header("Access-Control-Allow-Origin"), Some(base.as_str()));
+        let sse_body = sse_resp.into_string().unwrap();
+        assert!(sse_body.contains("\"type\":\"RUN_STARTED\""), "missing RUN_STARTED: {sse_body}");
+        assert!(sse_body.contains("\"type\":\"STATE_SNAPSHOT\""), "missing STATE_SNAPSHOT: {sse_body}");
+        assert!(sse_body.contains("\"type\":\"CUSTOM\""), "missing CUSTOM: {sse_body}");
+        assert!(sse_body.contains("\"type\":\"RUN_FINISHED\""), "missing RUN_FINISHED: {sse_body}");
+
+        // 7. Embedded Universal UI Host page renders cleanly with strict SEP-1865 sandbox
+        let page_resp = ureq::get(&format!("{base}/aither-page/ui-host?id=fleet-check"))
+            .call()
+            .unwrap();
+        assert_eq!(page_resp.status(), 200);
+        let page_html = page_resp.into_string().unwrap();
+        assert!(page_html.contains("Content-Security-Policy"));
+        assert!(page_html.contains("allow-scripts allow-forms allow-downloads"));
+        assert!(!page_html.contains("allow-same-origin"));
+        assert!(page_html.contains("fleet-check"));
+
+        // 8. Control-plane command catalog exposes browser.open_ui_app & dispatches cleanly
+        let cmds_r: Value = ureq::get(&format!("{base}/commands"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(cmds_r["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "browser.open_ui_app"));
+        let run_r: Value = ureq::post(&format!("{base}/commands/run"))
+            .send_json(json!({ "id": "browser.open_ui_app", "arg": { "id": "mcp-widget" } }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(run_r["ok"], true);
+        assert_eq!(run_r["url"], "aither://ui-host?id=mcp-widget");
+        let drained = handle.control_plane.drain_cmds();
+        assert!(drained.iter().any(|c| {
+            c["cmd"] == "browser.open_ui_app" && c["arg"]["surfaceId"] == "mcp-widget"
+        }));
+
+        // 9. Cross-origin enforcement returns 403 on all sensitive UI Host & AG-UI endpoints
+        for (method, ep) in [
+            ("GET", "/api/ui/surfaces"),
+            ("POST", "/api/ui/surfaces"),
+            ("POST", "/api/ag-ui/action"),
+            ("GET", "/api/ag-ui/stream?oneshot=1"),
+        ] {
+            let res = if method == "POST" {
+                ureq::post(&format!("{base}{ep}"))
+                    .set("Origin", "https://evil.example")
+                    .send_json(json!({}))
+            } else {
+                ureq::get(&format!("{base}{ep}"))
+                    .set("Origin", "https://evil.example")
+                    .call()
+            };
+            match res {
+                Err(ureq::Error::Status(403, _)) => {}
+                other => panic!("expected 403 cross-origin block on {method} {ep}, got {other:?}"),
+            }
+        }
     }
 }

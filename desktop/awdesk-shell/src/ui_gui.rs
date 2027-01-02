@@ -849,6 +849,43 @@ fn run_browser_host_gui(
                                 &browser_arc,
                             );
                         }
+                        "browser.open_ui_app" => {
+                            let u_owned = arg
+                                .and_then(|a| a.get("url").and_then(|x| x.as_str()))
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| {
+                                    let raw_id = arg
+                                        .and_then(|a| {
+                                            a.as_str()
+                                                .or_else(|| a.get("id").and_then(|x| x.as_str()))
+                                                .or_else(|| a.get("surfaceId").and_then(|x| x.as_str()))
+                                                .or_else(|| a.get("surface_id").and_then(|x| x.as_str()))
+                                        })
+                                        .unwrap_or("");
+                                    if let Some(clean_id) = crate::ui_host::sanitize_surface_id(raw_id) {
+                                        format!("aither://ui-host?id={clean_id}")
+                                    } else {
+                                        "aither://ui-host".to_string()
+                                    }
+                                });
+                            let prof = arg
+                                .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
+                                .unwrap_or("human");
+                            browser_open(
+                                &mut native_browser,
+                                elwt,
+                                &proxy,
+                                port,
+                                &u_owned,
+                                prof,
+                                wa_x_phys,
+                                wa_y_phys,
+                                wa_w_phys.max(760),
+                                wa_h_phys.max(480),
+                                scale,
+                                &browser_arc,
+                            );
+                        }
                         "browser.switch" => {
                             let tid = arg
                                 .and_then(|a| {
@@ -2633,6 +2670,30 @@ pub fn run_awdesk_gui_with_options(
                             .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
                             .unwrap_or(default_prof);
                         open_browser(&mut native_browser, u, prof, left_visible);
+                    }
+                    "browser.open_ui_app" => {
+                        let u_owned = arg
+                            .and_then(|a| a.get("url").and_then(|x| x.as_str()))
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| {
+                                let raw_id = arg
+                                    .and_then(|a| {
+                                        a.as_str()
+                                            .or_else(|| a.get("id").and_then(|x| x.as_str()))
+                                            .or_else(|| a.get("surfaceId").and_then(|x| x.as_str()))
+                                            .or_else(|| a.get("surface_id").and_then(|x| x.as_str()))
+                                    })
+                                    .unwrap_or("");
+                                if let Some(clean_id) = crate::ui_host::sanitize_surface_id(raw_id) {
+                                    format!("aither://ui-host?id={clean_id}")
+                                } else {
+                                    "aither://ui-host".to_string()
+                                }
+                            });
+                        let prof = arg
+                            .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
+                            .unwrap_or("human");
+                        open_browser(&mut native_browser, &u_owned, prof, left_visible);
                     }
                     "browser.switch" => {
                         let tid = arg
