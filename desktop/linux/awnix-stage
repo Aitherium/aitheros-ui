@@ -595,6 +595,54 @@ def _is_zen_desktop() -> bool:
     return lm in ("zen", "minimal")
 
 
+def is_hearth_stage_suspended(
+    *,
+    desktop_cfg: Optional[Path] = None,
+    state_file: Optional[Path] = None,
+) -> bool:
+    """True when in non-Zen HomeOS (`hearth`) without explicit user `hearth_opt_in`."""
+    if desktop_cfg is None:
+        is_hearth = _is_hearth_ui_shell()
+        is_zen = _is_zen_desktop()
+    else:
+        raw_desk = _read_desktop_json_cached(desktop_cfg)
+        sh = str(raw_desk.get("ui_shell") or "").strip().lower()
+        lm = str(raw_desk.get("layout_mode") or "").strip().lower()
+        is_hearth = sh in ("hearth", "family", "seed", "aither-hearth")
+        is_zen = lm in ("zen", "minimal")
+    if (not is_hearth) or is_zen:
+        return False
+    raw_st = _read_json_mtime_cached(state_file) if state_file is not None else _read_layout_state_raw()
+    return not bool(raw_st.get("hearth_opt_in"))
+
+
+def effective_stage_mode(
+    *,
+    desktop_cfg: Optional[Path] = None,
+    state_file: Optional[Path] = None,
+) -> str:
+    """Live effective Stage Manager mode for the daemon & topbar.
+
+    Returns `'tile'` while suspended in non-Zen HomeOS (`hearth`) without explicit
+    `hearth_opt_in`, so `awnix-stage.service` stays alive rendering `awnix-stage-topbar`
+    (`⌂ HomeOS ▾`, Desktop pills, truthful `◫ Stage` OFF, App pills) with the Left Stage
+    Strip hidden and zero auto-parking — while preserving `layout-mode.json` for instant
+    Stage Manager resume when returning to UprizeOS / AitherOS / Zen.
+    """
+    if is_hearth_stage_suspended(desktop_cfg=desktop_cfg, state_file=state_file):
+        return "tile"
+    if state_file is not None:
+        data = _read_json_mtime_cached(state_file)
+        if data:
+            m = str(data.get("mode") or "cascade").strip().lower()
+            if m == "stage":
+                return "cascade"
+            if m in ("tile", "cascade", "zen", "activity"):
+                return m
+        return "cascade"
+    return load_layout_mode()
+
+
 STAGE_CFG_SCHEMA = 2
 _STAGE_CFG_MIGRATED_THIS_BOOT = False
 
@@ -4772,7 +4820,7 @@ def _run_daemon() -> int:
         def _render_strip(*, force: bool = False) -> bool:
             state["refresh_pending"] = False
             state["refresh_source_id"] = 0
-            mode = load_layout_mode()
+            mode = effective_stage_mode()
             cfg = load_stage_config()
             autohide = bool(cfg.get("autohide", False))
             btn_auto.set_label("Auto" if autohide else "Pin")
@@ -5391,7 +5439,7 @@ def _run_daemon() -> int:
             if not cfg["autohide"]:
                 state["peek_until"] = 0.0
             _call_sync_peek_timer()
-            _async_action(lambda: stage_workspace(state["ws_id"]) if load_layout_mode() == "cascade" else None)
+            _async_action(lambda: stage_workspace(state["ws_id"]) if effective_stage_mode() == "cascade" else None)
 
         btn_auto.connect("clicked", _toggle_autohide)
 
@@ -5421,7 +5469,7 @@ def _run_daemon() -> int:
         _thumb_timer_ref: List[Optional[threading.Timer]] = [None]
 
         def _capture_active_stage_thumbs(force: bool = False) -> None:
-            if load_layout_mode() != "cascade" and not is_unified_topbar_active():
+            if effective_stage_mode() != "cascade" and not is_unified_topbar_active():
                 return
             if not load_stage_config().get("capture_thumbnails", True):
                 return
@@ -5515,7 +5563,7 @@ def _run_daemon() -> int:
                                 _notify_waybar_strip()
                                 if line.startswith(("workspace>>", "workspacev2>>")):
                                     _schedule_active_thumb_capture(delay_s=0.65)
-                                if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
+                                if line.startswith(("workspace>>", "workspacev2>>")) and effective_stage_mode() == "cascade":
                                     def _stage_visited_ws() -> None:
                                         time.sleep(0.10)
                                         try:
@@ -5555,7 +5603,7 @@ def _run_daemon() -> int:
                                         except Exception:
                                             pass
                                     threading.Thread(target=_stage_visited_ws, daemon=True).start()
-                                if line.startswith(("closewindow>>", "movewindow>>", "movewindowv2>>")) and load_layout_mode() == "cascade":
+                                if line.startswith(("closewindow>>", "movewindow>>", "movewindowv2>>")) and effective_stage_mode() == "cascade":
                                     def _refit_when_strip_empty() -> None:
                                         time.sleep(0.14)
                                         try:
@@ -5655,7 +5703,7 @@ def _run_daemon() -> int:
                                                 except Exception:
                                                     return
                                         threading.Thread(target=_reclamp_dialog, daemon=True).start()
-                                    elif load_layout_mode() == "cascade" and (ocls.strip() or otitle.strip()) and not is_shell_ignored_class(ocls):
+                                    elif effective_stage_mode() == "cascade" and (ocls.strip() or otitle.strip()) and not is_shell_ignored_class(ocls):
                                         if load_stage_config().get("auto_park_on_open", True):
                                             def _stage_new(a: str = oaddr) -> None:
                                                 cur = None
@@ -5678,7 +5726,7 @@ def _run_daemon() -> int:
                                                 # Guard against Tauri/GTK/Electron apps that asynchronously call set_size/set_position
                                                 # right after mapping and blow past the Stage Frame or cover the Stage Strip.
                                                 time.sleep(0.45)
-                                                if load_layout_mode() == "cascade":
+                                                if effective_stage_mode() == "cascade":
                                                     cls_after = hypr_json(["clients"]) or []
                                                     cur_after = next((c for c in cls_after if str(c.get("address") or "") == a), None)
                                                     if cur_after and is_stageable_window(cur_after):
@@ -5711,7 +5759,7 @@ def _run_daemon() -> int:
                                         continue
                                 except Exception:
                                     pass
-                                mode = load_layout_mode()
+                                mode = effective_stage_mode()
                                 if mode == "tile":
                                     auto_raise_window(addr)
                                     GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
@@ -5732,7 +5780,7 @@ def _run_daemon() -> int:
         def _needs_peek_polling() -> bool:
             cfg = load_stage_config()
             return needs_peek_polling(
-                mode=load_layout_mode(),
+                mode=effective_stage_mode(),
                 autohide=bool(cfg.get("autohide", False)),
                 staged_count=int(state.get("staged_count") or 0),
                 minimized_count=int(state.get("minimized_count") or 0),
@@ -5793,7 +5841,7 @@ def _run_daemon() -> int:
 
         def _periodic_active_thumb_tick() -> bool:
             if should_run_periodic_thumb_capture(
-                mode=load_layout_mode(),
+                mode=effective_stage_mode(),
                 capture_enabled=bool(load_stage_config().get("capture_thumbnails", True)),
                 strip_visible=bool(state.get("visible")),
                 staged_count=int(state.get("staged_count") or 0),
@@ -6009,7 +6057,7 @@ def _run_daemon() -> int:
             if not addr:
                 return
             if wstate == "minimized":
-                if load_layout_mode() == "cascade":
+                if effective_stage_mode() == "cascade":
                     restore_minimized_onto_stage(addr, ws_id=wid, pair=False)
                 elif _awnix_wm is not None:
                     _awnix_wm.restore_window(
@@ -6031,7 +6079,7 @@ def _run_daemon() -> int:
                 _notify_waybar_strip()
                 return
             if wstate == "staged":
-                if load_layout_mode() == "cascade":
+                if effective_stage_mode() == "cascade":
                     stage_workspace(ws_id=wid, focus_addr=addr)
                 else:
                     hypr_batch([
@@ -6057,7 +6105,7 @@ def _run_daemon() -> int:
             if not addr:
                 return
             cur_ws_now = int((tb_state.get("model") or {}).get("active_ws_id") or state.get("ws_id") or 1)
-            if load_layout_mode() != "cascade":
+            if effective_stage_mode() != "cascade":
                 save_layout_mode("cascade", manual=True)
             if wstate == "minimized":
                 restore_minimized_onto_stage(addr, ws_id=cur_ws_now, pair=True)
@@ -6073,7 +6121,7 @@ def _run_daemon() -> int:
             if not addr:
                 return
             if wstate == "active":
-                if load_layout_mode() != "cascade":
+                if effective_stage_mode() != "cascade":
                     save_layout_mode("cascade", manual=True)
                 park_active_window(addr)
             else:
@@ -6775,7 +6823,7 @@ def _run_daemon() -> int:
                 if abs(dx) > abs(dy) and dx != 0:
                     hypr_batch([f"dispatch workspace {'r+1' if dx > 0 else 'r-1'}"])
                 elif dy != 0:
-                    if load_layout_mode() == "cascade":
+                    if effective_stage_mode() == "cascade":
                         _async_action(lambda d=(1 if dy > 0 else -1): cycle_staged_window(d))
                     else:
                         hypr_batch([f"dispatch workspace {'r+1' if dy > 0 else 'r-1'}"])
@@ -6966,7 +7014,7 @@ def _run_daemon() -> int:
                             _async_action(lambda: _close_win_action(w_item))
                         elif bnum == 3:
                             if str(w_item.get("state")) == "active":
-                                if load_layout_mode() == "cascade":
+                                if effective_stage_mode() == "cascade":
                                     _async_action(lambda: _park_or_restore_win(w_item))
                                 else:
                                     _async_action(lambda: _minimize_win_action(w_item))
@@ -7019,10 +7067,11 @@ def _run_daemon() -> int:
                 state["staged_count"] = len(stg_now)
                 state["minimized_count"] = len(min_now)
                 state["active_addrs"] = [str(c["address"]) for c in act_now]
+                eff_mode_now = effective_stage_mode()
                 return {
                     "ok": True,
-                    "active": load_layout_mode() == "cascade",
-                    "mode": load_layout_mode(),
+                    "active": eff_mode_now == "cascade",
+                    "mode": eff_mode_now,
                     "workspace": ws_now,
                     "staged_count": len(stg_now),
                     "minimized_count": len(min_now),
@@ -7100,7 +7149,7 @@ def _run_daemon() -> int:
                 else:
                     cfg["autohide"] = not bool(cfg.get("autohide", False))
                 save_stage_config(cfg)
-                if load_layout_mode() == "cascade":
+                if effective_stage_mode() == "cascade":
                     stage_workspace()
                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=20), False)[1])
                 _osd("◧ Stage Strip: " + ("Auto-Hide" if cfg["autohide"] else "Pinned"))
@@ -7212,7 +7261,7 @@ def _run_daemon() -> int:
                     cls_now,
                     active_ws_id=ws_now,
                     active_win_addr=foc_now,
-                    stage_mode=load_layout_mode(),
+                    stage_mode=effective_stage_mode(),
                 )
                 return {
                     "ok": True,
@@ -7278,7 +7327,7 @@ def _run_daemon() -> int:
                 if maybe_auto_activate_stage():
                     reconcile_orphaned_stage_workspaces()
                     GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
-                elif load_layout_mode() == "cascade":
+                elif effective_stage_mode() == "cascade":
                     reconcile_orphaned_stage_workspaces()
                     if migrated_autohide:
                         stage_workspace()
@@ -7442,7 +7491,7 @@ def main(argv: List[str]) -> int:
                 "topbar_visible": False,
                 "popout_visible": False,
                 "mode_pill": resolve_topbar_mode_pill(),
-                "model": build_stage_topbar_model(clients, active_ws_id=ws_id, active_win_addr=foc, stage_mode=load_layout_mode()),
+                "model": build_stage_topbar_model(clients, active_ws_id=ws_id, active_win_addr=foc, stage_mode=effective_stage_mode()),
             }
         print(json.dumps(res))
         return 0
