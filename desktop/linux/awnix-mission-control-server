@@ -7474,7 +7474,12 @@ def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Op
                     headers["Authorization"] = f"Bearer {tok}"
             req = urllib.request.Request(
                 "http://127.0.0.1:8362/sessions",
-                data=json.dumps({"harness": "awdk", "title": f"Thread {card_id}", "initial_prompt": prompt}).encode("utf-8"),
+                data=json.dumps({
+                    "harness": "awdk",
+                    "title": f"Thread {card_id}",
+                    "prompt": prompt,
+                    "initial_prompt": prompt,
+                }).encode("utf-8"),
                 headers=headers,
                 method="POST",
             )
@@ -7482,8 +7487,29 @@ def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Op
                 d = json.loads(r.read().decode("utf-8", errors="ignore"))
             sid = str(d.get("id") or d.get("session_id") or "")
             if sid:
-                reply_txt = f"Dispatched local harness session {sid} on :8362."
-                backend = f"awsh:{sid}"
+                submitted = bool(d.get("prompt_submitted"))
+                if not submitted:
+                    q_sid = urllib.parse.quote(sid, safe="")
+                    for ep, body in (
+                        (f"http://127.0.0.1:8362/sessions/{q_sid}/submit", {"text": prompt}),
+                        (f"http://127.0.0.1:8362/sessions/{q_sid}/input", {"text": prompt, "submit": True}),
+                    ):
+                        try:
+                            sreq = urllib.request.Request(
+                                ep,
+                                data=json.dumps(body).encode("utf-8"),
+                                headers=headers,
+                                method="POST",
+                            )
+                            with urllib.request.urlopen(sreq, timeout=12.0) as sr:
+                                if 200 <= sr.status < 300:
+                                    submitted = True
+                                    break
+                        except Exception:
+                            continue
+                if submitted:
+                    reply_txt = f"Dispatched local harness session {sid} on :8362 (turn submitted)."
+                    backend = f"awsh:{sid}"
         except Exception:
             pass
 
