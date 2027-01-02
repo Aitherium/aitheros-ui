@@ -2616,6 +2616,9 @@ def load_config(
         "awdesk_shell_base_url": "",
         "awdesk_shell_local_dir": "",
         "openaw_pack_dir": str(h / ".aither" / "packs" / "openaw"),
+        "dream_cycle_wake_enabled": True,
+        "dream_sync_enabled": True,
+        "dream_sync_peers": [],
     }
 
     explicit_branch = False
@@ -2658,6 +2661,9 @@ def load_config(
             "awdesk_shell_tag",
             "awdesk_shell_base_url",
             "awdesk_shell_local_dir",
+            "dream_cycle_wake_enabled",
+            "dream_sync_enabled",
+            "dream_sync_peers",
         ):
             if k in fc_sec and fc_sec[k] is not None:
                 cfg[k] = fc_sec[k]
@@ -2697,6 +2703,9 @@ def load_config(
         "awdesk_shell_tag",
         "awdesk_shell_base_url",
         "awdesk_shell_local_dir",
+        "dream_cycle_wake_enabled",
+        "dream_sync_enabled",
+        "dream_sync_peers",
     ):
         if k in local_raw and local_raw[k] is not None:
             cfg[k] = local_raw[k]
@@ -2777,6 +2786,17 @@ def load_config(
         cfg["uprizeos_web_sha_url"] = os.environ["AITHER_UPRIZEOS_WEB_SHA_URL"].strip()
     if os.environ.get("AITHER_UPRIZEOS_WEB_DIR"):
         cfg["uprizeos_web_local_dir"] = os.environ["AITHER_UPRIZEOS_WEB_DIR"].strip()
+
+    env_dw_en = (os.environ.get("AITHER_DREAM_CYCLE_WAKE_ENABLED") or "").strip().lower()
+    if env_dw_en in ("0", "false", "no", "off"):
+        cfg["dream_cycle_wake_enabled"] = False
+    elif env_dw_en in ("1", "true", "yes", "on"):
+        cfg["dream_cycle_wake_enabled"] = True
+    env_ds_en = (os.environ.get("AITHER_DREAM_SYNC_ENABLED") or "").strip().lower()
+    if env_ds_en in ("0", "false", "no", "off"):
+        cfg["dream_sync_enabled"] = False
+    elif env_ds_en in ("1", "true", "yes", "on"):
+        cfg["dream_sync_enabled"] = True
 
     if monorepo_dir is not None:
         cfg["monorepo_dir"] = str(Path(monorepo_dir).expanduser())
@@ -2898,6 +2918,8 @@ def load_config(
     cfg["awdesk_shell_tag"] = str(cfg.get("awdesk_shell_tag") or "").strip()
     cfg["awdesk_shell_base_url"] = str(cfg.get("awdesk_shell_base_url") or "").strip()
     cfg["awdesk_shell_local_dir"] = str(cfg.get("awdesk_shell_local_dir") or "").strip()
+    cfg["dream_cycle_wake_enabled"] = bool(cfg.get("dream_cycle_wake_enabled", True))
+    cfg["dream_sync_enabled"] = bool(cfg.get("dream_sync_enabled", True))
     cfg["git_timeout_s"] = max(5, min(300, int(cfg.get("git_timeout_s") or 45)))
     cfg["tenant"] = tenant_slug
     cfg["tenant_id"] = tenant_id
@@ -8125,6 +8147,958 @@ def ensure_awpack_sync_timer(
     }
 
 
+AITHERD_AWRISE_DROPIN_NAME = "70-awrise-bin.conf"
+AITHERD_AWRISE_MIN_VERSION: Tuple[int, int, int] = (0, 6, 4)
+DEFAULT_SYSTEM_AWRISE_BINS: Tuple[Path, ...] = (
+    Path("/usr/bin/awrise"),
+    Path("/usr/local/bin/awrise"),
+)
+DREAM_CYCLE_JOB_NAME = "dream-cycle-nightly"
+DREAM_CYCLE_STAGGER_BASE_MIN = 2 * 60 + 30  # 02:30 UTC
+DREAM_CYCLE_STAGGER_SPAN_MIN = 90  # 02:30 - 03:59 UTC
+DREAM_FLEET_SYNC_SUBDIR = Path(".aither") / "dream" / "fleet-sync"
+DEFAULT_SYSTEM_DREAM_CYCLE_CANDIDATES: Tuple[Path, ...] = (
+    Path("/var/mnt/c/AitherOS-Fresh/AitherOS/lib/memory/dream_cycle.py"),
+)
+_DREAM_SYNC_PEER_RE = re.compile(r"^[A-Za-z0-9._-]+(?:@[A-Za-z0-9._-]+)?$")
+_DREAM_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.json$")
+EUSYRA_WATCHDOG_UNIT = "aither-eusyra-watchdog.service"
+EUSYRA_WATCHDOG_CANONICAL_REPO = "Aitherium/AitherOS"
+EUSYRA_WATCHDOG_CANONICAL_SCRIPT = ".DEPLOYMENT/scripts/eusyra_watchdog.py"
+EUSYRA_WATCHDOG_CANONICAL_UNIT = ".DEPLOYMENT/systemd/aither-eusyra-watchdog.service"
+_EUSYRA_SCRATCH_MARKER = "/.gemini/antigravity/scratch/nvidia-agent-gauntlet"
+
+
+def _parse_semver_tuple(raw: str) -> Optional[Tuple[int, ...]]:
+    """Extract a numeric semver tuple (major, minor[, patch]) from CLI output."""
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw or "")
+    if not m:
+        return None
+    return tuple(int(part) for part in m.groups() if part is not None)
+
+
+def _format_semver(ver: Optional[Tuple[int, ...]]) -> Optional[str]:
+    if not ver:
+        return None
+    return ".".join(str(p) for p in ver)
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _detect_awrise_version(
+    binary: Path,
+    *,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Optional[Tuple[int, ...]]:
+    """Probe `<awrise> --version`; returns None when missing, non-executable, or legacy."""
+    if not _is_executable_file(binary):
+        return None
+    try:
+        rc, out, err = run_cmd([str(binary), "--version"], timeout=5)
+    except Exception:
+        return None
+    if rc != 0:
+        return None
+    return _parse_semver_tuple(f"{out}\n{err}")
+
+
+def _find_awrise_bin_min_version(
+    home: Path,
+    *,
+    min_version: Tuple[int, ...] = AITHERD_AWRISE_MIN_VERSION,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    awrise_bin: Optional[Path] = None,
+    allow_system_lookup: bool = True,
+    system_awrise_bins: Sequence[Path] = DEFAULT_SYSTEM_AWRISE_BINS,
+) -> Tuple[Optional[Path], Optional[Tuple[int, ...]], Optional[Tuple[int, ...]]]:
+    """Return `(matching_bin, matching_ver, best_seen_ver)` for `awrise >= min_version`."""
+    candidates: List[Path] = []
+    if awrise_bin is not None:
+        candidates.append(awrise_bin)
+    else:
+        candidates.append(home / ".local" / "bin" / "awrise")
+        if allow_system_lookup:
+            candidates.extend(system_awrise_bins)
+            which_aw = shutil.which("awrise")
+            if which_aw:
+                candidates.append(Path(which_aw))
+
+    seen: set[str] = set()
+    best_ver: Optional[Tuple[int, ...]] = None
+    for cand in candidates:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        ver = _detect_awrise_version(cand, run_cmd=run_cmd)
+        if ver is not None and (best_ver is None or ver > best_ver):
+            best_ver = ver
+        if ver is not None and ver >= min_version:
+            return cand, ver, best_ver
+    return None, None, best_ver
+
+
+def _find_dream_cycle_script(
+    home: Path,
+    *,
+    monorepo_dir: Optional[Path] = None,
+    allow_system_paths: bool = True,
+    extra_candidates: Sequence[Path] = (),
+) -> Optional[Path]:
+    """Locate canonical AitherOS `dream_cycle.py` across user and anchor checkout paths."""
+    candidates: List[Path] = list(extra_candidates)
+    if monorepo_dir is not None:
+        candidates.append(monorepo_dir / "AitherOS" / "lib" / "memory" / "dream_cycle.py")
+    candidates.append(
+        home / "dev" / "AitherOS" / "AitherOS" / "lib" / "memory" / "dream_cycle.py"
+    )
+    if allow_system_paths:
+        candidates.extend(DEFAULT_SYSTEM_DREAM_CYCLE_CANDIDATES)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def compute_dream_cycle_stagger_at(hostname: str) -> str:
+    """Return deterministic UTC HH:MM inside 02:30-03:59 (`02:30 + sha256(host) % 90m`)."""
+    host_key = (hostname or "localhost").strip() or "localhost"
+    digest_int = int(hashlib.sha256(host_key.encode("utf-8")).hexdigest(), 16)
+    offset_min = digest_int % DREAM_CYCLE_STAGGER_SPAN_MIN
+    total_min = DREAM_CYCLE_STAGGER_BASE_MIN + offset_min
+    return f"{total_min // 60:02d}:{total_min % 60:02d}"
+
+
+def ensure_aitherd_awrise_bin_dropin(
+    home: Path,
+    *,
+    dry_run: bool = False,
+    manage_services: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    systemd_env: Optional[Dict[str, str]] = None,
+    system_awrise_bins: Sequence[Path] = DEFAULT_SYSTEM_AWRISE_BINS,
+) -> Dict[str, Any]:
+    """Converge `aitherd-user.service.d/70-awrise-bin.conf` when `~/.local/bin/awrise` is newer.
+
+    Prevents `aitherd-user.service` from defaulting to an older immutable `/usr/bin/awrise`
+    (e.g. 0.6.2) that rejects `~/.aither/awrise/jobs.json` keys such as `verify_cmd`.
+    """
+    local_awrise = home / ".local" / "bin" / "awrise"
+    dropin_path = (
+        home
+        / ".config"
+        / "systemd"
+        / "user"
+        / f"{AITHERD_USER_UNIT}.d"
+        / AITHERD_AWRISE_DROPIN_NAME
+    )
+    base_res: Dict[str, Any] = {
+        "ok": True,
+        "status": "skipped",
+        "changed": False,
+        "reloaded": False,
+        "restarted": False,
+        "dropin_path": str(dropin_path),
+        "awrise_bin": str(local_awrise),
+        "system_awrise_bin": None,
+        "local_version": None,
+        "system_version": None,
+    }
+    if os.geteuid() == 0:
+        base_res["status"] = "skipped_root"
+        return base_res
+    if not _is_executable_file(local_awrise):
+        base_res["status"] = "skipped_missing_local_awrise"
+        return base_res
+
+    local_ver = _detect_awrise_version(local_awrise, run_cmd=run_cmd)
+    sys_bin: Optional[Path] = None
+    sys_ver: Optional[Tuple[int, ...]] = None
+    for cand in system_awrise_bins:
+        if not _is_executable_file(cand):
+            continue
+        c_ver = _detect_awrise_version(cand, run_cmd=run_cmd)
+        if sys_bin is None or (c_ver is not None and (sys_ver is None or c_ver > sys_ver)):
+            sys_bin = cand
+            sys_ver = c_ver
+
+    base_res["system_awrise_bin"] = str(sys_bin) if sys_bin is not None else None
+    base_res["local_version"] = _format_semver(local_ver)
+    base_res["system_version"] = _format_semver(sys_ver)
+
+    if sys_bin is None:
+        local_is_newer = True
+    elif local_ver is not None and sys_ver is not None:
+        local_is_newer = local_ver > sys_ver
+    elif local_ver is not None and sys_ver is None:
+        local_is_newer = True
+    elif local_ver is None and sys_ver is not None:
+        local_is_newer = False
+    else:
+        try:
+            local_is_newer = local_awrise.stat().st_mtime > sys_bin.stat().st_mtime
+        except OSError:
+            local_is_newer = False
+
+    if not local_is_newer:
+        base_res["status"] = "skipped_system_newer_or_equal"
+        return base_res
+
+    desired_body = (
+        "# Managed by awnix-fleet-checkin (aitherd-awrise-bin)\n"
+        "[Service]\n"
+        "# Prefer newer user-installed awrise over /usr/bin/awrise so\n"
+        "# ~/.aither/awrise/jobs.json keys (e.g. verify_cmd) verify cleanly.\n"
+        f"Environment=AWRISE_BIN={local_awrise}\n"
+    )
+    try:
+        existing = (
+            dropin_path.read_text(encoding="utf-8", errors="replace")
+            if dropin_path.is_file()
+            else ""
+        )
+    except OSError:
+        existing = ""
+
+    if existing == desired_body:
+        base_res["status"] = "up_to_date"
+        return base_res
+
+    if dry_run:
+        base_res["status"] = "would_converge"
+        base_res["changed"] = True
+        return base_res
+
+    try:
+        _atomic_write_bytes(dropin_path, desired_body.encode("utf-8"), mode=0o644)
+    except OSError as exc:
+        base_res["status"] = "write_error"
+        base_res["detail"] = str(exc)[:160]
+        return base_res
+
+    reloaded = False
+    restarted = False
+    if manage_services and (run_cmd is not _default_run_cmd or shutil.which("systemctl")):
+        s_env = systemd_env if systemd_env is not None else _systemd_env()
+        rc_dr, out_dr, err_dr = run_cmd(
+            ["systemctl", "--user", "daemon-reload"],
+            timeout=15,
+            env=s_env,
+        )
+        if rc_dr == 0:
+            reloaded = True
+            rc_act, out_act, _ = run_cmd(
+                ["systemctl", "--user", "is-active", AITHERD_USER_UNIT],
+                timeout=8,
+                env=s_env,
+            )
+            if rc_act == 0 and out_act.strip() == "active":
+                rc_rs, _, _ = run_cmd(
+                    ["systemctl", "--user", "restart", AITHERD_USER_UNIT],
+                    timeout=15,
+                    env=s_env,
+                )
+                restarted = rc_rs == 0
+        elif not _is_systemd_bus_error(f"{err_dr}\n{out_dr}"):
+            base_res["detail"] = (err_dr or out_dr).strip()[:160]
+
+    base_res["status"] = "converged"
+    base_res["changed"] = True
+    base_res["reloaded"] = reloaded
+    base_res["restarted"] = restarted
+    return base_res
+
+
+def ensure_dream_cycle_wake(
+    home: Path,
+    *,
+    hostname: Optional[str] = None,
+    dry_run: bool = False,
+    enabled: bool = True,
+    monorepo_dir: Optional[Path] = None,
+    awrise_bin: Optional[Path] = None,
+    dream_cycle_script: Optional[Path] = None,
+    allow_system_paths: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    system_awrise_bins: Sequence[Path] = DEFAULT_SYSTEM_AWRISE_BINS,
+) -> Dict[str, Any]:
+    """Idempotently register the staggered `dream-cycle-nightly` wake when prerequisites exist.
+
+    Preserves existing healthy user customizations without overwriting `--at`, `--run`,
+    or explicit disable state. Never fails checkin on missing tools or CLI errors.
+    """
+    host = (hostname or socket.gethostname()).strip() or "localhost"
+    stagger_at = compute_dream_cycle_stagger_at(host)
+    if not enabled:
+        return {
+            "ok": True,
+            "status": "disabled",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+        }
+
+    if dream_cycle_script is not None:
+        dream_script = dream_cycle_script if dream_cycle_script.is_file() else None
+    else:
+        dream_script = _find_dream_cycle_script(
+            home,
+            monorepo_dir=monorepo_dir,
+            allow_system_paths=allow_system_paths,
+        )
+    if dream_script is None:
+        return {
+            "ok": True,
+            "status": "skipped_dream_cycle_missing",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+        }
+
+    aw_bin, aw_ver, best_ver = _find_awrise_bin_min_version(
+        home,
+        min_version=AITHERD_AWRISE_MIN_VERSION,
+        run_cmd=run_cmd,
+        awrise_bin=awrise_bin,
+        allow_system_lookup=allow_system_paths,
+        system_awrise_bins=system_awrise_bins,
+    )
+    if aw_bin is None:
+        aw_status = (
+            "skipped_awrise_too_old" if best_ver is not None else "skipped_awrise_missing"
+        )
+        return {
+            "ok": True,
+            "status": aw_status,
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+            "awrise_version": _format_semver(best_ver),
+            "min_version": _format_semver(AITHERD_AWRISE_MIN_VERSION),
+            "dream_cycle_script": str(dream_script),
+        }
+
+    aw_env = dict(os.environ)
+    aw_env["HOME"] = str(home)
+    aw_env["AWRISE_HOME"] = str(home / ".aither" / "awrise")
+
+    rc_ls, out_ls, err_ls = run_cmd([str(aw_bin), "list", "--json"], timeout=10, env=aw_env)
+    if rc_ls != 0:
+        return {
+            "ok": True,
+            "status": "unavailable",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+            "awrise_bin": str(aw_bin),
+            "awrise_version": _format_semver(aw_ver),
+            "detail": (err_ls or out_ls).strip()[:180],
+        }
+
+    try:
+        jobs_doc = json.loads(out_ls or "{}")
+    except ValueError as exc:
+        return {
+            "ok": True,
+            "status": "unavailable",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+            "awrise_bin": str(aw_bin),
+            "awrise_version": _format_semver(aw_ver),
+            "detail": f"invalid awrise list json: {exc}"[:180],
+        }
+    if not isinstance(jobs_doc, dict):
+        return {
+            "ok": True,
+            "status": "unavailable",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "recommended_at": stagger_at,
+            "awrise_bin": str(aw_bin),
+            "awrise_version": _format_semver(aw_ver),
+            "detail": "unexpected awrise list payload",
+        }
+
+    existing = jobs_doc.get(DREAM_CYCLE_JOB_NAME)
+    if isinstance(existing, dict):
+        has_run = bool(str(existing.get("run") or "").strip())
+        has_every = bool(str(existing.get("every") or "").strip())
+        if has_run and has_every:
+            is_enabled = bool(existing.get("enabled", True))
+            return {
+                "ok": True,
+                "status": "already_registered" if is_enabled else "preserved_disabled",
+                "changed": False,
+                "job": DREAM_CYCLE_JOB_NAME,
+                "at": existing.get("at"),
+                "recommended_at": stagger_at,
+                "every": existing.get("every"),
+                "executor": existing.get("executor"),
+                "enabled": is_enabled,
+                "awrise_bin": str(aw_bin),
+                "awrise_version": _format_semver(aw_ver),
+                "dream_cycle_script": str(dream_script),
+            }
+
+    if (
+        len(dream_script.parents) >= 4
+        and dream_script.parts[-4:-1] == ("AitherOS", "lib", "memory")
+    ):
+        dream_cwd = dream_script.parents[3]
+    else:
+        dream_cwd = dream_script.parent
+
+    run_prompt = (
+        f"Run the nightly dream cycle on {host}: execute python3 {dream_script} "
+        "--mode auto and verify ~/.aither/dream/last_run.json reports exit_code 0."
+    )
+    add_cmd = [
+        str(aw_bin),
+        "add",
+        "--name",
+        DREAM_CYCLE_JOB_NAME,
+        "--every",
+        "24h",
+        "--at",
+        stagger_at,
+        "--missed",
+        "skip",
+        "--executor",
+        "session",
+        "--report-relay",
+        "#decisions",
+        "--card-after",
+        "1",
+        "--cwd",
+        str(dream_cwd),
+        "--permission-mode",
+        "acceptEdits",
+        "--run",
+        run_prompt,
+    ]
+    bearer_path = home / ".aither" / "harness_token"
+    if bearer_path.is_file():
+        add_cmd.extend(["--bearer-file", str(bearer_path)])
+
+    if dry_run:
+        return {
+            "ok": True,
+            "status": "would_repair" if isinstance(existing, dict) else "would_register",
+            "changed": True,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "at": stagger_at,
+            "recommended_at": stagger_at,
+            "every": "24h",
+            "missed": "skip",
+            "executor": "session",
+            "report_relay": "#decisions",
+            "card_after": 1,
+            "awrise_bin": str(aw_bin),
+            "awrise_version": _format_semver(aw_ver),
+            "dream_cycle_script": str(dream_script),
+        }
+
+    if isinstance(existing, dict):
+        run_cmd(
+            [str(aw_bin), "remove", "--name", DREAM_CYCLE_JOB_NAME],
+            timeout=10,
+            env=aw_env,
+        )
+
+    rc_add, out_add, err_add = run_cmd(add_cmd, timeout=15, env=aw_env)
+    if rc_add != 0:
+        return {
+            "ok": True,
+            "status": "register_failed",
+            "changed": False,
+            "job": DREAM_CYCLE_JOB_NAME,
+            "at": stagger_at,
+            "recommended_at": stagger_at,
+            "awrise_bin": str(aw_bin),
+            "awrise_version": _format_semver(aw_ver),
+            "dream_cycle_script": str(dream_script),
+            "detail": (err_add or out_add).strip()[:180],
+        }
+
+    return {
+        "ok": True,
+        "status": "registered",
+        "changed": True,
+        "job": DREAM_CYCLE_JOB_NAME,
+        "at": stagger_at,
+        "recommended_at": stagger_at,
+        "every": "24h",
+        "missed": "skip",
+        "executor": "session",
+        "report_relay": "#decisions",
+        "card_after": 1,
+        "awrise_bin": str(aw_bin),
+        "awrise_version": _format_semver(aw_ver),
+        "dream_cycle_script": str(dream_script),
+    }
+
+
+def _resolve_dream_sync_peers(
+    home: Path,
+    cfg: Optional[Dict[str, Any]] = None,
+    *,
+    is_homeos_isolated: bool = False,
+) -> List[str]:
+    """Resolve deduplicated, sanitized SSH peer targets for dream delta bundle sync."""
+    if is_homeos_isolated:
+        return []
+    raw_peers: List[str] = []
+    if isinstance(cfg, dict):
+        cfg_peers = cfg.get("dream_sync_peers")
+        if isinstance(cfg_peers, list):
+            raw_peers.extend(str(p).strip() for p in cfg_peers if str(p).strip())
+        elif isinstance(cfg_peers, str) and cfg_peers.strip():
+            raw_peers.extend(p.strip() for p in cfg_peers.split(",") if p.strip())
+    env_peers = (os.environ.get("AITHER_DREAM_SYNC_PEERS") or "").strip()
+    if env_peers:
+        raw_peers.extend(p.strip() for p in env_peers.split(",") if p.strip())
+    peers_file = home / ".config" / "awnix" / "dream-sync-peers.json"
+    if peers_file.is_file():
+        f_doc = _read_json_dict(peers_file)
+        f_peers = f_doc.get("peers")
+        if isinstance(f_peers, list):
+            raw_peers.extend(str(p).strip() for p in f_peers if str(p).strip())
+
+    seen: set[str] = set()
+    cleaned: List[str] = []
+    for peer in raw_peers:
+        if _DREAM_SYNC_PEER_RE.match(peer) and peer not in seen:
+            seen.add(peer)
+            cleaned.append(peer)
+    return cleaned[:8]
+
+
+def _parse_json_stdout_receipt(raw: str) -> Dict[str, Any]:
+    """Best-effort parse of a JSON object printed by `dream_cycle.py`."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        doc = json.loads(text)
+        return doc if isinstance(doc, dict) else {}
+    except ValueError:
+        idx = text.find("{")
+        if idx >= 0:
+            try:
+                doc = json.loads(text[idx:])
+                return doc if isinstance(doc, dict) else {}
+            except ValueError:
+                return {}
+        return {}
+
+
+def _exchange_dream_bundles_with_peer(
+    peer: str,
+    local_bundle: Path,
+    sync_dir: Path,
+    *,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Dict[str, Any]:
+    """Best-effort push/pull of `~/.aither/dream/fleet-sync/*.json` with one SSH peer."""
+    if not _DREAM_SYNC_PEER_RE.match(peer):
+        return {"peer": peer, "ok": False, "status": "invalid_peer", "pushed": False, "pulled": []}
+    if run_cmd is _default_run_cmd and (not shutil.which("ssh") or not shutil.which("scp")):
+        return {
+            "peer": peer,
+            "ok": False,
+            "status": "skipped_no_ssh",
+            "pushed": False,
+            "pulled": [],
+        }
+
+    ssh_opts = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=2",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+    ]
+    remote_list_sh = (
+        "mkdir -p ~/.aither/dream/fleet-sync && "
+        "ls -1 ~/.aither/dream/fleet-sync 2>/dev/null || true"
+    )
+    list_cmd = ["ssh", *ssh_opts, peer, remote_list_sh]
+    rc_ls, out_ls, _ = run_cmd(list_cmd, timeout=6)
+    if rc_ls != 0:
+        return {"peer": peer, "ok": False, "status": "unreachable", "pushed": False, "pulled": []}
+
+    pushed = False
+    if local_bundle.is_file():
+        remote_dst = f"{peer}:.aither/dream/fleet-sync/{local_bundle.name}"
+        rc_push, _, _ = run_cmd(["scp", "-q", *ssh_opts, str(local_bundle), remote_dst], timeout=8)
+        pushed = rc_push == 0
+
+    pulled: List[str] = []
+    for raw_name in out_ls.splitlines():
+        fname = raw_name.strip()
+        if fname == local_bundle.name or not _DREAM_BUNDLE_NAME_RE.match(fname):
+            continue
+        tmp_dst = sync_dir / f".{fname}.tmp"
+        remote_src = f"{peer}:.aither/dream/fleet-sync/{fname}"
+        rc_pull, _, _ = run_cmd(["scp", "-q", *ssh_opts, remote_src, str(tmp_dst)], timeout=8)
+        if rc_pull == 0 and tmp_dst.is_file():
+            try:
+                parsed = json.loads(tmp_dst.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    os.replace(tmp_dst, sync_dir / fname)
+                    pulled.append(fname)
+                else:
+                    tmp_dst.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                tmp_dst.unlink(missing_ok=True)
+        else:
+            tmp_dst.unlink(missing_ok=True)
+
+    return {
+        "peer": peer,
+        "ok": True,
+        "status": "exchanged",
+        "pushed": pushed,
+        "pulled": pulled,
+    }
+
+
+def sync_fleet_dream_memories(
+    home: Path,
+    *,
+    hostname: Optional[str] = None,
+    dry_run: bool = False,
+    enabled: bool = True,
+    monorepo_dir: Optional[Path] = None,
+    dream_cycle_script: Optional[Path] = None,
+    python_bin: Optional[str] = None,
+    peers: Optional[Sequence[str]] = None,
+    is_homeos_isolated: bool = False,
+    allow_system_paths: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+    peer_exchange_fn: Optional[Callable[[str, Path, Path], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Fail-open export/import of `aitherium:*:*` `dream/*` delta bundles via fleet-sync.
+
+    Matches the `dream_cycle.py` `--export-bundle <path>` / `--import-bundle <path>` CLI
+    contract using `~/.aither/dream/fleet-sync/<hostname>.json`. Cleanly no-ops if
+    `dream_cycle.py` is absent or predates bundle flags; never fails checkin.
+    """
+    sync_dir = home / DREAM_FLEET_SYNC_SUBDIR
+    host = (hostname or socket.gethostname()).strip() or "localhost"
+    safe_host = re.sub(r"[^A-Za-z0-9._-]+", "_", host) or "localhost"
+    local_bundle = sync_dir / f"{safe_host}.json"
+    base_res: Dict[str, Any] = {
+        "ok": True,
+        "status": "skipped",
+        "sync_dir": str(sync_dir),
+        "local_bundle": str(local_bundle),
+        "exported": 0,
+        "imported": 0,
+        "skipped": 0,
+        "peer_bundles_processed": [],
+        "mesh_peers": [],
+        "errors": [],
+        "changed": False,
+    }
+    if not enabled:
+        base_res["status"] = "disabled"
+        return base_res
+
+    if dream_cycle_script is not None:
+        dream_script = dream_cycle_script if dream_cycle_script.is_file() else None
+    else:
+        dream_script = _find_dream_cycle_script(
+            home,
+            monorepo_dir=monorepo_dir,
+            allow_system_paths=allow_system_paths,
+        )
+    if dream_script is None:
+        base_res["status"] = "skipped_dream_cycle_missing"
+        return base_res
+
+    base_res["dream_cycle_script"] = str(dream_script)
+    py = python_bin or sys.executable
+    dream_env = dict(os.environ)
+    dream_env["HOME"] = str(home)
+
+    try:
+        rc_help, out_help, err_help = run_cmd(
+            [py, str(dream_script), "--help"],
+            timeout=8,
+            env=dream_env,
+        )
+    except Exception:
+        base_res["status"] = "skipped_unsupported_cli"
+        return base_res
+
+    help_text = f"{out_help}\n{err_help}"
+    if rc_help != 0 or "--export-bundle" not in help_text or "--import-bundle" not in help_text:
+        base_res["status"] = "skipped_unsupported_cli"
+        return base_res
+
+    if dry_run:
+        peer_files = (
+            [
+                p.name
+                for p in sorted(sync_dir.glob("*.json"))
+                if p.name != local_bundle.name and not p.name.startswith(".")
+            ]
+            if sync_dir.is_dir()
+            else []
+        )
+        base_res["status"] = "dry_run"
+        base_res["peer_bundles_found"] = len(peer_files)
+        return base_res
+
+    try:
+        sync_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        base_res["status"] = "error_fail_open"
+        base_res["errors"].append(f"mkdir failed: {exc}"[:160])
+        return base_res
+
+    exported_ok = False
+    try:
+        rc_ex, out_ex, err_ex = run_cmd(
+            [py, str(dream_script), "--export-bundle", str(local_bundle)],
+            timeout=20,
+            env=dream_env,
+        )
+        if rc_ex == 0:
+            exported_ok = True
+            ex_doc = _parse_json_stdout_receipt(out_ex)
+            base_res["exported"] = int(ex_doc.get("exported") or 0)
+            base_res["skipped"] += int(ex_doc.get("skipped") or 0)
+        else:
+            detail = (err_ex or out_ex).strip()[:160]
+            base_res["errors"].append(f"export rc={rc_ex}: {detail}")
+    except Exception as exc:
+        base_res["errors"].append(f"export exception: {exc}"[:160])
+
+    eff_peers = [] if is_homeos_isolated else list(peers or ())
+    for peer in eff_peers:
+        try:
+            if peer_exchange_fn is not None:
+                p_res = peer_exchange_fn(peer, local_bundle, sync_dir)
+            else:
+                p_res = _exchange_dream_bundles_with_peer(
+                    peer,
+                    local_bundle,
+                    sync_dir,
+                    run_cmd=run_cmd,
+                )
+            base_res["mesh_peers"].append(p_res)
+        except Exception as exc:
+            base_res["mesh_peers"].append(
+                {"peer": peer, "ok": False, "status": "error", "detail": str(exc)[:120]}
+            )
+
+    peer_bundles = [
+        p
+        for p in sorted(sync_dir.glob("*.json"))
+        if p.name != local_bundle.name and not p.name.startswith(".")
+    ]
+    for pb in peer_bundles:
+        try:
+            rc_im, out_im, err_im = run_cmd(
+                [py, str(dream_script), "--import-bundle", str(pb)],
+                timeout=20,
+                env=dream_env,
+            )
+            if rc_im == 0:
+                im_doc = _parse_json_stdout_receipt(out_im)
+                base_res["imported"] += int(im_doc.get("imported") or 0)
+                base_res["skipped"] += int(im_doc.get("skipped") or 0)
+                base_res["peer_bundles_processed"].append(pb.name)
+            else:
+                detail = (err_im or out_im).strip()[:160]
+                base_res["errors"].append(f"import {pb.name} rc={rc_im}: {detail}")
+        except Exception as exc:
+            base_res["errors"].append(f"import {pb.name} exception: {exc}"[:160])
+
+    base_res["changed"] = bool(base_res["imported"] > 0)
+    if base_res["errors"] and not exported_ok and not base_res["peer_bundles_processed"]:
+        base_res["status"] = "error_fail_open"
+    elif base_res["errors"]:
+        base_res["status"] = "partial"
+    elif base_res["peer_bundles_processed"]:
+        base_res["status"] = "synced"
+    else:
+        base_res["status"] = "exported_only"
+    return base_res
+
+
+def audit_eusyra_watchdog_convergence(
+    *,
+    monorepo_dir: Optional[Path] = None,
+    unit_path: Optional[Path] = None,
+    dropin_dir: Optional[Path] = None,
+    targets_json_path: Path = Path("/etc/aither/eusyra-watchdog-targets.json"),
+    manage_services: bool = True,
+    run_cmd: Callable[..., Tuple[int, str, str]] = _default_run_cmd,
+) -> Dict[str, Any]:
+    """Non-destructive convergence audit for `aither-eusyra-watchdog.service`.
+
+    Audit result (DESKTOP-EG38V5F / 100.64.0.2): `gauntlet_agent/watchdog.py` is
+    self-contained (zero imports from sibling `gauntlet_agent` modules) but currently
+    runs from a local-only untracked scratch repo with no git remote
+    (`/.gemini/antigravity/scratch/nvidia-agent-gauntlet`) via hand-installed
+    `/etc/systemd/system/aither-eusyra-watchdog.service`. Following the `#20399`
+    `aither-kimodo.service` host-unit migration precedent, its canonical fleet home
+    belongs in `Aitherium/AitherOS` (`.DEPLOYMENT/scripts/eusyra_watchdog.py` +
+    `.DEPLOYMENT/systemd/aither-eusyra-watchdog.service`, applied via
+    `awnix-carry-host-units.sh`) rather than the per-user desktop `aitheros-ui` plane.
+    This check reports drift, active health, targets JSON integrity, and `#20142`
+    MicroScheduler guard status without ever modifying or restarting the live unit.
+    """
+    if unit_path is not None:
+        eff_unit = unit_path if unit_path.is_file() else None
+    else:
+        etc_unit = Path("/etc/systemd/system") / EUSYRA_WATCHDOG_UNIT
+        usr_unit = Path("/usr/lib/systemd/system") / EUSYRA_WATCHDOG_UNIT
+        eff_unit = etc_unit if etc_unit.is_file() else (usr_unit if usr_unit.is_file() else None)
+
+    if eff_unit is None:
+        return {
+            "ok": True,
+            "status": "not_present",
+            "present": False,
+            "changed": False,
+            "unit": EUSYRA_WATCHDOG_UNIT,
+            "canonical_repo": EUSYRA_WATCHDOG_CANONICAL_REPO,
+            "canonical_script": EUSYRA_WATCHDOG_CANONICAL_SCRIPT,
+            "canonical_unit": EUSYRA_WATCHDOG_CANONICAL_UNIT,
+        }
+
+    eff_dropin_dir = (
+        dropin_dir
+        if dropin_dir is not None
+        else eff_unit.parent / f"{eff_unit.name}.d"
+    )
+    texts: List[str] = []
+    dropin_files: List[str] = []
+    try:
+        texts.append(eff_unit.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        pass
+    if eff_dropin_dir.is_dir():
+        for conf in sorted(eff_dropin_dir.glob("*.conf")):
+            dropin_files.append(conf.name)
+            try:
+                texts.append(conf.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+
+    combined = "\n".join(texts)
+    working_dir = ""
+    exec_start = ""
+    for line in combined.splitlines():
+        s = line.strip()
+        if s.startswith("WorkingDirectory="):
+            working_dir = s.split("=", 1)[1].strip()
+        elif s.startswith("ExecStart="):
+            val = s.split("=", 1)[1].strip()
+            if val:
+                exec_start = val
+
+    scratch_bound = _EUSYRA_SCRATCH_MARKER in combined
+    watchdog_script: Optional[Path] = None
+    if working_dir:
+        cand_wd = Path(working_dir) / "gauntlet_agent" / "watchdog.py"
+        if cand_wd.is_file():
+            watchdog_script = cand_wd
+    if watchdog_script is None and exec_start:
+        m_py = re.search(r"(/\S+watchdog\.py)\b", exec_start)
+        if m_py:
+            cand_es = Path(m_py.group(1))
+            if cand_es.is_file():
+                watchdog_script = cand_es
+
+    watchdog_sha256: Optional[str] = None
+    if watchdog_script is not None:
+        try:
+            watchdog_sha256 = _sha256(watchdog_script.read_bytes())
+        except OSError:
+            watchdog_sha256 = None
+
+    targets_json_valid = False
+    target_names: List[str] = []
+    if targets_json_path.is_file():
+        try:
+            tdoc = json.loads(targets_json_path.read_text(encoding="utf-8", errors="replace"))
+            tlist = tdoc.get("targets") if isinstance(tdoc, dict) else None
+            if isinstance(tlist, list):
+                targets_json_valid = True
+                target_names = [
+                    str(item.get("name") or "")
+                    for item in tlist
+                    if isinstance(item, dict) and item.get("name")
+                ]
+        except (OSError, ValueError):
+            targets_json_valid = False
+
+    microscheduler_targeted = any(
+        "microscheduler" in name.lower() for name in target_names
+    )
+
+    active: Optional[bool] = None
+    if manage_services and (run_cmd is not _default_run_cmd or shutil.which("systemctl")):
+        rc_act, out_act, _ = run_cmd(
+            ["systemctl", "is-active", EUSYRA_WATCHDOG_UNIT],
+            timeout=5,
+        )
+        active = rc_act == 0 and out_act.strip() == "active"
+
+    canonical_script_present = bool(
+        monorepo_dir is not None
+        and (monorepo_dir / EUSYRA_WATCHDOG_CANONICAL_SCRIPT).is_file()
+    )
+
+    if not targets_json_valid:
+        status = "degraded_targets_json"
+    elif microscheduler_targeted:
+        status = "degraded_microscheduler_regression"
+    elif scratch_bound:
+        status = "untracked_scratch_drift"
+    else:
+        status = "converged"
+
+    return {
+        "ok": True,
+        "status": status,
+        "present": True,
+        "changed": False,
+        "unit": EUSYRA_WATCHDOG_UNIT,
+        "unit_path": str(eff_unit),
+        "dropins": dropin_files,
+        "active": active,
+        "scratch_bound": scratch_bound,
+        "working_directory": working_dir,
+        "exec_start": exec_start,
+        "watchdog_script": str(watchdog_script) if watchdog_script is not None else None,
+        "watchdog_sha256": watchdog_sha256,
+        "targets_json_path": str(targets_json_path),
+        "targets_json_valid": targets_json_valid,
+        "target_count": len(target_names),
+        "microscheduler_guarded": not microscheduler_targeted,
+        "canonical_repo": EUSYRA_WATCHDOG_CANONICAL_REPO,
+        "canonical_script": EUSYRA_WATCHDOG_CANONICAL_SCRIPT,
+        "canonical_unit": EUSYRA_WATCHDOG_CANONICAL_UNIT,
+        "canonical_script_present": canonical_script_present,
+    }
+
+
 def _bootstrap_aither_hello_and_audio(
     home: Path,
     bin_dir: Path,
@@ -9697,6 +10671,66 @@ def run_checkin(
             ldd_runner=awdesk_shell_ldd_runner,
         )
 
+    mono_dir_path = Path(mono_dir_raw).expanduser() if mono_dir_raw else None
+    aitherd_awrise_bin = ensure_aitherd_awrise_bin_dropin(
+        h,
+        dry_run=dry_run,
+        manage_services=bool(cfg.get("manage_services", True)),
+        run_cmd=run_cmd,
+        systemd_env=_systemd_env() if cfg.get("manage_services", True) else None,
+        system_awrise_bins=DEFAULT_SYSTEM_AWRISE_BINS if is_live_home else (),
+    )
+    if aitherd_awrise_bin.get("changed"):
+        dropin_rel = f"systemd/{AITHERD_USER_UNIT}.d/{AITHERD_AWRISE_DROPIN_NAME}"
+        changed_files.append(f"{dropin_rel}(would-write)" if dry_run else dropin_rel)
+        if aitherd_awrise_bin.get("reloaded") and "daemon-reload" not in reloaded_units:
+            reloaded_units.append("daemon-reload")
+        if aitherd_awrise_bin.get("restarted") and AITHERD_USER_UNIT not in reloaded_units:
+            reloaded_units.append(AITHERD_USER_UNIT)
+
+    dream_cycle_wake = ensure_dream_cycle_wake(
+        h,
+        hostname=host,
+        dry_run=dry_run,
+        enabled=bool(cfg.get("dream_cycle_wake_enabled", True)),
+        monorepo_dir=mono_dir_path,
+        allow_system_paths=is_live_home,
+        run_cmd=run_cmd,
+    )
+    dream_sync_peers = _resolve_dream_sync_peers(
+        h,
+        cfg,
+        is_homeos_isolated=is_homeos_isolated,
+    )
+    dream_fleet_sync = sync_fleet_dream_memories(
+        h,
+        hostname=host,
+        dry_run=dry_run,
+        enabled=bool(cfg.get("dream_sync_enabled", True)),
+        monorepo_dir=mono_dir_path,
+        peers=dream_sync_peers,
+        is_homeos_isolated=is_homeos_isolated,
+        allow_system_paths=is_live_home,
+        run_cmd=run_cmd,
+    )
+    if is_live_home:
+        eusyra_watchdog_audit = audit_eusyra_watchdog_convergence(
+            monorepo_dir=mono_dir_path,
+            manage_services=bool(cfg.get("manage_services", True)),
+            run_cmd=run_cmd,
+        )
+    else:
+        eusyra_watchdog_audit = {
+            "ok": True,
+            "status": "skipped_non_live",
+            "present": False,
+            "changed": False,
+            "unit": EUSYRA_WATCHDOG_UNIT,
+            "canonical_repo": EUSYRA_WATCHDOG_CANONICAL_REPO,
+            "canonical_script": EUSYRA_WATCHDOG_CANONICAL_SCRIPT,
+            "canonical_unit": EUSYRA_WATCHDOG_CANONICAL_UNIT,
+        }
+
     any_plane_changed = bool(
         changed_files
         or uprizeos_web_sync.get("changed")
@@ -9706,6 +10740,8 @@ def run_checkin(
         or packs_sync.get("changed_files")
         or skills_sync.get("changed_files")
         or bootc_lane.get("switched")
+        or aitherd_awrise_bin.get("changed")
+        or dream_cycle_wake.get("changed")
     )
     status = "converged" if any_plane_changed else "up_to_date"
     receipt = {
@@ -9765,6 +10801,10 @@ def run_checkin(
         "aitherd_retirement": aitherd_retirement,
         "antigravity_daemon": agy_daemon_health,
         "disk_headroom": disk_headroom,
+        "aitherd_awrise_bin": aitherd_awrise_bin,
+        "dream_cycle_wake": dream_cycle_wake,
+        "dream_fleet_sync": dream_fleet_sync,
+        "eusyra_watchdog_audit": eusyra_watchdog_audit,
     }
 
     hb_url = str(cfg.get("heartbeat_url") or "").strip()
