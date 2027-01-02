@@ -3684,7 +3684,62 @@ def _release_minimized_home(addr: str) -> None:
             pass
 
 
+def _is_window_fx_enabled(
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Return True ONLY when window particle FX is explicitly opted in and reduced motion is off."""
+    e = env if env is not None else os.environ
+    for rm_key in ("AWNIX_REDUCED_MOTION", "PREFERS_REDUCED_MOTION"):
+        raw_rm = str(e.get(rm_key) or "").strip().lower()
+        if raw_rm in ("1", "true", "yes", "on", "reduce"):
+            return False
+    base = (home or Path.home()).expanduser()
+    cfg_dir = base / ".config" / "awnix"
+    for fname in ("desktop.json", "accessibility.json", "fx.json"):
+        p = cfg_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if bool(doc.get("reduced_motion") or doc.get("reduce_motion")):
+            return False
+        if doc.get("window_fx") is False or doc.get("animations") is False:
+            return False
+        mods = doc.get("modules")
+        if isinstance(mods, dict) and mods.get("window_fx") is False:
+            return False
+    raw_env = str(e.get("AWNIX_WINDOW_FX") or "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True
+    if raw_env in ("0", "false", "no", "off"):
+        return False
+    for fname in ("fx.json", "desktop.json"):
+        p = cfg_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        if doc.get("window_fx") is True:
+            return True
+        mods = doc.get("modules")
+        if isinstance(mods, dict) and mods.get("window_fx") is True:
+            return True
+    return False
+
+
 def _fire_window_fx_direct(x: float, y: float, w: float, h: float, kind: str, snap: bool = False) -> None:
+    if not _is_window_fx_enabled():
+        return
     if w < 16 or h < 16 or kind not in ("in", "out"):
         return
     rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
@@ -5293,6 +5348,8 @@ def _run_daemon(monitor_name: Optional[str] = None, adaptive_deck: bool = False)
             return False
 
         def _fire_window_fx_hotbar(x: float, y: float, w: float, h: float, kind: str, snap: bool = False) -> None:
+            if not _is_window_fx_enabled():
+                return
             if w < 16 or h < 16 or kind not in ("in", "out"):
                 return
             rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
