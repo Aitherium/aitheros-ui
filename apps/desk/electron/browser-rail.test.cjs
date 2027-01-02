@@ -89,13 +89,15 @@ test("the taskbar takes the bottom strip, full width; the rail and pages end abo
 
 test("a hand-edited layout file cannot wedge the window", () => {
   assert.deepEqual(rail.normalizeLayout({ railWidth: "abc", panelWidth: -4, collapsedSections: [1, "Apps", "Apps"] }),
-    { railWidth: rail.RAIL_WIDTH, panelWidth: rail.PANEL_MIN, railCollapsed: false, panelCollapsed: false,
+    { railWidth: rail.RAIL_WIDTH, panelWidth: rail.PANEL_MIN, railCollapsed: true, panelCollapsed: false,
       uiDensity: "auto",
       taskbar: true, dock: true, dockOpen: false, dockHeight: rail.DOCK_HEIGHT, overlay: false,
       collapsedSections: ["Apps"], expandedSections: [], railAllSections: false,
       restoreSession: true, translateOffer: true,
       launchModes: {}, agentCookieSites: [], bookmarksBar: false, roomsOpen: false, roomsWidth: rail.ROOMS_WIDTH,
       roomsSource: 'relay',
+      shellMode: "agy", agySurface: "obsidian", agyActiveAgent: "aither", agyLeftWidth: 220, agyCollapsedDepts: [],
+      agyContextPushEnabled: true,
       desk: require("./desk-layout.cjs").normalizeDesk({}) });
   assert.equal(rail.normalizeLayout({ railWidth: null }).railWidth, rail.RAIL_WIDTH, "reset means default, not minimum");
   assert.equal(rail.normalizeLayout({}).taskbar, true, "taskbar/actionbar is ON by default");

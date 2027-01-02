@@ -23,6 +23,7 @@
 
 const launchModes = require("./launch-modes.cjs");
 const agentCookies = require("./browser-agent-cookies.cjs");
+const agyShell = require("./browser-agy-shell.cjs");
 
 /**
  * The rail shows at most this many rows per section (the five law: cap every visible
@@ -350,11 +351,29 @@ function railSections(panes, { activePane = null, signedIn = true, owner = false
   // Rooms (one-app plan slice 3): the company room docked left of the page; the row toggles it.
   push({ kind: "browser", id: "rooms", canonical: "rooms", label: "Rooms", icon: null, active: false,
     hint: "The company room beside the page: channels, DMs and Aither", destination: "talk" });
+  // Canonical AGY Workbenches & Hubs under Agents: `openAW`, `AGY Hub`, and all 14
+  // canonical workbenches (folding standalone Iris cleanly into `Eusyra (Iris)` -> eusyra.com).
+  for (const hub of agyShell.AGY_HUB_LINKS) {
+    push({
+      kind: "agy", id: hub.id, canonical: hub.id, label: hub.name,
+      hint: `${hub.role} (${hub.url})`, icon: hub.icon || "globe", accent: hub.accent || null,
+      url: hub.url, active: false, destination: "agents",
+    });
+  }
+  for (const ag of agyShell.AGY_AGENTS) {
+    push({
+      kind: "agy", id: ag.id, canonical: ag.id, label: ag.name,
+      hint: `${ag.role} (${ag.url})`, icon: ag.icon || "agents", accent: ag.accent || null,
+      url: ag.url, department: ag.departmentLabel, active: false, destination: "agents",
+    });
+  }
   // Online apps BEFORE the osapp.* commands: where both exist for one window (Sprite,
   // Spaces), the app row carries the launch-mode chip and the richer door, so it wins
-  // the dedupe and the command collapses into it.
+  // the dedupe and the command collapses into it. Retire standalone `builder` ("Iris")
+  // in the rendered rail now that Iris is folded into `Eusyra (Iris)` (`https://eusyra.com`).
   const online = (apps) => {
     for (const a of apps) {
+      if (a.app === "builder") continue;
       push({ kind: "online", id: a.app, canonical: canonicalId(a.app), label: a.label,
         hint: signedIn ? a.hint : `${a.hint} (sign in to AitherOS Online first)`, icon: null, active: false,
         locked: !signedIn, launch: launchModes.launchModeFor(modes, a.app),
@@ -527,7 +546,8 @@ function normalizeLayout(raw = {}) {
   return {
     railWidth: clamp(r.railWidth, RAIL_MIN, RAIL_MAX, RAIL_WIDTH),
     panelWidth: clamp(r.panelWidth, PANEL_MIN, PANEL_MAX, 340),
-    railCollapsed: Boolean(r.railCollapsed),
+    // Default collapsed (MAX 3 PANES / zero legacy bloated double-rail chrome); Ctrl+B or ◫ opens on demand.
+    railCollapsed: r.railCollapsed !== false,
     panelCollapsed: Boolean(r.panelCollapsed),
     // UI compactness / size preset for browser chrome (tabs, toolbar, bookmarks bar, rail).
     uiDensity: normalizeUiDensity(r.uiDensity),
@@ -569,6 +589,13 @@ function normalizeLayout(raw = {}) {
     // One pane, one sidebar; the source survives a restart like its width.
     roomsSource: ["world", "net"].includes(r.roomsSource) ? r.roomsSource : "relay",
     roomsWidth: clamp(r.roomsWidth, ROOMS_MIN, ROOMS_MAX, ROOMS_WIDTH),
+    // Unified AGY 3-Pane Browser Shell prefs (default "agy"; optional "classic" fallback).
+    shellMode: agyShell.normalizeShellMode(r.shellMode),
+    agySurface: agyShell.normalizeSurface(r.agySurface),
+    agyActiveAgent: agyShell.normalizeAgentId(r.agyActiveAgent),
+    agyLeftWidth: agyShell.clampLeftWidth(r.agyLeftWidth),
+    agyCollapsedDepts: agyShell.normalizeCollapsedDepts(r.agyCollapsedDepts),
+    agyContextPushEnabled: r.agyContextPushEnabled !== false,
     // The rest of the layout document (desk-layout.cjs): pane sides, the rail's own
     // arrangement, layer order, presets, detached-window bounds and the canvas boards.
     // Same file, one more key -- never a second store. Required here, not at the top:

@@ -76,7 +76,7 @@ function keyAction(input) {
   if (key === "+" || key === "=") return { action: "zoom-in" };
   if (key === "-" || key === "_") return { action: "zoom-out" };
   if (key === "0") return { action: "zoom-reset" };
-  const letters = { t: "new-tab", w: "close-tab", l: "focus-address", f: "find", p: "print", r: "reload", d: "bookmark", h: "history", j: "downloads" };
+  const letters = { t: "new-tab", w: "close-tab", l: "focus-address", f: "find", p: "print", r: "reload", d: "bookmark", h: "history", j: "downloads", b: "toggle-sidebar" };
   return letters[lower] ? { action: letters[lower] } : null;
 }
 

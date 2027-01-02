@@ -24,7 +24,10 @@ const copilotBridge = {
 
 function installAwcopilotBridge(b) {
   const loc = globalThis.location;
-  if (!loc || !/^http:\/\/127\.0\.0\.1:(9446|47931)\/copilot\//i.test(String(loc.href || ""))) return;
+  const href = String((loc && loc.href) || "");
+  const isLoopbackCopilot = /^http:\/\/127\.0\.0\.1:(9446|47931)\/copilot\//i.test(href);
+  const isExtensionPanel = /^chrome-extension:\/\/[a-p]{32}\//i.test(href);
+  if (!isLoopbackCopilot && !isExtensionPanel) return;
   if (!b) return;
   const c = globalThis.chrome = globalThis.chrome || {};
   if (c.__aitherBrowserNativeCopilot) return;
@@ -42,19 +45,52 @@ function installAwcopilotBridge(b) {
   const onRemoved = mkEvent();
   let lastActiveId = null;
   let lastUrl = "";
+  let lastTitle = "";
+  let lastAgent = "";
   if (typeof b.onTabsChanged === "function") {
     b.onTabsChanged((st) => {
+      if (st && st.agy && st.agy.surface && globalThis.document && globalThis.document.documentElement) {
+        globalThis.document.documentElement.dataset.surface = st.agy.surface;
+      }
       const active = Array.isArray(st && st.tabs) ? st.tabs.find((t) => t && t.active) : null;
       if (!active) return;
+      const curUrl = st.url || active.url || "";
+      const curTitle = st.title || active.title || "";
+      const curAgent = (st.agy && st.agy.activeAgent) || "";
+      const changed = active.id !== lastActiveId || curUrl !== lastUrl || curTitle !== lastTitle || curAgent !== lastAgent;
       if (active.id !== lastActiveId) {
         lastActiveId = active.id;
         onActivated._emit({ tabId: active.id, windowId: 1 });
       }
-      if (st.url && st.url !== lastUrl) {
-        lastUrl = st.url;
-        onUpdated._emit(active.id, { status: st.loading ? "loading" : "complete", url: st.url, title: st.title || "" }, {
-          id: active.id, windowId: 1, active: true, url: st.url, title: st.title || "", status: st.loading ? "loading" : "complete",
+      if (curUrl && (curUrl !== lastUrl || curTitle !== lastTitle)) {
+        lastUrl = curUrl;
+        lastTitle = curTitle;
+        onUpdated._emit(active.id, { status: st.loading ? "loading" : "complete", url: curUrl, title: curTitle }, {
+          id: active.id, windowId: 1, active: true, url: curUrl, title: curTitle, status: st.loading ? "loading" : "complete",
         });
+      }
+      if (changed) {
+        lastAgent = curAgent;
+        const detail = {
+          tabId: active.id,
+          url: curUrl,
+          title: curTitle,
+          loading: Boolean(st.loading),
+          by: active.by || "you",
+          activeAgent: curAgent,
+          surface: (st.agy && st.agy.surface) || "obsidian",
+          shellMode: (st.agy && st.agy.shellMode) || "agy",
+          contextPushEnabled: Boolean(!st.agy || st.agy.contextPushEnabled !== false),
+        };
+        globalThis.__aitherBrowserActiveTab = detail;
+        try {
+          if (typeof globalThis.dispatchEvent === "function" && typeof globalThis.CustomEvent === "function") {
+            globalThis.dispatchEvent(new globalThis.CustomEvent("aither:active-tab", { detail }));
+          }
+          if (typeof globalThis.postMessage === "function") {
+            globalThis.postMessage({ type: "aither:active-tab", ...detail }, "*");
+          }
+        } catch { /* isolated */ }
       }
     });
   }
@@ -105,24 +141,26 @@ function installAwcopilotBridge(b) {
   c.identity.aitherDeskSession = () => Promise.resolve(b.deskSession()).catch(() => ({}));
   c.runtime = c.runtime || {};
   if (!c.runtime.onMessage) c.runtime.onMessage = mkEvent();
-  c.runtime.sendMessage = (msg, cb) => {
-    const type = msg && typeof msg === "object" ? String(msg.type || "") : "";
-    const p = type === "ux:context:list"
-      ? Promise.resolve(b.queryTabs({ currentWindow: true })).then((rows) => ({
-        ok: true,
-        handles: (Array.isArray(rows) ? rows : []).map((t) => ({
-          id: `tab:${t.id}`,
-          tabId: t.id,
-          kind: "tab",
-          title: t.title || t.url || "Tab",
-          url: t.url || "",
-          active: Boolean(t.active),
-        })),
-      }))
-      : Promise.resolve({ ok: false, standalone: true });
-    if (typeof cb === "function") p.then((res) => { try { cb(res); } catch { /* ignore */ } });
-    return p;
-  };
+  if (!isExtensionPanel || typeof c.runtime.sendMessage !== "function") {
+    c.runtime.sendMessage = (msg, cb) => {
+      const type = msg && typeof msg === "object" ? String(msg.type || "") : "";
+      const p = type === "ux:context:list"
+        ? Promise.resolve(b.queryTabs({ currentWindow: true })).then((rows) => ({
+          ok: true,
+          handles: (Array.isArray(rows) ? rows : []).map((t) => ({
+            id: `tab:${t.id}`,
+            tabId: t.id,
+            kind: "tab",
+            title: t.title || t.url || "Tab",
+            url: t.url || "",
+            active: Boolean(t.active),
+          })),
+        }))
+        : Promise.resolve({ ok: false, standalone: true });
+      if (typeof cb === "function") p.then((res) => { try { cb(res); } catch { /* ignore */ } });
+      return p;
+    };
+  }
   c.__aitherBrowserNativeCopilot = true;
 }
 
