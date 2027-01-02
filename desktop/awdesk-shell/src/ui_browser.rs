@@ -141,6 +141,13 @@ pub(crate) fn resolve_aither_url(raw: &str, port: u16) -> String {
             return format!("http://127.0.0.1:{port}/pins-board");
         } else if p.starts_with("engines") || p.starts_with("settings") {
             return format!("http://127.0.0.1:{port}/aither-page/engines");
+        } else if p == "ui-host" || p.starts_with("ui-host?") {
+            let orig_rest = &trimmed["aither://".len()..];
+            let raw_id = crate::command_center::extract_query_param(orig_rest, "id");
+            if let Some(clean_id) = crate::ui_host::sanitize_surface_id(&raw_id) {
+                return format!("http://127.0.0.1:{port}/aither-page/ui-host?id={clean_id}");
+            }
+            return format!("http://127.0.0.1:{port}/aither-page/ui-host");
         } else if p.starts_with("start") || p.starts_with("newtab") || p.is_empty() {
             return format!("http://127.0.0.1:{port}/aither-page/start");
         } else if p.starts_with("openaw") {
@@ -313,6 +320,8 @@ fn tab_title_from_url(url: &str) -> String {
         return "Downloads".to_string();
     } else if low.contains("/aither-page/passwords") {
         return "Passwords".to_string();
+    } else if low.contains("/aither-page/ui-host") {
+        return "UI Host".to_string();
     } else if low.contains("/aither-page/start") {
         return "Obsidian Start".to_string();
     }
@@ -2403,6 +2412,14 @@ mod tests {
         let start = resolve_aither_url("aither://start", 47931);
         assert_eq!(start, "http://127.0.0.1:47931/aither-page/start");
         assert_eq!(tab_title_from_url(&start), "Obsidian Start");
+
+        let uihost = resolve_aither_url("aither://ui-host?id=Demo_Surf-1", 47931);
+        assert_eq!(uihost, "http://127.0.0.1:47931/aither-page/ui-host?id=Demo_Surf-1");
+        assert_eq!(tab_title_from_url(&uihost), "UI Host");
+        assert_eq!(
+            resolve_aither_url("aither://ui-host?id=../bad", 47931),
+            "http://127.0.0.1:47931/aither-page/ui-host"
+        );
 
         assert_eq!(resolve_aither_url("aither://openaw", 47931), "https://www.openaw.org/");
         assert_eq!(resolve_aither_url("aither://agy", 47931), "https://aitherium.com/agents");

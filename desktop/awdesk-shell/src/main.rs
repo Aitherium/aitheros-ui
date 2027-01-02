@@ -12,6 +12,7 @@ mod browser_parity;
 mod command_center;
 mod control_plane;
 mod daemon;
+mod ui_host;
 mod win32_ops;
 mod workspace_tools;
 #[cfg(any(windows, feature = "linux-webview"))]
