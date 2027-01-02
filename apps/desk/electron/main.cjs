@@ -4298,7 +4298,10 @@ function startAitherBody() {
 function fairyQuietReason() {
   try {
     if (kidDeskMode().enabled) return "kid mode";
-    if (overlaySettings().doNotDisturb) return "Do not disturb";
+    // On native awnix Linux (AWDESK_DISABLE_CARD_TOASTS=1), aither-desktop sets
+    // cast.json overlay.doNotDisturb=true solely to silence the legacy web overlay
+    // while awnix-fairy-voice owns notifications — never mark the single fairy PAUSED.
+    if (overlaySettings().doNotDisturb && !cardToast.isCardToastDisabled()) return "Do not disturb";
     if (nowModeActive()) return "NOW mode";
     if (require("./game-posture.cjs").hostIsGaming()) return "game on";
   } catch { /* an unreadable setting is not a reason to go silent */ }
