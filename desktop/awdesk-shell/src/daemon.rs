@@ -5301,7 +5301,7 @@ mod tests {
         let health: Value = ureq::get(&format!("{base}/health")).call().unwrap().into_json().unwrap();
         assert_eq!(health["ok"], true);
         assert_eq!(health["runtime"], "rust-wry");
-        assert_eq!(health["version"], "0.8.0");
+        assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
 
         let power: Value = ureq::get(&format!("{base}/api/power")).call().unwrap().into_json().unwrap();
         assert_eq!(power["ok"], true);
