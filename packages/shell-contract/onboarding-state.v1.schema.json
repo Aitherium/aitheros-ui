@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://aitherium.com/schemas/onboarding-state.v1.schema.json",
+  "title": "AitherOS Unified First-Run Onboarding State v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "surface", "tier", "mode", "stages"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "surface": { "type": "string", "enum": ["linux", "desktop", "android", "web"] },
+    "tier": { "type": "string", "enum": ["homeos", "aitheros", "uprizeos", "fairies"] },
+    "mode": { "type": "string", "enum": ["local_only", "hybrid", "cloud"] },
+    "stages": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["welcome", "tier_choice", "network_or_local", "pairing", "model_or_voice", "ready"],
+      "properties": {
+        "welcome": { "$ref": "#/$defs/stage" },
+        "tier_choice": { "$ref": "#/$defs/stage" },
+        "network_or_local": { "$ref": "#/$defs/stage" },
+        "pairing": { "$ref": "#/$defs/stage" },
+        "model_or_voice": { "$ref": "#/$defs/stage" },
+        "ready": { "$ref": "#/$defs/stage" }
+      }
+    },
+    "pairing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "method": { "type": "string", "enum": ["none", "rfc8628", "qr_lan"] },
+        "user_code_masked": { "type": "string", "maxLength": 32 },
+        "hub_url": { "type": "string", "maxLength": 256 },
+        "paired_device_ids": {
+          "type": "array",
+          "items": { "type": "string", "maxLength": 64 }
+        }
+      }
+    },
+    "resume_token_id": { "type": "string", "maxLength": 64 },
+    "completed_at": { "type": ["string", "null"] },
+    "skipped": { "type": "boolean" }
+  },
+  "$defs": {
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["pending", "done", "skipped"] },
+        "updated_at": { "type": ["string", "null"] }
+      }
+    }
+  }
+}
