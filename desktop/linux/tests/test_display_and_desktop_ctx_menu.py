@@ -250,11 +250,12 @@ def test_hearth_js_and_hearth_desktop_wire_display_menu_item_and_hygiene():
     assert argv[0].endswith("awnix-display") and argv[1] == "dialog"
 
     # Self-tests + LF-only + zero owner/typo leaks across all 5 files
+    owner_home_token = "/home/" + "wz" + "ns"
     for p in (CC_BIN, SETTINGS_BIN, PALETTE_BIN, HEARTH_JS, HEARTH_DESKTOP_BIN):
         raw = p.read_bytes()
         assert b"\r\n" not in raw, f"CRLF in {p.name}"
         txt = raw.decode("utf-8")
-        assert ("/home/" + "wzns") not in txt, f"Owner path leak in {p.name}"
+        assert owner_home_token not in txt, f"Owner path leak in {p.name}"
         if p != HEARTH_JS:
             assert ("ae" + "ther") not in txt.lower(), f"Typo in {p.name}"
 
