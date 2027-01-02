@@ -141,18 +141,111 @@ _find_rust_bin() {
     return 1
 }
 
+_rust_shell_ld_library_path() {
+    _u_dirs=""
+    for _d in "$HOME/.local/opt/awdesk-shell/lib" "$HOME/.local/opt/awcode/lib"; do
+        if [ -d "$_d" ]; then
+            _u_dirs="${_u_dirs:+${_u_dirs}:}${_d}"
+        fi
+    done
+    if [ -z "$_u_dirs" ]; then
+        printf '%s' "${LD_LIBRARY_PATH:-}"
+        return 0
+    fi
+    if [ -f "/usr/lib64/libwebkit2gtk-4.1.so.0" ]; then
+        _combined="/usr/lib64:${_u_dirs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    else
+        _combined="${_u_dirs}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    fi
+    printf '%s' "$_combined"
+}
+
+_rust_shell_webkit_exec_path() {
+    if [ -n "${WEBKIT_EXEC_PATH:-}" ]; then
+        printf '%s' "$WEBKIT_EXEC_PATH"
+        return 0
+    fi
+    if [ ! -f "/usr/libexec/webkit2gtk-4.1/WebKitWebProcess" ] && [ -f "$HOME/.local/opt/awcode/libexec/webkit2gtk-4.1/WebKitWebProcess" ]; then
+        printf '%s' "$HOME/.local/opt/awcode/libexec/webkit2gtk-4.1"
+        return 0
+    fi
+    printf ''
+}
+
 _rust_ldd_check() {
     rust_target="$1"
     ldd_cmd="${AWDESK_LDD_BIN:-ldd}"
     if ! command -v "$ldd_cmd" >/dev/null 2>&1 && [ ! -x "$ldd_cmd" ]; then
         return 1
     fi
-    ldd_out="$(LC_ALL=C "$ldd_cmd" "$rust_target" 2>&1)" || return 1
+    _r_ld="$(_rust_shell_ld_library_path)"
+    if [ -n "$_r_ld" ]; then
+        ldd_out="$(LC_ALL=C LD_LIBRARY_PATH="$_r_ld" "$ldd_cmd" "$rust_target" 2>&1)" || return 1
+    else
+        ldd_out="$(LC_ALL=C "$ldd_cmd" "$rust_target" 2>&1)" || return 1
+    fi
     printf '%s\n' "$ldd_out" | grep -Eq 'libwebkit2gtk-4\.1\.so\.0[[:space:]]*=>[[:space:]]*/' || return 1
     if printf '%s\n' "$ldd_out" | grep -Eq '=>[[:space:]]*not found'; then
         return 1
     fi
     return 0
+}
+
+_rust_version_and_helpers_ok() {
+    rust_target="$1"
+    _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+    python3 - "$_self_dir" "$rust_target" <<'PY' >/dev/null 2>&1
+import sys
+from pathlib import Path
+
+self_dir, target = sys.argv[1], Path(sys.argv[2])
+for cand in (str(Path.home() / ".local" / "bin"), self_dir):
+    if cand and Path(cand).is_dir():
+        if cand in sys.path:
+            sys.path.remove(cand)
+        sys.path.insert(0, cand)
+
+import awnix_awdesk_shell as aas
+
+ver = aas.probe_rust_awdesk_shell_version(target, home=Path.home())
+if not aas.is_version_at_least(ver):
+    sys.exit(1)
+if aas.needs_webkit_bwrap_shim(home=Path.home()) and not aas._resolve_bwrap_bin():
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+_exec_rust_bin() {
+    _bin="$1"
+    shift || true
+    _r_ld="$(_rust_shell_ld_library_path)"
+    _r_wk="$(_rust_shell_webkit_exec_path)"
+    [ -n "$_r_ld" ] && export LD_LIBRARY_PATH="$_r_ld"
+    [ -n "$_r_wk" ] && export WEBKIT_EXEC_PATH="$_r_wk"
+    export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+    if [ ! -f "/usr/libexec/webkit2gtk-4.1/WebKitWebProcess" ] \
+        && [ -f "$HOME/.local/opt/awcode/libexec/webkit2gtk-4.1/WebKitWebProcess" ] \
+        && command -v bwrap >/dev/null 2>&1; then
+        _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+        exec python3 - "$_self_dir" "$_bin" "$@" <<'PY'
+import os, sys
+from pathlib import Path
+
+self_dir, target, extra = sys.argv[1], sys.argv[2], sys.argv[3:]
+for cand in (str(Path.home() / ".local" / "bin"), self_dir):
+    if cand and Path(cand).is_dir():
+        if cand in sys.path:
+            sys.path.remove(cand)
+        sys.path.insert(0, cand)
+
+import awnix_awdesk_shell as aas
+
+argv = aas.build_rust_awdesk_shell_cmd(target, extra, home=Path.home())
+os.execvp(argv[0], argv)
+PY
+    fi
+    exec "$_bin" "$@"
 }
 
 _find_electron_bin() {
@@ -206,7 +299,7 @@ _resolve_runtime() {
             ;;
         auto)
             rust_bin="$(_find_rust_bin || true)"
-            if [ -n "$rust_bin" ] && _rust_ldd_check "$rust_bin"; then
+            if [ -n "$rust_bin" ] && _rust_ldd_check "$rust_bin" && _rust_version_and_helpers_ok "$rust_bin"; then
                 AWDESK_SELECTED_RUNTIME="rust"
                 AWDESK_SELECTED_BIN="$rust_bin"
                 AWDESK_SELECTED_REASON="rust_auto_ready"
@@ -217,7 +310,11 @@ _resolve_runtime() {
                 AWDESK_SELECTED_RUNTIME="electron"
                 AWDESK_SELECTED_BIN="$elec_bin"
                 if [ -n "$rust_bin" ]; then
-                    AWDESK_SELECTED_REASON="fallback_electron_missing_deps"
+                    if _rust_ldd_check "$rust_bin"; then
+                        AWDESK_SELECTED_REASON="fallback_electron_rust_version_too_old"
+                    else
+                        AWDESK_SELECTED_REASON="fallback_electron_missing_deps"
+                    fi
                 else
                     AWDESK_SELECTED_REASON="fallback_electron_no_rust_bin"
                 fi
@@ -248,12 +345,36 @@ _ensure_bridge() {
     _resolve_runtime || return 1
     desk_bin="$AWDESK_SELECTED_BIN"
     if [ "$AWDESK_SELECTED_RUNTIME" = "rust" ]; then
-        _wk_dmabuf="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
-        if command -v systemd-run >/dev/null 2>&1; then
-            systemd-run --user --scope --quiet --collect -- env WEBKIT_DISABLE_DMABUF_RENDERER="$_wk_dmabuf" "$desk_bin" >/dev/null 2>&1 &
-        else
-            nohup env WEBKIT_DISABLE_DMABUF_RENDERER="$_wk_dmabuf" "$desk_bin" >/dev/null 2>&1 &
-        fi
+        (
+            if command -v systemd-run >/dev/null 2>&1; then
+                _r_ld="$(_rust_shell_ld_library_path)"
+                _r_wk="$(_rust_shell_webkit_exec_path)"
+                [ -n "$_r_ld" ] && export LD_LIBRARY_PATH="$_r_ld"
+                [ -n "$_r_wk" ] && export WEBKIT_EXEC_PATH="$_r_wk"
+                export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
+                if [ ! -f "/usr/libexec/webkit2gtk-4.1/WebKitWebProcess" ] \
+                    && [ -f "$HOME/.local/opt/awcode/libexec/webkit2gtk-4.1/WebKitWebProcess" ] \
+                    && command -v bwrap >/dev/null 2>&1; then
+                    _self_dir="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+                    exec python3 - "$_self_dir" "$desk_bin" <<'PY'
+import os, sys
+from pathlib import Path
+self_dir, target = sys.argv[1], sys.argv[2]
+for cand in (str(Path.home() / ".local" / "bin"), self_dir):
+    if cand and Path(cand).is_dir():
+        if cand in sys.path:
+            sys.path.remove(cand)
+        sys.path.insert(0, cand)
+import awnix_awdesk_shell as aas
+argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", *aas.build_rust_awdesk_shell_cmd(target, [], home=Path.home())]
+os.execvp(argv[0], argv)
+PY
+                fi
+                exec systemd-run --user --scope --quiet --collect -- "$desk_bin"
+            else
+                _exec_rust_bin "$desk_bin"
+            fi
+        ) >/dev/null 2>&1 &
     else
         if command -v systemd-run >/dev/null 2>&1; then
             systemd-run --user --scope --quiet --collect -- "$desk_bin" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" --background >/dev/null 2>&1 &
@@ -286,8 +407,7 @@ _launch_gui() {
         exit 1
     fi
     if [ "$AWDESK_SELECTED_RUNTIME" = "rust" ]; then
-        export WEBKIT_DISABLE_DMABUF_RENDERER="${WEBKIT_DISABLE_DMABUF_RENDERER:-1}"
-        exec "$AWDESK_SELECTED_BIN" "$@"
+        _exec_rust_bin "$AWDESK_SELECTED_BIN" "$@"
     fi
     exec "$AWDESK_SELECTED_BIN" --ozone-platform="${AWDESK_OZONE_PLATFORM:-x11}" "$@"
 }
@@ -421,8 +541,10 @@ import json, os, sys
 from pathlib import Path
 
 self_dir, want_json = sys.argv[1], sys.argv[2] == "1"
-for cand in (self_dir, str(Path.home() / ".local" / "bin")):
-    if cand and cand not in sys.path:
+for cand in (str(Path.home() / ".local" / "bin"), self_dir):
+    if cand and Path(cand).is_dir():
+        if cand in sys.path:
+            sys.path.remove(cand)
         sys.path.insert(0, cand)
 
 import awnix_awdesk_shell as aas

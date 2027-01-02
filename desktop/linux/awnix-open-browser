@@ -33,9 +33,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-for _wm_dir in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+for _wm_dir in (Path.home() / ".local" / "bin", Path(__file__).resolve().parent):
     _wm_s = str(_wm_dir)
-    if _wm_dir.is_dir() and _wm_s not in sys.path:
+    if _wm_dir.is_dir():
+        if _wm_s in sys.path:
+            sys.path.remove(_wm_s)
         sys.path.insert(0, _wm_s)
 try:
     import awnix_wm as _awnix_wm
@@ -62,6 +64,7 @@ LEGACY_AITHER_BROWSER_NAMES = {"legacy-aitherbrowser", "legacy_aitherbrowser", "
 CHROMIUM_ONLY_ARGS = {"--new-window", "--new-tab", "--incognito", "chrome://newtab"}
 BROWSER_CFG_PATH = Path.home() / ".config/awnix/browser.json"
 AWDESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}"
+AWDESK_SHELL_BROWSER_PORT = int(os.environ.get("AWDESK_SHELL_BROWSER_PORT") or "47941")
 
 
 def _is_openaw_url(url: str) -> bool:
@@ -70,14 +73,20 @@ def _is_openaw_url(url: str) -> bool:
 
 
 def _probe_rust_awdesk_shell_ready(home: Optional[Path] = None) -> Optional[str]:
-    """Return executable ~/.local/bin/awdesk-shell path when ALL shared libs (incl. webkit2gtk4.1/libxdo) resolve."""
+    """Return executable ~/.local/bin/awdesk-shell path when libs, bwrap shim (if pre-reboot), and v0.8.2+ are ready."""
     if _awnix_awdesk_shell is None:
         return None
     try:
         probe = _awnix_awdesk_shell.probe_rust_awdesk_shell(home=home)
     except Exception:
         return None
-    if isinstance(probe, dict) and probe.get("present") and probe.get("executable") and probe.get("deps_ok"):
+    if (
+        isinstance(probe, dict)
+        and probe.get("present")
+        and probe.get("executable")
+        and probe.get("deps_ok")
+        and probe.get("browser_only_ready", probe.get("version_ok", False))
+    ):
         path = str(probe.get("path") or "").strip()
         if path:
             return path
@@ -362,12 +371,12 @@ def build_browser_launch_cmd(
     env: Optional[Dict[str, str]] = None,
     home_url: Optional[str] = None,
 ) -> List[str]:
-    """Build browser launch command (crash-isolated openAW Chromium app, Chromium, Chuzz, or explicit legacy AitherBrowser).
+    """Build browser launch command (crash-isolated multi-tab openAW Chromium, Chromium, Chuzz, or legacy AitherBrowser).
 
     - In ``openaw`` mode with no external URL (or an ``openaw.org`` URL) and no ``--incognito``, launches
-      clean borderless Chromium ``--app=<openaw_url>`` with ``--class=aither-openaw`` and dedicated
-      ``--user-data-dir=~/.config/awnix/openaw-profile`` so Wayland/Chromium NEVER merges into
-      Antigravity (``cls='antigravity'``) and never shows the stock grey Chromium toolbar.
+      a proper multi-tab Chromium browser window (real tabs + URL bar, never chromeless ``--app=``) with
+      ``--class=aither-openaw`` and dedicated ``--user-data-dir=~/.config/awnix/openaw-profile`` so
+      Wayland/Chromium NEVER merges into Antigravity (``cls='antigravity'``).
     - In standard Chromium mode (``--chromium``, ``--incognito``, or arbitrary external URLs), passes
       explicit ``--class=chromium-browser`` so it never inherits a parent app_id.
     """
@@ -402,7 +411,7 @@ def build_browser_launch_cmd(
     resolved_ext = ext_dir if ext_dir is not None else _resolve_awcopilot_ext_dir(home=h, env=env)
     positional_urls = [a for a in args if a and not a.startswith("-")]
     want_incognito = "--incognito" in args or "--private" in args
-    use_openaw_app = (
+    use_openaw_profile = (
         is_openaw_mode
         and not want_incognito
         and (
@@ -411,7 +420,7 @@ def build_browser_launch_cmd(
         )
     )
 
-    wm_class = OPENAW_APP_CLASS if use_openaw_app else CHROMIUM_APP_CLASS
+    wm_class = OPENAW_APP_CLASS if use_openaw_profile else CHROMIUM_APP_CLASS
     cmd = [
         bin_name,
         "--ozone-platform=wayland",
@@ -423,7 +432,7 @@ def build_browser_launch_cmd(
         "--no-first-run",
         "--no-default-browser-check",
     ]
-    if use_openaw_app:
+    if use_openaw_profile:
         profile_dir = h / OPENAW_PROFILE_SUBDIR
         cmd.append(f"--user-data-dir={profile_dir}")
     if profile:
@@ -431,13 +440,10 @@ def build_browser_launch_cmd(
     if resolved_ext is not None:
         cmd.append(f"--load-extension={resolved_ext}")
 
-    if use_openaw_app:
-        target_url = positional_urls[0] if positional_urls else (home_url or DEFAULT_BROWSER_HOME_URL)
-        cmd.append(f"--app={target_url}")
-        return cmd
-
     cmd.extend(args)
-    if home_url and not positional_urls:
+    if use_openaw_profile and not positional_urls:
+        cmd.append(home_url or DEFAULT_BROWSER_HOME_URL)
+    elif home_url and not positional_urls:
         cmd.append(home_url)
     return cmd
 
@@ -449,11 +455,11 @@ def _detached_cmd(cmd: List[str]) -> List[str]:
     return list(cmd)
 
 
-def _spawn(cmd: List[str]) -> None:
-    env = _sanitized_spawn_env()
+def _spawn(cmd: List[str], *, env: Optional[Dict[str, str]] = None) -> None:
+    run_env = env if env is not None else _sanitized_spawn_env()
     subprocess.Popen(
         _detached_cmd(cmd),
-        env=env,
+        env=run_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -461,8 +467,48 @@ def _spawn(cmd: List[str]) -> None:
     )
 
 
+_DEFAULT_SPAWN = _spawn
+
+
+def _build_rust_spawn_env(home: Optional[Path] = None, base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Merge user-space Rust WebKitGTK/libxdo runtime env into the sanitized spawn env."""
+    san = _sanitized_spawn_env(base_env)
+    if _awnix_awdesk_shell is not None and hasattr(_awnix_awdesk_shell, "build_rust_awdesk_shell_env"):
+        try:
+            return _awnix_awdesk_shell.build_rust_awdesk_shell_env(home=home, base_env=san)
+        except Exception:
+            pass
+    san.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    return san
+
+
+def _build_rust_spawn_cmd(cmd: List[str], *, home: Optional[Path] = None) -> List[str]:
+    """Wrap native Rust awdesk-shell in rootless bwrap pre-reboot shim when /usr/libexec/webkit2gtk-4.1 is absent."""
+    if not cmd:
+        return list(cmd)
+    if _awnix_awdesk_shell is not None and hasattr(_awnix_awdesk_shell, "build_rust_awdesk_shell_cmd"):
+        try:
+            return list(_awnix_awdesk_shell.build_rust_awdesk_shell_cmd(cmd[0], cmd[1:], home=home))
+        except Exception:
+            pass
+    return list(cmd)
+
+
+def _spawn_rust_awdesk_shell(cmd: List[str], *, home: Optional[Path] = None) -> None:
+    """Spawn native Rust awdesk-shell with its resolved WebKitGTK/libxdo runtime env and pre-reboot bwrap shim."""
+    rust_env = _build_rust_spawn_env(home=home)
+    final_cmd = _build_rust_spawn_cmd(cmd, home=home)
+    if _spawn is _DEFAULT_SPAWN:
+        _spawn(final_cmd, env=rust_env)
+        return
+    try:
+        _spawn(final_cmd, env=rust_env)
+    except TypeError:
+        _spawn(final_cmd)
+
+
 def _find_rust_awdesk_shell_window(clients: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """Return the most recently focused mapped native Rust awdesk-shell window, if any."""
+    """Return the most recently focused mapped native Rust awdesk-shell browser window, if any."""
     matches = []
     for c in clients or []:
         if not isinstance(c, dict) or c.get("mapped") is False:
@@ -471,7 +517,24 @@ def _find_rust_awdesk_shell_window(clients: List[Dict[str, Any]]) -> Optional[Di
             continue
         cls = str(c.get("class") or "").strip().lower()
         init_cls = str(c.get("initialClass") or "").strip().lower()
-        if cls in ("awdesk-shell", "com.aitherium.awdesk") or init_cls in ("awdesk-shell", "com.aitherium.awdesk"):
+        title = str(c.get("title") or "").strip().lower()
+        init_title = str(c.get("initialTitle") or "").strip().lower()
+        if title == "aitherbrowser menu" or init_title == "aitherbrowser menu":
+            continue
+        if (
+            cls in ("awdesk-shell", "com.aitherium.awdesk", "aitherbrowser")
+            or init_cls in ("awdesk-shell", "com.aitherium.awdesk", "aitherbrowser")
+            or (
+                cls != "desk"
+                and (
+                    title == "aitherbrowser"
+                    or title.startswith("aitherbrowser ")
+                    or title.startswith("aitherbrowser —")
+                    or title.startswith("aitherbrowser -")
+                    or init_title == "aitherbrowser"
+                )
+            )
+        ):
             matches.append(c)
     if not matches:
         return None
@@ -479,27 +542,76 @@ def _find_rust_awdesk_shell_window(clients: List[Dict[str, Any]]) -> Optional[Di
     return matches[0]
 
 
-def _rust_awdesk_bridge_alive(timeout: float = 0.6) -> bool:
-    """Return True iff :47931/health responds HTTP 200 with service == 'awdesk-shell'."""
+def _rust_awdesk_health(timeout: float = 0.6, *, bridge_url: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Return parsed JSON from <bridge_url>/health iff HTTP 200 and service == 'awdesk-shell'."""
+    base = (bridge_url or AWDESK_BRIDGE_URL).rstrip("/")
     try:
-        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/health", timeout=timeout) as resp:
+        with urllib.request.urlopen(base + "/health", timeout=timeout) as resp:
             if not (200 <= resp.status < 300):
-                return False
+                return None
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            return bool(isinstance(data, dict) and str(data.get("service") or "").strip().lower() == "awdesk-shell")
+            if isinstance(data, dict) and str(data.get("service") or "").strip().lower() == "awdesk-shell":
+                return data
+            return None
     except Exception:
-        return False
+        return None
 
 
-def _focus_rust_awdesk_shell_if_mapped() -> bool:
+def _rust_awdesk_bridge_alive(timeout: float = 0.6, *, bridge_url: Optional[str] = None) -> bool:
+    """Return True iff <bridge_url>/health responds HTTP 200 with service == 'awdesk-shell'."""
+    return _rust_awdesk_health(timeout=timeout, bridge_url=bridge_url) is not None
+
+
+_DEFAULT_RUST_BRIDGE_ALIVE = _rust_awdesk_bridge_alive
+
+
+def _call_rust_bridge_alive(bridge_url: str, timeout: float = 0.6) -> bool:
+    try:
+        return bool(_rust_awdesk_bridge_alive(timeout=timeout, bridge_url=bridge_url))
+    except TypeError:
+        return bool(_rust_awdesk_bridge_alive(timeout=timeout))
+
+
+def _call_awdesk_post(path: str, body: Dict[str, Any], *, timeout: float = 2.5, bridge_url: Optional[str] = None) -> bool:
+    if bridge_url is None or bridge_url.rstrip("/") == AWDESK_BRIDGE_URL.rstrip("/"):
+        return bool(_awdesk_post(path, body, timeout=timeout))
+    try:
+        return bool(_awdesk_post(path, body, timeout=timeout, bridge_url=bridge_url))
+    except TypeError:
+        return bool(_awdesk_post(path, body, timeout=timeout))
+
+
+def _rust_fallback_port() -> int:
+    try:
+        return int(os.environ.get("AWDESK_SHELL_BROWSER_PORT") or AWDESK_SHELL_BROWSER_PORT)
+    except Exception:
+        return 47941
+
+
+def _resolve_rust_awdesk_bridge_url(*, timeout: float = 0.5) -> Optional[str]:
+    """Return the live Rust awdesk-shell HTTP bridge URL (:47931 first, then :47941 fallback), or None."""
+    primary = AWDESK_BRIDGE_URL.rstrip("/")
+    if _call_rust_bridge_alive(primary, timeout=timeout):
+        return primary
+    fallback = f"http://127.0.0.1:{_rust_fallback_port()}"
+    if fallback != primary and _call_rust_bridge_alive(fallback, timeout=timeout):
+        return fallback
+    return None
+
+
+def _focus_rust_awdesk_shell_if_mapped(*, wait_s: float = 0.0) -> bool:
     if not shutil.which("hyprctl") and _awnix_wm is None:
         return False
-    clients = _hypr_json(["clients"]) or []
-    existing = _find_rust_awdesk_shell_window(clients)
-    if existing and existing.get("address"):
-        _focus_window(existing)
-        return True
-    return False
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    while True:
+        clients = _hypr_json(["clients"]) or []
+        existing = _find_rust_awdesk_shell_window(clients)
+        if existing and existing.get("address"):
+            _focus_window(existing)
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
 
 
 def _launch_rust_awdesk_shell_browser(
@@ -509,17 +621,18 @@ def _launch_rust_awdesk_shell_browser(
     want_new_tab: bool = False,
     want_new_window: bool = False,
     home_url: str = DEFAULT_BROWSER_HOME_URL,
-    wait_timeout_s: float = 4.0,
+    wait_timeout_s: float = 5.0,
 ) -> bool:
-    """Launch or focus native Rust awdesk-shell browser cleanly without dropping URLs or duplicating tabs.
+    """Launch or focus native Rust awdesk-shell multi-tab browser cleanly alongside Electron Desk.
 
     - Warm focus (`not urls and not want_new_window and not want_new_tab`): focuses an existing mapped
-      `awdesk-shell` Hyprland window directly without posting a duplicate `browser.open` tab.
-    - Warm bridge with URLs / `--new-tab`: posts `POST /browser/open` and focuses the mapped window.
-    - Cold start with URLs: spawns `rust_bin`, polls `:47931/health` up to `wait_timeout_s` for
-      `service == "awdesk-shell"`, forwards every URL via `POST /browser/open`, and focuses the window.
-      If `:47931` does not come up as `awdesk-shell` (e.g. Electron already owns `:47931`), returns
-      `False` so `main()` falls through to Chromium and NEVER drops the clicked URL.
+      `awdesk-shell` Hyprland window directly without posting a duplicate tab.
+    - Warm bridge (:47931 first, then :47941 fallback): posts `POST /browser/open` and focuses the window.
+    - Cold start: spawns `rust_bin` with `build_rust_awdesk_shell_env()` (passing `--port 47941` when
+      Electron `Desk` already owns `:47931` instead of bailing to chromeless Chromium!), polls the
+      target bridge `/health` up to `wait_timeout_s` for `service == "awdesk-shell"`, ALWAYS calls
+      `POST /browser/open` (for every URL, or `{"url": home_url}` when `urls` is empty since
+      `awdesk-shell` starts in daemon/tray mode!), and focuses the mapped `AitherBrowser` window.
     """
     # 1. Warm window focus when reopening openAW with no URL / new-tab / new-window request
     if not urls and not want_new_window and not want_new_tab:
@@ -529,51 +642,63 @@ def _launch_rust_awdesk_shell_browser(
             _focus_window(existing)
             return True
 
-    # 2. Warm awdesk-shell bridge on :47931
-    if _rust_awdesk_bridge_alive():
+    # 2. Warm awdesk-shell bridge on :47931 or dedicated fallback :47941
+    live_bridge = _resolve_rust_awdesk_bridge_url(timeout=0.5)
+    if live_bridge:
+        targets = list(urls) if urls else [home_url]
         ok = False
-        if urls:
-            for u in urls:
-                if _awdesk_post("/browser/open", {"url": u}, timeout=1.5):
-                    ok = True
-        elif want_new_tab:
-            ok = _awdesk_post("/browser/open", {"url": home_url}, timeout=1.5)
-        else:
-            ok = _awdesk_post("/commands/run", {"id": "browser.open"}, timeout=1.5)
+        for u in targets:
+            if _call_awdesk_post("/browser/open", {"url": u}, timeout=2.0, bridge_url=live_bridge):
+                ok = True
         if not ok:
             return False
-        _focus_rust_awdesk_shell_if_mapped()
+        _focus_rust_awdesk_shell_if_mapped(wait_s=1.5)
         return True
 
-    # 3. Cold start: if URLs must be forwarded and another service (e.g. Electron) already owns :47931,
-    # fall through cleanly to Chromium instead of silently dropping positional URLs.
-    if urls and _awdesk_alive():
-        return False
+    # 3. Cold start: launch Rust awdesk-shell in clean --browser-only --url <first_url> mode
+    # (passing --port 47941 whenever Electron Desk already occupies :47931 so both coexist cleanly!).
+    targets = list(urls) if urls else [home_url]
+    first_url = targets[0]
+    fallback_port = _rust_fallback_port()
+    electron_owns_primary = _awdesk_alive()
+    if electron_owns_primary:
+        target_bridge = f"http://127.0.0.1:{fallback_port}"
+        spawn_cmd = [rust_bin, "--port", str(fallback_port), "--browser-only", "--url", first_url]
+    else:
+        target_bridge = AWDESK_BRIDGE_URL.rstrip("/")
+        spawn_cmd = [rust_bin, "--browser-only", "--url", first_url]
 
-    _spawn([rust_bin])
-    if not urls:
-        return True
+    _spawn_rust_awdesk_shell(spawn_cmd)
 
     deadline = time.monotonic() + max(0.0, float(wait_timeout_s))
-    ready = _rust_awdesk_bridge_alive(timeout=0.4)
+    ready = _call_rust_bridge_alive(target_bridge, timeout=0.4)
     while not ready and time.monotonic() < deadline:
         time.sleep(0.15)
-        ready = _rust_awdesk_bridge_alive(timeout=0.4)
+        ready = _call_rust_bridge_alive(target_bridge, timeout=0.4)
     if not ready:
         return False
 
-    forwarded = False
-    for u in urls:
-        if _awdesk_post("/browser/open", {"url": u}, timeout=1.5):
-            forwarded = True
-    if not forwarded:
-        return False
-    _focus_rust_awdesk_shell_if_mapped()
+    # v0.8.2+ --browser-only already opened targets[0] as Tab 1; only POST additional URLs
+    # to avoid duplicating Tab 1. If a full-shell daemon answered (browserOnly != True),
+    # POST every target (including [home_url] when urls is empty) so the browser window opens.
+    health_doc: Optional[Dict[str, Any]] = None
+    if _rust_awdesk_bridge_alive is _DEFAULT_RUST_BRIDGE_ALIVE:
+        health_doc = _rust_awdesk_health(timeout=0.4, bridge_url=target_bridge)
+    is_browser_only = bool(isinstance(health_doc, dict) and health_doc.get("browserOnly") is True)
+    post_targets = targets[1:] if is_browser_only else targets
+    if post_targets:
+        forwarded = False
+        for u in post_targets:
+            if _call_awdesk_post("/browser/open", {"url": u}, timeout=2.5, bridge_url=target_bridge):
+                forwarded = True
+        if not forwarded:
+            return False
+    _focus_rust_awdesk_shell_if_mapped(wait_s=2.5)
     return True
 
 
-def _awdesk_post(path: str, body: Dict[str, Any], timeout: float = 2.5) -> bool:
-    url = AWDESK_BRIDGE_URL.rstrip("/") + path
+def _awdesk_post(path: str, body: Dict[str, Any], timeout: float = 2.5, *, bridge_url: Optional[str] = None) -> bool:
+    url = (bridge_url or AWDESK_BRIDGE_URL).rstrip("/") + path
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
@@ -763,7 +888,8 @@ def _self_test() -> int:
         cmd_def = build_browser_launch_cmd(["--new-window"], exe="openaw", home=Path(td), env={}, home_url=DEFAULT_BROWSER_HOME_URL)
         assert Path(cmd_def[0]).name in NORMAL_BROWSER_CLASSES
         assert f"--class={OPENAW_APP_CLASS}" in cmd_def
-        assert f"--app={DEFAULT_BROWSER_HOME_URL}" in cmd_def
+        assert DEFAULT_BROWSER_HOME_URL in cmd_def
+        assert not any(a.startswith("--app=") for a in cmd_def), f"openAW fallback must open full multi-tab browser, not chromeless --app=: {cmd_def}"
         assert any(a.startswith("--user-data-dir=") and OPENAW_PROFILE_SUBDIR in a for a in cmd_def)
         cmd_chr = build_browser_launch_cmd(["--new-window"], exe="chromium-browser", home=Path(td), env={})
         assert f"--class={CHROMIUM_APP_CLASS}" in cmd_chr
@@ -773,8 +899,16 @@ def _self_test() -> int:
         assert san_env["WAYLAND_DISPLAY"] == "wayland-1"
         cmd_leg = build_browser_launch_cmd(["https://aitherium.com"], exe="legacy-aitherbrowser", home=Path(td), env={})
         assert cmd_leg[1:3] == ["browser", "https://aitherium.com"]
+        rust_env = _build_rust_spawn_env(home=Path(td), base_env={"CHROME_DESKTOP": "antigravity.desktop", "WAYLAND_DISPLAY": "wayland-1"})
+        assert "CHROME_DESKTOP" not in rust_env
+        assert rust_env.get("WEBKIT_DISABLE_DMABUF_RENDERER") == "1"
+        rust_win = _find_rust_awdesk_shell_window([
+            {"address": "0x10", "class": "awdesk-shell", "title": "AitherBrowser Menu", "mapped": True},
+            {"address": "0x11", "class": "awdesk-shell", "title": "AitherBrowser", "mapped": True},
+        ])
+        assert rust_win is not None and rust_win["address"] == "0x11"
 
-    print("awnix-open-browser --self-test: PASS (Rust-first awdesk-shell probe, chromeless openAW Chromium --class=aither-openaw, sanitized env verified)")
+    print("awnix-open-browser --self-test: PASS (Rust-first awdesk-shell v0.8.2+ probe, multi-tab openAW Chromium --class=aither-openaw, sanitized env verified)")
     return 0
 
 
@@ -791,12 +925,21 @@ def main(argv: List[str]) -> int:
             pass
         chuzz = shutil.which("chuzz-gui") or (str(Path.home() / ".local/bin/chuzz-gui") if (Path.home() / ".local/bin/chuzz-gui").is_file() else "")
         ext_dir = _resolve_awcopilot_ext_dir()
+        rust_probe = (
+            _awnix_awdesk_shell.probe_rust_awdesk_shell()
+            if _awnix_awdesk_shell is not None and hasattr(_awnix_awdesk_shell, "probe_rust_awdesk_shell")
+            else {}
+        )
         rust_bin = _probe_rust_awdesk_shell_ready()
+        rust_bridge = _resolve_rust_awdesk_bridge_url(timeout=0.4) or ""
         print(
             json.dumps(
                 {
                     **cfg,
                     "rust_awdesk_shell": rust_bin or "",
+                    "rust_awdesk_version": str(rust_probe.get("version") or ""),
+                    "rust_awdesk_ready": bool(rust_bin),
+                    "rust_awdesk_bridge_url": rust_bridge,
                     "chromium_bin": _resolve_chromium_bin(),
                     "awcopilot_ext": str(ext_dir) if ext_dir else "",
                     "chuzz_bin": chuzz,

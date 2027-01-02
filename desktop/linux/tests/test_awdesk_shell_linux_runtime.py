@@ -364,10 +364,12 @@ def test_awdesk_cli_prefers_rust_when_webkit2gtk_resolves_and_falls_back_cleanly
     opt_empty = tmp_path / "empty_opt"
     opt_empty.mkdir()
 
-    # Fake Rust awdesk-shell & fake Electron aitheros that echo marker + env + argv
+    # Fake Rust awdesk-shell (v0.8.2+) & fake Electron aitheros that echo marker + env + argv
     rust_bin = _write_exec_script(
         home / ".local" / "bin" / "awdesk-shell",
-        "#!/bin/sh\nprintf 'RUNTIME=rust WEBKIT_DMABUF=%s ARGS=%s\\n' \"${WEBKIT_DISABLE_DMABUF_RENDERER:-unset}\" \"$*\"\n",
+        "#!/bin/sh\n"
+        'if [ "${1:-}" = "--version" ]; then echo "awdesk-shell 0.8.2"; exit 0; fi\n'
+        "printf 'RUNTIME=rust WEBKIT_DMABUF=%s ARGS=%s\\n' \"${WEBKIT_DISABLE_DMABUF_RENDERER:-unset}\" \"$*\"\n",
     )
     electron_bin = _write_exec_script(
         xdg_data / "awdesk" / "current" / "aitheros",

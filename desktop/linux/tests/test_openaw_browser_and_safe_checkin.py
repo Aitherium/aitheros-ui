@@ -68,7 +68,7 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     cfg_path.write_text(json.dumps({"schema": 2, "default": "chuzz"}), encoding="utf-8")
     assert ob.read_browser_config(cfg_path=cfg_path)["default"] == "chuzz"
 
-    # 4. Pre-loads awcopilot extension, sets --class=aither-openaw, dedicated openaw-profile & chromeless --app=
+    # 4. Pre-loads awcopilot extension, sets --class=aither-openaw, dedicated openaw-profile & multi-tab URL (NO chromeless --app=)
     ext_dir = tmp_path / ".local" / "share" / "awconnect-awnix"
     ext_dir.mkdir(parents=True)
     (ext_dir / "manifest.json").write_text('{"name":"awcopilot","manifest_version":3}', encoding="utf-8")
@@ -86,7 +86,8 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     assert f"--user-data-dir={tmp_path / '.config' / 'awnix' / 'openaw-profile'}" in cmd
     assert "--profile-directory=Default" in cmd
     assert f"--load-extension={ext_dir}" in cmd
-    assert "--app=https://www.openaw.org/" in cmd
+    assert "https://www.openaw.org/" in cmd
+    assert not any(a.startswith("--app=") for a in cmd)
 
     # Standard --chromium / external URL uses --class=chromium-browser without --app=
     cmd_chr = ob.build_browser_launch_cmd(
@@ -111,7 +112,7 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
         assert forbidden not in san
     assert san["WAYLAND_DISPLAY"] == "wayland-1"
 
-    # 5. Cold main() falls back cleanly to chromeless openAW Chromium when Rust awdesk-shell is not ready
+    # 5. Cold main() falls back cleanly to multi-tab openAW Chromium when Rust awdesk-shell is not ready
     spawned: List[List[str]] = []
     legacy_calls: List[Any] = []
     monkeypatch.setattr(ob, "BROWSER_CFG_PATH", tmp_path / "fresh.json")
@@ -126,7 +127,8 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     assert len(spawned) == 1
     assert Path(spawned[0][0]).name in ob.NORMAL_BROWSER_CLASSES
     assert "--class=aither-openaw" in spawned[0]
-    assert "--app=https://www.openaw.org/" in spawned[0]
+    assert "https://www.openaw.org/" in spawned[0]
+    assert not any(a.startswith("--app=") for a in spawned[0])
 
     # 5b. Rust-first: when native awdesk-shell passes ldd probe, launches awdesk-shell directly (unless --chromium)
     rust_calls: List[Tuple[str, List[str]]] = []
@@ -179,37 +181,47 @@ def test_rust_awdesk_shell_warm_focus_no_duplicate_and_cold_url_forwarding(tmp_p
     assert focused == [aw_client]
     assert spawned == []
 
-    # (c) Cold start with URL where awdesk-shell bridge becomes ready on poll #2 -> spawns, forwards URL, focuses window
+    # (c) Cold start with URL where awdesk-shell bridge becomes ready on poll #2 -> spawns --browser-only --url, forwards URL, focuses window
     focused.clear()
     posted.clear()
     spawned.clear()
-    bridge_seq = iter([False, False, True])
-    monkeypatch.setattr(ob, "_rust_awdesk_bridge_alive", lambda timeout=0.6: next(bridge_seq, True))
+    bridge_seq = iter([False, False, False, True])
+    monkeypatch.setattr(ob, "_rust_awdesk_bridge_alive", lambda timeout=0.6, bridge_url=None: next(bridge_seq, True))
     monkeypatch.setattr(ob, "_awdesk_alive", lambda: False)
+    monkeypatch.setattr(ob, "_build_rust_spawn_cmd", lambda cmd, home=None: list(cmd))
     monkeypatch.setattr(ob.time, "sleep", lambda _s: None)
 
     assert ob._launch_rust_awdesk_shell_browser(rust_bin, ["https://example.com/docs"], wait_timeout_s=2.0) is True
-    assert spawned == [[rust_bin]]
+    assert spawned == [[rust_bin, "--browser-only", "--url", "https://example.com/docs"]]
     assert posted == [("/browser/open", {"url": "https://example.com/docs"})]
     assert focused == [aw_client]
 
-    # (d) Cold start with URL when Electron already owns :47931 (bridge never becomes awdesk-shell) ->
-    # returns False and main() falls through cleanly to Chromium so clicked URL is NEVER dropped!
+    # (d) Cold start with URL when Electron already owns :47931 -> tries dedicated fallback port :47941
+    # (`--port 47941 --browser-only --url ...`), and if :47941 never comes up, falls through cleanly to
+    # multi-tab Chromium so the clicked URL is NEVER dropped!
     focused.clear()
     posted.clear()
     spawned.clear()
+    t_now = [0.0]
+
+    def _fast_monotonic() -> float:
+        t_now[0] += 10.0
+        return t_now[0]
+
+    monkeypatch.setattr(ob.time, "monotonic", _fast_monotonic)
     monkeypatch.setattr(ob, "BROWSER_CFG_PATH", tmp_path / "fresh.json")
     monkeypatch.setattr(ob, "dismiss_active_special_workspace", lambda: None)
     monkeypatch.setattr(ob, "_probe_rust_awdesk_shell_ready", lambda home=None: rust_bin)
-    monkeypatch.setattr(ob, "_rust_awdesk_bridge_alive", lambda timeout=0.6: False)
+    monkeypatch.setattr(ob, "_rust_awdesk_bridge_alive", lambda timeout=0.6, bridge_url=None: False)
     monkeypatch.setattr(ob, "_awdesk_alive", lambda: True)
     monkeypatch.setattr(ob, "_hypr_json", lambda _c: [])
 
     assert ob.main(["awnix-open-browser", "https://example.com/clicked"]) == 0
-    assert len(spawned) == 1
-    assert Path(spawned[0][0]).name in ob.NORMAL_BROWSER_CLASSES
-    assert "--class=chromium-browser" in spawned[0]
-    assert "https://example.com/clicked" in spawned[0]
+    assert len(spawned) == 2
+    assert spawned[0] == [rust_bin, "--port", "47941", "--browser-only", "--url", "https://example.com/clicked"]
+    assert Path(spawned[1][0]).name in ob.NORMAL_BROWSER_CLASSES
+    assert "--class=chromium-browser" in spawned[1]
+    assert "https://example.com/clicked" in spawned[1]
 
 
 def test_desktop_entries_and_palette_point_to_crash_isolated_openaw_browser():

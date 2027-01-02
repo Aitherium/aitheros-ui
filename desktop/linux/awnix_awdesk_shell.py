@@ -34,12 +34,22 @@ DEFAULT_AWDESK_SHELL_TAG_PREFIX = "awdesk-shell-v"
 DEFAULT_AWDESK_SHELL_ASSET = "awdesk-shell-linux-x86_64-webview"
 DEFAULT_AWDESK_SHELL_SHA_ASSET = "SHA256SUMS.txt"
 REQUIRED_WEBVIEW_SONAME = "libwebkit2gtk-4.1.so.0"
+SYSTEM_LIB_DIR = Path("/usr/lib64")
+SYSTEM_WEBKIT_EXEC_DIR = Path("/usr/libexec/webkit2gtk-4.1")
+USER_RUNTIME_LIB_SUBDIRS: Tuple[str, ...] = (
+    ".local/opt/awdesk-shell/lib",
+    ".local/opt/awcode/lib",
+)
+USER_WEBKIT_EXEC_SUBDIR = ".local/opt/awcode/libexec/webkit2gtk-4.1"
+HOST_LIBEXEC_DIR = Path("/usr/libexec")
+MIN_LINUX_BROWSER_AWDESK_SHELL_VERSION: Tuple[int, int, int] = (0, 8, 2)
 SUPPORTED_LINUX_ARCHES: Tuple[str, ...] = ("x86_64",)
 VALID_RUNTIMES: Tuple[str, ...] = ("auto", "rust", "electron")
 
 _SEMVER_TAG_RE = re.compile(
     r"^(?:refs/tags/)?awdesk-shell-v(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?P<pre>-[0-9A-Za-z.-]+)?$"
 )
+_SEMVER_ANY_RE = re.compile(r"(?<!\d)(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)(?!\d)")
 _SHA256_LINE_RE = re.compile(r"^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _LDD_LINE_RE = re.compile(r"^\s*(\S+)\s*=>\s*(.+?)\s*$")
 
@@ -353,15 +363,286 @@ def parse_ldd_output(
     }
 
 
-def _default_ldd_runner(binary: Path, ldd_bin: str = "ldd") -> Tuple[int, str, str]:
-    env = dict(os.environ)
-    env["LC_ALL"] = "C"
+def _resolve_rust_runtime_paths(
+    home: Optional[Path] = None,
+    *,
+    system_lib_dir: Path = SYSTEM_LIB_DIR,
+    system_webkit_exec_dir: Path = SYSTEM_WEBKIT_EXEC_DIR,
+) -> Tuple[List[str], str, bool]:
+    """Return ``(lib_dirs, webkit_exec_path, has_system_webkit)`` for Rust awdesk-shell."""
+    h = _home(home)
+    user_lib_dirs: List[str] = []
+    for rel in USER_RUNTIME_LIB_SUBDIRS:
+        cand = h / rel
+        if cand.is_dir():
+            user_lib_dirs.append(str(cand))
+
+    has_sys_webkit = (Path(system_lib_dir) / REQUIRED_WEBVIEW_SONAME).is_file()
+    lib_dirs: List[str] = []
+    if user_lib_dirs:
+        if has_sys_webkit:
+            lib_dirs.append(str(system_lib_dir))
+        lib_dirs.extend(user_lib_dirs)
+
+    webkit_exec_path = ""
+    sys_wp = Path(system_webkit_exec_dir) / "WebKitWebProcess"
+    user_wp_dir = h / USER_WEBKIT_EXEC_SUBDIR
+    if not sys_wp.is_file() and (user_wp_dir / "WebKitWebProcess").is_file():
+        webkit_exec_path = str(user_wp_dir)
+
+    return lib_dirs, webkit_exec_path, has_sys_webkit
+
+
+def build_rust_awdesk_shell_env(
+    home: Optional[Path] = None,
+    base_env: Optional[Dict[str, str]] = None,
+    *,
+    system_lib_dir: Path = SYSTEM_LIB_DIR,
+    system_webkit_exec_dir: Path = SYSTEM_WEBKIT_EXEC_DIR,
+) -> Dict[str, str]:
+    """Build Linux launch/probe environment for native Rust ``awdesk-shell``.
+
+    - Prepends existing user-space shared library dirs (``~/.local/opt/awdesk-shell/lib``,
+      ``~/.local/opt/awcode/lib``) to ``LD_LIBRARY_PATH`` ONLY when present, keeping
+      system ``/usr/lib64`` ahead once ``bootc upgrade`` provides ``libwebkit2gtk-4.1.so.0``.
+    - Sets ``WEBKIT_EXEC_PATH`` to ``~/.local/opt/awcode/libexec/webkit2gtk-4.1`` when
+      ``/usr/libexec/webkit2gtk-4.1/WebKitWebProcess`` is not yet in ``/usr`` and the
+      user-space WebKit helpers exist (without clobbering an explicit caller override).
+    - Defaults ``WEBKIT_DISABLE_DMABUF_RENDERER=1`` on Linux Wayland/NVIDIA while
+      preserving any explicit caller value.
+    """
+    env = dict(base_env if base_env is not None else os.environ)
+    lib_dirs, webkit_exec_path, _has_sys_webkit = _resolve_rust_runtime_paths(
+        home,
+        system_lib_dir=system_lib_dir,
+        system_webkit_exec_dir=system_webkit_exec_dir,
+    )
+    if lib_dirs:
+        existing_raw = str(env.get("LD_LIBRARY_PATH") or "")
+        existing_parts = [p for p in existing_raw.split(":") if p]
+        merged: List[str] = []
+        for entry in (*lib_dirs, *existing_parts):
+            if entry and entry not in merged:
+                merged.append(entry)
+        env["LD_LIBRARY_PATH"] = ":".join(merged)
+
+    if webkit_exec_path and not str(env.get("WEBKIT_EXEC_PATH") or "").strip():
+        env["WEBKIT_EXEC_PATH"] = webkit_exec_path
+
+    env.setdefault("WEBKIT_DISABLE_DMABUF_RENDERER", "1")
+    return env
+
+
+def parse_version_tuple(raw: str) -> Optional[Tuple[int, int, int]]:
+    """Extract ``(major, minor, patch)`` from a version string, tag, or JSON line."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            doc = json.loads(text)
+            if isinstance(doc, dict) and doc.get("version"):
+                text = str(doc["version"])
+        except Exception:
+            pass
+    m = _SEMVER_ANY_RE.search(text)
+    if not m:
+        return None
+    return (int(m.group("major")), int(m.group("minor")), int(m.group("patch")))
+
+
+def is_version_at_least(
+    raw: str,
+    minimum: Tuple[int, int, int] = MIN_LINUX_BROWSER_AWDESK_SHELL_VERSION,
+) -> bool:
+    """Return True iff *raw* parses to a semver ``>= minimum``."""
+    parsed = parse_version_tuple(raw)
+    return bool(parsed is not None and parsed >= minimum)
+
+
+def needs_webkit_bwrap_shim(
+    home: Optional[Path] = None,
+    *,
+    system_webkit_exec_dir: Path = SYSTEM_WEBKIT_EXEC_DIR,
+) -> bool:
+    """Return True when ``/usr/libexec/webkit2gtk-4.1/WebKitWebProcess`` is absent but user-space helpers exist.
+
+    Fedora release builds of ``libwebkit2gtk-4.1.so.0`` compile with ``ENABLE_DEVELOPER_MODE=OFF``
+    and hardcode ``/usr/libexec/webkit2gtk-4.1`` (ignoring ``WEBKIT_EXEC_PATH``). Wrapping launch
+    in rootless ``bwrap`` bind-mounting the user-space helper directory onto ``/usr/libexec/webkit2gtk-4.1``
+    unlocks WebKitGTK cleanly before ``bootc upgrade`` and is skipped automatically once native
+    ``/usr/libexec/webkit2gtk-4.1/WebKitWebProcess`` is present.
+    """
+    h = _home(home)
+    sys_wp = Path(system_webkit_exec_dir) / "WebKitWebProcess"
+    user_wp = h / USER_WEBKIT_EXEC_SUBDIR / "WebKitWebProcess"
+    return (not sys_wp.is_file()) and user_wp.is_file()
+
+
+def _resolve_bwrap_bin(bwrap_bin: Optional[str] = None) -> str:
+    if bwrap_bin is not None:
+        return str(bwrap_bin).strip()
+    found = shutil.which("bwrap")
+    if found:
+        return found
+    cand = Path("/usr/bin/bwrap")
+    return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else ""
+
+
+def build_rust_awdesk_shell_cmd(
+    rust_bin: Path | str,
+    extra_args: Optional[Sequence[str]] = None,
+    *,
+    home: Optional[Path] = None,
+    system_webkit_exec_dir: Path = SYSTEM_WEBKIT_EXEC_DIR,
+    host_libexec_dir: Path = HOST_LIBEXEC_DIR,
+    bwrap_bin: Optional[str] = None,
+) -> List[str]:
+    """Build argv for launching native Rust ``awdesk-shell`` (adding rootless ``bwrap`` shim only pre-reboot)."""
+    base_cmd = [str(rust_bin), *[str(a) for a in (extra_args or ())]]
+    if not needs_webkit_bwrap_shim(home=home, system_webkit_exec_dir=system_webkit_exec_dir):
+        return base_cmd
+    bwrap_exe = _resolve_bwrap_bin(bwrap_bin)
+    if not bwrap_exe:
+        return base_cmd
+    h = _home(home)
+    libexec = Path(host_libexec_dir)
+    if not libexec.is_dir():
+        return base_cmd
+    user_webkit_dir = h / USER_WEBKIT_EXEC_SUBDIR
+    cmd: List[str] = [
+        bwrap_exe,
+        "--dev-bind",
+        "/",
+        "/",
+        "--ro-bind",
+        str(libexec),
+        "/tmp/.awnix-host-libexec",
+        "--tmpfs",
+        str(libexec),
+    ]
+    try:
+        entries = sorted(os.listdir(libexec))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry == "webkit2gtk-4.1":
+            continue
+        cmd.extend(["--symlink", f"/tmp/.awnix-host-libexec/{entry}", str(libexec / entry)])
+    cmd.extend(
+        [
+            "--ro-bind",
+            str(user_webkit_dir),
+            str(libexec / "webkit2gtk-4.1"),
+            "--",
+            *base_cmd,
+        ]
+    )
+    return cmd
+
+
+def probe_rust_awdesk_shell_version(
+    target: Path,
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    version_runner: Optional[Callable[[Path], str]] = None,
+    timeout_s: float = 1.5,
+) -> str:
+    """Detect installed ``awdesk-shell`` semver string (e.g. ``'0.8.2'``) without launching GUI."""
+    if version_runner is not None:
+        try:
+            ver = parse_version_tuple(version_runner(target))
+            return f"{ver[0]}.{ver[1]}.{ver[2]}" if ver else ""
+        except Exception:
+            return ""
+
+    h = _home(home)
+    run_env = dict(env if env is not None else build_rust_awdesk_shell_env(home=h))
+    is_elf = validate_linux_elf_binary(target)[0]
+    if is_elf:
+        # v0.8.2+ prints "awdesk-shell 0.8.2" and exits 0 in ~3ms;
+        # v0.8.1 ignores --version and runs --smoke-server printing {"version":"0.8.1",...} on line 1.
+        proc: Optional[subprocess.Popen[str]] = None
+        try:
+            proc = subprocess.Popen(
+                [str(target), "--version", "--smoke-server", "--port", "0"],
+                env=run_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            line = ""
+            if proc.stdout is not None:
+                import select
+
+                ready, _, _ = select.select([proc.stdout], [], [], max(0.2, float(timeout_s)))
+                if ready:
+                    line = proc.stdout.readline().strip()
+            ver = parse_version_tuple(line)
+            if ver is not None:
+                return f"{ver[0]}.{ver[1]}.{ver[2]}"
+        except Exception:
+            pass
+        finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.5)
+                    except Exception:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
+    else:
+        # Non-ELF executable (e.g. wrapper script or unit-test stub): probe fast --version only
+        try:
+            res = subprocess.run(
+                [str(target), "--version"],
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=min(1.0, float(timeout_s)),
+                check=False,
+            )
+            first_line = (res.stdout or "").splitlines()[0].strip() if res.stdout else ""
+            if "awdesk-shell" in first_line.lower() or first_line.startswith("{"):
+                ver = parse_version_tuple(first_line)
+                if ver is not None:
+                    return f"{ver[0]}.{ver[1]}.{ver[2]}"
+        except Exception:
+            pass
+
+    state_meta = _read_json_dict(h / ".local" / "share" / "awdesk" / ".awdesk-shell-state.json")
+    for key in ("version", "tag"):
+        ver = parse_version_tuple(str(state_meta.get(key) or ""))
+        if ver is not None:
+            return f"{ver[0]}.{ver[1]}.{ver[2]}"
+    return ""
+
+
+def _default_ldd_runner(
+    binary: Path,
+    ldd_bin: str = "ldd",
+    *,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str]:
+    run_env = dict(env if env is not None else os.environ)
+    run_env["LC_ALL"] = "C"
     proc = subprocess.run(
         [ldd_bin, str(binary)],
         capture_output=True,
         text=True,
         timeout=8.0,
-        env=env,
+        env=run_env,
         check=False,
     )
     return int(proc.returncode), proc.stdout or "", proc.stderr or ""
@@ -373,9 +654,14 @@ def probe_rust_awdesk_shell(
     rust_bin: Optional[Path] = None,
     ldd_bin: Optional[str] = None,
     ldd_runner: Optional[Callable[[Path], Tuple[int, str, str]]] = None,
+    version_runner: Optional[Callable[[Path], str]] = None,
     required_soname: str = REQUIRED_WEBVIEW_SONAME,
+    base_env: Optional[Dict[str, str]] = None,
+    system_lib_dir: Path = SYSTEM_LIB_DIR,
+    system_webkit_exec_dir: Path = SYSTEM_WEBKIT_EXEC_DIR,
+    bwrap_bin: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Probe whether ``~/.local/bin/awdesk-shell`` exists, is executable, and resolves ``ldd`` deps."""
+    """Probe whether ``~/.local/bin/awdesk-shell`` exists, resolves ``ldd`` deps, and meets version >= 0.8.2."""
     h = _home(home)
     env_bin = (os.environ.get("AWDESK_SHELL_BIN") or "").strip()
     target = (
@@ -383,6 +669,20 @@ def probe_rust_awdesk_shell(
         if rust_bin is not None
         else (Path(env_bin).expanduser() if env_bin else (h / ".local" / "bin" / "awdesk-shell"))
     )
+    lib_dirs, webkit_exec_path, _has_sys_webkit = _resolve_rust_runtime_paths(
+        h,
+        system_lib_dir=system_lib_dir,
+        system_webkit_exec_dir=system_webkit_exec_dir,
+    )
+    probe_env = build_rust_awdesk_shell_env(
+        h,
+        base_env=base_env,
+        system_lib_dir=system_lib_dir,
+        system_webkit_exec_dir=system_webkit_exec_dir,
+    )
+    needs_bwrap = needs_webkit_bwrap_shim(home=h, system_webkit_exec_dir=system_webkit_exec_dir)
+    bwrap_avail = bool(_resolve_bwrap_bin(bwrap_bin))
+    min_ver_str = ".".join(str(x) for x in MIN_LINUX_BROWSER_AWDESK_SHELL_VERSION)
     present = target.is_file()
     executable = bool(present and os.access(target, os.X_OK))
     base: Dict[str, Any] = {
@@ -394,6 +694,14 @@ def probe_rust_awdesk_shell(
         "required_soname": required_soname,
         "webkit_path": "",
         "missing_libs": [],
+        "lib_dirs": lib_dirs,
+        "webkit_exec_path": webkit_exec_path,
+        "needs_bwrap_shim": needs_bwrap,
+        "bwrap_available": bwrap_avail,
+        "version": "",
+        "min_version": min_ver_str,
+        "version_ok": False,
+        "browser_only_ready": False,
         "error": None,
     }
     if not present:
@@ -409,7 +717,7 @@ def probe_rust_awdesk_shell(
             base["error"] = f"ldd_unavailable:{effective_ldd}"
             return base
         try:
-            rc, out, err = _default_ldd_runner(target, effective_ldd)
+            rc, out, err = _default_ldd_runner(target, effective_ldd, env=probe_env)
         except Exception as exc:
             base["error"] = f"ldd_exec_error:{exc}"
             return base
@@ -422,6 +730,19 @@ def probe_rust_awdesk_shell(
 
     parsed = parse_ldd_output(out, required_soname=required_soname)
     deps_ok = bool(rc == 0 and parsed["ok"])
+    version_str = (
+        probe_rust_awdesk_shell_version(
+            target,
+            home=h,
+            env=probe_env,
+            version_runner=version_runner,
+        )
+        if deps_ok
+        else ""
+    )
+    version_ok = is_version_at_least(version_str)
+    bwrap_ok = (not needs_bwrap) or bwrap_avail
+    browser_only_ready = bool(deps_ok and version_ok and bwrap_ok)
     base.update(
         {
             "deps_ok": deps_ok,
@@ -429,6 +750,9 @@ def probe_rust_awdesk_shell(
             "webkit_path": parsed["webkit_path"],
             "missing_libs": parsed["missing_libs"],
             "ldd_rc": rc,
+            "version": version_str,
+            "version_ok": version_ok,
+            "browser_only_ready": browser_only_ready,
             "error": None
             if deps_ok
             else (
@@ -491,6 +815,7 @@ def resolve_awdesk_runtime(
     opt_dir: Optional[Path] = None,
     ldd_bin: Optional[str] = None,
     ldd_runner: Optional[Callable[[Path], Tuple[int, str, str]]] = None,
+    version_runner: Optional[Callable[[Path], str]] = None,
 ) -> Dict[str, Any]:
     """Select native Rust ``awdesk-shell`` or Electron ``awdesk`` runtime on Linux.
 
@@ -498,8 +823,10 @@ def resolve_awdesk_runtime(
     - ``AWDESK_RUNTIME=electron``: force Electron binary (never selects Rust).
     - ``AWDESK_RUNTIME=rust``: force native Rust ``~/.local/bin/awdesk-shell`` (fails if absent).
     - ``AWDESK_RUNTIME=auto`` (default): automatically prefer native Rust ``awdesk-shell``
-      whenever ``~/.local/bin/awdesk-shell`` exists AND ``ldd`` resolves ``libwebkit2gtk-4.1.so.0``
-      with zero missing shared libraries; otherwise gracefully fall back to Electron.
+      whenever ``~/.local/bin/awdesk-shell`` exists, ``ldd`` resolves ``libwebkit2gtk-4.1.so.0``
+      with zero missing shared libraries, ``bwrap`` is available when pre-reboot user-space
+      WebKit helpers are required, and version is ``>= 0.8.2`` (avoiding v0.8.1 X11 XGrabKey
+      crashes on Wayland/Hyprland); otherwise gracefully fall back to Electron.
     """
     h = _home(home)
     raw_override = (
@@ -512,6 +839,7 @@ def resolve_awdesk_runtime(
         return {
             "ok": False,
             "runtime": None,
+            "selected": None,
             "binary": None,
             "override": pref,
             "reason": "invalid_runtime_override",
@@ -523,6 +851,7 @@ def resolve_awdesk_runtime(
         rust_bin=rust_bin,
         ldd_bin=ldd_bin,
         ldd_runner=ldd_runner,
+        version_runner=version_runner,
     )
     electron_bin = find_electron_awdesk_bin(h, xdg_data_home=xdg_data_home, opt_dir=opt_dir)
 
@@ -531,6 +860,7 @@ def resolve_awdesk_runtime(
             return {
                 "ok": True,
                 "runtime": "electron",
+                "selected": "electron",
                 "binary": str(electron_bin),
                 "override": pref,
                 "reason": "override_electron",
@@ -540,6 +870,7 @@ def resolve_awdesk_runtime(
         return {
             "ok": False,
             "runtime": "electron",
+            "selected": "electron",
             "binary": None,
             "override": pref,
             "reason": "electron_binary_missing",
@@ -552,6 +883,7 @@ def resolve_awdesk_runtime(
             return {
                 "ok": True,
                 "runtime": "rust",
+                "selected": "rust",
                 "binary": rust_probe["path"],
                 "override": pref,
                 "reason": "override_rust",
@@ -561,6 +893,7 @@ def resolve_awdesk_runtime(
         return {
             "ok": False,
             "runtime": "rust",
+            "selected": "rust",
             "binary": None,
             "override": pref,
             "reason": "rust_binary_missing",
@@ -568,11 +901,12 @@ def resolve_awdesk_runtime(
             "electron_bin": str(electron_bin) if electron_bin else None,
         }
 
-    # auto: prefer native Rust awdesk-shell when binary + ldd webkit2gtk-4.1 deps resolve cleanly
-    if rust_probe["deps_ok"]:
+    # auto: prefer native Rust awdesk-shell when binary + ldd + bwrap (if needed) + version >= 0.8.2 pass
+    if rust_probe["browser_only_ready"]:
         return {
             "ok": True,
             "runtime": "rust",
+            "selected": "rust",
             "binary": rust_probe["path"],
             "override": "auto",
             "reason": "rust_auto_ready",
@@ -581,14 +915,18 @@ def resolve_awdesk_runtime(
         }
 
     if electron_bin is not None:
-        reason = (
-            "fallback_electron_missing_deps"
-            if rust_probe["present"]
-            else "fallback_electron_no_rust_bin"
-        )
+        if not rust_probe["present"]:
+            reason = "fallback_electron_no_rust_bin"
+        elif not rust_probe["deps_ok"]:
+            reason = "fallback_electron_missing_deps"
+        elif rust_probe["needs_bwrap_shim"] and not rust_probe["bwrap_available"]:
+            reason = "fallback_electron_missing_bwrap"
+        else:
+            reason = "fallback_electron_rust_version_too_old"
         return {
             "ok": True,
             "runtime": "electron",
+            "selected": "electron",
             "binary": str(electron_bin),
             "override": "auto",
             "reason": reason,
@@ -599,6 +937,7 @@ def resolve_awdesk_runtime(
     return {
         "ok": False,
         "runtime": None,
+        "selected": None,
         "binary": None,
         "override": "auto",
         "reason": "no_runtime_available",
@@ -993,6 +1332,41 @@ def _self_test() -> int:
     assert parse_ldd_output(ok_ldd)["ok"] is True
     assert parse_ldd_output(bad_ldd)["ok"] is False
     assert parse_ldd_output(bad_ldd)["missing_libs"] == ["libwebkit2gtk-4.1.so.0"]
+    # 5. User-space runtime env helper
+    with tempfile.TemporaryDirectory(prefix="awnix-awdesk-shell-st-") as td:
+        h = Path(td)
+        (h / ".local/opt/awdesk-shell/lib").mkdir(parents=True)
+        (h / ".local/opt/awcode/lib").mkdir(parents=True)
+        wp = h / ".local/opt/awcode/libexec/webkit2gtk-4.1/WebKitWebProcess"
+        wp.parent.mkdir(parents=True)
+        wp.write_bytes(b"")
+        env_no_sys = build_rust_awdesk_shell_env(
+            home=h,
+            base_env={},
+            system_lib_dir=h / "no-sys-lib",
+            system_webkit_exec_dir=h / "no-sys-libexec",
+        )
+        assert env_no_sys["LD_LIBRARY_PATH"].startswith(str(h / ".local/opt/awdesk-shell/lib"))
+        assert env_no_sys["WEBKIT_EXEC_PATH"] == str(wp.parent)
+        assert env_no_sys["WEBKIT_DISABLE_DMABUF_RENDERER"] == "1"
+        assert needs_webkit_bwrap_shim(home=h, system_webkit_exec_dir=h / "no-sys-libexec") is True
+        fake_libexec = h / "host-libexec"
+        fake_libexec.mkdir()
+        (fake_libexec / "openssh").mkdir()
+        bcmd = build_rust_awdesk_shell_cmd(
+            h / ".local/bin/awdesk-shell",
+            ["--port", "47941", "--browser-only"],
+            home=h,
+            system_webkit_exec_dir=h / "no-sys-libexec",
+            host_libexec_dir=fake_libexec,
+            bwrap_bin="/usr/bin/bwrap",
+        )
+        assert bcmd[0] == "/usr/bin/bwrap"
+        assert "--ro-bind" in bcmd and str(wp.parent) in bcmd
+        assert bcmd[-5:] == ["--", str(h / ".local/bin/awdesk-shell"), "--port", "47941", "--browser-only"]
+        assert is_version_at_least("0.8.1") is False
+        assert is_version_at_least("awdesk-shell 0.8.2") is True
+        assert is_version_at_least('{"version":"0.8.2"}') is True
     print("awnix_awdesk_shell: PASS")
     return 0
 
