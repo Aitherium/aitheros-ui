@@ -131,13 +131,14 @@ def test_swarm_companion_mode_roundtrip_and_fairy_pin_unmute(tmp_path: Path):
     assert orb["cluster"] is True
 
     ad = _load_script("aither_desktop_swarm_mod", "aither-desktop")
-    assert ad._desk_display_mode_flags(tmp_path) == (True, True, True)
-    # On native awnix Linux, converge_desk_headless_config keeps floating spirit orb + swarm
-    # visible when displayMode="swarm" while silencing duplicate Desk cards (card.mode="off").
+    assert ad._desk_display_mode_flags(tmp_path) == (True, True, False)
+    # On native awnix Linux, converge_desk_headless_config keeps the singular floating spirit
+    # orb visible while retiring the legacy multi-fairy cluster (swarm=False, cluster=False)
+    # and silencing duplicate Desk cards (card.mode="off").
     ad.converge_desk_headless_config(home=tmp_path)
     orb2 = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
     assert orb2["visible"] is True
-    assert orb2["swarm"] is True
+    assert orb2["swarm"] is False
     assert orb2["cluster"] is False
     assert orb2["card"]["mode"] == "off"
 
@@ -167,7 +168,7 @@ def test_enforce_fairy_pins_unmutes_pins_and_clamps_hidpi_logical_bounds(tmp_pat
     ad = _load_script("aither_desktop_clamp_mod", "aither-desktop")
     (tmp_path / ".config" / "Desk").mkdir(parents=True)
     (tmp_path / ".config" / "Desk" / "avatar-dock.json").write_text(
-        json.dumps({"displayMode": "swarm", "displaySwarm": 6, "explicit": True}),
+        json.dumps({"displayMode": "both", "displaySwarm": 6, "explicit": True, "singleFairyMigrated": True}),
         encoding="utf-8",
     )
 
@@ -196,15 +197,26 @@ def test_enforce_fairy_pins_unmutes_pins_and_clamps_hidpi_logical_bounds(tmp_pat
             "size": [320, 480],
         },
         {
-            "address": "0xswarm",
+            "address": "0xspirit",
             "class": "Desk",
-            "title": "Aither swarm",
+            "title": "Aither spirit",
             "workspace": {"id": -98, "name": "special:desk-nudge-muted"},
             "floating": False,
             "pinned": False,
             "monitor": 0,
             "at": [1500, 700],
-            "size": [200, 200],
+            "size": [54, 54],
+        },
+        {
+            "address": "0xswarm",
+            "class": "Desk",
+            "title": "Aither swarm",
+            "workspace": {"id": 4, "name": "4"},
+            "floating": True,
+            "pinned": True,
+            "monitor": 0,
+            "at": [1460, 660],
+            "size": [143, 143],
         },
     ]
 
@@ -226,9 +238,12 @@ def test_enforce_fairy_pins_unmutes_pins_and_clamps_hidpi_logical_bounds(tmp_pat
     cmds = recorded[0]
     assert "dispatch movetoworkspacesilent 4,address:0xavatar" in cmds
     assert "dispatch pin address:0xavatar" in cmds
-    assert "dispatch movetoworkspacesilent 4,address:0xswarm" in cmds
-    assert "dispatch setfloating address:0xswarm" in cmds
+    assert "dispatch movetoworkspacesilent 4,address:0xspirit" in cmds
+    assert "dispatch setfloating address:0xspirit" in cmds
+    assert "dispatch pin address:0xspirit" in cmds
+    # Legacy Aither swarm cluster is always unpinned & muted off-screen on native awnix
     assert "dispatch pin address:0xswarm" in cmds
+    assert "dispatch movetoworkspacesilent special:desk-nudge-muted,address:0xswarm" in cmds
     move_cmds = [c for c in cmds if c.startswith("dispatch movewindowpixel exact ") and c.endswith(",address:0xavatar")]
     assert len(move_cmds) == 1
     parts = move_cmds[0].split()

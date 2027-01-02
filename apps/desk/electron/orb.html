@@ -67,25 +67,25 @@
     0%, 100% { transform: scale(1); filter: brightness(1); }
     50% { transform: scale(1.06); filter: brightness(1.18); }
   }
-  #badge { cursor: pointer; position: absolute; top: 4px; right: 4px; min-width: 18px; height: 18px; padding: 0 6px;
-    border-radius: 9px; background: var(--accent-primary, #7aa2ff); color: #06101f;
-    font: 700 11px/18px var(--font-sans, system-ui); text-align: center; display: none;
+  #badge { cursor: pointer; position: absolute; top: 1px; right: 1px; min-width: 18px; height: 16px; padding: 0 5px;
+    border-radius: 8px; background: var(--accent-primary, #7aa2ff); color: #06101f;
+    font: 700 10px/16px var(--font-sans, system-ui); text-align: center; display: none;
     box-shadow: 0 1px 4px rgba(0,0,0,0.45); pointer-events: none; }
   /* Actionable, not decoration (owner 2026-11-20: the "58" read as a painted-on
      number). A counted badge is a BUTTON: it takes the pointer, wears a ring and a
      chevron, lifts on hover and presses on click -- and clicking it opens the
      decision Inbox (needsYou -> inbox.open). */
-  #badge.on { display: block; pointer-events: auto; min-width: 34px;
-    box-shadow: 0 0 0 1px rgba(255,255,255,0.6), 0 2px 8px rgba(0,0,0,0.55);
+  #badge.on { display: block; pointer-events: auto; min-width: 24px;
+    box-shadow: 0 0 0 1px rgba(255,255,255,0.6), 0 2px 6px rgba(0,0,0,0.55);
     transition: transform 0.12s ease, filter 0.12s ease, box-shadow 0.12s ease; }
-  #badge.on::after { content: "›"; margin-left: 2px; font-weight: 800; opacity: 0.9; }
+  #badge.on::after { content: "›"; margin-left: 1px; font-weight: 800; opacity: 0.9; }
   /* Owner 2026-11-22: the fairy carried three unlabelled numbers (45, +40, 5).
      Now there is ONE primary count, and it says what it counts ("waiting"). The
      rest live behind the hover (badge title / fairy tips) and the ring. */
-  #badge.on::before { content: attr(data-label); position: absolute; left: 0; right: 0; top: 100%;
-    margin-top: 1px; font: 700 6.5px/1 var(--font-sans, system-ui); letter-spacing: 0;
-    text-transform: uppercase; color: #fff; text-align: center; opacity: 0.9;
-    text-shadow: 0 1px 2px rgba(0,0,0,0.85); }
+  #badge.on::before { content: attr(data-label); position: absolute; left: -4px; right: -4px; top: 100%;
+    margin-top: 1px; font: 700 6px/1 var(--font-sans, system-ui); letter-spacing: 0;
+    text-transform: uppercase; color: #fff; text-align: center; opacity: 0.88;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.9); pointer-events: none; }
   #badge.on:hover, #badge.on:focus-visible {
     filter: brightness(1.18); transform: translateY(-1px) scale(1.06);
     box-shadow: 0 0 0 2px #fff, 0 3px 10px rgba(0,0,0,0.6); outline: none; }
@@ -885,7 +885,7 @@
   }
   /* SWARM_LAYOUT:end */
   /** What main last said about the swarm: layout, radius, the window to keep off, the counts. */
-  let sv = { mode: "gather", radius: 1, kind: "all", edge: "", avoid: null, total: 0, shown: 0, hidden: 0, pinned: 0, selected: "" };
+  let sv = { active: false, mode: "gather", radius: 1, kind: "all", edge: "", avoid: null, total: 0, shown: 0, hidden: 0, pinned: 0, selected: "" };
   /** The companion under (dx, dy) from the fairy's centre, or null (rings only: a dock or one orb has none). */
   function swarmMateAt(list, dx, dy, now = Date.now()) {
     if (sv.mode !== "gather" && sv.mode !== "scatter") return null;
@@ -1134,6 +1134,7 @@
     let tripQueued = 0;
     let baseTip = "";
     function mateUnder(e) {
+      if (!sv.active) return null;
       const dx = e.clientX - window.innerWidth / 2;
       const dy = e.clientY - window.innerHeight / 2;
       if (Math.hypot(dx, dy) <= CORE || !mates.length) return null;
@@ -1247,6 +1248,11 @@
       try { orb.setPointerCapture(e.pointerId); } catch { /* capture is a nicety */ }
       api.dragStart();
     });
+    function cancelDragState() {
+      if (!downAt) return;
+      downAt = null;
+      api.dragEnd();
+    }
     function up(e) {
       if (!downAt) return;
       const dx = (e.screenX || 0) - downAt.x;
@@ -1254,12 +1260,15 @@
       const moved = Math.hypot(dx, dy) > 4;
       downAt = null;
       api.dragEnd().then((r) => {
-        // A press that did not move is a CLICK: open/close, or cancel a trip.
-        if (!moved || (r && r.click)) api.click();
+        // A press that did not move in either renderer or main is a CLICK: open/close, or cancel a trip.
+        if (!moved && (!r || r.click !== false)) api.click();
       });
     }
     orb.addEventListener("pointerup", up);
-    orb.addEventListener("pointercancel", () => { if (downAt) { downAt = null; api.dragEnd(); } });
+    window.addEventListener("pointerup", up);
+    orb.addEventListener("pointercancel", cancelDragState);
+    orb.addEventListener("lostpointercapture", cancelDragState);
+    window.addEventListener("blur", cancelDragState);
     // RIGHT click: a companion's own menu (its card), else the fairy's ONE ring on the
     // "This fairy" page. Owner 2026-11-23: the pill menu is retired into the ring, so
     // this handler opens the ring and never the old pill menu again.

@@ -247,6 +247,65 @@ def test_orb_window_swarm_sole_ownership_and_native_card_delegation():
 
     conf72 = (LINUX_DIR / "hypr-conf.d" / "72-desk-avatar-clickthrough.conf").read_text(encoding="utf-8")
     assert "windowrulev2 = pin, class:^(desk|Desk|aitheros)$, title:^(Ask Aither|Aither menu|Aither quick menu)$" in conf72
+    assert "windowrulev2 = float, class:^(desk|Desk|aitheros)$, title:^(Aither tip|Aither pin .*)$" in conf72
+    assert "windowrulev2 = nofocus, class:^(desk|Desk|aitheros)$, title:^(Aither tip)$" in conf72
+    assert "windowrulev2 = float, class:^(desk|Desk|aitheros)$, title:^(Aither tip|Aither pin .*)$" in uconf
+    assert "windowrulev2 = nofocus, class:^(desk|Desk|aitheros)$, title:^(Aither tip)$" in uconf
+
+
+def test_single_fairy_migration_clears_paused_sentinel_and_hardens_desk_contracts(tmp_path):
+    """Retire zombie swarm cluster onto singular fairy, strip fake PAUSED sentinel, and prevent Linux drag/click freezes."""
+    ad = _load_script("aither_desktop_single_fairy_test", LINUX_DIR / "aither-desktop")
+    desk_dir = tmp_path / ".config" / "Desk"
+    desk_dir.mkdir(parents=True)
+    (desk_dir / "avatar-dock.json").write_text(
+        json.dumps({"displayMode": "swarm", "preDrawerMode": "swarm", "displaySwarm": 6, "explicit": True}),
+        encoding="utf-8",
+    )
+    (desk_dir / "orb.json").write_text(
+        json.dumps({"visible": True, "swarm": True, "cluster": True, "muteUntil": 4102444800000, "card": {"mode": "open"}}),
+        encoding="utf-8",
+    )
+    ch = ad.converge_desk_headless_config(home=tmp_path)
+    assert ch["avatar_dock_json"] is True
+    assert ch["orb_json"] is True
+    dock = json.loads((desk_dir / "avatar-dock.json").read_text(encoding="utf-8"))
+    orb = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
+    assert dock["displayMode"] == "fairy"
+    assert dock["preDrawerMode"] == "fairy"
+    assert dock["singleFairyMigrated"] is True
+    assert orb["visible"] is True
+    assert orb["swarm"] is False
+    assert orb["cluster"] is False
+    assert orb["muteUntil"] == 0
+    assert orb["card"]["mode"] == "off"
+
+    # Real user quiet timer (1 hour) must NOT be clobbered by convergence
+    future_1h = 1_800_000_000_000
+    orb["muteUntil"] = future_1h
+    (desk_dir / "orb.json").write_text(json.dumps(orb), encoding="utf-8")
+    ad.converge_desk_headless_config(home=tmp_path)
+    assert json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))["muteUntil"] == future_1h
+
+    # Desk Electron contracts: single-fairy migration, no async showSwarm race, no fake PAUSED, self-healing drag, quick-menu title
+    main_src = (REPO_ROOT / "apps" / "desk" / "electron" / "main.cjs").read_text(encoding="utf-8")
+    assert "singleFairyMigrated" in main_src
+    assert "const effectiveSwarm = Boolean(swarmWanted && displayMode.isSwarmMode(applied.mode));" in main_src
+    assert "getSwarmHost().showSwarm(effectiveSwarm)" in main_src
+
+    orb_src = (REPO_ROOT / "apps" / "desk" / "electron" / "orb-window.cjs").read_text(encoding="utf-8")
+    assert "LEGACY_MUTE_SENTINEL_MS" in orb_src
+    assert "isCardNudgeMutedByEnv()" in orb_src
+    assert "active: state.swarm === true," in orb_src
+    assert "stopLinuxSwarmHitWatcher();" in orb_src
+
+    qm_src = (REPO_ROOT / "apps" / "desk" / "electron" / "quick-menu.cjs").read_text(encoding="utf-8")
+    assert 'title: "Aither quick menu"' in qm_src
+
+    orb_html = (REPO_ROOT / "apps" / "desk" / "electron" / "orb.html").read_text(encoding="utf-8")
+    assert "if (!sv.active) return null;" in orb_html
+    assert 'orb.addEventListener("lostpointercapture", cancelDragState);' in orb_html
+    assert "if (!moved && (!r || r.click !== false)) api.click();" in orb_html
 
 
 def test_windows_to_awnix_action_card_parity_and_no_card_stacking():

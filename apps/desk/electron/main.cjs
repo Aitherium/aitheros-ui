@@ -8113,6 +8113,28 @@ function readCompanionStore() {
 let displayMigrated = false;
 function displaySettingsNow() {
   const dockText = readAvatarDockFile();
+  let parsedDock = null;
+  try {
+    const raw = JSON.parse(String(dockText || ""));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) parsedDock = raw;
+  } catch { /* ignore */ }
+  // One-time migration: retire legacy pre-single-fairy "swarm" cluster configs onto the
+  // singular "fairy" companion while preserving any later explicit user choice.
+  if (parsedDock && parsedDock.singleFairyMigrated !== true) {
+    const staleSwarm = String(parsedDock.displayMode || "").toLowerCase() === "swarm"
+      || String(parsedDock.preDrawerMode || "").toLowerCase() === "swarm";
+    if (staleSwarm) {
+      const migrated = {
+        ...parsedDock,
+        displayMode: String(parsedDock.displayMode || "").toLowerCase() === "swarm" ? "fairy" : parsedDock.displayMode,
+        ...(String(parsedDock.preDrawerMode || "").toLowerCase() === "swarm" ? { preDrawerMode: "fairy" } : {}),
+        singleFairyMigrated: true,
+      };
+      writeAvatarDockText(JSON.stringify(migrated));
+      displayMigrated = true;
+      return displayMode.resolveStore({ dockText: JSON.stringify(migrated), companionText: readCompanionStore() }).settings;
+    }
+  }
   const resolved = displayMode.resolveStore({ dockText, companionText: readCompanionStore() });
   if (resolved.legacy && !displayMigrated) {
     displayMigrated = true;
@@ -8122,7 +8144,15 @@ function displaySettingsNow() {
   return resolved.settings;
 }
 function saveDisplaySettings(settings) {
-  writeAvatarDockText(displayMode.writeStore(readAvatarDockFile(), settings));
+  let merged = displayMode.writeStore(readAvatarDockFile(), settings);
+  try {
+    const obj = JSON.parse(merged);
+    if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+      obj.singleFairyMigrated = true;
+      merged = JSON.stringify(obj);
+    }
+  } catch { /* keep merged */ }
+  writeAvatarDockText(merged);
   return displaySettingsNow();
 }
 /**
@@ -8141,7 +8171,6 @@ async function applyDisplayMode(mode) {
   const bodyVisible = () => Boolean(avatarWindow && !avatarWindow.isDestroyed() && avatarWindow.isVisible());
   if (next.mode === "fairy") {
     if (companionMode() !== "fairy") await setCompanionMode("fairy");
-    try { orbWindow.summonFairies({ at: screen.getCursorScreenPoint(), ...singular, swarm: false }); } catch { /* not started */ }
   } else if (next.mode === "avatar") {
     // An explicit `avatar` mode outranks the legacy sticky hide: `avatarHidden` was
     // set by an older "Hide avatar" click, and leaving it in force is what made the
@@ -8154,26 +8183,33 @@ async function applyDisplayMode(mode) {
     // both/swarm: the body is its own surface. Singular `both` keeps one fairy;
     // only `swarm` enables multi-fairy swarm mode. Do NOT go through showOverlay/setCompanionMode --
     // both run the one-surface stand-down, which is exactly what this declared mode suspends.
-    try {
-      fs.mkdirSync(path.dirname(COMPANION_FILE), { recursive: true });
-      fs.writeFileSync(COMPANION_FILE, JSON.stringify({ ...readCompanionFile(), companion: "avatar" }));
-    } catch { /* the mode still holds for this run */ }
-    // A body that grew out of the fairy has no cluster to park: shrink her back first.
-    try { if (orbWindow.expanded()) await orbWindow.collapseToFairy(); } catch { /* cosmetic */ }
-    setAvatarHiddenByOwner(false);
-    showBodyDirect();
-    try { getSwarmHost().showSwarm(swarmWanted); } catch { /* swarm optional */ }
-    try { orbWindow.summonFairies({ at: screen.getCursorScreenPoint(), ...singular, swarm: swarmWanted }); } catch { /* not started */ }
+    if (!isAvatarDisabledByEnv()) {
+      try {
+        fs.mkdirSync(path.dirname(COMPANION_FILE), { recursive: true });
+        fs.writeFileSync(COMPANION_FILE, JSON.stringify({ ...readCompanionFile(), companion: "avatar" }));
+      } catch { /* the mode still holds for this run */ }
+      // A body that grew out of the fairy has no cluster to park: shrink her back first.
+      try { if (orbWindow.expanded()) await orbWindow.collapseToFairy(); } catch { /* cosmetic */ }
+      setAvatarHiddenByOwner(false);
+      showBodyDirect();
+    }
   }
   // The tick is ALWAYS the mode in force (owner 2026-11-20). A body that could not
   // be raised is not "avatar" -- the screen shows the fairy, so the applied state says
-  // fairy. The owner's choice stays PERSISTED (`saveDisplaySettings(next)`), so the
-  // next launch retries it rather than silently downgrading the preference.
+  // fairy. On hosts with AWDESK_DISABLE_AVATAR=1 (native awnix Linux), persist the
+  // singular applied mode instead of writing back an unreachable swarm/body mode.
   const applied = next.mode !== "fairy" && !bodyVisible() ? { ...next, mode: "fairy" } : next;
-  saveDisplaySettings(next);
+  const effectiveSwarm = Boolean(swarmWanted && displayMode.isSwarmMode(applied.mode));
+  const appliedSingular = effectiveSwarm ? singular : displayMode.singularDefaults(applied.mode);
+  saveDisplaySettings(isAvatarDisabledByEnv() ? applied : next);
   try { orbWindow.setDisplayModeState(applied); } catch { /* orb not started yet (boot path) */ }
-  if (next.mode === "fairy" || next.mode === "both" || next.mode === "swarm") {
-    try { orbWindow.summonFairies({ at: screen.getCursorScreenPoint(), ...singular, swarm: swarmWanted }); } catch { /* not started */ }
+  // Gate showSwarm on effectiveSwarm AFTER resolving `applied` so an async showSwarm(true)
+  // refresh can never race past a bodyless downgrade to "fairy" and resurrect Aither swarm.
+  if (applied.mode !== "avatar") {
+    try { void getSwarmHost().showSwarm(effectiveSwarm); } catch { /* swarm optional */ }
+  }
+  if (applied.mode === "fairy" || applied.mode === "both" || applied.mode === "swarm") {
+    try { orbWindow.summonFairies({ at: screen.getCursorScreenPoint(), ...appliedSingular, swarm: effectiveSwarm }); } catch { /* not started */ }
   }
   if (tray) refreshTrayMenu();
   pushDeskState();

@@ -372,6 +372,7 @@ function createQuickMenu({ electron, registry, run, runExtra = null, ids = ITEM_
       width: layout(9).width, height: layout(9).height, show: false,
       frame: false, transparent: true, resizable: false, movable: false, minimizable: false,
       maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
+      title: "Aither quick menu",
       // No native shadow: a transparent always-on-top layered window WITH a shadow makes
       // DWM composite a blurred layer whenever it is shown (measured 2026-11-23: DWM ~2x
       // while the ring was up). The CSS ring already carries its own depth.

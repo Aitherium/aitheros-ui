@@ -587,17 +587,22 @@ def test_p13_mako_fairy_mode_and_headless_awdesk_hygiene(tmp_path: Path):
     comp_after = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
     assert comp_after["avatarHidden"] is True
     assert comp_after["companion"] == "fairy"
-    # Explicit avatar-dock displayMode="swarm" keeps floating spirit orb + swarm fairies visible,
-    # while card.mode="off" keeps awnix-fairy-voice as sole decision bubble owner.
+    # Legacy pre-migration avatar-dock displayMode="swarm" migrates to singular "fairy"
+    # (visible=True, swarm=False, cluster=False, muteUntil=0, card.mode="off").
     (desk_dir / "avatar-dock.json").write_text(json.dumps({"displayMode": "swarm", "displaySwarm": 6, "explicit": True}), encoding="utf-8")
+    (desk_dir / "orb.json").write_text(json.dumps({"visible": True, "swarm": True, "cluster": True, "muteUntil": 4102444800000, "card": {"mode": "open"}}), encoding="utf-8")
     ad.converge_desk_headless_config(home=tmp_path)
+    dock_migrated = json.loads((desk_dir / "avatar-dock.json").read_text(encoding="utf-8"))
+    assert dock_migrated["displayMode"] == "fairy"
+    assert dock_migrated["singleFairyMigrated"] is True
     comp_fairy = json.loads((aither_dir / "desk-companion.json").read_text(encoding="utf-8"))
     assert comp_fairy["avatarHidden"] is True
     assert comp_fairy["companion"] == "fairy"
     orb_swarm = json.loads((desk_dir / "orb.json").read_text(encoding="utf-8"))
     assert orb_swarm["visible"] is True
-    assert orb_swarm["swarm"] is True
+    assert orb_swarm["swarm"] is False
     assert orb_swarm["cluster"] is False
+    assert orb_swarm["muteUntil"] == 0
     assert orb_swarm["desktopRing"] is False
     assert orb_swarm["card"]["mode"] == "off"
     # Explicit displayMode="off" puts Electron Desk into fully headless mode (visible=False, swarm=False).

@@ -594,10 +594,13 @@ def test_screenshot7_headless_awdesk_and_no_auto_gestures_xr(tmp_path: Path, mon
         orb_cfg = json.loads((home / ".config" / "Desk" / "orb.json").read_text(encoding="utf-8"))
         comp_cfg = json.loads((home / ".aither" / "desk-companion.json").read_text(encoding="utf-8"))
         expect_visible = mode in ("swarm", "both")
-        expect_swarm = mode == "swarm"
-        assert orb_cfg["visible"] is expect_visible and orb_cfg["swarm"] is expect_swarm and orb_cfg["cluster"] is False
+        # Legacy "swarm" migrates to singular "fairy" with zero cluster ring (swarm=False, cluster=False)
+        assert orb_cfg["visible"] is expect_visible and orb_cfg["swarm"] is False and orb_cfg["cluster"] is False
         assert orb_cfg["card"]["mode"] == "off"
         assert comp_cfg["avatarHidden"] is True and comp_cfg["companion"] == "fairy"
+        if mode == "swarm":
+            dock_after = json.loads((home / ".config" / "Desk" / "avatar-dock.json").read_text(encoding="utf-8"))
+            assert dock_after["displayMode"] == "fairy" and dock_after["singleFairyMigrated"] is True
 
         env = ad._awdesk_env(home=home, base_env={"HOME": str(home)})
         assert env["AWDESK_DISABLE_ORB"] == ("0" if expect_visible else "1")
