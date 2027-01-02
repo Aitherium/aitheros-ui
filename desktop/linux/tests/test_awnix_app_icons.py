@@ -377,3 +377,24 @@ def test_fleet_checkin_install_and_desktop_files_wire_bespoke_icons(tmp_path: Pa
                     aither_desktop_count += 1
                     assert (ICONS_DIR / f"{iname}.svg").is_file(), f"{df.name} references missing Icon={iname}"
     assert aither_desktop_count >= 55
+
+
+def test_decisions_and_aither_openaw_icon_precedence():
+    ai = _load("awnix_app_icons_prec_test", "awnix_app_icons.py")
+
+    # Localhost Decision Center PWA must resolve to aither-decisions.svg (NEVER fallback aither-openaw.svg)
+    dec1 = ai.resolve_app_identity("chrome-127.0.0.1__decisions-Default", "AitherOS — Decision Center")
+    assert dec1["app_id"] == "aither-decisions"
+    assert dec1["icon_name"] == "aither-decisions"
+    assert dec1["icon_path"].endswith("aither-decisions.svg")
+
+    dec2 = ai.resolve_app_identity("chrome-127.0.0.1__decisions-Default", "Decision Center")
+    assert dec2["app_id"] == "aither-decisions"
+    assert dec2["icon_name"] == "aither-decisions"
+
+    # Dedicated --class=aither-openaw Chromium app resolves cleanly to aither-openaw.svg even during Google OAuth sign-in
+    for title in ("openAW", "Sign in - Google Accounts - Chromium"):
+        ow = ai.resolve_app_identity("aither-openaw", title)
+        assert ow["app_id"] == "aither-openaw"
+        assert ow["icon_name"] == "aither-openaw"
+        assert ow["icon_path"].endswith("aither-openaw.svg")

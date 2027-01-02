@@ -147,12 +147,14 @@ def test_explicit_aitherbrowser_never_falls_back_to_chuzz_or_chromium(monkeypatc
     assert rc == 1
     assert spawned == [], f"Explicit --legacy-aitherbrowser must NEVER fall back to Chuzz/Chromium: {spawned}"
 
-    # Normal default / --aitherbrowser routes directly to crash-isolated openAW Chromium
+    # Normal default / --aitherbrowser routes directly to crash-isolated chromeless openAW Chromium
+    monkeypatch.setattr(ob, "_probe_rust_awdesk_shell_ready", lambda home=None: None)
     rc_def = ob.main(["awnix-open-browser", "--aitherbrowser"])
     assert rc_def == 0
     assert len(spawned) == 1
     assert spawned[0][0] in ob.NORMAL_BROWSER_CLASSES
-    assert ob.DEFAULT_BROWSER_HOME_URL in spawned[0]
+    assert f"--class={ob.OPENAW_APP_CLASS}" in spawned[0]
+    assert f"--app={ob.DEFAULT_BROWSER_HOME_URL}" in spawned[0]
 
 
 def test_awdesk_open_raises_aitherdesk_never_gobbonet():
