@@ -3249,6 +3249,7 @@ def _is_autofix_directive(msg: str) -> bool:
 
 _FIX_DISPATCH_LOG_LOCK = threading.Lock()
 _OPEN_AWRUN_STATUSES = frozenset({"queued", "claimed", "running", "suspended"})
+_AWRUN_AGENT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 
 DEFAULT_AUTONOMY_POLICY: Dict[str, Any] = {
     "version": 1,
@@ -3733,11 +3734,15 @@ def _record_fix_dispatch_receipt(
     home: Optional[Path] = None,
 ) -> Optional[Path]:
     """Append a structured fix-dispatch receipt line to ~/.aither/ops/fix-dispatches.jsonl."""
-    path = log_path or (
-        (Path(home) / ".aither" / "ops" / "fix-dispatches.jsonl")
-        if home is not None
-        else FIX_DISPATCH_LOG
-    )
+    env_override = os.environ.get("AITHER_FIX_DISPATCH_LOG", "").strip()
+    if log_path is not None:
+        path = log_path
+    elif home is not None:
+        path = Path(home) / ".aither" / "ops" / "fix-dispatches.jsonl"
+    elif env_override:
+        path = Path(env_override).expanduser()
+    else:
+        path = FIX_DISPATCH_LOG
     now_ts = time.time()
     rec = {
         "ts": round(now_ts, 3),
@@ -3749,15 +3754,30 @@ def _record_fix_dispatch_receipt(
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_p = path.parent / f".{path.name}.lock"
         with _FIX_DISPATCH_LOG_LOCK:
-            with open(lock_p, "a+", encoding="utf-8") as lf:
-                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            with open(lock_p, "a", encoding="utf-8") as lf:
+                locked = False
+                for _ in range(25):
+                    try:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.015)
+                if not locked:
+                    raise TimeoutError(f"timed out acquiring lock {lock_p}")
                 try:
                     with path.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                        fh.flush()
                 finally:
                     fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
         return path
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[awnix-fairy-voice] warning: fix dispatch receipt write failed ({path}): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return None
 
 
@@ -3784,9 +3804,31 @@ def _emit_decisions_receipt(line: str, *, home: Optional[Path] = None) -> bool:
             timeout=3.0,
             check=False,
         )
-        return proc.returncode == 0
-    except Exception:
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()[:160]
+            print(
+                f"[awnix-fairy-voice] warning: awrelay #decisions receipt failed "
+                f"(rc={proc.returncode}): {err}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        return True
+    except Exception as exc:
+        print(
+            f"[awnix-fairy-voice] warning: awrelay #decisions receipt error: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
+
+
+def _validate_awrun_agent_name(raw: Any) -> str:
+    """Validate an awrun agent name against ^[a-z0-9][a-z0-9._-]{0,62}$."""
+    s = str(raw or "").strip().lower()
+    if s and _AWRUN_AGENT_NAME_RE.match(s):
+        return s
+    return ""
 
 
 def _find_awrun_bin(*, home: Optional[Path] = None) -> str:
@@ -3820,9 +3862,15 @@ def _resolve_awrun_agent(
         pol.get("awrun_agent"),
         os.environ.get("AITHER_AWRUN_FIX_AGENT"),
     ):
-        s = str(cand or "").strip()
-        if s:
-            return s
+        valid = _validate_awrun_agent_name(cand)
+        if valid:
+            return valid
+        if str(cand or "").strip():
+            print(
+                f"[awnix-fairy-voice] warning: rejected invalid awrun agent name {cand!r}",
+                file=sys.stderr,
+                flush=True,
+            )
     h = Path(home) if home is not None else Path.home()
     agents_file = h / ".aither" / "agents.json"
     try:
@@ -3834,13 +3882,20 @@ def _resolve_awrun_agent(
                 if isinstance(raw_list, list):
                     for item in raw_list:
                         if isinstance(item, dict) and item.get("name"):
-                            names.append(str(item["name"]).strip())
+                            v = _validate_awrun_agent_name(item["name"])
+                            if v:
+                                names.append(v)
                 else:
-                    names.extend(str(k).strip() for k in data.keys() if str(k).strip())
+                    for k in data.keys():
+                        v = _validate_awrun_agent_name(k)
+                        if v:
+                            names.append(v)
             elif isinstance(data, list):
                 for item in data:
                     if isinstance(item, dict) and item.get("name"):
-                        names.append(str(item["name"]).strip())
+                        v = _validate_awrun_agent_name(item["name"])
+                        if v:
+                            names.append(v)
             for pref in ("aither", "atlas", "demiurge"):
                 if pref in names:
                     return pref

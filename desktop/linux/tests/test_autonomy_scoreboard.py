@@ -173,12 +173,20 @@ def test_mc_thread_dispatch_prefers_awrun_dedupes_and_falls_back(tmp_path: Path)
         assert all(r["deduped"] is True and r["run_id"] == "r-mc0001" for r in results[1:])
 
         # 2. When awrun is unavailable on both HTTP and CLI, fail-open to :8362/sessions + /submit
+        # and emit 1-line #decisions receipt on autonomous Tier-0 heal
         _FakeAwrunAndSessionHandler.awrun_enabled = False
-        with mock.patch.object(mc, "_find_awrun_bin", return_value=""):
+        decisions_sent = []
+        with mock.patch.object(mc, "_find_awrun_bin", return_value=""), \
+             mock.patch.object(
+                 mc,
+                 "_emit_decisions_receipt",
+                 side_effect=lambda line, **_kw: decisions_sent.append(line) or True,
+             ):
             fb = mc._dispatch_local_fusion_for_thread(
                 "d-wd-1",
                 "Heal darkmatter service",
                 threads_dir=threads_dir,
+                autonomous=True,
                 home=tmp_path,
                 dispatch_log=dispatch_log,
                 harness_port=port,
@@ -189,6 +197,14 @@ def test_mc_thread_dispatch_prefers_awrun_dedupes_and_falls_back(tmp_path: Path)
         assert fb["session_id"] == "sess-fallback-9"
         assert state["sessions_calls"] == 1
         assert state["submit_turn_calls"] == 1
+        assert len(decisions_sent) == 1
+        assert "Tier0 auto-heal" in decisions_sent[0]
+
+        # Rejects flag-injection / invalid awrun agent names
+        assert mc._resolve_awrun_agent({"awrun_agent": "--evil"}, home=tmp_path) == "aither"
+        assert mc._resolve_awrun_agent({"awrun_agent": "atlas_ops.1"}, home=tmp_path) == (
+            "atlas_ops.1"
+        )
 
         # 3. Autonomous Tier 2 (billing/prod) is blocked fail-closed
         mc._threads_interact(

@@ -1214,6 +1214,48 @@ def test_autonomy_policy_three_tiers_world_model_and_fail_closed(tmp_path: Path)
     assert d_corrupt["policy_valid"] is False
 
 
+def test_awrun_agent_validation_and_visible_receipt_warnings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    mod = _load_fairy_module()
+
+    # Rejects flag injection, traversal, spaces, and falls back to safe "aither"
+    for bad in ("--exec=rm", "-v", "../evil", "bad name", "aither;id", "x" * 70):
+        resolved = mod._resolve_awrun_agent(
+            {"awrun_agent": bad}, {"awrun_agent": ""}, home=tmp_path
+        )
+        assert resolved == "aither", f"should reject unsafe agent {bad!r}, got {resolved!r}"
+
+    assert (
+        mod._resolve_awrun_agent({"awrun_agent": "Atlas-01.ops"}, home=tmp_path) == "atlas-01.ops"
+    )
+
+    # Receipt write logs warning to stderr on failure rather than silently swallowing
+    bad_path = tmp_path / "as_dir"
+    bad_path.mkdir()
+    assert mod._record_fix_dispatch_receipt({"ok": True}, log_path=bad_path) is None
+    err = capsys.readouterr().err
+    assert "fix dispatch receipt write failed" in err
+
+    # Respects AITHER_FIX_DISPATCH_LOG override
+    env_log = tmp_path / "custom-ops" / "receipts.jsonl"
+    monkeypatch.setenv("AITHER_FIX_DISPATCH_LOG", str(env_log))
+    written = mod._record_fix_dispatch_receipt({"dedupe_key": "fix:n1:stage", "ok": True})
+    assert written == env_log and env_log.is_file()
+
+    # _emit_decisions_receipt warns on stderr on non-zero awrelay exit
+    fake_awrelay = tmp_path / ".local" / "bin" / "awrelay"
+    fake_awrelay.parent.mkdir(parents=True)
+    fake_awrelay.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    fake_awrelay.chmod(0o755)
+    with mock.patch.object(
+        mod.subprocess, "run", return_value=mock.Mock(returncode=2, stdout="", stderr="offline")
+    ):
+        assert mod._emit_decisions_receipt("test receipt", home=tmp_path) is False
+    err2 = capsys.readouterr().err
+    assert "awrelay #decisions receipt failed" in err2
+
+
 
 
 
