@@ -168,7 +168,9 @@ def test_dispatch_autonomous_fix_posts_sessions_with_bearer_and_steers():
         srv.server_close()
 
 
-def test_fix_dispatch_choice_detector_and_submit_fail_closed():
+def test_fix_dispatch_choice_detector_and_submit_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AITHER_HOST_TAILNET_IPS", "remote-gpu-node=198.51.100.42")
     mod = _load_fairy_module()
     assert mod._is_fix_dispatch_choice("investigate", "Dispatch fix agent") is True
     assert mod._is_fix_dispatch_choice("dispatch", "Dispatch fix agent") is True
@@ -176,17 +178,18 @@ def test_fix_dispatch_choice_detector_and_submit_fail_closed():
     assert mod._is_fix_dispatch_choice("dismiss", "Dismiss") is False
     assert mod._is_fix_dispatch_choice("defer", "Defer to next 12h scout") is False
 
-    # Remote origin hint is included so fix agent targets the actual origin node
+    # Remote origin hint is dynamically resolved so fix agent targets the actual origin node
     prompt = mod._build_autonomous_fix_prompt(
         "Owner clicked 'Dispatch fix agent'",
         {
             "id": "d-g9qp",
             "title": "Eusyra watchdog: darkmatter unrecoverable",
-            "host": "DESKTOP-EG38V5F",
+            "host": "REMOTE-GPU-NODE",
             "facts": ["target=darkmatter", "health_url=http://127.0.0.1:8480/healthz"],
         },
     )
-    assert "100.64.0.2" in prompt and "DESKTOP-EG38V5F" in prompt
+    assert "198.51.100.42" in prompt and "REMOTE-GPU-NODE" in prompt
+    assert "- remote_note:" in prompt
 
     # If POST /sessions succeeds without prompt_submitted AND /submit+/input fail, fail closed to fallback
     class _BrokenSubmitHandler(http.server.BaseHTTPRequestHandler):
@@ -234,6 +237,97 @@ def test_fix_dispatch_choice_detector_and_submit_fail_closed():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_resolve_host_tailnet_ip_dynamic_sources(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITHER_HOST_TAILNET_IPS", raising=False)
+    monkeypatch.delenv("AWNIX_HOST_TAILNET_IPS", raising=False)
+    monkeypatch.setenv("AITHER_TEST_OFFLINE", "1")
+    mod = _load_fairy_module()
+    mod._TAILNET_HOST_CACHE = (0.0, {})
+
+    # 1. Standalone unconfigured host has zero hardcoded owner/tailnet defaults
+    assert not hasattr(mod, "_KNOWN_HOST_TAILNET_IPS")
+    assert mod._resolve_host_tailnet_ip("unconfigured-peer", home=tmp_path) == ""
+
+    # 2. Explicit tailnet_ip on card_ctx wins immediately
+    assert (
+        mod._resolve_host_tailnet_ip(
+            "any-peer",
+            {"tailnet_ip": "198.51.100.9"},
+            home=tmp_path,
+        )
+        == "198.51.100.9"
+    )
+
+    # 3. awnix_mesh_config (~/.aither/mesh.json + ~/.aither/fleet_nodes.json) resolves peers & skips loopback
+    aither_dir = tmp_path / ".aither"
+    aither_dir.mkdir(parents=True)
+    (aither_dir / "mesh.json").write_text(
+        json.dumps(
+            {
+                "hosts": {
+                    "render-box": "198.51.100.11",
+                    "loopback-box": "127.0.0.1",
+                },
+                "peers": [
+                    {
+                        "id": "compute-node",
+                        "url": "https://198.51.100.12:8362",
+                        "aliases": ["compute-alias"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (aither_dir / "fleet_nodes.json").write_text(
+        json.dumps(
+            {
+                "nodes": [
+                    {"id": "edge-node", "label": "Edge", "url": "http://198.51.100.13:8362"},
+                    {"id": "local-self", "label": "Local", "url": "http://127.0.0.1:8362"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod._resolve_host_tailnet_ip("render-box", home=tmp_path) == "198.51.100.11"
+    assert mod._resolve_host_tailnet_ip("compute-alias", home=tmp_path) == "198.51.100.12"
+    assert mod._resolve_host_tailnet_ip("edge-node", home=tmp_path) == "198.51.100.13"
+    assert mod._resolve_host_tailnet_ip("loopback-box", home=tmp_path) == ""
+    assert mod._resolve_host_tailnet_ip("local-self", home=tmp_path) == ""
+
+    # 4. Env overrides (JSON or CSV) take precedence over mesh.json
+    monkeypatch.setenv("AITHER_HOST_TAILNET_IPS", json.dumps({"render-box": "198.51.100.99"}))
+    assert mod._resolve_host_tailnet_ip("render-box", home=tmp_path) == "198.51.100.99"
+    monkeypatch.delenv("AITHER_HOST_TAILNET_IPS", raising=False)
+
+    # 5. Live `tailscale status --json` fallback maps Self + Peer HostName & DNSName (IPv4 preferred)
+    monkeypatch.delenv("AITHER_TEST_OFFLINE", raising=False)
+    mod._TAILNET_HOST_CACHE = (0.0, {})
+    fake_ts = json.dumps(
+        {
+            "Self": {
+                "HostName": "local-laptop",
+                "DNSName": "local-laptop.example.ts.net.",
+                "TailscaleIPs": ["fd7a:115c:a1e0::1", "198.51.100.20"],
+            },
+            "Peer": {
+                "peer-1": {
+                    "HostName": "WORKSTATION-A",
+                    "DNSName": "workstation-a.example.ts.net.",
+                    "TailscaleIPs": ["198.51.100.21", "fd7a:115c:a1e0::2"],
+                }
+            },
+        }
+    )
+    with mock.patch.object(mod.subprocess, "check_output", return_value=fake_ts) as mocked_ts:
+        assert mod._resolve_host_tailnet_ip("workstation-a", home=tmp_path) == "198.51.100.21"
+        assert mod._resolve_host_tailnet_ip("workstation-a.example.ts.net", home=tmp_path) == "198.51.100.21"
+        assert mod._resolve_host_tailnet_ip("local-laptop", home=tmp_path) == "198.51.100.20"
+        assert mocked_ts.call_count == 1  # cached across lookups
 
 
 def test_dispatch_autonomous_fix_falls_back_to_chat_when_harness_unreachable():
