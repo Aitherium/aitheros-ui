@@ -27,6 +27,7 @@ from __future__ import annotations
 import array
 import base64
 import fcntl
+import hashlib
 import ipaddress
 import json
 import math
@@ -36,6 +37,7 @@ import queue
 import re
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -47,6 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import wave
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -141,6 +144,9 @@ MESH_CLONER_URLS: Tuple[str, ...] = tuple(_mesh_cloners)
 HARNESS_PORTS = (8362, 10002)
 TOKEN_FILE = Path.home() / ".aither/harness_token"
 SESSION_BEARER_FILE = Path.home() / ".aither/session-bearer"
+AUTONOMY_POLICY_FILE = Path.home() / ".aither/autonomy-policy.json"
+FIX_DISPATCH_LOG = Path.home() / ".aither/ops/fix-dispatches.jsonl"
+WORLD_MODEL_CFG_FILE = Path.home() / ".aither/world-model.json"
 VOICE_CLONER_ENV = Path.home() / ".config/awnix/voice-cloner.env"
 FAIRY_CFG_FILE = Path.home() / ".config/awnix/fairy-alerts.json"
 VOICE_SENSE_CFG_FILE = Path.home() / ".config/awnix/voice-sense.json"
@@ -3241,7 +3247,835 @@ def _is_autofix_directive(msg: str) -> bool:
     return bool(_AUTOFIX_DIRECTIVE_RE.search(text))
 
 
-def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
+_FIX_DISPATCH_LOG_LOCK = threading.Lock()
+_OPEN_AWRUN_STATUSES = frozenset({"queued", "claimed", "running", "suspended"})
+
+DEFAULT_AUTONOMY_POLICY: Dict[str, Any] = {
+    "version": 1,
+    "default_tier": 2,
+    "auto_dispatch_tier0": True,
+    "auto_dispatch_tier1": False,
+    "require_world_model_check": True,
+    "world_model_max_surprise": 1.5,
+    "world_model_fail_closed": False,
+    "awrun_priority_by_tier": {"0": 80, "1": 60, "2": 40},
+    "awrun_agent": "",
+    "tier0_allowlist_targets": [
+        "waybar",
+        "waybar.service",
+        "darkmatter",
+        "aither-darkmatter-core.service",
+        "stage",
+        "aither-gauntlet-live.service",
+        "stage_rtmp",
+        "perception_media",
+        "aither-perceptionmedia.service",
+        "kimodo",
+        "aither-kimodo.service",
+        "awzeal_acestep",
+        "aither-awzeal-plane1.service",
+        "awnix-fairy-voice",
+        "awnix-fairy-voice.service",
+        "aither-eusyra-watchdog",
+        "aither-eusyra-watchdog.service",
+        "adk-harness",
+        "adk-harness.service",
+        "aitherd-user",
+        "aitherd-user.service",
+        "awrun-worker",
+        "awrun-worker.service",
+        "dgx_spark",
+    ],
+    "tier1_allowed_sources": [
+        "aither-sentinel",
+        "awrise",
+        "ci",
+        "github",
+        "dream-cycle",
+        "eusyra-watchdog",
+        "watchdog",
+    ],
+    "tier2_block_patterns": [
+        "prod",
+        "release",
+        "billing",
+        "invoice",
+        "stripe",
+        "charge",
+        "payment",
+        "delete",
+        "drop",
+        "wipe",
+        "destroy",
+        "rm -rf",
+        "format",
+        "rotate-key",
+        "secret",
+        "credential",
+        "iam",
+        "firewall",
+        "force-push",
+        "migration",
+    ],
+}
+
+_TIER1_CODE_HINT_RE = re.compile(
+    r"(?i)\b(code|config|patch|pr|pull\s+request|bug|test|refactor|lint|ci|build|script|worktree)\b"
+)
+_TIER0_HEAL_HINT_RE = re.compile(
+    r"(?i)\b(restart|heal|recover|unrecoverable|watchdog|crash|crashed|exits?|health|service|unit)\b"
+)
+
+
+def _normalize_dedupe_segment(
+    val: Any, *, fallback: str = "general", max_len: int = 48
+) -> str:
+    raw = re.sub(r"[^a-z0-9._-]+", "-", str(val or "").strip().lower()).strip("-._")
+    if not raw:
+        return fallback
+    return raw[:max_len].rstrip("-._") or fallback
+
+
+def _extract_fix_target(card_ctx: Optional[Dict[str, Any]], msg: str = "") -> str:
+    """Derive a stable target token from Decision Card metadata for dedupe keys."""
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    explicit = str(ctx.get("target") or "").strip()
+    if explicit:
+        return _normalize_dedupe_segment(explicit)
+
+    facts = [str(f).strip() for f in (ctx.get("facts") or []) if str(f).strip()]
+    for key_name in ("target", "unit", "service", "job"):
+        pat = re.compile(rf"(?i)^{key_name}\s*=\s*([^\s,;]+)")
+        for fact in facts:
+            m = pat.match(fact)
+            if m:
+                return _normalize_dedupe_segment(m.group(1))
+
+    subject = str(ctx.get("subject") or "").strip()
+    if subject:
+        subj_clean = re.sub(r"(?i)^(?:svc|service|unit|wake|job|target):", "", subject).strip()
+        if subj_clean:
+            return _normalize_dedupe_segment(subj_clean)
+
+    title = str(ctx.get("title") or "").strip()
+    if title:
+        m_wd = re.search(r"(?i)eusyra\s+watchdog:\s*([^\s:]+)", title)
+        if m_wd:
+            return _normalize_dedupe_segment(m_wd.group(1))
+        m_aw = re.search(r"(?i)awrise:\s*([^\s:]+)", title)
+        if m_aw:
+            return _normalize_dedupe_segment(m_aw.group(1))
+        return _normalize_dedupe_segment(title, max_len=40)
+
+    cid = str(ctx.get("id") or "").strip()
+    if cid:
+        return _normalize_dedupe_segment(cid)
+    return _normalize_dedupe_segment(msg[:40], fallback="general", max_len=40)
+
+
+def _build_fix_dedupe_key(
+    card_ctx: Optional[Dict[str, Any]],
+    msg: str = "",
+    *,
+    default_host: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Return canonical ``(fix:<origin-node>:<target>, origin_node, target)``."""
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    raw_host = (
+        ctx.get("host")
+        or ctx.get("origin_node")
+        or default_host
+        or NODE_ID
+        or socket.gethostname()
+    )
+    origin_node = _normalize_dedupe_segment(raw_host, fallback="local", max_len=36)
+    target = _extract_fix_target(ctx, msg)
+    return f"fix:{origin_node}:{target}", origin_node, target
+
+
+def _dedupe_key_to_awrun_name(dedupe_key: str) -> str:
+    """Convert ``fix:<host>:<target>`` to a valid ``awrun`` name (^[a-z0-9][a-z0-9._-]{0,62}$)."""
+    safe = re.sub(r"[^a-z0-9._-]+", "-", str(dedupe_key or "").lower().replace(":", "."))
+    safe = safe.strip(".-_")
+    if not safe or not safe[0].isalnum():
+        safe = f"fix-{safe}" if safe else "fix-run"
+    if len(safe) <= 63:
+        return safe
+    digest = hashlib.sha256(str(dedupe_key).encode("utf-8")).hexdigest()[:8]
+    return f"{safe[:54].rstrip('.-_')}-{digest}"
+
+
+def _load_autonomy_policy(
+    path: Optional[Path] = None, *, home: Optional[Path] = None
+) -> Dict[str, Any]:
+    """Load ~/.aither/autonomy-policy.json (config-driven, strictly fail-closed on parse errors)."""
+    cfg_path = path or (
+        (Path(home) / ".aither" / "autonomy-policy.json")
+        if home is not None
+        else AUTONOMY_POLICY_FILE
+    )
+    merged: Dict[str, Any] = json.loads(json.dumps(DEFAULT_AUTONOMY_POLICY))
+    merged["_path"] = str(cfg_path)
+    merged["_exists"] = False
+    merged["_valid"] = True
+    merged["_error"] = ""
+    if not cfg_path.is_file():
+        return merged
+    merged["_exists"] = True
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("autonomy policy root must be a JSON object")
+    except Exception as exc:
+        merged["default_tier"] = 2
+        merged["auto_dispatch_tier0"] = False
+        merged["auto_dispatch_tier1"] = False
+        merged["world_model_fail_closed"] = True
+        merged["_valid"] = False
+        merged["_error"] = f"invalid autonomy policy: {exc}"
+        return merged
+
+    for bool_key in (
+        "auto_dispatch_tier0",
+        "auto_dispatch_tier1",
+        "require_world_model_check",
+        "world_model_fail_closed",
+    ):
+        if bool_key in raw:
+            merged[bool_key] = bool(raw[bool_key])
+    if "default_tier" in raw:
+        try:
+            merged["default_tier"] = max(0, min(2, int(raw["default_tier"])))
+        except (TypeError, ValueError):
+            merged["default_tier"] = 2
+    if "world_model_max_surprise" in raw:
+        try:
+            val = float(raw["world_model_max_surprise"])
+            if val > 0:
+                merged["world_model_max_surprise"] = val
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get("awrun_agent"), str):
+        merged["awrun_agent"] = raw["awrun_agent"].strip()
+    if isinstance(raw.get("awrun_priority_by_tier"), dict):
+        prios = dict(merged["awrun_priority_by_tier"])
+        for k, v in raw["awrun_priority_by_tier"].items():
+            try:
+                prios[str(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+        merged["awrun_priority_by_tier"] = prios
+    for list_key in ("tier0_allowlist_targets", "tier1_allowed_sources", "tier2_block_patterns"):
+        if list_key in raw:
+            if isinstance(raw[list_key], list):
+                merged[list_key] = [str(x).strip() for x in raw[list_key] if str(x).strip()]
+            else:
+                merged["auto_dispatch_tier0"] = False
+                merged["auto_dispatch_tier1"] = False
+                merged["default_tier"] = 2
+                merged["_valid"] = False
+                merged["_error"] = f"policy key {list_key!r} must be a list"
+                return merged
+    return merged
+
+
+def _probe_world_model_risk(
+    *,
+    target: str = "",
+    origin_node: str = "",
+    max_surprise: float = 1.5,
+    home: Optional[Path] = None,
+    timeout: float = 1.5,
+) -> Dict[str, Any]:
+    """Query local AitherWorldModel (:8129 fast / :8197 journal) when reachable."""
+    cfg_path = (
+        (Path(home) / ".aither" / "world-model.json")
+        if home is not None
+        else WORLD_MODEL_CFG_FILE
+    )
+    fast_url = "http://127.0.0.1:8129"
+    journal_url = "https://127.0.0.1:8197"
+    try:
+        if cfg_path.is_file():
+            wcfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(wcfg, dict):
+                if wcfg.get("fast_url"):
+                    fast_url = str(wcfg["fast_url"]).strip().rstrip("/")
+                if wcfg.get("journal_url"):
+                    journal_url = str(wcfg["journal_url"]).strip().rstrip("/")
+                if wcfg.get("surprise_threshold"):
+                    max_surprise = min(max_surprise, float(wcfg["surprise_threshold"]))
+    except Exception:
+        pass
+
+    endpoints = (
+        (f"{fast_url}/v1/worldmodel/status", "awwm-v2-fast"),
+        (f"{journal_url}/health", "aither-world-model"),
+    )
+    last_err = ""
+    for url, kind in endpoints:
+        ctx = None
+        if url.startswith("https://127.0.0.1") or url.startswith("https://localhost"):
+            ctx = ssl._create_unverified_context()
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                if not (200 <= resp.status < 300):
+                    last_err = f"HTTP {resp.status}"
+                    continue
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        except Exception as exc:
+            last_err = str(exc)[:100]
+            continue
+        if not isinstance(data, dict):
+            continue
+        is_ok = bool(data.get("ok"))
+        ready = bool(data.get("ready", True)) and not data.get("load_error")
+        cal = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
+        raw_surprise = cal.get("mean_surprise", data.get("mean_surprise"))
+        mean_surprise: Optional[float] = None
+        if raw_surprise is not None:
+            try:
+                mean_surprise = float(raw_surprise)
+            except (TypeError, ValueError):
+                mean_surprise = None
+        low_risk = bool(is_ok and ready)
+        detail = f"{kind} ok={is_ok} ready={ready}"
+        if mean_surprise is not None:
+            detail += f" mean_surprise={mean_surprise:.3f}"
+            if mean_surprise > max_surprise:
+                low_risk = False
+                detail += f" (> {max_surprise:.2f})"
+        return {
+            "reachable": True,
+            "ok": is_ok,
+            "low_risk": low_risk,
+            "url": url,
+            "service": kind,
+            "mean_surprise": mean_surprise,
+            "target": target,
+            "origin_node": origin_node,
+            "detail": detail,
+        }
+    return {
+        "reachable": False,
+        "ok": False,
+        "low_risk": True,
+        "url": "",
+        "service": "",
+        "mean_surprise": None,
+        "target": target,
+        "origin_node": origin_node,
+        "detail": last_err or "world-model unreachable",
+    }
+
+
+def _evaluate_autonomy_policy(
+    msg: str,
+    card_ctx: Optional[Dict[str, Any]],
+    *,
+    explicit_human_approval: bool = True,
+    policy: Optional[Dict[str, Any]] = None,
+    world_model_probe: Optional[Callable[..., Dict[str, Any]]] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Classify dispatch into Tier 0/1/2 under ~/.aither/autonomy-policy.json (fail-closed)."""
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    pol = policy if isinstance(policy, dict) else _load_autonomy_policy(home=home)
+    dedupe_key, origin_node, target = _build_fix_dedupe_key(ctx, msg)
+    prios = pol.get("awrun_priority_by_tier") or {"0": 80, "1": 60, "2": 40}
+    mode = "manual" if explicit_human_approval else "auto"
+
+    def _result(
+        tier: int,
+        label: str,
+        *,
+        auto_eligible: bool,
+        reason: str,
+        wm: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        allowed = True if explicit_human_approval else bool(auto_eligible)
+        return {
+            "tier": tier,
+            "tier_label": label,
+            "allowed": allowed,
+            "auto_eligible": bool(auto_eligible),
+            "requires_human_approval": not bool(auto_eligible),
+            "mode": mode,
+            "reason": reason,
+            "dedupe_key": dedupe_key,
+            "awrun_name": _dedupe_key_to_awrun_name(dedupe_key),
+            "origin_node": origin_node,
+            "target": target,
+            "priority": int(prios.get(str(tier), 50)),
+            "world_model": wm or {"reachable": False, "ok": False, "low_risk": True},
+            "policy_valid": bool(pol.get("_valid", True)),
+        }
+
+    if not pol.get("_valid", True):
+        return _result(
+            2,
+            "tier2_human_approval",
+            auto_eligible=False,
+            reason=str(pol.get("_error") or "invalid autonomy policy (fail-closed)"),
+        )
+
+    facts_text = " ".join(str(f) for f in (ctx.get("facts") or []))
+    tags_text = " ".join(str(t) for t in (ctx.get("tags") or []))
+    ring = str(ctx.get("ring") or "").strip().lower()
+    source = str(ctx.get("source") or "").strip().lower()
+    combined = " ".join(
+        str(x)
+        for x in (
+            ctx.get("title") or "",
+            ctx.get("summary") or "",
+            msg or "",
+            target,
+            ring,
+            tags_text,
+            facts_text,
+        )
+    )
+
+    if ring in ("prod", "production") or ctx.get("autonomy_tier") == 2:
+        return _result(
+            2,
+            "tier2_human_approval",
+            auto_eligible=False,
+            reason="prod-ring or explicit Tier 2 action requires human Decision Card approval",
+        )
+
+    for raw_pat in pol.get("tier2_block_patterns") or []:
+        pat = str(raw_pat).strip().lower()
+        if not pat:
+            continue
+        if re.search(rf"(?i)(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", combined):
+            return _result(
+                2,
+                "tier2_human_approval",
+                auto_eligible=False,
+                reason=f"blocked Tier 2 pattern matched ({pat}); human Decision Card required",
+            )
+
+    allow_set = {
+        _normalize_dedupe_segment(t) for t in (pol.get("tier0_allowlist_targets") or [])
+    }
+    target_base = target[:-8] if target.endswith(".service") else target
+    in_tier0 = (target in allow_set) or (target_base in allow_set)
+    wants_code_pr = bool(_TIER1_CODE_HINT_RE.search(msg or ""))
+
+    if in_tier0 and not wants_code_pr and ctx.get("autonomy_tier") != 1:
+        wm_info: Dict[str, Any] = {"reachable": False, "ok": False, "low_risk": True}
+        if pol.get("require_world_model_check", True):
+            probe_fn = world_model_probe or _probe_world_model_risk
+            wm_info = probe_fn(
+                target=target,
+                origin_node=origin_node,
+                max_surprise=float(pol.get("world_model_max_surprise", 1.5)),
+                home=home,
+            )
+            if wm_info.get("reachable") and not wm_info.get("low_risk"):
+                return _result(
+                    2,
+                    "tier2_human_approval",
+                    auto_eligible=False,
+                    reason=(
+                        f"world-model risk gate escalated {target} to Tier 2 "
+                        f"({wm_info.get('detail') or 'high risk'})"
+                    ),
+                    wm=wm_info,
+                )
+            if not wm_info.get("reachable") and pol.get("world_model_fail_closed", False):
+                return _result(
+                    2,
+                    "tier2_human_approval",
+                    auto_eligible=False,
+                    reason="world-model unreachable under fail-closed policy",
+                    wm=wm_info,
+                )
+        return _result(
+            0,
+            "tier0_auto_heal",
+            auto_eligible=bool(pol.get("auto_dispatch_tier0", True)),
+            reason=f"allowlisted Tier 0 safe service heal ({target})",
+            wm=wm_info,
+        )
+
+    tier1_sources = {
+        str(s).strip().lower() for s in (pol.get("tier1_allowed_sources") or []) if str(s).strip()
+    }
+    is_tier1 = (
+        ctx.get("autonomy_tier") == 1
+        or bool(_TIER1_CODE_HINT_RE.search(combined))
+        or (source in tier1_sources and target != "general")
+        or (explicit_human_approval and target != "general")
+    )
+    if is_tier1:
+        return _result(
+            1,
+            "tier1_worktree_pr",
+            auto_eligible=bool(pol.get("auto_dispatch_tier1", False)),
+            reason="Tier 1 isolated awgit wt worktree + tests + PR + Decision Card flow",
+        )
+
+    return _result(
+        2,
+        "tier2_human_approval",
+        auto_eligible=False,
+        reason="unknown target/action defaulted to Tier 2 (fail-closed)",
+    )
+
+
+def _record_fix_dispatch_receipt(
+    entry: Dict[str, Any],
+    *,
+    log_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Optional[Path]:
+    """Append a structured fix-dispatch receipt line to ~/.aither/ops/fix-dispatches.jsonl."""
+    path = log_path or (
+        (Path(home) / ".aither" / "ops" / "fix-dispatches.jsonl")
+        if home is not None
+        else FIX_DISPATCH_LOG
+    )
+    now_ts = time.time()
+    rec = {
+        "ts": round(now_ts, 3),
+        "iso": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
+        "source": "awnix-fairy-voice",
+        **entry,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_p = path.parent / f".{path.name}.lock"
+        with _FIX_DISPATCH_LOG_LOCK:
+            with open(lock_p, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return path
+    except Exception:
+        return None
+
+
+def _emit_decisions_receipt(line: str, *, home: Optional[Path] = None) -> bool:
+    """Emit a 1-line #decisions receipt for Tier-0 auto-heals via awrelay (best-effort)."""
+    clean = re.sub(r"\s+", " ", str(line or "")).strip()[:240]
+    if not clean:
+        return False
+    h = Path(home) if home is not None else Path.home()
+    awrelay_bin = ""
+    for cand in (h / ".local" / "bin" / "awrelay", Path("/usr/local/bin/awrelay")):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            awrelay_bin = str(cand)
+            break
+    if not awrelay_bin:
+        awrelay_bin = shutil.which("awrelay") or ""
+    if not awrelay_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [awrelay_bin, "send", "#decisions", clean],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _find_awrun_bin(*, home: Optional[Path] = None) -> str:
+    if os.environ.get("AITHER_FIX_USE_AWRUN", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return ""
+    env_bin = os.environ.get("AITHER_AWRUN_BIN", "").strip()
+    if env_bin:
+        return env_bin if Path(env_bin).is_file() else ""
+    h = Path(home) if home is not None else Path.home()
+    for cand in (h / ".local" / "bin" / "awrun", Path("/usr/local/bin/awrun")):
+        if cand.is_file() and os.access(str(cand), os.X_OK):
+            return str(cand)
+    return shutil.which("awrun") or ""
+
+
+def _resolve_awrun_agent(
+    card_ctx: Optional[Dict[str, Any]],
+    policy: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> str:
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    pol = policy if isinstance(policy, dict) else {}
+    for cand in (
+        ctx.get("awrun_agent"),
+        pol.get("awrun_agent"),
+        os.environ.get("AITHER_AWRUN_FIX_AGENT"),
+    ):
+        s = str(cand or "").strip()
+        if s:
+            return s
+    h = Path(home) if home is not None else Path.home()
+    agents_file = h / ".aither" / "agents.json"
+    try:
+        if agents_file.is_file():
+            data = json.loads(agents_file.read_text(encoding="utf-8", errors="replace"))
+            names: List[str] = []
+            if isinstance(data, dict):
+                raw_list = data.get("agents")
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if isinstance(item, dict) and item.get("name"):
+                            names.append(str(item["name"]).strip())
+                else:
+                    names.extend(str(k).strip() for k in data.keys() if str(k).strip())
+            elif isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and item.get("name"):
+                        names.append(str(item["name"]).strip())
+            for pref in ("aither", "atlas", "demiurge"):
+                if pref in names:
+                    return pref
+            if names:
+                return names[0]
+    except Exception:
+        pass
+    return "aither"
+
+
+def _match_open_awrun_item(
+    runs: Any, dedupe_key: str, awrun_name: str
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(runs, list):
+        return None
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "queued").strip().lower()
+        if status not in _OPEN_AWRUN_STATUSES:
+            continue
+        lineage = item.get("lineage") if isinstance(item.get("lineage"), dict) else {}
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        if (
+            str(item.get("name") or "") == awrun_name
+            or str(lineage.get("intent") or "") == dedupe_key
+            or str(spec.get("dedupe_key") or "") == dedupe_key
+            or str(spec.get("awrun_name") or "") == awrun_name
+        ):
+            return item
+    return None
+
+
+def _try_dispatch_via_awrun_http(
+    port: int,
+    headers: Dict[str, str],
+    *,
+    dedupe_key: str,
+    awrun_name: str,
+    prompt: str,
+    agent: str,
+    priority: int,
+    spec_extra: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    """Queue or dedupe a fix run via ``GET :port/awrun/queue`` + ``POST :port/awrun/submit``."""
+    try:
+        q_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/awrun/queue?kind=agent",
+            headers=headers,
+            method="GET",
+        )
+        with urllib.request.urlopen(q_req, timeout=3.0) as qr:
+            if not (200 <= qr.status < 300):
+                return None
+            q_data = json.loads(qr.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return None
+
+    runs = q_data.get("runs") if isinstance(q_data, dict) else q_data
+    if not isinstance(runs, list):
+        return None
+
+    existing = _match_open_awrun_item(runs, dedupe_key, awrun_name)
+    if existing is not None:
+        rid = str(existing.get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "http",
+            "port": port,
+            "run_id": rid,
+            "session_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+
+    submit_body = {
+        "kind": "agent",
+        "priority": int(priority),
+        "task": prompt,
+        "agent": agent,
+        "spec": {
+            **spec_extra,
+            "dedupe_key": dedupe_key,
+            "awrun_name": awrun_name,
+        },
+    }
+    try:
+        s_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/awrun/submit",
+            data=json.dumps(submit_body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(s_req, timeout=6.0) as sr:
+            if not (200 <= sr.status < 300):
+                return None
+            s_data = json.loads(sr.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return None
+
+    if not isinstance(s_data, dict) or s_data.get("error"):
+        return None
+    rid = str(s_data.get("id") or "").strip()
+    if not rid:
+        return None
+    return {
+        "ok": True,
+        "backend": "awrun",
+        "transport": "http",
+        "port": port,
+        "run_id": rid,
+        "session_id": rid,
+        "deduped": False,
+        "status": str(s_data.get("status") or "queued"),
+    }
+
+
+def _try_dispatch_via_awrun_cli(
+    *,
+    dedupe_key: str,
+    awrun_name: str,
+    prompt: str,
+    agent: str,
+    priority: int,
+    awrun_bin: str = "",
+    home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """Queue or dedupe a fix run via ``awrun`` CLI with atomic ``--name`` + ``--lineage``."""
+    exe = awrun_bin or _find_awrun_bin(home=home)
+    if not exe:
+        return None
+
+    def _query_open() -> Optional[Dict[str, Any]]:
+        try:
+            q_proc = subprocess.run(
+                [exe, "queue", "--json", "--kind", "agent"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if q_proc.returncode == 0 and q_proc.stdout.strip():
+                return _match_open_awrun_item(
+                    json.loads(q_proc.stdout), dedupe_key, awrun_name
+                )
+        except Exception:
+            pass
+        return None
+
+    existing = _query_open()
+    if existing is not None:
+        rid = str(existing.get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "cli",
+            "port": 0,
+            "run_id": rid,
+            "session_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+
+    cmd = [
+        exe,
+        "submit",
+        "--json",
+        "--kind",
+        "agent",
+        "--priority",
+        str(int(priority)),
+        "--name",
+        awrun_name,
+        "--lineage",
+        f"intent={dedupe_key}",
+        "--agent",
+        agent,
+        "--task",
+        prompt,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+    except Exception:
+        return None
+
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        rid = str((data or {}).get("id") or "").strip() if isinstance(data, dict) else ""
+        if rid:
+            return {
+                "ok": True,
+                "backend": "awrun",
+                "transport": "cli",
+                "port": 0,
+                "run_id": rid,
+                "session_id": rid,
+                "deduped": False,
+                "status": str((data or {}).get("status") or "queued"),
+            }
+        return None
+
+    err_txt = f"{proc.stderr or ''} {proc.stdout or ''}".lower()
+    if "already named" in err_txt:
+        winner = _query_open()
+        rid = str((winner or {}).get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "cli",
+            "port": 0,
+            "run_id": rid,
+            "session_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+    return None
+
+
+def _build_autonomous_fix_prompt(
+    msg: str,
+    card_ctx: Dict[str, Any],
+    *,
+    tier_info: Optional[Dict[str, Any]] = None,
+    dedupe_key: str = "",
+) -> str:
     """Build the full autonomous engineering contract prompt for Copilot Fusion + agents."""
     cid = str(card_ctx.get("id") or "").strip()
     title = str(card_ctx.get("title") or "").strip()
@@ -3250,6 +4084,9 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
     host = str(card_ctx.get("host") or NODE_ID).strip()
     facts = [str(f).strip() for f in (card_ctx.get("facts") or []) if str(f).strip()]
     origin_ip = _resolve_host_tailnet_ip(host, card_ctx)
+    eff_dedupe = dedupe_key or _build_fix_dedupe_key(card_ctx, msg)[0]
+    tier_num = int((tier_info or {}).get("tier", 1))
+    tier_lbl = str((tier_info or {}).get("tier_label") or "tier1_worktree_pr")
 
     lines = [
         "AUTONOMOUS FIX DISPATCH FROM DECISION CARD",
@@ -3259,7 +4096,10 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
         f"- id: {cid or 'n/a'}",
         f"- title: {title or 'n/a'}",
         f"- source: {source or 'n/a'}",
-        f"- host: {host}" + (f" (AitherMesh IP {origin_ip})" if origin_ip and origin_ip != host else ""),
+        f"- dedupe_key: {eff_dedupe}",
+        f"- autonomy_tier: Tier {tier_num} ({tier_lbl})",
+        f"- host: {host}"
+        + (f" (AitherMesh IP {origin_ip})" if origin_ip and origin_ip != host else ""),
     ]
     if origin_ip and host.lower() != str(NODE_ID or "").strip().lower():
         lines.append(
@@ -3276,23 +4116,41 @@ def _build_autonomous_fix_prompt(msg: str, card_ctx: Dict[str, Any]) -> str:
     lines.extend([
         "",
         "Autonomous Engineering Contract (execute end-to-end without stopping early):",
-        "1. Use Copilot Fusion (local + platform routing), local + platform agents (Demiurge, Atlas, Lyra, aither), and loaded skills + MCP tools together.",
-        "2. Diagnose the live root cause from the card context above (verify live state, logs, and code).",
-        "3. File or link a GitHub issue (`gh issue list` to check duplicates first, then `gh issue create` if new).",
-        "4. Implement the verified code fix in an isolated worktree/branch (`awgit wt` or a clean feature branch) with regression/unit tests and live verification.",
-        "5. Open a PR (`gh pr create`) linking the issue and run an adversarial self-review on the diff + verification proof.",
-        "6. Notify the owner via a follow-up Decision Card (`adk decide ask`) ONLY when the verified PR is ready for review/merge or a genuine B1/B2/B3 blocker requires human input.",
+        "1. Use Copilot Fusion (local + platform routing), local + platform agents "
+        "(Demiurge, Atlas, Lyra, aither), and loaded skills + MCP tools together.",
+        "2. Diagnose the live root cause from the card context above "
+        "(verify live state, logs, and code).",
+        "3. File or link a GitHub issue (`gh issue list` to check duplicates first, "
+        "then `gh issue create` if new).",
+        "4. Implement the verified code fix in an isolated worktree/branch "
+        "(`awgit wt` or a clean feature branch) with regression/unit tests and live verification.",
+        "5. Open a PR (`gh pr create`) linking the issue and run an adversarial self-review "
+        "on the diff + verification proof.",
+        "6. Notify the owner via a follow-up Decision Card (`adk decide ask`) ONLY when "
+        "the verified PR is ready for review/merge or a genuine B1/B2/B3 blocker requires input.",
     ])
+    if tier_num == 0:
+        lines.append(
+            "7. Tier 0 Safe Heal: prefer non-destructive service recovery + live HTTP 200 "
+            "verification and emit a 1-line `#decisions` receipt."
+        )
     return "\n".join(lines)
 
 
 def _select_autonomous_harness(msg: str, installed: List[str]) -> str:
     """Choose best available harness from health payload (supports aither-tui, claude, awdk)."""
     norm = [str(h).strip().lower() for h in (installed or []) if str(h).strip()]
-    wants_tui = bool(re.search(r"(?i)\b(?:aither[- ]?tui|awsh[- ]?tui|use\s+tui|with\s+tui|open\s+tui)\b", msg or ""))
+    wants_tui = bool(
+        re.search(
+            r"(?i)\b(?:aither[- ]?tui|awsh[- ]?tui|use\s+tui|with\s+tui|open\s+tui)\b",
+            msg or "",
+        )
+    )
     if wants_tui and "aither-tui" in norm:
         return "aither-tui"
-    wants_claude = bool(re.search(r"(?i)\b(?:use\s+claude|with\s+claude|@claude)\b", msg or ""))
+    wants_claude = bool(
+        re.search(r"(?i)\b(?:use\s+claude|with\s+claude|@claude)\b", msg or "")
+    )
     if wants_claude and "claude" in norm:
         return "claude"
     if not norm:
@@ -3344,16 +4202,114 @@ def _submit_harness_turn(
     return False, last_err or "submit failed"
 
 
-def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, Any]:
-    """Dispatch a real autonomous fix session to local harness (:8362/:10002), falling back to :10001/chat."""
-    card_id = str(card_ctx.get("id") or "").strip()
-    card_title = str(card_ctx.get("title") or msg[:48] or "Card Issue").strip()
-    prompt = _build_autonomous_fix_prompt(msg, card_ctx)
+def _dispatch_autonomous_fix(
+    msg: str,
+    card_ctx: Dict[str, Any],
+    *,
+    autonomous: bool = False,
+    explicit_human_approval: Optional[bool] = None,
+    prefer_awrun: bool = True,
+    home: Optional[Path] = None,
+    dispatch_log: Optional[Path] = None,
+    policy: Optional[Dict[str, Any]] = None,
+    world_model_probe: Optional[Callable[..., Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Dispatch fix run preferring idempotent ``awrun`` queue, falling back to :8362/sessions."""
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    card_id = str(ctx.get("id") or "").strip()
+    card_title = str(ctx.get("title") or msg[:48] or "Card Issue").strip()
+    approved = (
+        (not autonomous) if explicit_human_approval is None else bool(explicit_human_approval)
+    )
+    loaded_policy = policy if isinstance(policy, dict) else _load_autonomy_policy(home=home)
+    decision = _evaluate_autonomy_policy(
+        msg,
+        ctx,
+        explicit_human_approval=approved,
+        policy=loaded_policy,
+        world_model_probe=world_model_probe,
+        home=home,
+    )
+    dedupe_key = decision["dedupe_key"]
+    awrun_name = decision["awrun_name"]
+    origin_node = decision["origin_node"]
+    target = decision["target"]
+    tier = int(decision["tier"])
+    tier_label = str(decision["tier_label"])
+    mode = str(decision["mode"])
+    wm_info = decision.get("world_model") or {}
+
+    def _base_receipt(
+        *,
+        backend: str,
+        status: str,
+        ok: bool,
+        deduped: bool = False,
+        run_id: str = "",
+        session_id: str = "",
+    ) -> Dict[str, Any]:
+        return {
+            "dedupe_key": dedupe_key,
+            "awrun_name": awrun_name,
+            "origin_node": origin_node,
+            "target": target,
+            "card_id": card_id,
+            "title": card_title[:160],
+            "tier": tier,
+            "tier_label": tier_label,
+            "mode": mode,
+            "policy_reason": decision["reason"],
+            "backend": backend,
+            "run_id": run_id,
+            "session_id": session_id or run_id,
+            "deduped": bool(deduped),
+            "status": status,
+            "ok": bool(ok),
+            "world_model_ok": bool(wm_info.get("ok")),
+            "world_model_reachable": bool(wm_info.get("reachable")),
+            "world_model_surprise": wm_info.get("mean_surprise"),
+        }
+
+    if not decision["allowed"]:
+        _record_fix_dispatch_receipt(
+            _base_receipt(backend="policy-gate", status="approval_required", ok=False),
+            log_path=dispatch_log,
+            home=home,
+        )
+        return {
+            "ok": False,
+            "backend": "policy-gate",
+            "status": "approval_required",
+            "requires_human_approval": True,
+            "deduped": False,
+            "dedupe_key": dedupe_key,
+            "awrun_name": awrun_name,
+            "tier": tier,
+            "tier_label": tier_label,
+            "mode": mode,
+            "policy_reason": decision["reason"],
+            "world_model": wm_info,
+            "reply": f"Tier {tier} approval required before dispatch ({decision['reason']}).",
+        }
+
+    prompt = _build_autonomous_fix_prompt(msg, ctx, tier_info=decision, dedupe_key=dedupe_key)
     tok = _read_token()
     base_headers: Dict[str, str] = {"Content-Type": "application/json"}
     if tok:
         base_headers["Authorization"] = f"Bearer {tok}"
 
+    awrun_agent = _resolve_awrun_agent(ctx, loaded_policy, home=home)
+    awrun_priority = int(decision["priority"])
+    spec_extra = {
+        "card_id": card_id,
+        "origin_node": origin_node,
+        "target": target,
+        "autonomy_tier": tier,
+        "tier_label": tier_label,
+        "mode": mode,
+    }
+
+    healthy_ports: List[Tuple[int, Dict[str, Any]]] = []
     for port in HARNESS_PORTS:
         health_url = f"http://127.0.0.1:{port}/health"
         try:
@@ -3362,10 +4318,99 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
                 if not (200 <= hr.status < 300):
                     continue
                 h_data = json.loads(hr.read().decode("utf-8", errors="replace") or "{}")
+            healthy_ports.append((port, h_data if isinstance(h_data, dict) else {}))
         except Exception:
             continue
 
-        installed = list(h_data.get("harnesses_installed") or []) if isinstance(h_data, dict) else []
+    # 1. Prefer idempotent awrun queue (HTTP :8362/awrun/submit -> local awrun CLI)
+    if prefer_awrun:
+        awrun_res: Optional[Dict[str, Any]] = None
+        for port, _h_data in healthy_ports:
+            awrun_res = _try_dispatch_via_awrun_http(
+                port,
+                base_headers,
+                dedupe_key=dedupe_key,
+                awrun_name=awrun_name,
+                prompt=prompt,
+                agent=awrun_agent,
+                priority=awrun_priority,
+                spec_extra=spec_extra,
+            )
+            if awrun_res is not None:
+                break
+        if awrun_res is None:
+            awrun_res = _try_dispatch_via_awrun_cli(
+                dedupe_key=dedupe_key,
+                awrun_name=awrun_name,
+                prompt=prompt,
+                agent=awrun_agent,
+                priority=awrun_priority,
+                home=home,
+            )
+        if awrun_res is not None and awrun_res.get("ok"):
+            rid = str(awrun_res.get("run_id") or "")
+            is_deduped = bool(awrun_res.get("deduped"))
+            transport = str(awrun_res.get("transport") or "cli")
+            backend_name = f"awrun-{transport}"
+            decisions_receipt = ""
+            if tier == 0 and mode == "auto" and not is_deduped:
+                decisions_receipt = (
+                    f"[Tier0 auto-heal] {dedupe_key} queued via {backend_name} ({rid})"
+                )
+                _emit_decisions_receipt(decisions_receipt, home=home)
+            if card_id and not is_deduped:
+                _submit_steer(
+                    card_id,
+                    f"Queued autonomous fix run {rid} ({dedupe_key}): {msg}",
+                )
+            _record_fix_dispatch_receipt(
+                _base_receipt(
+                    backend=backend_name,
+                    status="deduped" if is_deduped else "queued",
+                    ok=True,
+                    deduped=is_deduped,
+                    run_id=rid,
+                ),
+                log_path=dispatch_log,
+                home=home,
+            )
+            reply = (
+                f"Deduplicated onto active awrun repair {rid} ({dedupe_key})"
+                if is_deduped
+                else (
+                    f"Queued autonomous fix run {rid} via awrun ({dedupe_key}, Tier {tier}) "
+                    "(Fusion + local/platform agents -> Issue -> Code Fix -> PR -> "
+                    "Review -> Notify)"
+                )
+            )
+            print(
+                f"[awnix-fairy-voice] autofix awrun run={rid} transport={transport} "
+                f"deduped={is_deduped} key={dedupe_key} tier={tier}",
+                flush=True,
+            )
+            return {
+                "ok": True,
+                "backend": "awrun",
+                "transport": transport,
+                "port": int(awrun_res.get("port") or 0),
+                "harness": "awrun",
+                "run_id": rid,
+                "session_id": rid,
+                "submitted": True,
+                "submit_via": backend_name,
+                "deduped": is_deduped,
+                "dedupe_key": dedupe_key,
+                "awrun_name": awrun_name,
+                "tier": tier,
+                "tier_label": tier_label,
+                "mode": mode,
+                "decisions_receipt": decisions_receipt,
+                "reply": reply,
+            }
+
+    # 2. Automatic fail-open fallback: direct POST :8362/sessions + /submit
+    for port, h_data in healthy_ports:
+        installed = list(h_data.get("harnesses_installed") or [])
         harness = _select_autonomous_harness(msg, installed)
         sess_payload = json.dumps({
             "harness": harness,
@@ -3393,12 +4438,14 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
                 sub_ok, submit_via = _submit_harness_turn(port, sid, prompt, base_headers)
                 if not sub_ok:
                     print(
-                        f"[awnix-fairy-voice] session {sid} on :{port} created but turn submit failed ({submit_via}); cleaning up",
+                        f"[awnix-fairy-voice] session {sid} on :{port} created but turn submit "
+                        f"failed ({submit_via}); cleaning up",
                         flush=True,
                     )
                     try:
+                        q_sid = urllib.parse.quote(sid, safe="")
                         d_req = urllib.request.Request(
-                            f"http://127.0.0.1:{port}/sessions/{urllib.parse.quote(sid, safe='')}",
+                            f"http://127.0.0.1:{port}/sessions/{q_sid}",
                             headers=base_headers,
                             method="DELETE",
                         )
@@ -3406,14 +4453,32 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
                     except Exception:
                         pass
                     continue
+            decisions_receipt = ""
+            if tier == 0 and mode == "auto":
+                decisions_receipt = (
+                    f"[Tier0 auto-heal] {dedupe_key} dispatched via harness :{port} ({sid})"
+                )
+                _emit_decisions_receipt(decisions_receipt, home=home)
             if card_id:
                 _submit_steer(card_id, f"Dispatched autonomous fix session {sid}: {msg}")
+            _record_fix_dispatch_receipt(
+                _base_receipt(
+                    backend="harness",
+                    status="dispatched",
+                    ok=True,
+                    deduped=False,
+                    session_id=sid,
+                ),
+                log_path=dispatch_log,
+                home=home,
+            )
             reply = (
                 f"Dispatched autonomous fix session {sid} on :{port} "
                 "(Fusion + local/platform agents -> Issue -> Code Fix -> PR -> Review -> Notify)"
             )
             print(
-                f"[awnix-fairy-voice] autofix dispatched sid={sid} port={port} harness={harness} via={submit_via}",
+                f"[awnix-fairy-voice] autofix dispatched sid={sid} port={port} "
+                f"harness={harness} via={submit_via} key={dedupe_key}",
                 flush=True,
             )
             return {
@@ -3424,30 +4489,56 @@ def _dispatch_autonomous_fix(msg: str, card_ctx: Dict[str, Any]) -> Dict[str, An
                 "session_id": sid,
                 "submitted": True,
                 "submit_via": submit_via,
+                "deduped": False,
+                "dedupe_key": dedupe_key,
+                "awrun_name": awrun_name,
+                "tier": tier,
+                "tier_label": tier_label,
+                "mode": mode,
+                "decisions_receipt": decisions_receipt,
                 "reply": reply,
             }
         except Exception as exc:
             print(f"[awnix-fairy-voice] POST :{port}/sessions failed: {exc}", flush=True)
             continue
 
-    # Fallback ONLY when no local harness port (8362/10002) is reachable
+    # 3. Last-resort fallback ONLY when awrun and local harness ports (8362/10002) are unavailable
     if card_id:
         _submit_steer(card_id, f"Autofix fallback via :10001/chat: {msg}")
+    fallback_sid = f"fairy-fix-{card_id[:24] or 'desktop'}"
     res = _ask_aither_agent(
         prompt,
-        session_id=f"fairy-fix-{card_id[:24] or 'desktop'}",
-        card_ctx=card_ctx,
+        session_id=fallback_sid,
+        card_ctx=ctx,
         timeout=120.0,
     )
+    ok_chat = bool(res and res.get("reply"))
     ans = str((res or {}).get("reply") or "").strip() or _format_agent_chat_fallback(
         "Could not reach local harness (:8362/:10002) or agent (:10001/chat) — try Chat."
     )
+    _record_fix_dispatch_receipt(
+        _base_receipt(
+            backend="chat-fallback",
+            status="dispatched" if ok_chat else "failed",
+            ok=ok_chat,
+            deduped=False,
+            session_id=fallback_sid,
+        ),
+        log_path=dispatch_log,
+        home=home,
+    )
     return {
-        "ok": bool(res and res.get("reply")),
+        "ok": ok_chat,
         "backend": "chat-fallback",
         "port": 10001,
         "harness": "awsh-agent",
-        "session_id": f"fairy-fix-{card_id[:24] or 'desktop'}",
+        "session_id": fallback_sid,
+        "deduped": False,
+        "dedupe_key": dedupe_key,
+        "awrun_name": awrun_name,
+        "tier": tier,
+        "tier_label": tier_label,
+        "mode": mode,
         "reply": ans,
     }
 

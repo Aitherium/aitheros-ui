@@ -22,6 +22,7 @@ import base64
 import concurrent.futures
 import contextlib
 import fcntl
+import hashlib
 import hmac
 import html
 import http.server
@@ -37,6 +38,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import sqlite3
 import ssl
 import struct
 import subprocess
@@ -4291,6 +4293,7 @@ def _native_ops_state() -> Dict[str, Any]:
             "binary_static": bool((ms.get("binary") or {}).get("static_zero_libc")),
         },
         "cloud_auth_present": bool(_read_cloud_auth_token()),
+        "autonomy_scoreboard_url": "/api/ops/autonomy-scoreboard",
     }
 
 
@@ -7437,14 +7440,1494 @@ def _forward_host_sync(path: str, payload: Dict[str, Any], timeout: float = 3.5)
         return {"ok": False, "error": str(exc)[:160]}
 
 
-def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Optional[Path] = None) -> None:
-    """Run Local Copilot Fusion FIRST (:10001/chat -> :8362/sessions) and record progress into the thread."""
+_FIX_DISPATCH_LOG_LOCK = threading.Lock()
+_OPEN_AWRUN_STATUSES = frozenset({"queued", "claimed", "running", "suspended"})
+AUTONOMY_POLICY_FILE = Path.home() / ".aither" / "autonomy-policy.json"
+FIX_DISPATCH_LOG = Path.home() / ".aither" / "ops" / "fix-dispatches.jsonl"
+WORLD_MODEL_CFG_FILE = Path.home() / ".aither" / "world-model.json"
+
+DEFAULT_AUTONOMY_POLICY: Dict[str, Any] = {
+    "version": 1,
+    "default_tier": 2,
+    "auto_dispatch_tier0": True,
+    "auto_dispatch_tier1": False,
+    "require_world_model_check": True,
+    "world_model_max_surprise": 1.5,
+    "world_model_fail_closed": False,
+    "awrun_priority_by_tier": {"0": 80, "1": 60, "2": 40},
+    "awrun_agent": "",
+    "tier0_allowlist_targets": [
+        "waybar",
+        "waybar.service",
+        "darkmatter",
+        "aither-darkmatter-core.service",
+        "stage",
+        "aither-gauntlet-live.service",
+        "stage_rtmp",
+        "perception_media",
+        "aither-perceptionmedia.service",
+        "kimodo",
+        "aither-kimodo.service",
+        "awzeal_acestep",
+        "aither-awzeal-plane1.service",
+        "awnix-fairy-voice",
+        "awnix-fairy-voice.service",
+        "aither-eusyra-watchdog",
+        "aither-eusyra-watchdog.service",
+        "adk-harness",
+        "adk-harness.service",
+        "aitherd-user",
+        "aitherd-user.service",
+        "awrun-worker",
+        "awrun-worker.service",
+        "dgx_spark",
+    ],
+    "tier1_allowed_sources": [
+        "aither-sentinel",
+        "awrise",
+        "ci",
+        "github",
+        "dream-cycle",
+        "eusyra-watchdog",
+        "watchdog",
+    ],
+    "tier2_block_patterns": [
+        "prod",
+        "release",
+        "billing",
+        "invoice",
+        "stripe",
+        "charge",
+        "payment",
+        "delete",
+        "drop",
+        "wipe",
+        "destroy",
+        "rm -rf",
+        "format",
+        "rotate-key",
+        "secret",
+        "credential",
+        "iam",
+        "firewall",
+        "force-push",
+        "migration",
+    ],
+}
+
+_TIER1_CODE_HINT_RE = re.compile(
+    r"(?i)\b(code|config|patch|pr|pull\s+request|bug|test|refactor|lint|ci|build|script|worktree)\b"
+)
+_CLOUD_PAID_MODEL_RE = re.compile(
+    r"(?i)(?:^|[/:-])(?:claude|gpt-\d|gpt-4|gpt-5|o1(?:[-:]|$)|o3(?:[-:]|$)|"
+    r"gemini-|openai|anthropic|bedrock|vertex|sonnet|opus|haiku)"
+)
+
+
+def _normalize_dedupe_segment(
+    val: Any, *, fallback: str = "general", max_len: int = 48
+) -> str:
+    raw = re.sub(r"[^a-z0-9._-]+", "-", str(val or "").strip().lower()).strip("-._")
+    if not raw:
+        return fallback
+    return raw[:max_len].rstrip("-._") or fallback
+
+
+def _extract_fix_target(card_ctx: Optional[Dict[str, Any]], msg: str = "") -> str:
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    explicit = str(ctx.get("target") or "").strip()
+    if explicit:
+        return _normalize_dedupe_segment(explicit)
+
+    facts = [str(f).strip() for f in (ctx.get("facts") or []) if str(f).strip()]
+    for key_name in ("target", "unit", "service", "job"):
+        pat = re.compile(rf"(?i)^{key_name}\s*=\s*([^\s,;]+)")
+        for fact in facts:
+            m = pat.match(fact)
+            if m:
+                return _normalize_dedupe_segment(m.group(1))
+
+    subject = str(ctx.get("subject") or "").strip()
+    if subject:
+        subj_clean = re.sub(r"(?i)^(?:svc|service|unit|wake|job|target):", "", subject).strip()
+        if subj_clean:
+            return _normalize_dedupe_segment(subj_clean)
+
+    title = str(ctx.get("title") or "").strip()
+    if title:
+        m_wd = re.search(r"(?i)eusyra\s+watchdog:\s*([^\s:]+)", title)
+        if m_wd:
+            return _normalize_dedupe_segment(m_wd.group(1))
+        m_aw = re.search(r"(?i)awrise:\s*([^\s:]+)", title)
+        if m_aw:
+            return _normalize_dedupe_segment(m_aw.group(1))
+        return _normalize_dedupe_segment(title, max_len=40)
+
+    cid = str(ctx.get("id") or ctx.get("card_id") or "").strip()
+    if cid:
+        return _normalize_dedupe_segment(cid)
+    return _normalize_dedupe_segment(msg[:40], fallback="general", max_len=40)
+
+
+def _build_fix_dedupe_key(
+    card_ctx: Optional[Dict[str, Any]],
+    msg: str = "",
+    *,
+    default_host: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    raw_host = (
+        ctx.get("host")
+        or ctx.get("origin_node")
+        or default_host
+        or socket.gethostname()
+    )
+    origin_node = _normalize_dedupe_segment(raw_host, fallback="local", max_len=36)
+    target = _extract_fix_target(ctx, msg)
+    return f"fix:{origin_node}:{target}", origin_node, target
+
+
+def _dedupe_key_to_awrun_name(dedupe_key: str) -> str:
+    safe = re.sub(r"[^a-z0-9._-]+", "-", str(dedupe_key or "").lower().replace(":", "."))
+    safe = safe.strip(".-_")
+    if not safe or not safe[0].isalnum():
+        safe = f"fix-{safe}" if safe else "fix-run"
+    if len(safe) <= 63:
+        return safe
+    digest = hashlib.sha256(str(dedupe_key).encode("utf-8")).hexdigest()[:8]
+    return f"{safe[:54].rstrip('.-_')}-{digest}"
+
+
+def _load_autonomy_policy(
+    path: Optional[Path] = None, *, home: Optional[Path] = None
+) -> Dict[str, Any]:
+    cfg_path = path or (
+        (Path(home) / ".aither" / "autonomy-policy.json")
+        if home is not None
+        else AUTONOMY_POLICY_FILE
+    )
+    merged: Dict[str, Any] = json.loads(json.dumps(DEFAULT_AUTONOMY_POLICY))
+    merged["_path"] = str(cfg_path)
+    merged["_exists"] = False
+    merged["_valid"] = True
+    merged["_error"] = ""
+    if not cfg_path.is_file():
+        return merged
+    merged["_exists"] = True
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("autonomy policy root must be a JSON object")
+    except Exception as exc:
+        merged["default_tier"] = 2
+        merged["auto_dispatch_tier0"] = False
+        merged["auto_dispatch_tier1"] = False
+        merged["world_model_fail_closed"] = True
+        merged["_valid"] = False
+        merged["_error"] = f"invalid autonomy policy: {exc}"
+        return merged
+
+    for bool_key in (
+        "auto_dispatch_tier0",
+        "auto_dispatch_tier1",
+        "require_world_model_check",
+        "world_model_fail_closed",
+    ):
+        if bool_key in raw:
+            merged[bool_key] = bool(raw[bool_key])
+    if "default_tier" in raw:
+        try:
+            merged["default_tier"] = max(0, min(2, int(raw["default_tier"])))
+        except (TypeError, ValueError):
+            merged["default_tier"] = 2
+    if "world_model_max_surprise" in raw:
+        try:
+            val = float(raw["world_model_max_surprise"])
+            if val > 0:
+                merged["world_model_max_surprise"] = val
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get("awrun_agent"), str):
+        merged["awrun_agent"] = raw["awrun_agent"].strip()
+    if isinstance(raw.get("awrun_priority_by_tier"), dict):
+        prios = dict(merged["awrun_priority_by_tier"])
+        for k, v in raw["awrun_priority_by_tier"].items():
+            try:
+                prios[str(k)] = int(v)
+            except (TypeError, ValueError):
+                pass
+        merged["awrun_priority_by_tier"] = prios
+    for list_key in ("tier0_allowlist_targets", "tier1_allowed_sources", "tier2_block_patterns"):
+        if list_key in raw:
+            if isinstance(raw[list_key], list):
+                merged[list_key] = [str(x).strip() for x in raw[list_key] if str(x).strip()]
+            else:
+                merged["auto_dispatch_tier0"] = False
+                merged["auto_dispatch_tier1"] = False
+                merged["default_tier"] = 2
+                merged["_valid"] = False
+                merged["_error"] = f"policy key {list_key!r} must be a list"
+                return merged
+    return merged
+
+
+def _probe_world_model_risk(
+    *,
+    target: str = "",
+    origin_node: str = "",
+    max_surprise: float = 1.5,
+    home: Optional[Path] = None,
+    timeout: float = 1.0,
+) -> Dict[str, Any]:
+    cfg_path = (
+        (Path(home) / ".aither" / "world-model.json")
+        if home is not None
+        else WORLD_MODEL_CFG_FILE
+    )
+    fast_url = "http://127.0.0.1:8129"
+    journal_url = "https://127.0.0.1:8197"
+    try:
+        if cfg_path.is_file():
+            wcfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(wcfg, dict):
+                if wcfg.get("fast_url"):
+                    fast_url = str(wcfg["fast_url"]).strip().rstrip("/")
+                if wcfg.get("journal_url"):
+                    journal_url = str(wcfg["journal_url"]).strip().rstrip("/")
+                if wcfg.get("surprise_threshold"):
+                    max_surprise = min(max_surprise, float(wcfg["surprise_threshold"]))
+    except Exception:
+        pass
+
+    endpoints = (
+        (f"{fast_url}/v1/worldmodel/status", "awwm-v2-fast"),
+        (f"{journal_url}/health", "aither-world-model"),
+    )
+    last_err = ""
+    for url, kind in endpoints:
+        ctx = None
+        if url.startswith("https://127.0.0.1") or url.startswith("https://localhost"):
+            ctx = ssl._create_unverified_context()
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                if not (200 <= resp.status < 300):
+                    last_err = f"HTTP {resp.status}"
+                    continue
+                data = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+        except Exception as exc:
+            last_err = str(exc)[:100]
+            continue
+        if not isinstance(data, dict):
+            continue
+        is_ok = bool(data.get("ok"))
+        ready = bool(data.get("ready", True)) and not data.get("load_error")
+        cal = data.get("calibration") if isinstance(data.get("calibration"), dict) else {}
+        raw_surprise = cal.get("mean_surprise", data.get("mean_surprise"))
+        mean_surprise: Optional[float] = None
+        if raw_surprise is not None:
+            try:
+                mean_surprise = float(raw_surprise)
+            except (TypeError, ValueError):
+                mean_surprise = None
+        low_risk = bool(is_ok and ready)
+        detail = f"{kind} ok={is_ok} ready={ready}"
+        if mean_surprise is not None:
+            detail += f" mean_surprise={mean_surprise:.3f}"
+            if mean_surprise > max_surprise:
+                low_risk = False
+                detail += f" (> {max_surprise:.2f})"
+        return {
+            "reachable": True,
+            "ok": is_ok,
+            "low_risk": low_risk,
+            "url": url,
+            "service": kind,
+            "mean_surprise": mean_surprise,
+            "target": target,
+            "origin_node": origin_node,
+            "detail": detail,
+        }
+    return {
+        "reachable": False,
+        "ok": False,
+        "low_risk": True,
+        "url": "",
+        "service": "",
+        "mean_surprise": None,
+        "target": target,
+        "origin_node": origin_node,
+        "detail": last_err or "world-model unreachable",
+    }
+
+
+def _evaluate_autonomy_policy(
+    msg: str,
+    card_ctx: Optional[Dict[str, Any]],
+    *,
+    explicit_human_approval: bool = True,
+    policy: Optional[Dict[str, Any]] = None,
+    world_model_probe: Optional[Any] = None,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    pol = policy if isinstance(policy, dict) else _load_autonomy_policy(home=home)
+    dedupe_key, origin_node, target = _build_fix_dedupe_key(ctx, msg)
+    prios = pol.get("awrun_priority_by_tier") or {"0": 80, "1": 60, "2": 40}
+    mode = "manual" if explicit_human_approval else "auto"
+
+    def _res(
+        tier: int,
+        label: str,
+        *,
+        auto_eligible: bool,
+        reason: str,
+        wm: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        allowed = True if explicit_human_approval else bool(auto_eligible)
+        return {
+            "tier": tier,
+            "tier_label": label,
+            "allowed": allowed,
+            "auto_eligible": bool(auto_eligible),
+            "requires_human_approval": not bool(auto_eligible),
+            "mode": mode,
+            "reason": reason,
+            "dedupe_key": dedupe_key,
+            "awrun_name": _dedupe_key_to_awrun_name(dedupe_key),
+            "origin_node": origin_node,
+            "target": target,
+            "priority": int(prios.get(str(tier), 50)),
+            "world_model": wm or {"reachable": False, "ok": False, "low_risk": True},
+            "policy_valid": bool(pol.get("_valid", True)),
+        }
+
+    if not pol.get("_valid", True):
+        return _res(
+            2,
+            "tier2_human_approval",
+            auto_eligible=False,
+            reason=str(pol.get("_error") or "invalid autonomy policy (fail-closed)"),
+        )
+
+    facts_text = " ".join(str(f) for f in (ctx.get("facts") or []))
+    tags_text = " ".join(str(t) for t in (ctx.get("tags") or []))
+    ring = str(ctx.get("ring") or "").strip().lower()
+    source = str(ctx.get("source") or "").strip().lower()
+    combined = " ".join(
+        str(x)
+        for x in (
+            ctx.get("title") or "",
+            ctx.get("summary") or "",
+            msg or "",
+            target,
+            ring,
+            tags_text,
+            facts_text,
+        )
+    )
+
+    if ring in ("prod", "production") or ctx.get("autonomy_tier") == 2:
+        return _res(
+            2,
+            "tier2_human_approval",
+            auto_eligible=False,
+            reason="prod-ring or explicit Tier 2 action requires human Decision Card approval",
+        )
+
+    for raw_pat in pol.get("tier2_block_patterns") or []:
+        pat = str(raw_pat).strip().lower()
+        if not pat:
+            continue
+        if re.search(rf"(?i)(?<![a-z0-9]){re.escape(pat)}(?![a-z0-9])", combined):
+            return _res(
+                2,
+                "tier2_human_approval",
+                auto_eligible=False,
+                reason=f"blocked Tier 2 pattern matched ({pat}); human Decision Card required",
+            )
+
+    allow_set = {
+        _normalize_dedupe_segment(t) for t in (pol.get("tier0_allowlist_targets") or [])
+    }
+    target_base = target[:-8] if target.endswith(".service") else target
+    in_tier0 = (target in allow_set) or (target_base in allow_set)
+    wants_code_pr = bool(_TIER1_CODE_HINT_RE.search(msg or ""))
+
+    if in_tier0 and not wants_code_pr and ctx.get("autonomy_tier") != 1:
+        wm_info: Dict[str, Any] = {"reachable": False, "ok": False, "low_risk": True}
+        if pol.get("require_world_model_check", True):
+            probe_fn = world_model_probe or _probe_world_model_risk
+            wm_info = probe_fn(
+                target=target,
+                origin_node=origin_node,
+                max_surprise=float(pol.get("world_model_max_surprise", 1.5)),
+                home=home,
+            )
+            if wm_info.get("reachable") and not wm_info.get("low_risk"):
+                return _res(
+                    2,
+                    "tier2_human_approval",
+                    auto_eligible=False,
+                    reason=(
+                        f"world-model risk gate escalated {target} to Tier 2 "
+                        f"({wm_info.get('detail') or 'high risk'})"
+                    ),
+                    wm=wm_info,
+                )
+            if not wm_info.get("reachable") and pol.get("world_model_fail_closed", False):
+                return _res(
+                    2,
+                    "tier2_human_approval",
+                    auto_eligible=False,
+                    reason="world-model unreachable under fail-closed policy",
+                    wm=wm_info,
+                )
+        return _res(
+            0,
+            "tier0_auto_heal",
+            auto_eligible=bool(pol.get("auto_dispatch_tier0", True)),
+            reason=f"allowlisted Tier 0 safe service heal ({target})",
+            wm=wm_info,
+        )
+
+    tier1_sources = {
+        str(s).strip().lower() for s in (pol.get("tier1_allowed_sources") or []) if str(s).strip()
+    }
+    is_tier1 = (
+        ctx.get("autonomy_tier") == 1
+        or bool(_TIER1_CODE_HINT_RE.search(combined))
+        or (source in tier1_sources and target != "general")
+        or (explicit_human_approval and target != "general")
+    )
+    if is_tier1:
+        return _res(
+            1,
+            "tier1_worktree_pr",
+            auto_eligible=bool(pol.get("auto_dispatch_tier1", False)),
+            reason="Tier 1 isolated awgit wt worktree + tests + PR + Decision Card flow",
+        )
+
+    return _res(
+        2,
+        "tier2_human_approval",
+        auto_eligible=False,
+        reason="unknown target/action defaulted to Tier 2 (fail-closed)",
+    )
+
+
+def _record_fix_dispatch_receipt(
+    entry: Dict[str, Any],
+    *,
+    log_path: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> Optional[Path]:
+    path = log_path or (
+        (Path(home) / ".aither" / "ops" / "fix-dispatches.jsonl")
+        if home is not None
+        else FIX_DISPATCH_LOG
+    )
+    now_ts = time.time()
+    rec = {
+        "ts": round(now_ts, 3),
+        "iso": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
+        "source": "awnix-mission-control-server",
+        **entry,
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_p = path.parent / f".{path.name}.lock"
+        with _FIX_DISPATCH_LOG_LOCK:
+            with open(lock_p, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                try:
+                    with path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                finally:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return path
+    except Exception:
+        return None
+
+
+def _emit_decisions_receipt(line: str, *, home: Optional[Path] = None) -> bool:
+    clean = re.sub(r"\s+", " ", str(line or "")).strip()[:240]
+    if not clean:
+        return False
+    h = Path(home) if home is not None else Path.home()
+    awrelay_bin = _ms_find_bin("awrelay", home=h) or ""
+    if not awrelay_bin:
+        return False
+    try:
+        proc = subprocess.run(
+            [awrelay_bin, "send", "#decisions", clean],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _find_awrun_bin(*, home: Optional[Path] = None) -> str:
+    if os.environ.get("AITHER_FIX_USE_AWRUN", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return ""
+    env_bin = os.environ.get("AITHER_AWRUN_BIN", "").strip()
+    if env_bin:
+        return env_bin if Path(env_bin).is_file() else ""
+    return _ms_find_bin("awrun", home=home) or ""
+
+
+def _resolve_awrun_agent(
+    card_ctx: Optional[Dict[str, Any]],
+    policy: Optional[Dict[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+) -> str:
+    ctx = card_ctx if isinstance(card_ctx, dict) else {}
+    pol = policy if isinstance(policy, dict) else {}
+    for cand in (
+        ctx.get("awrun_agent"),
+        pol.get("awrun_agent"),
+        os.environ.get("AITHER_AWRUN_FIX_AGENT"),
+    ):
+        s = str(cand or "").strip()
+        if s:
+            return s
+    h = Path(home) if home is not None else Path.home()
+    agents_file = h / ".aither" / "agents.json"
+    try:
+        if agents_file.is_file():
+            data = json.loads(agents_file.read_text(encoding="utf-8", errors="replace"))
+            names: List[str] = []
+            if isinstance(data, dict):
+                raw_list = data.get("agents")
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if isinstance(item, dict) and item.get("name"):
+                            names.append(str(item["name"]).strip())
+                else:
+                    names.extend(str(k).strip() for k in data.keys() if str(k).strip())
+            elif isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and item.get("name"):
+                        names.append(str(item["name"]).strip())
+            for pref in ("aither", "atlas", "demiurge"):
+                if pref in names:
+                    return pref
+            if names:
+                return names[0]
+    except Exception:
+        pass
+    return "aither"
+
+
+def _match_open_awrun_item(
+    runs: Any, dedupe_key: str, awrun_name: str
+) -> Optional[Dict[str, Any]]:
+    if not isinstance(runs, list):
+        return None
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "queued").strip().lower()
+        if status not in _OPEN_AWRUN_STATUSES:
+            continue
+        lineage = item.get("lineage") if isinstance(item.get("lineage"), dict) else {}
+        spec = item.get("spec") if isinstance(item.get("spec"), dict) else {}
+        if (
+            str(item.get("name") or "") == awrun_name
+            or str(lineage.get("intent") or "") == dedupe_key
+            or str(spec.get("dedupe_key") or "") == dedupe_key
+            or str(spec.get("awrun_name") or "") == awrun_name
+        ):
+            return item
+    return None
+
+
+def _try_dispatch_via_awrun_http(
+    port: int,
+    headers: Dict[str, str],
+    *,
+    dedupe_key: str,
+    awrun_name: str,
+    prompt: str,
+    agent: str,
+    priority: int,
+    spec_extra: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    try:
+        q_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/awrun/queue?kind=agent",
+            headers=headers,
+            method="GET",
+        )
+        with urllib.request.urlopen(q_req, timeout=3.0) as qr:
+            if not (200 <= qr.status < 300):
+                return None
+            q_data = json.loads(qr.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return None
+
+    runs = q_data.get("runs") if isinstance(q_data, dict) else q_data
+    if not isinstance(runs, list):
+        return None
+
+    existing = _match_open_awrun_item(runs, dedupe_key, awrun_name)
+    if existing is not None:
+        rid = str(existing.get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "http",
+            "port": port,
+            "run_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+
+    submit_body = {
+        "kind": "agent",
+        "priority": int(priority),
+        "task": prompt,
+        "agent": agent,
+        "spec": {
+            **spec_extra,
+            "dedupe_key": dedupe_key,
+            "awrun_name": awrun_name,
+        },
+    }
+    try:
+        s_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/awrun/submit",
+            data=json.dumps(submit_body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(s_req, timeout=6.0) as sr:
+            if not (200 <= sr.status < 300):
+                return None
+            s_data = json.loads(sr.read().decode("utf-8", errors="replace") or "{}")
+    except Exception:
+        return None
+
+    if not isinstance(s_data, dict) or s_data.get("error"):
+        return None
+    rid = str(s_data.get("id") or "").strip()
+    if not rid:
+        return None
+    return {
+        "ok": True,
+        "backend": "awrun",
+        "transport": "http",
+        "port": port,
+        "run_id": rid,
+        "deduped": False,
+        "status": str(s_data.get("status") or "queued"),
+    }
+
+
+def _try_dispatch_via_awrun_cli(
+    *,
+    dedupe_key: str,
+    awrun_name: str,
+    prompt: str,
+    agent: str,
+    priority: int,
+    awrun_bin: str = "",
+    home: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    exe = awrun_bin or _find_awrun_bin(home=home)
+    if not exe:
+        return None
+
+    def _query_open() -> Optional[Dict[str, Any]]:
+        try:
+            q_proc = subprocess.run(
+                [exe, "queue", "--json", "--kind", "agent"],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+                check=False,
+            )
+            if q_proc.returncode == 0 and q_proc.stdout.strip():
+                return _match_open_awrun_item(
+                    json.loads(q_proc.stdout), dedupe_key, awrun_name
+                )
+        except Exception:
+            pass
+        return None
+
+    existing = _query_open()
+    if existing is not None:
+        rid = str(existing.get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "cli",
+            "port": 0,
+            "run_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+
+    cmd = [
+        exe,
+        "submit",
+        "--json",
+        "--kind",
+        "agent",
+        "--priority",
+        str(int(priority)),
+        "--name",
+        awrun_name,
+        "--lineage",
+        f"intent={dedupe_key}",
+        "--agent",
+        agent,
+        "--task",
+        prompt,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=6.0,
+            check=False,
+        )
+    except Exception:
+        return None
+
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            return None
+        rid = str((data or {}).get("id") or "").strip() if isinstance(data, dict) else ""
+        if rid:
+            return {
+                "ok": True,
+                "backend": "awrun",
+                "transport": "cli",
+                "port": 0,
+                "run_id": rid,
+                "deduped": False,
+                "status": str((data or {}).get("status") or "queued"),
+            }
+        return None
+
+    err_txt = f"{proc.stderr or ''} {proc.stdout or ''}".lower()
+    if "already named" in err_txt:
+        winner = _query_open()
+        rid = str((winner or {}).get("id") or awrun_name).strip()
+        return {
+            "ok": True,
+            "backend": "awrun",
+            "transport": "cli",
+            "port": 0,
+            "run_id": rid,
+            "deduped": True,
+            "status": "deduped",
+        }
+    return None
+
+
+def _parse_iso_epoch(raw: Any) -> Optional[float]:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _read_fix_dispatch_metrics(
+    *,
+    home: Optional[Path] = None,
+    log_path: Optional[Path] = None,
+    recent_limit: int = 20,
+) -> Dict[str, Any]:
+    path = log_path or (
+        (Path(home) / ".aither" / "ops" / "fix-dispatches.jsonl")
+        if home is not None
+        else FIX_DISPATCH_LOG
+    )
+    total = 0
+    deduped = 0
+    auto_healed = 0
+    manual = 0
+    approval_required = 0
+    failed = 0
+    by_tier = {"tier0": 0, "tier1": 0, "tier2": 0}
+    by_backend: Dict[str, int] = {}
+    items: List[Dict[str, Any]] = []
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                total += 1
+                is_deduped = bool(rec.get("deduped"))
+                status = str(rec.get("status") or "").lower()
+                mode = str(rec.get("mode") or "manual").lower()
+                ok_val = bool(rec.get("ok", True))
+                tier_val = rec.get("tier")
+                if is_deduped:
+                    deduped += 1
+                if status == "approval_required":
+                    approval_required += 1
+                elif not ok_val:
+                    failed += 1
+                if mode == "auto" and ok_val:
+                    auto_healed += 1
+                elif mode != "auto":
+                    manual += 1
+                if tier_val in (0, 1, 2):
+                    by_tier[f"tier{tier_val}"] += 1
+                bk = str(rec.get("backend") or "unknown")
+                by_backend[bk] = by_backend.get(bk, 0) + 1
+                items.append(rec)
+        except OSError:
+            pass
+    recent = list(reversed(items[-max(1, int(recent_limit)):]))
+    return {
+        "path": str(path),
+        "total": total,
+        "deduped": deduped,
+        "unique_dispatched": max(0, total - deduped),
+        "dedupe_ratio": round(deduped / total, 4) if total > 0 else 0.0,
+        "auto_healed": auto_healed,
+        "manual": manual,
+        "approval_required": approval_required,
+        "failed": failed,
+        "by_tier": by_tier,
+        "by_backend": by_backend,
+        "recent": recent,
+    }
+
+
+def _read_dreaming_health(
+    *, home: Optional[Path] = None, now: Optional[float] = None
+) -> Dict[str, Any]:
+    h = Path(home) if home is not None else Path.home()
+    now_ts = time.time() if now is None else float(now)
+    last_run_path = h / ".aither" / "dream" / "last_run.json"
+    awm_db_path = h / ".aither" / "awm" / "memory.db"
+    last_run: Dict[str, Any] = {}
+    last_run_present = False
+    if last_run_path.is_file():
+        try:
+            raw = json.loads(last_run_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw, dict):
+                last_run = raw
+                last_run_present = True
+        except Exception:
+            pass
+
+    finished_ts = _parse_iso_epoch(last_run.get("finished"))
+    age_s = round(max(0.0, now_ts - finished_ts), 1) if finished_ts is not None else None
+
+    awm_dream_count = 0
+    awm_dream_all_scopes = 0
+    awm_total = 0
+    awm_last_updated: Optional[float] = None
+    awm_present = awm_db_path.is_file()
+    if awm_present:
+        con = None
+        try:
+            uri = f"file:{urllib.parse.quote(str(awm_db_path))}?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=1.5)
+            row = con.execute(
+                "SELECT count(*), MAX(updated) FROM memories "
+                "WHERE scope = 'aitherium:*:*' AND key LIKE 'dream/%'"
+            ).fetchone()
+            if row:
+                awm_dream_count = int(row[0] or 0)
+                awm_last_updated = float(row[1]) if row[1] is not None else None
+            row_all = con.execute(
+                "SELECT count(*) FROM memories WHERE key LIKE 'dream/%'"
+            ).fetchone()
+            if row_all:
+                awm_dream_all_scopes = int(row_all[0] or 0)
+            row_tot = con.execute("SELECT count(*) FROM memories").fetchone()
+            if row_tot:
+                awm_total = int(row_tot[0] or 0)
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                with contextlib.suppress(Exception):
+                    con.close()
+
+    errors = last_run.get("errors") if isinstance(last_run.get("errors"), list) else []
+    status = str(last_run.get("status") or ("missing" if not last_run_present else "unknown"))
+    healthy = bool(
+        last_run_present
+        and status in ("applied", "ok", "dry_run", "no_changes", "completed")
+        and not errors
+        and (age_s is None or age_s < 172800.0)
+    )
+    return {
+        "healthy": healthy,
+        "last_run_path": str(last_run_path),
+        "last_run_present": last_run_present,
+        "run_id": str(last_run.get("run_id") or ""),
+        "status": status,
+        "mode": str(last_run.get("mode") or ""),
+        "scope": str(last_run.get("scope") or "aitherium:*:*"),
+        "llm_model": str(last_run.get("llm_model") or ""),
+        "started": last_run.get("started"),
+        "finished": last_run.get("finished"),
+        "age_s": age_s,
+        "applied": int(last_run.get("applied") or 0),
+        "proposals": int(last_run.get("proposals") or 0),
+        "synthesized": int(last_run.get("synthesized") or 0),
+        "sessions_read": int(last_run.get("sessions_read") or 0),
+        "pruned": int(last_run.get("pruned") or 0),
+        "errors": errors,
+        "graduation_candidates": (
+            last_run.get("graduation_candidates")
+            if isinstance(last_run.get("graduation_candidates"), list)
+            else []
+        ),
+        "awm_db_path": str(awm_db_path),
+        "awm_db_present": awm_present,
+        "awm_dream_scope": "aitherium:*:*",
+        "awm_dream_count": awm_dream_count,
+        "awm_dream_all_scopes_count": awm_dream_all_scopes,
+        "awm_total_memories": awm_total,
+        "awm_dream_last_updated": awm_last_updated,
+    }
+
+
+def _read_awrise_health(
+    *, home: Optional[Path] = None, now: Optional[float] = None
+) -> Dict[str, Any]:
+    h = Path(home) if home is not None else Path.home()
+    now_ts = time.time() if now is None else float(now)
+    awrise_dir = h / ".aither" / "awrise"
+    jobs_path = awrise_dir / "jobs.json"
+    ledger_dir = awrise_dir / "ledger"
+
+    jobs_total = 0
+    jobs_enabled = 0
+    jobs_due = 0
+    failing_jobs: List[Dict[str, Any]] = []
+    if jobs_path.is_file():
+        try:
+            raw = json.loads(jobs_path.read_text(encoding="utf-8", errors="replace"))
+            jmap = raw.get("jobs") if isinstance(raw, dict) else {}
+            if isinstance(jmap, dict):
+                jobs_total = len(jmap)
+                for jname, jspec in jmap.items():
+                    if not isinstance(jspec, dict):
+                        continue
+                    enabled = bool(jspec.get("enabled", True))
+                    if not enabled:
+                        continue
+                    jobs_enabled += 1
+                    fails = int(jspec.get("consecutive_failures") or 0)
+                    state = str(jspec.get("last_state") or "").lower()
+                    if state == "failure" or fails > 0:
+                        failing_jobs.append({
+                            "name": str(jname),
+                            "consecutive_failures": fails,
+                            "last_state": state,
+                            "last_why": str(jspec.get("last_why") or "")[:160],
+                            "last_reason": str(jspec.get("last_reason") or "")[:160],
+                        })
+                    held_until = _parse_iso_epoch(jspec.get("held_until"))
+                    if held_until is not None and held_until > now_ts:
+                        continue
+                    interval_s = float(jspec.get("interval_s") or 0.0)
+                    last_start = _parse_iso_epoch(jspec.get("last_started_at"))
+                    if (
+                        interval_s > 0
+                        and last_start is not None
+                        and (last_start + interval_s) <= now_ts
+                    ):
+                        jobs_due += 1
+        except Exception:
+            pass
+
+    last_tick_ts: Optional[str] = None
+    last_tick_age_s: Optional[float] = None
+    last_tick_jobs: Optional[int] = None
+    last_tick_due = 0
+    last_tick_fired = 0
+    last_tick_invoker = ""
+    latest_ledger = ""
+    if ledger_dir.is_dir():
+        try:
+            files = sorted(
+                (p for p in ledger_dir.iterdir() if p.is_file() and p.suffix == ".jsonl"),
+                key=lambda p: p.name,
+            )
+            if files:
+                lp = files[-1]
+                latest_ledger = str(lp)
+                size = lp.stat().st_size
+                with lp.open("rb") as fh:
+                    if size > 65536:
+                        fh.seek(size - 65536)
+                        fh.readline()
+                    tail = fh.read().decode("utf-8", errors="replace")
+                for line in reversed(tail.splitlines()):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("event") in ("tick_end", "tick"):
+                        last_tick_ts = str(ev.get("ts") or "")
+                        ep = _parse_iso_epoch(last_tick_ts)
+                        if ep is not None:
+                            last_tick_age_s = round(max(0.0, now_ts - ep), 1)
+                        if ev.get("jobs") is not None:
+                            last_tick_jobs = int(ev.get("jobs") or 0)
+                        if ev.get("due") is not None:
+                            last_tick_due = int(ev.get("due") or 0)
+                        if ev.get("fired") is not None:
+                            last_tick_fired = int(ev.get("fired") or 0)
+                        last_tick_invoker = str(ev.get("invoker") or "")
+                        if ev.get("event") == "tick_end":
+                            break
+        except OSError:
+            pass
+
+    effective_due = max(jobs_due, last_tick_due)
+    clock_healthy = bool(
+        last_tick_age_s is not None
+        and last_tick_age_s < 300.0
+        and (jobs_enabled == 0 or (last_tick_jobs is None or last_tick_jobs > 0))
+    )
+    return {
+        "clock_healthy": clock_healthy,
+        "jobs_path": str(jobs_path),
+        "jobs_total": jobs_total,
+        "jobs_enabled": jobs_enabled,
+        "jobs_due": effective_due,
+        "jobs_failing": len(failing_jobs),
+        "jobs_healthy": max(0, jobs_enabled - len(failing_jobs)),
+        "failing_jobs": failing_jobs[:20],
+        "last_tick_ts": last_tick_ts,
+        "last_tick_age_s": last_tick_age_s,
+        "last_tick_jobs": last_tick_jobs,
+        "last_tick_due": last_tick_due,
+        "last_tick_fired": last_tick_fired,
+        "last_tick_invoker": last_tick_invoker,
+        "ledger_path": latest_ledger,
+    }
+
+
+def _read_sovereign_inference_share(*, home: Optional[Path] = None) -> Dict[str, Any]:
+    h = Path(home) if home is not None else Path.home()
+    quota_path = h / ".local" / "state" / "awnix" / "quota-usage.json"
+    spend_path = h / ".aither" / "spend-cache.json"
+
+    total_req = 0
+    sov_req = 0
+    cloud_req = 0
+    total_tok = 0
+    sov_tok = 0
+    cloud_tok = 0
+    by_model_out: Dict[str, Any] = {}
+
+    if quota_path.is_file():
+        try:
+            qdoc = json.loads(quota_path.read_text(encoding="utf-8", errors="replace"))
+            by_m = qdoc.get("by_model") if isinstance(qdoc, dict) else {}
+            if isinstance(by_m, dict):
+                for mname, mstats in by_m.items():
+                    if not isinstance(mstats, dict):
+                        continue
+                    reqs = int(mstats.get("requests") or 0)
+                    pt = int(mstats.get("prompt_tokens") or 0)
+                    ct = int(mstats.get("completion_tokens") or 0)
+                    toks = pt + ct
+                    is_paid_cloud = bool(_CLOUD_PAID_MODEL_RE.search(str(mname)))
+                    is_sovereign = not is_paid_cloud
+                    total_req += reqs
+                    total_tok += toks
+                    if is_sovereign:
+                        sov_req += reqs
+                        sov_tok += toks
+                    else:
+                        cloud_req += reqs
+                        cloud_tok += toks
+                    by_model_out[str(mname)] = {
+                        "requests": reqs,
+                        "tokens": toks,
+                        "sovereign": is_sovereign,
+                    }
+        except Exception:
+            pass
+
+    cloud_cost_usd = 0.0
+    if spend_path.is_file():
+        try:
+            sdoc = json.loads(spend_path.read_text(encoding="utf-8", errors="replace"))
+            sdata = sdoc.get("data") if isinstance(sdoc, dict) else None
+            if isinstance(sdata, dict):
+                for k in ("cost_usd_30d", "cloud_cost_usd", "total_usd"):
+                    if sdata.get(k) is not None:
+                        cloud_cost_usd = float(sdata[k])
+                        break
+        except Exception:
+            pass
+
+    req_share = round((sov_req / total_req) * 100.0, 2) if total_req > 0 else 100.0
+    tok_share = round((sov_tok / total_tok) * 100.0, 2) if total_tok > 0 else 100.0
+    return {
+        "quota_path": str(quota_path),
+        "total_requests": total_req,
+        "sovereign_requests": sov_req,
+        "cloud_requests": cloud_req,
+        "sovereign_request_share_pct": req_share,
+        "total_tokens": total_tok,
+        "sovereign_tokens": sov_tok,
+        "cloud_tokens": cloud_tok,
+        "sovereign_token_share_pct": tok_share,
+        "sovereign_cost_usd": 0.0,
+        "cloud_cost_usd": round(cloud_cost_usd, 4),
+        "zero_dollar_label": "$0.00",
+        "by_model": by_model_out,
+    }
+
+
+def _build_autonomy_scoreboard(
+    *,
+    home: Optional[Path] = None,
+    dispatch_log: Optional[Path] = None,
+    probe_world_model: bool = True,
+    now: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Assemble live closed-loop autonomy metrics for GET /api/ops/autonomy-scoreboard."""
+    now_ts = time.time() if now is None else float(now)
+    pol = _load_autonomy_policy(home=home)
+    wm = (
+        _probe_world_model_risk(
+            max_surprise=float(pol.get("world_model_max_surprise", 1.5)),
+            home=home,
+            timeout=0.5,
+        )
+        if probe_world_model
+        else {"reachable": False, "ok": False, "low_risk": True}
+    )
+    return {
+        "ok": True,
+        "schema_version": 1,
+        "host": socket.gethostname(),
+        "generated_at": datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat(),
+        "fix_dispatches": _read_fix_dispatch_metrics(home=home, log_path=dispatch_log),
+        "dreaming": _read_dreaming_health(home=home, now=now_ts),
+        "awrise": _read_awrise_health(home=home, now=now_ts),
+        "sovereign_inference": _read_sovereign_inference_share(home=home),
+        "autonomy_policy": {
+            "path": pol.get("_path"),
+            "exists": bool(pol.get("_exists")),
+            "valid": bool(pol.get("_valid", True)),
+            "error": str(pol.get("_error") or ""),
+            "default_tier": int(pol.get("default_tier", 2)),
+            "auto_dispatch_tier0": bool(pol.get("auto_dispatch_tier0", True)),
+            "auto_dispatch_tier1": bool(pol.get("auto_dispatch_tier1", False)),
+            "tier0_allowlist_count": len(pol.get("tier0_allowlist_targets") or []),
+            "world_model": wm,
+        },
+    }
+
+
+def _dispatch_local_fusion_for_thread(
+    card_id: str,
+    prompt: str,
+    threads_dir: Optional[Path] = None,
+    *,
+    autonomous: bool = False,
+    explicit_human_approval: Optional[bool] = None,
+    prefer_awrun: bool = True,
+    home: Optional[Path] = None,
+    dispatch_log: Optional[Path] = None,
+    harness_port: int = 8362,
+    policy: Optional[Dict[str, Any]] = None,
+    world_model_probe: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Dispatch thread repair preferring idempotent ``awrun`` queue, else :8362/:10001."""
+    with _THREADS_LOCK:
+        existing_rec = _load_thread_record(card_id, threads_dir) or {}
+    card_ctx = {
+        "id": card_id,
+        "title": existing_rec.get("title") or f"Thread {card_id}",
+        "summary": existing_rec.get("summary") or "",
+        "facts": existing_rec.get("facts") or [],
+        "host": existing_rec.get("host") or socket.gethostname(),
+        "source": existing_rec.get("source") or "",
+        "target": existing_rec.get("target") or "",
+        "ring": existing_rec.get("ring") or "",
+    }
+    approved = (
+        (not autonomous) if explicit_human_approval is None else bool(explicit_human_approval)
+    )
+    loaded_policy = policy if isinstance(policy, dict) else _load_autonomy_policy(home=home)
+    decision = _evaluate_autonomy_policy(
+        prompt,
+        card_ctx,
+        explicit_human_approval=approved,
+        policy=loaded_policy,
+        world_model_probe=world_model_probe,
+        home=home,
+    )
+    dedupe_key = decision["dedupe_key"]
+    awrun_name = decision["awrun_name"]
+    origin_node = decision["origin_node"]
+    target = decision["target"]
+    tier = int(decision["tier"])
+    tier_label = str(decision["tier_label"])
+    mode = str(decision["mode"])
+    wm_info = decision.get("world_model") or {}
+
+    def _receipt(
+        *,
+        backend_name: str,
+        status: str,
+        ok: bool,
+        deduped: bool = False,
+        run_id: str = "",
+        session_id: str = "",
+    ) -> None:
+        _record_fix_dispatch_receipt(
+            {
+                "dedupe_key": dedupe_key,
+                "awrun_name": awrun_name,
+                "origin_node": origin_node,
+                "target": target,
+                "card_id": card_id,
+                "title": str(card_ctx["title"])[:160],
+                "tier": tier,
+                "tier_label": tier_label,
+                "mode": mode,
+                "policy_reason": decision["reason"],
+                "backend": backend_name,
+                "run_id": run_id,
+                "session_id": session_id or run_id,
+                "deduped": bool(deduped),
+                "status": status,
+                "ok": bool(ok),
+                "world_model_ok": bool(wm_info.get("ok")),
+                "world_model_reachable": bool(wm_info.get("reachable")),
+                "world_model_surprise": wm_info.get("mean_surprise"),
+            },
+            log_path=dispatch_log,
+            home=home,
+        )
+
+    def _save_reply(reply_txt: str, backend_label: str, thread_status: str) -> None:
+        with _THREADS_LOCK:
+            rec = _load_thread_record(card_id, threads_dir)
+            if not rec:
+                return
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if reply_txt:
+                rec.setdefault("messages", []).append({
+                    "id": f"msg-{int(time.time() * 1000)}",
+                    "actor": "aither",
+                    "backend": backend_label,
+                    "text": sanitize_display_text(reply_txt),
+                    "ts": now_iso,
+                })
+            rec["status"] = thread_status
+            rec["updated_at"] = now_iso
+            _save_thread_record(rec, threads_dir)
+
+    if not decision["allowed"]:
+        _receipt(backend_name="policy-gate", status="approval_required", ok=False)
+        msg_txt = f"Tier {tier} human Decision Card approval required ({decision['reason']})."
+        _save_reply(msg_txt, "policy-gate", "waiting")
+        return {
+            "ok": False,
+            "backend": "policy-gate",
+            "status": "approval_required",
+            "dedupe_key": dedupe_key,
+            "tier": tier,
+            "requires_human_approval": True,
+        }
+
+    h_home = Path(home) if home is not None else Path.home()
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    tok_p = h_home / ".aither" / "harness_token"
+    if tok_p.is_file():
+        tok = tok_p.read_text(encoding="utf-8", errors="replace").strip()
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+
+    awrun_agent = _resolve_awrun_agent(card_ctx, loaded_policy, home=home)
+    spec_extra = {
+        "card_id": card_id,
+        "origin_node": origin_node,
+        "target": target,
+        "autonomy_tier": tier,
+        "tier_label": tier_label,
+        "mode": mode,
+    }
+
+    # 1. Prefer idempotent awrun queue (HTTP :8362/awrun/submit -> local awrun CLI)
+    if prefer_awrun:
+        awrun_res = _try_dispatch_via_awrun_http(
+            harness_port,
+            headers,
+            dedupe_key=dedupe_key,
+            awrun_name=awrun_name,
+            prompt=prompt,
+            agent=awrun_agent,
+            priority=int(decision["priority"]),
+            spec_extra=spec_extra,
+        )
+        if awrun_res is None:
+            awrun_res = _try_dispatch_via_awrun_cli(
+                dedupe_key=dedupe_key,
+                awrun_name=awrun_name,
+                prompt=prompt,
+                agent=awrun_agent,
+                priority=int(decision["priority"]),
+                home=home,
+            )
+        if awrun_res is not None and awrun_res.get("ok"):
+            rid = str(awrun_res.get("run_id") or "")
+            is_deduped = bool(awrun_res.get("deduped"))
+            transport = str(awrun_res.get("transport") or "cli")
+            bname = f"awrun-{transport}"
+            if tier == 0 and mode == "auto" and not is_deduped:
+                _emit_decisions_receipt(
+                    f"[Tier0 auto-heal] {dedupe_key} queued via {bname} ({rid})",
+                    home=home,
+                )
+            _receipt(
+                backend_name=bname,
+                status="deduped" if is_deduped else "queued",
+                ok=True,
+                deduped=is_deduped,
+                run_id=rid,
+            )
+            reply_txt = (
+                f"Deduplicated onto active awrun repair {rid} ({dedupe_key})."
+                if is_deduped
+                else f"Queued repair run {rid} via awrun ({dedupe_key}, Tier {tier})."
+            )
+            _save_reply(reply_txt, f"awrun:{rid}", "running" if is_deduped else "queued")
+            return {
+                "ok": True,
+                "backend": "awrun",
+                "transport": transport,
+                "run_id": rid,
+                "deduped": is_deduped,
+                "dedupe_key": dedupe_key,
+                "tier": tier,
+            }
+
+    # 2. Automatic fail-open fallback: direct POST :8362/sessions + /submit
     reply_txt = ""
     backend = "local-fusion"
     try:
         req = urllib.request.Request(
+            f"http://127.0.0.1:{harness_port}/sessions",
+            data=json.dumps({
+                "harness": "awdk",
+                "title": f"Thread {card_id}",
+                "prompt": prompt,
+                "initial_prompt": prompt,
+            }).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as r:
+            d = json.loads(r.read().decode("utf-8", errors="ignore"))
+        sid = str(d.get("id") or d.get("session_id") or "")
+        if sid:
+            submitted = bool(d.get("prompt_submitted"))
+            if not submitted:
+                q_sid = urllib.parse.quote(sid, safe="")
+                for ep, body in (
+                    (f"http://127.0.0.1:{harness_port}/sessions/{q_sid}/submit", {"text": prompt}),
+                    (
+                        f"http://127.0.0.1:{harness_port}/sessions/{q_sid}/input",
+                        {"text": prompt, "submit": True},
+                    ),
+                ):
+                    try:
+                        sreq = urllib.request.Request(
+                            ep,
+                            data=json.dumps(body).encode("utf-8"),
+                            headers=headers,
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(sreq, timeout=12.0) as sr:
+                            if 200 <= sr.status < 300:
+                                submitted = True
+                                break
+                    except Exception:
+                        continue
+            if submitted:
+                reply_txt = (
+                    f"Dispatched local harness session {sid} on :{harness_port} (turn submitted)."
+                )
+                backend = f"awsh:{sid}"
+                _receipt(
+                    backend_name="harness",
+                    status="dispatched",
+                    ok=True,
+                    session_id=sid,
+                )
+                _save_reply(reply_txt, backend, "waiting")
+                return {
+                    "ok": True,
+                    "backend": "harness",
+                    "session_id": sid,
+                    "deduped": False,
+                    "dedupe_key": dedupe_key,
+                    "tier": tier,
+                }
+            try:
+                q_sid = urllib.parse.quote(sid, safe="")
+                dreq = urllib.request.Request(
+                    f"http://127.0.0.1:{harness_port}/sessions/{q_sid}",
+                    headers=headers,
+                    method="DELETE",
+                )
+                urllib.request.urlopen(dreq, timeout=2.0).close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # 3. Last-resort fallback: Local Copilot Fusion (:10001/chat)
+    try:
+        req = urllib.request.Request(
             "http://127.0.0.1:10001/chat",
-            data=json.dumps({"message": prompt, "session_id": f"thread-{_safe_thread_id(card_id)}"}).encode("utf-8"),
+            data=json.dumps({
+                "message": prompt,
+                "session_id": f"thread-{_safe_thread_id(card_id)}",
+            }).encode("utf-8"),
             headers={"Content-Type": "application/json", "Accept": "application/json"},
             method="POST",
         )
@@ -7452,11 +8935,16 @@ def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Op
             d = json.loads(r.read().decode("utf-8", errors="ignore"))
         reply_txt = str(d.get("reply") or d.get("response") or d.get("text") or "").strip()
         fallback_model = "aitherzeal-35b-v2-128e"
-        for _pf in (Path.home() / ".aither/model-posture.json", Path.home() / ".config/aither/active-posture.json"):
+        for _pf in (
+            h_home / ".aither" / "model-posture.json",
+            h_home / ".config" / "aither" / "active-posture.json",
+        ):
             try:
                 if _pf.is_file():
                     _pdoc = json.loads(_pf.read_text(encoding="utf-8"))
-                    _cand = str(_pdoc.get("model_id") or _pdoc.get("awzeal_model_id") or "").strip()
+                    _cand = str(
+                        _pdoc.get("model_id") or _pdoc.get("awzeal_model_id") or ""
+                    ).strip()
                     if _cand and _cand != "aitherzeal-35b-dgx":
                         fallback_model = _cand
                         break
@@ -7464,73 +8952,23 @@ def _dispatch_local_fusion_for_thread(card_id: str, prompt: str, threads_dir: Op
                 pass
         backend = str(d.get("model") or fallback_model)
     except Exception:
-        # Fallback to local harness :8362/sessions
-        try:
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            tok_p = Path.home() / ".aither/harness_token"
-            if tok_p.is_file():
-                tok = tok_p.read_text(encoding="utf-8").strip()
-                if tok:
-                    headers["Authorization"] = f"Bearer {tok}"
-            req = urllib.request.Request(
-                "http://127.0.0.1:8362/sessions",
-                data=json.dumps({
-                    "harness": "awdk",
-                    "title": f"Thread {card_id}",
-                    "prompt": prompt,
-                    "initial_prompt": prompt,
-                }).encode("utf-8"),
-                headers=headers,
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8.0) as r:
-                d = json.loads(r.read().decode("utf-8", errors="ignore"))
-            sid = str(d.get("id") or d.get("session_id") or "")
-            if sid:
-                submitted = bool(d.get("prompt_submitted"))
-                if not submitted:
-                    q_sid = urllib.parse.quote(sid, safe="")
-                    for ep, body in (
-                        (f"http://127.0.0.1:8362/sessions/{q_sid}/submit", {"text": prompt}),
-                        (f"http://127.0.0.1:8362/sessions/{q_sid}/input", {"text": prompt, "submit": True}),
-                    ):
-                        try:
-                            sreq = urllib.request.Request(
-                                ep,
-                                data=json.dumps(body).encode("utf-8"),
-                                headers=headers,
-                                method="POST",
-                            )
-                            with urllib.request.urlopen(sreq, timeout=12.0) as sr:
-                                if 200 <= sr.status < 300:
-                                    submitted = True
-                                    break
-                        except Exception:
-                            continue
-                if submitted:
-                    reply_txt = f"Dispatched local harness session {sid} on :8362 (turn submitted)."
-                    backend = f"awsh:{sid}"
-        except Exception:
-            pass
+        pass
 
-    with _THREADS_LOCK:
-        rec = _load_thread_record(card_id, threads_dir)
-        if not rec:
-            return
-        now_iso = datetime.now(timezone.utc).isoformat()
-        if reply_txt:
-            rec.setdefault("messages", []).append({
-                "id": f"msg-{int(time.time() * 1000)}",
-                "actor": "aither",
-                "backend": backend,
-                "text": sanitize_display_text(reply_txt),
-                "ts": now_iso,
-            })
-            rec["status"] = "waiting"
-        else:
-            rec["status"] = "queued"
-        rec["updated_at"] = now_iso
-        _save_thread_record(rec, threads_dir)
+    ok_chat = bool(reply_txt)
+    _receipt(
+        backend_name="local-fusion",
+        status="dispatched" if ok_chat else "failed",
+        ok=ok_chat,
+        session_id=f"thread-{_safe_thread_id(card_id)}",
+    )
+    _save_reply(reply_txt, backend, "waiting" if ok_chat else "queued")
+    return {
+        "ok": ok_chat,
+        "backend": "local-fusion",
+        "deduped": False,
+        "dedupe_key": dedupe_key,
+        "tier": tier,
+    }
 
 
 def _threads_interact(
@@ -11726,6 +13164,15 @@ class MCHandler(http.server.BaseHTTPRequestHandler):
             return
         if p == "/api/ops/summary":
             self._json(200, _native_ops_state())
+            return
+        if p == "/api/ops/autonomy-scoreboard":
+            qs = urllib.parse.parse_qs(parsed_u.query)
+            probe_wm = ((qs.get("probe_wm") or ["1"])[0]).strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+            self._json(200, _build_autonomy_scoreboard(probe_world_model=probe_wm))
             return
         if p == "/api/swarm/state":
             self._json(200, _native_swarm_state())
