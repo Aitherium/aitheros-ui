@@ -166,6 +166,7 @@ def test_gesture_targets_window_under_cursor_on_follow_mouse_2_and_passes_locked
     dispatches: List[tuple[Any, ...]] = []
     with mock.patch.object(g, "_scrubber_is_visible", return_value=False), \
          mock.patch.object(g, "_is_super_held", return_value=False), \
+         mock.patch.object(g, "_is_mmo_hotbar_enabled", return_value=True), \
          mock.patch.object(g, "_has_workspace_fullscreen", return_value=False), \
          mock.patch.object(g, "_load_layout_mode", return_value="tile"), \
          mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json), \

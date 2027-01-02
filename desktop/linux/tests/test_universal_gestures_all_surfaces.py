@@ -452,6 +452,7 @@ def test_end_to_end_live_socket_forwarding_uprize_hydra_and_hearth_with_warm_hid
         monkeypatch.setattr(g, "_is_cursor_on_bottom_hotbar", lambda _cy: False)
         monkeypatch.setattr(g, "_cursor_pos", lambda: (960, 600))
         monkeypatch.setattr(g, "_load_layout_mode", lambda: "tile")
+        monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "maximize"})
 
         dispatches: list[tuple[str, ...]] = []
         monkeypatch.setattr(g, "hypr_dispatch", lambda *args: dispatches.append(tuple(args)))

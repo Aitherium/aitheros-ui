@@ -37,13 +37,14 @@ def test_3f_down_minimize_then_3f_up_restores_without_name_error():
 
     with (
         mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "_is_mmo_hotbar_enabled", return_value=True),
         mock.patch.object(mod, "_cursor_pos", return_value=(800, 500)),
         mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
         mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
         mock.patch.object(mod, "STAGE_SOCK", Path("/nonexistent/stage.sock")),
     ):
-        # 1. 3F Swipe Down minimizes active window and records _LAST_MIN_TS (must not NameError!)
+        # 1. With mmo_hotbar enabled: 3F Swipe Down minimizes active window via hotbar and records _LAST_MIN_TS
         mod.trigger_swipe(3, 0.0, 140.0)
         assert mod._LAST_MIN_TS > 0.0
         assert any("awnix-mmo-hotbar" in arg and "send-active" in arg for _, arg in dispatches)
@@ -53,6 +54,28 @@ def test_3f_down_minimize_then_3f_up_restores_without_name_error():
         mod.trigger_swipe(3, 0.0, -140.0)
         assert mod._LAST_MIN_TS == 0.0
         assert any("awnix-mmo-hotbar" in arg and "recall" in arg for _, arg in dispatches)
+
+    # 3. With mmo_hotbar disabled (Zen/HomeOS default): 3F Down routes to special:minimized & 3F Up restores cleanly
+    batches: list[list[str]] = []
+    dispatches.clear()
+    mod._LAST_MIN_TS = 0.0
+    with (
+        mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "_is_mmo_hotbar_enabled", return_value=False),
+        mock.patch.object(mod, "_cursor_pos", return_value=(800, 500)),
+        mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(mod, "_hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))),
+        mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+        mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
+        mock.patch.object(mod, "STAGE_SOCK", Path("/nonexistent/stage.sock")),
+    ):
+        mod.trigger_swipe(3, 0.0, 140.0)
+        assert mod._LAST_MIN_TS > 0.0
+        assert not any("send-active" in arg for _, arg in dispatches)
+        batches.clear()
+        mod.trigger_swipe(3, 0.0, -140.0)
+        assert mod._LAST_MIN_TS == 0.0
+        assert any("movetoworkspacesilent 1,address:0xabc" in c for b in batches for c in b)
 
 
 def test_no_hardcoded_wzns_or_on_swipe_complete():
@@ -80,6 +103,7 @@ def test_3f_down_empty_or_ignored_focus_still_minimizes_real_window():
 
     with (
         mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "_is_mmo_hotbar_enabled", return_value=True),
         mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
         mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
@@ -88,6 +112,23 @@ def test_3f_down_empty_or_ignored_focus_still_minimizes_real_window():
         mod.trigger_swipe(3, 0.0, 160.0)
         assert ("focuswindow", "address:0x222") in dispatches
         assert any("awnix-mmo-hotbar" in arg and "send-active" in arg for _, arg in dispatches)
+
+    # With mmo_hotbar disabled (default Zen/HomeOS): still focuses 0x222 and parks into special:minimized
+    batches: list[list[str]] = []
+    dispatches.clear()
+    with (
+        mock.patch.object(mod, "_is_super_held", return_value=False),
+        mock.patch.object(mod, "_is_mmo_hotbar_enabled", return_value=False),
+        mock.patch.object(mod, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(mod, "_hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))),
+        mock.patch.object(mod, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+        mock.patch.object(mod, "STAGE_PID", Path("/nonexistent/stage.pid")),
+        mock.patch.object(mod, "STAGE_SOCK", Path("/nonexistent/stage.sock")),
+    ):
+        mod.trigger_swipe(3, 0.0, 160.0)
+        assert ("focuswindow", "address:0x222") in dispatches
+        assert any("movetoworkspacesilent special:minimized,address:0x222" in c for b in batches for c in b)
+        assert not any("send-active" in arg for _, arg in dispatches)
 
 
 def test_3f_horizontal_respects_native_swipe_without_double_jump():
@@ -547,6 +588,13 @@ def test_3f_up_does_not_get_stolen_by_disabled_hotbar_or_other_ws_minimize(monke
     g._LAST_MIN_TS = g.time.monotonic()
     g._LAST_MIN_WS = 1
     assert g._is_cursor_on_bottom_hotbar(1185) is False
+    # Default 3F Up opens Mission Overview (never hijacked by disabled hotbar or WS1 minimize)
+    g.trigger_swipe(3, 5.0, -90.0, super_held_override=False)
+    assert any(cmd == "exec" and "awnix-desktop-scrubber toggle" in arg for cmd, arg in dispatches), dispatches
+    assert not any("awnix-mmo-hotbar" in arg for _, arg in dispatches), dispatches
+    # Explicit opt-in swipe_3f_up='fullscreen-isolate' isolates 0xws2app cleanly (still never hijacked)
+    dispatches.clear()
+    monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "fullscreen-isolate"})
     g.trigger_swipe(3, 5.0, -90.0, super_held_override=False)
     assert any(cmd == "exec" and "fullscreen-isolate 0xws2app" in arg for cmd, arg in dispatches), dispatches
     assert not any("awnix-mmo-hotbar" in arg for _, arg in dispatches), dispatches
