@@ -595,27 +595,93 @@ def _is_zen_desktop() -> bool:
     return lm in ("zen", "minimal")
 
 
-def load_stage_config() -> Dict[str, Any]:
+STAGE_CFG_SCHEMA = 2
+_STAGE_CFG_MIGRATED_THIS_BOOT = False
+
+
+def default_stage_autohide(
+    *,
+    desktop_cfg: Optional[Path] = None,
+    home: Optional[Path] = None,
+) -> bool:
+    """Default Left Stage Strip to auto-hide when the unified Stage Top Bar is active."""
+    return is_unified_topbar_active(desktop_cfg=desktop_cfg, home=home)
+
+
+def load_stage_config(
+    cfg_path: Optional[Path] = None,
+    *,
+    desktop_cfg: Optional[Path] = None,
+    home: Optional[Path] = None,
+    persist_migration: bool = True,
+) -> Dict[str, Any]:
+    """Load `stage-manager.json` with a one-time Rule 9 schema 1 -> 2 migration.
+
+    - Fresh installs default `autohide` to `True` when the unified Stage Top Bar is active
+      (`False` in dual-bar mode), preventing a redundant 208px left sidebar pileup while
+      keeping smooth left-edge hover peek and explicit `awnix-stage autohide off` pinning.
+    - Legacy configs (`schema < 2`, including pre-schema files with `"autohide": false`)
+      migrate ONCE atomically to `{"schema": 2, "autohide": True}` when unified topbar is
+      active, preserving all other user keys.
+    - Explicit `"autohide": false` written under `schema >= 2` is never overwritten.
+    """
+    global _STAGE_CFG_MIGRATED_THIS_BOOT
+    target = cfg_path or STAGE_CFG_FILE
+    topbar_active = default_stage_autohide(desktop_cfg=desktop_cfg, home=home)
     defaults: Dict[str, Any] = {
-        "autohide": False,
+        "schema": STAGE_CFG_SCHEMA,
+        "autohide": topbar_active,
         "strip_width": STRIP_W,
         "max_visible_cards": 6,
         "capture_thumbnails": True,
         "auto_park_on_open": True,
         "auto_activate": True,
     }
-    data = _read_json_mtime_cached(STAGE_CFG_FILE)
-    if data:
-        defaults.update(data)
-    return defaults
+    data = _read_json_mtime_cached(target)
+    if not data:
+        return defaults
+
+    merged = dict(defaults)
+    merged.update(data)
+
+    try:
+        raw_schema = int(data.get("schema") or 1)
+    except (TypeError, ValueError):
+        raw_schema = 1
+
+    if raw_schema < STAGE_CFG_SCHEMA:
+        if topbar_active:
+            was_pinned = not bool(data.get("autohide", False))
+            merged["schema"] = STAGE_CFG_SCHEMA
+            if was_pinned:
+                merged["autohide"] = True
+                _STAGE_CFG_MIGRATED_THIS_BOOT = True
+            if persist_migration:
+                try:
+                    save_stage_config(merged, cfg_path=target)
+                except OSError:
+                    pass
+        else:
+            merged["schema"] = raw_schema
+    else:
+        merged["schema"] = raw_schema
+    return merged
 
 
-def save_stage_config(cfg: Dict[str, Any]) -> None:
-    STAGE_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = STAGE_CFG_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, STAGE_CFG_FILE)
-    _invalidate_json_cache(STAGE_CFG_FILE)
+def save_stage_config(cfg: Dict[str, Any], cfg_path: Optional[Path] = None) -> None:
+    target = cfg_path or STAGE_CFG_FILE
+    out = dict(cfg)
+    try:
+        cur_schema = int(out.get("schema") or 0)
+    except (TypeError, ValueError):
+        cur_schema = 0
+    if cur_schema < STAGE_CFG_SCHEMA:
+        out["schema"] = STAGE_CFG_SCHEMA
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    _invalidate_json_cache(target)
 
 
 def _snap_scale(scale: float) -> float:
@@ -646,7 +712,12 @@ def monitor_logical_rect(mon: Optional[Dict[str, Any]]) -> Tuple[str, int, int, 
     )
 
 
-def work_area(mons: Optional[List[Dict[str, Any]]] = None, *, include_strip: bool = False) -> Tuple[int, int, int, int]:
+def work_area(
+    mons: Optional[List[Dict[str, Any]]] = None,
+    *,
+    include_strip: bool = False,
+    stage_cfg: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, int, int, int]:
     """Compute exact logical work area on the focused monitor, honoring Waybar + MMO Hotbar + optional Stage Strip."""
     if mons is None:
         mons = _get_cached_monitors()
@@ -670,7 +741,7 @@ def work_area(mons: Optional[List[Dict[str, Any]]] = None, *, include_strip: boo
         ww = max(320, mw - rx0 - rx1)
         wh = max(240, mh - ry0 - ry1)
     if include_strip:
-        cfg = load_stage_config()
+        cfg = stage_cfg if stage_cfg is not None else load_stage_config()
         if not cfg.get("autohide", False):
             sw = int(cfg.get("strip_width") or STRIP_W) + STRIP_MARGIN_L + STRIP_GAP
             if ww > sw + 480:
@@ -7197,14 +7268,20 @@ def _run_daemon() -> int:
         pop_win.set_visible(False)
 
         def _startup_auto_stage() -> None:
+            global _STAGE_CFG_MIGRATED_THIS_BOOT
             time.sleep(0.18)
             try:
                 cleanup_stale_thumbnails(hypr_json(["clients"]) or [])
+                load_stage_config()
+                migrated_autohide = _STAGE_CFG_MIGRATED_THIS_BOOT
+                _STAGE_CFG_MIGRATED_THIS_BOOT = False
                 if maybe_auto_activate_stage():
                     reconcile_orphaned_stage_workspaces()
                     GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                 elif load_layout_mode() == "cascade":
                     reconcile_orphaned_stage_workspaces()
+                    if migrated_autohide:
+                        stage_workspace()
                     GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=40), False)[1])
                 _schedule_active_thumb_capture(delay_s=0.65, force=True)
             except Exception:
@@ -7239,8 +7316,28 @@ def _self_test() -> int:
     mon_uni = [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
     wa_no_strip = work_area(mon_uni, include_strip=False)
     assert wa_no_strip == (8, 40, 1904, 1092), f"bad unified wa: {wa_no_strip}"
-    wa_strip = work_area(mon_uni, include_strip=True)
-    assert wa_strip[0] > wa_no_strip[0] + 200 and wa_strip[2] < wa_no_strip[2] - 200
+    wa_strip_auto = work_area(mon_uni, include_strip=True, stage_cfg={"autohide": True, "strip_width": STRIP_W})
+    assert wa_strip_auto == wa_no_strip, f"autohide strip must preserve full width: {wa_strip_auto}"
+    wa_strip_pin = work_area(mon_uni, include_strip=True, stage_cfg={"autohide": False, "strip_width": STRIP_W})
+    assert wa_strip_pin[0] > wa_no_strip[0] + 200 and wa_strip_pin[2] < wa_no_strip[2] - 200
+
+    # 1b. Rule 9 stage-manager.json schema 1 -> 2 autohide migration & v2 opt-in preservation
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="awnix-stage-selftest-") as _td:
+        _td_p = Path(_td)
+        _desk_uni = _td_p / "desktop.json"
+        _desk_uni.write_text(json.dumps({"top_bar_mode": "single", "layout_mode": "zen"}), encoding="utf-8")
+        _cfg_p = _td_p / "stage-manager.json"
+        fresh = load_stage_config(_cfg_p, desktop_cfg=_desk_uni, home=_td_p)
+        assert fresh["schema"] == STAGE_CFG_SCHEMA and fresh["autohide"] is True
+        _cfg_p.write_text(json.dumps({"autohide": False, "strip_width": 208}), encoding="utf-8")
+        _invalidate_json_cache(_cfg_p)
+        mig = load_stage_config(_cfg_p, desktop_cfg=_desk_uni, home=_td_p)
+        assert mig["schema"] == STAGE_CFG_SCHEMA and mig["autohide"] is True
+        mig["autohide"] = False
+        save_stage_config(mig, cfg_path=_cfg_p)
+        kept = load_stage_config(_cfg_p, desktop_cfg=_desk_uni, home=_td_p)
+        assert kept["schema"] == STAGE_CFG_SCHEMA and kept["autohide"] is False
 
     lx, ly, lw, lh = plan_snap_geometry("left", wa_no_strip)
     rx, ry, rw, rh = plan_snap_geometry("right", wa_no_strip)
