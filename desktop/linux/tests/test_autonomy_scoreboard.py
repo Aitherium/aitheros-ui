@@ -486,3 +486,48 @@ def test_autonomy_scoreboard_empty_home_and_corrupt_policy_fail_closed(tmp_path:
     assert sb["autonomy_policy"]["auto_dispatch_tier0"] is False
     assert sb["autonomy_policy"]["auto_dispatch_tier1"] is False
     assert sb["autonomy_policy"]["default_tier"] == 2
+
+
+def test_dreaming_health_accepts_nothing_new_and_pending_review_statuses(tmp_path: Path):
+    mc = _load_mc("awnix_mc_dream_statuses_test")
+    now_ts = 1_800_000_000.0
+    finished_iso = datetime.fromtimestamp(now_ts - 600.0, tz=timezone.utc).isoformat()
+    dream_dir = tmp_path / ".aither" / "dream"
+    dream_dir.mkdir(parents=True)
+    last_run = dream_dir / "last_run.json"
+
+    for ok_status in ("nothing_new", "pending_review", "proposed", "awaiting_answer", "applied"):
+        last_run.write_text(
+            json.dumps({
+                "run_id": f"dream-{ok_status}",
+                "status": ok_status,
+                "exit_code": 0,
+                "finished": finished_iso,
+                "errors": [],
+            }),
+            encoding="utf-8",
+        )
+        dr = mc._read_dreaming_health(home=tmp_path, now=now_ts)
+        assert dr["healthy"] is True, f"expected healthy=True for status={ok_status!r}, got {dr}"
+
+    for bad_status, bad_rc in (
+        ("error", 1),
+        ("partial", 0),
+        ("card_failed", 1),
+        ("unjudged", 0),
+        ("nothing_new", 1),
+    ):
+        last_run.write_text(
+            json.dumps({
+                "run_id": f"dream-{bad_status}",
+                "status": bad_status,
+                "exit_code": bad_rc,
+                "finished": finished_iso,
+                "errors": [],
+            }),
+            encoding="utf-8",
+        )
+        dr = mc._read_dreaming_health(home=tmp_path, now=now_ts)
+        assert dr["healthy"] is False, (
+            f"expected healthy=False for status={bad_status!r} rc={bad_rc}, got {dr}"
+        )
