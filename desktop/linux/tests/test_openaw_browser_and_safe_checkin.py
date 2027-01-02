@@ -68,7 +68,7 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     cfg_path.write_text(json.dumps({"schema": 2, "default": "chuzz"}), encoding="utf-8")
     assert ob.read_browser_config(cfg_path=cfg_path)["default"] == "chuzz"
 
-    # 4. Pre-loads awcopilot extension when present & lands on https://www.openaw.org/
+    # 4. Pre-loads awcopilot extension, sets --class=aither-openaw, dedicated openaw-profile & chromeless --app=
     ext_dir = tmp_path / ".local" / "share" / "awconnect-awnix"
     ext_dir.mkdir(parents=True)
     (ext_dir / "manifest.json").write_text('{"name":"awcopilot","manifest_version":3}', encoding="utf-8")
@@ -82,16 +82,42 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     )
     assert Path(cmd[0]).name in ob.NORMAL_BROWSER_CLASSES
     assert "--ozone-platform=wayland" in cmd
+    assert "--class=aither-openaw" in cmd
+    assert f"--user-data-dir={tmp_path / '.config' / 'awnix' / 'openaw-profile'}" in cmd
     assert "--profile-directory=Default" in cmd
     assert f"--load-extension={ext_dir}" in cmd
-    assert "https://www.openaw.org/" in cmd
+    assert "--app=https://www.openaw.org/" in cmd
 
-    # 5. Cold main() spawns crash-isolated Chromium (NEVER calls _open_in_aitherbrowser)
+    # Standard --chromium / external URL uses --class=chromium-browser without --app=
+    cmd_chr = ob.build_browser_launch_cmd(
+        ["https://example.com"],
+        exe="chromium-browser",
+        home=tmp_path,
+        env={},
+    )
+    assert "--class=chromium-browser" in cmd_chr
+    assert "https://example.com" in cmd_chr
+    assert not any(a.startswith("--app=") for a in cmd_chr)
+
+    # Environment sanitizer strips inherited Antigravity/Electron vars
+    san = ob._sanitized_spawn_env({
+        "CHROME_DESKTOP": "antigravity.desktop",
+        "CHROME_WRAPPER": "/opt/antigravity/antigravity",
+        "ELECTRON_RUN_AS_NODE": "1",
+        "DESKTOP_STARTUP_ID": "antigravity-123",
+        "WAYLAND_DISPLAY": "wayland-1",
+    })
+    for forbidden in ("CHROME_DESKTOP", "CHROME_WRAPPER", "ELECTRON_RUN_AS_NODE", "DESKTOP_STARTUP_ID"):
+        assert forbidden not in san
+    assert san["WAYLAND_DISPLAY"] == "wayland-1"
+
+    # 5. Cold main() falls back cleanly to chromeless openAW Chromium when Rust awdesk-shell is not ready
     spawned: List[List[str]] = []
     legacy_calls: List[Any] = []
     monkeypatch.setattr(ob, "BROWSER_CFG_PATH", tmp_path / "fresh.json")
     monkeypatch.setattr(ob, "dismiss_active_special_workspace", lambda: None)
     monkeypatch.setattr(ob, "_hypr_json", lambda _c: [])
+    monkeypatch.setattr(ob, "_probe_rust_awdesk_shell_ready", lambda home=None: None)
     monkeypatch.setattr(ob, "_open_in_aitherbrowser", lambda *a, **k: legacy_calls.append((a, k)) or True)
     monkeypatch.setattr(ob, "_spawn", lambda c: spawned.append(c))
 
@@ -99,7 +125,27 @@ def test_open_browser_defaults_to_crash_isolated_openaw_chromium_with_schema_v2_
     assert legacy_calls == []
     assert len(spawned) == 1
     assert Path(spawned[0][0]).name in ob.NORMAL_BROWSER_CLASSES
-    assert "https://www.openaw.org/" in spawned[0]
+    assert "--class=aither-openaw" in spawned[0]
+    assert "--app=https://www.openaw.org/" in spawned[0]
+
+    # 5b. Rust-first: when native awdesk-shell passes ldd probe, launches awdesk-shell directly (unless --chromium)
+    rust_calls: List[Tuple[str, List[str]]] = []
+    monkeypatch.setattr(ob, "_probe_rust_awdesk_shell_ready", lambda home=None: "/home/user/.local/bin/awdesk-shell")
+    monkeypatch.setattr(ob, "_launch_rust_awdesk_shell_browser", lambda rb, us: rust_calls.append((rb, list(us))) or True)
+    assert ob.main(["awnix-open-browser"]) == 0
+    assert rust_calls == [("/home/user/.local/bin/awdesk-shell", [])]
+
+    # Explicit --chromium bypasses Rust awdesk-shell and spawns Chromium with --class=chromium-browser
+    spawned.clear()
+    assert ob.main(["awnix-open-browser", "--chromium", "https://example.com"]) == 0
+    assert len(spawned) == 1 and "--class=chromium-browser" in spawned[0] and "https://example.com" in spawned[0]
+
+    # find_normal_browser_window recalls live aither-openaw window in openaw mode
+    found_ow = ob.find_normal_browser_window(
+        [{"address": "0xow", "class": "aither-openaw", "title": "openAW", "mapped": True, "focusHistoryID": 0}],
+        exe="openaw",
+    )
+    assert found_ow is not None and found_ow["address"] == "0xow"
 
     # 6. --legacy-aitherbrowser is strictly opt-in and reaches _open_in_aitherbrowser
     assert ob.main(["awnix-open-browser", "--legacy-aitherbrowser", "https://aitherium.com"]) == 0

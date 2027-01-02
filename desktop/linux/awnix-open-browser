@@ -42,9 +42,19 @@ try:
 except Exception:
     _awnix_wm = None
 
+try:
+    import awnix_awdesk_shell as _awnix_awdesk_shell
+except Exception:
+    _awnix_awdesk_shell = None
+
 DEFAULT_BROWSER_HOME_URL = "https://www.openaw.org/"
 BROWSER_CONFIG_SCHEMA = 2
 VALID_BROWSER_DEFAULTS = ("openaw", "chromium", "chuzz", "legacy-aitherbrowser")
+OPENAW_APP_CLASS = "aither-openaw"
+CHROMIUM_APP_CLASS = "chromium-browser"
+OPENAW_PROFILE_SUBDIR = ".config/awnix/openaw-profile"
+OPENAW_WINDOW_CLASSES = {OPENAW_APP_CLASS, "chrome-www.openaw.org__-default", "chrome-openaw.org__-default", "awdesk-shell"}
+STRIP_INHERITED_BROWSER_ENV = ("CHROME_DESKTOP", "CHROME_WRAPPER", "ELECTRON_RUN_AS_NODE", "DESKTOP_STARTUP_ID")
 NORMAL_BROWSER_CLASSES = {"chromium-browser", "chromium", "google-chrome"}
 CHUZZ_BROWSER_NAMES = {"chuzz", "chuzz-gui"}
 AITHER_BROWSER_NAMES = {"aitherbrowser", "aither-browser", "awdesk", "desk"}
@@ -52,6 +62,35 @@ LEGACY_AITHER_BROWSER_NAMES = {"legacy-aitherbrowser", "legacy_aitherbrowser", "
 CHROMIUM_ONLY_ARGS = {"--new-window", "--new-tab", "--incognito", "chrome://newtab"}
 BROWSER_CFG_PATH = Path.home() / ".config/awnix/browser.json"
 AWDESK_BRIDGE_URL = os.environ.get("AWDESK_BRIDGE_URL") or f"http://127.0.0.1:{os.environ.get('AWDESK_BRIDGE_PORT', '47931')}"
+
+
+def _is_openaw_url(url: str) -> bool:
+    u = str(url or "").strip().lower()
+    return u.startswith(("https://www.openaw.org", "https://openaw.org", "http://www.openaw.org", "http://openaw.org"))
+
+
+def _probe_rust_awdesk_shell_ready(home: Optional[Path] = None) -> Optional[str]:
+    """Return executable ~/.local/bin/awdesk-shell path when ALL shared libs (incl. webkit2gtk4.1/libxdo) resolve."""
+    if _awnix_awdesk_shell is None:
+        return None
+    try:
+        probe = _awnix_awdesk_shell.probe_rust_awdesk_shell(home=home)
+    except Exception:
+        return None
+    if isinstance(probe, dict) and probe.get("present") and probe.get("executable") and probe.get("deps_ok"):
+        path = str(probe.get("path") or "").strip()
+        if path:
+            return path
+    return None
+
+
+def _sanitized_spawn_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Strip inherited Electron/Antigravity wrapper vars so Chromium never inherits cls='antigravity'."""
+    env = dict(base_env if base_env is not None else _hypr_env())
+    for key in STRIP_INHERITED_BROWSER_ENV:
+        env.pop(key, None)
+    env["AWNIX_BROWSER_REENTRY"] = str(int(env.get("AWNIX_BROWSER_REENTRY") or "0") + 1)
+    return env
 
 
 def read_browser_config(cfg_path: Optional[Path] = None, *, migrate: bool = True) -> Dict[str, Any]:
@@ -173,10 +212,11 @@ def find_normal_browser_window(
     *,
     exe: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Return the most recently focused normal browser window (strictly excluding chrome-* --app= windows)."""
+    """Return the most recently focused normal browser (or openAW app) window."""
     target = Path(exe).name.lower() if exe else ""
-    if target in AITHER_BROWSER_NAMES:
+    if target in LEGACY_AITHER_BROWSER_NAMES:
         return find_aitherbrowser_window(clients)
+    want_openaw = target == "openaw" or target in AITHER_BROWSER_NAMES
     want_chuzz = target in CHUZZ_BROWSER_NAMES
     matches = []
     for c in clients or []:
@@ -188,6 +228,9 @@ def find_normal_browser_window(
         title = str(c.get("title") or "").strip().lower()
         if want_chuzz:
             if cls in CHUZZ_BROWSER_NAMES or (not cls and title.startswith("chuzz")):
+                matches.append(c)
+        elif want_openaw:
+            if cls in OPENAW_WINDOW_CLASSES:
                 matches.append(c)
         elif cls in NORMAL_BROWSER_CLASSES:
             matches.append(c)
@@ -264,7 +307,9 @@ def _browser_bin(env: Optional[Dict[str, str]] = None, cfg_path: Optional[Path] 
         exp_l = explicit.lower()
         if exp_l in LEGACY_AITHER_BROWSER_NAMES:
             return "legacy-aitherbrowser"
-        if exp_l in ("openaw", "chromium") or exp_l in AITHER_BROWSER_NAMES:
+        if exp_l == "openaw" or exp_l in AITHER_BROWSER_NAMES:
+            return "openaw"
+        if exp_l == "chromium":
             return _resolve_chromium_bin()
         if shutil.which(explicit) or Path(explicit).is_file():
             return explicit
@@ -276,7 +321,9 @@ def _browser_bin(env: Optional[Dict[str, str]] = None, cfg_path: Optional[Path] 
         chuzz = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
         if Path(chuzz).is_file():
             return chuzz
-    return _resolve_chromium_bin()
+    if default_eng == "chromium":
+        return _resolve_chromium_bin()
+    return "openaw"
 
 
 def _resolve_awcopilot_ext_dir(
@@ -315,15 +362,21 @@ def build_browser_launch_cmd(
     env: Optional[Dict[str, str]] = None,
     home_url: Optional[str] = None,
 ) -> List[str]:
-    """Build browser launch command (crash-isolated openAW Chromium, Chuzz, or explicit legacy AitherBrowser).
+    """Build browser launch command (crash-isolated openAW Chromium app, Chromium, Chuzz, or explicit legacy AitherBrowser).
 
-    Never spawns bare unconfigured Chromium or triggers the 'Who's using Chromium?' profile picker.
+    - In ``openaw`` mode with no external URL (or an ``openaw.org`` URL) and no ``--incognito``, launches
+      clean borderless Chromium ``--app=<openaw_url>`` with ``--class=aither-openaw`` and dedicated
+      ``--user-data-dir=~/.config/awnix/openaw-profile`` so Wayland/Chromium NEVER merges into
+      Antigravity (``cls='antigravity'``) and never shows the stock grey Chromium toolbar.
+    - In standard Chromium mode (``--chromium``, ``--incognito``, or arbitrary external URLs), passes
+      explicit ``--class=chromium-browser`` so it never inherits a parent app_id.
     """
     bin_name = exe or _browser_bin(env=env)
     args = list(extra_args or [])
     base = Path(bin_name).name.lower()
+    h = home if home is not None else Path.home()
     if base in LEGACY_AITHER_BROWSER_NAMES:
-        awdesk_bin = str((home or Path.home()) / ".local/bin/awdesk")
+        awdesk_bin = str(h / ".local/bin/awdesk")
         if not Path(awdesk_bin).is_file():
             awdesk_bin = shutil.which("awdesk") or "awdesk"
         cmd = [awdesk_bin, "browser"]
@@ -337,16 +390,32 @@ def build_browser_launch_cmd(
             elif a:
                 cmd.append(a)
         return cmd
-    if base in AITHER_BROWSER_NAMES or base == "openaw":
+
+    is_openaw_mode = base == "openaw" or base in AITHER_BROWSER_NAMES
+    if is_openaw_mode:
         bin_name = _resolve_chromium_bin()
         base = Path(bin_name).name.lower()
     if base not in NORMAL_BROWSER_CLASSES:
         filtered = [a for a in args if a not in CHROMIUM_ONLY_ARGS]
         return [bin_name, *filtered]
-    resolved_ext = ext_dir if ext_dir is not None else _resolve_awcopilot_ext_dir(home=home, env=env)
+
+    resolved_ext = ext_dir if ext_dir is not None else _resolve_awcopilot_ext_dir(home=h, env=env)
+    positional_urls = [a for a in args if a and not a.startswith("-")]
+    want_incognito = "--incognito" in args or "--private" in args
+    use_openaw_app = (
+        is_openaw_mode
+        and not want_incognito
+        and (
+            (not positional_urls and _is_openaw_url(home_url or DEFAULT_BROWSER_HOME_URL))
+            or (len(positional_urls) == 1 and _is_openaw_url(positional_urls[0]))
+        )
+    )
+
+    wm_class = OPENAW_APP_CLASS if use_openaw_app else CHROMIUM_APP_CLASS
     cmd = [
         bin_name,
         "--ozone-platform=wayland",
+        f"--class={wm_class}",
         "--disable-features=WaylandLinuxDrmSyncobj,LocalNetworkAccessChecks",
         "--enable-features=UseOzonePlatform,WebUIDarkMode",
         "--force-dark-mode",
@@ -354,12 +423,21 @@ def build_browser_launch_cmd(
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if use_openaw_app:
+        profile_dir = h / OPENAW_PROFILE_SUBDIR
+        cmd.append(f"--user-data-dir={profile_dir}")
     if profile:
         cmd.append(f"--profile-directory={profile}")
     if resolved_ext is not None:
         cmd.append(f"--load-extension={resolved_ext}")
+
+    if use_openaw_app:
+        target_url = positional_urls[0] if positional_urls else (home_url or DEFAULT_BROWSER_HOME_URL)
+        cmd.append(f"--app={target_url}")
+        return cmd
+
     cmd.extend(args)
-    if home_url and not any(a and not a.startswith("-") for a in args):
+    if home_url and not positional_urls:
         cmd.append(home_url)
     return cmd
 
@@ -372,8 +450,7 @@ def _detached_cmd(cmd: List[str]) -> List[str]:
 
 
 def _spawn(cmd: List[str]) -> None:
-    env = _hypr_env()
-    env["AWNIX_BROWSER_REENTRY"] = str(int(env.get("AWNIX_BROWSER_REENTRY") or "0") + 1)
+    env = _sanitized_spawn_env()
     subprocess.Popen(
         _detached_cmd(cmd),
         env=env,
@@ -382,6 +459,26 @@ def _spawn(cmd: List[str]) -> None:
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+
+
+def _launch_rust_awdesk_shell_browser(rust_bin: str, urls: List[str]) -> bool:
+    """Launch native Rust awdesk-shell browser directly when its shared-lib deps resolve cleanly."""
+    # If awdesk-shell bridge is already live on :47931, ask it to open/focus the URL directly
+    try:
+        with urllib.request.urlopen(AWDESK_BRIDGE_URL.rstrip("/") + "/health", timeout=0.6) as resp:
+            if 200 <= resp.status < 300:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and str(data.get("service") or "").lower() == "awdesk-shell":
+                    if urls:
+                        for u in urls:
+                            _awdesk_post("/browser/open", {"url": u}, timeout=1.5)
+                    else:
+                        _awdesk_post("/commands/run", {"id": "browser.open"}, timeout=1.5)
+                    return True
+    except Exception:
+        pass
+    _spawn([rust_bin])
+    return True
 
 
 def _awdesk_post(path: str, body: Dict[str, Any], timeout: float = 2.5) -> bool:
@@ -574,11 +671,19 @@ def _self_test() -> int:
         assert cfg_mig["default"] == "openaw" and cfg_mig["schema"] == BROWSER_CONFIG_SCHEMA
         cmd_def = build_browser_launch_cmd(["--new-window"], exe="openaw", home=Path(td), env={}, home_url=DEFAULT_BROWSER_HOME_URL)
         assert Path(cmd_def[0]).name in NORMAL_BROWSER_CLASSES
-        assert DEFAULT_BROWSER_HOME_URL in cmd_def
+        assert f"--class={OPENAW_APP_CLASS}" in cmd_def
+        assert f"--app={DEFAULT_BROWSER_HOME_URL}" in cmd_def
+        assert any(a.startswith("--user-data-dir=") and OPENAW_PROFILE_SUBDIR in a for a in cmd_def)
+        cmd_chr = build_browser_launch_cmd(["--new-window"], exe="chromium-browser", home=Path(td), env={})
+        assert f"--class={CHROMIUM_APP_CLASS}" in cmd_chr
+        san_env = _sanitized_spawn_env({"CHROME_DESKTOP": "antigravity.desktop", "CHROME_WRAPPER": "/opt/ag", "ELECTRON_RUN_AS_NODE": "1", "DESKTOP_STARTUP_ID": "ag-1", "WAYLAND_DISPLAY": "wayland-1"})
+        for k in STRIP_INHERITED_BROWSER_ENV:
+            assert k not in san_env
+        assert san_env["WAYLAND_DISPLAY"] == "wayland-1"
         cmd_leg = build_browser_launch_cmd(["https://aitherium.com"], exe="legacy-aitherbrowser", home=Path(td), env={})
         assert cmd_leg[1:3] == ["browser", "https://aitherium.com"]
 
-    print("awnix-open-browser --self-test: PASS (crash-isolated openAW Chromium default, schema v2 migration, awnix_wm guard verified)")
+    print("awnix-open-browser --self-test: PASS (Rust-first awdesk-shell probe, chromeless openAW Chromium --class=aither-openaw, sanitized env verified)")
     return 0
 
 
@@ -595,10 +700,12 @@ def main(argv: List[str]) -> int:
             pass
         chuzz = shutil.which("chuzz-gui") or (str(Path.home() / ".local/bin/chuzz-gui") if (Path.home() / ".local/bin/chuzz-gui").is_file() else "")
         ext_dir = _resolve_awcopilot_ext_dir()
+        rust_bin = _probe_rust_awdesk_shell_ready()
         print(
             json.dumps(
                 {
                     **cfg,
+                    "rust_awdesk_shell": rust_bin or "",
                     "chromium_bin": _resolve_chromium_bin(),
                     "awcopilot_ext": str(ext_dir) if ext_dir else "",
                     "chuzz_bin": chuzz,
@@ -626,12 +733,16 @@ def main(argv: List[str]) -> int:
     home_url = str(cfg.get("home_url") or DEFAULT_BROWSER_HOME_URL).strip() or DEFAULT_BROWSER_HOME_URL
 
     forced_exe: Optional[str] = None
+    explicit_chromium = False
     if "--legacy-aitherbrowser" in argv:
         forced_exe = "legacy-aitherbrowser"
     elif "--chuzz" in argv:
         forced_exe = shutil.which("chuzz-gui") or str(Path.home() / ".local/bin/chuzz-gui")
-    elif "--openaw" in argv or "--chromium" in argv or "--aitherbrowser" in argv:
+    elif "--chromium" in argv:
         forced_exe = _resolve_chromium_bin()
+        explicit_chromium = True
+    elif "--openaw" in argv or "--aitherbrowser" in argv:
+        forced_exe = "openaw"
 
     exe = forced_exe or _browser_bin()
     urls = [a for a in argv[1:] if a and not a.startswith("-")]
@@ -670,8 +781,20 @@ def main(argv: List[str]) -> int:
                     pass
             sys.stderr.write("awnix-open-browser: legacy AitherBrowser inside AitherDesk (:47931) unavailable\n")
             return 1
-        # Fallback if legacy default is configured but awdesk bridge is absent: crash-isolated Chromium
-        exe = _resolve_chromium_bin()
+        # Fallback if legacy default is configured but awdesk bridge is absent: openAW Chromium
+        exe = "openaw"
+
+    # Rust-first when native awdesk-shell binary + all shared libs (webkit2gtk4.1 / libxdo) are ready
+    if (
+        exe == "openaw"
+        and not explicit_chromium
+        and not want_incognito
+    ):
+        rust_bin = _probe_rust_awdesk_shell_ready()
+        if rust_bin:
+            dismiss_active_special_workspace()
+            if _launch_rust_awdesk_shell_browser(rust_bin, urls):
+                return 0
 
     if want_new_window:
         dismiss_active_special_workspace()
