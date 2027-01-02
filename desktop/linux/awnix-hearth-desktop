@@ -178,8 +178,10 @@ def _inject_win_controls(html_doc: str) -> str:
             ".hearth-win-controls:hover,.hearth-win-controls:focus-within{opacity:1}"
             '[data-hearth-native="1"] .hearth-win-controls{display:none!important}\n'
         )
-        if "</head>" in out:
-            out = out.replace("</head>", f"<style>{extra_css}</style></head>", 1)
+        head_limit = out.lower().find("<body")
+        head_idx = out.rfind("</head>", 0, head_limit if head_limit >= 0 else len(out))
+        if head_idx >= 0:
+            out = out[:head_idx] + f"<style>{extra_css}</style>" + out[head_idx:]
     tail = ""
     if 'id="btn-win-close"' not in out:
         tail += f'<div class="hearth-win-controls">{controls}</div>'
@@ -188,8 +190,9 @@ def _inject_win_controls(html_doc: str) -> str:
     if js and "__awnixWinControlsInit" not in out:
         tail += f"<script>{js}</script>"
     if tail:
-        if "</body>" in out:
-            out = out.replace("</body>", f"{tail}</body>", 1)
+        body_idx = out.rfind("</body>")
+        if body_idx >= 0:
+            out = out[:body_idx] + tail + out[body_idx:]
         else:
             out += tail
     return out
@@ -523,7 +526,8 @@ _WEBAPP_CSP = (
     "style-src 'unsafe-inline'; "
     "script-src 'unsafe-inline'; "
     "img-src data: blob:; "
-    "font-src data:;"
+    "font-src data:; "
+    "form-action 'none';"
 )
 
 
@@ -6989,7 +6993,7 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
     kind = str(data.get("kind") or card.get("kind") or "checklist").lower()
     safe_card_json = json.dumps(card, default=str).replace("</", "<\\/")
     safe_data_json = json.dumps(data, default=str).replace("</", "<\\/")
-    safe_csp = html.escape(_WEBAPP_CSP, quote=True)
+    safe_csp_js = json.dumps(_WEBAPP_CSP).replace("</", "<\\/")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -7165,7 +7169,7 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
     "use strict";
     const CARD = {safe_card_json};
     let DATA = {safe_data_json};
-    const CSP = "{safe_csp}";
+    const CSP = {safe_csp_js};
     const bodyEl = document.getElementById("sa-body");
     const badgeEl = document.getElementById("sa-badge");
     const statusEl = document.getElementById("sa-status");
@@ -7239,13 +7243,19 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
     }}
 
     function buildSrcdoc(rawHtml, appState, cardId) {{
-      let doc = String(rawHtml || "").trim() || "<!DOCTYPE html><html><head></head><body></body></html>";
+      const closeHead = "<" + "/head>";
+      const closeBody = "<" + "/body>";
+      const closeHtml = "<" + "/html>";
+      const closeScript = "<" + "/script>";
+      let doc = String(rawHtml || "").trim() || ("<!DOCTYPE html><html><head>" + closeHead + "<body>" + closeBody + closeHtml);
       const safeState = JSON.stringify(appState && typeof appState === "object" ? appState : {{}}).replace(/<\\//g, "<\\\\/");
       const safeId = JSON.stringify(String(cardId || "")).replace(/<\\//g, "<\\\\/");
-      const inj = `<meta http-equiv="Content-Security-Policy" content="${{CSP}}" /><script>(function(){{var _s=${{safeState}};var _cid=${{safeId}};window.hearthState={{load:function(){{return JSON.parse(JSON.stringify(_s));}},save:function(o){{_s=(o&&typeof o==='object')?JSON.parse(JSON.stringify(o)):{{}};try{{window.parent.postMessage({{type:'hearth:webapp:save',cardId:_cid,state:_s}},'*');}}catch(_){{}}return _s;}}}};}})();<\\/script>`;
+      const inj = '<meta http-equiv="Content-Security-Policy" content="' + CSP.replace(/"/g, "&quot;") + '" />'
+        + "<script>(function(){{var _s=" + safeState + ";var _cid=" + safeId
+        + ";window.hearthState={{load:function(){{return JSON.parse(JSON.stringify(_s));}},save:function(o){{_s=(o&&typeof o==='object')?JSON.parse(JSON.stringify(o)):{{}};try{{window.parent.postMessage({{type:'hearth:webapp:save',cardId:_cid,state:_s}},'*');}}catch(_){{}}return _s;}}}};}})();" + closeScript;
       if (/<head[^>]*>/i.test(doc)) return doc.replace(/<head[^>]*>/i, (m) => m + "\\n" + inj);
-      if (/<html[^>]*>/i.test(doc)) return doc.replace(/<html[^>]*>/i, (m) => m + "<head>" + inj + "</head>");
-      return `<!DOCTYPE html><html><head>${{inj}}</head><body>${{doc}}</body></html>`;
+      if (/<html[^>]*>/i.test(doc)) return doc.replace(/<html[^>]*>/i, (m) => m + "<head>" + inj + closeHead);
+      return "<!DOCTYPE html><html><head>" + inj + closeHead + "<body>" + doc + closeBody + closeHtml;
     }}
 
     window.addEventListener("message", (ev) => {{
@@ -7297,7 +7307,7 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
       if (k === "webapp") {{
         const iframe = document.createElement("iframe");
         iframe.className = "hearth-webapp-frame";
-        iframe.setAttribute("sandbox", "allow-scripts");
+        iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads");
         iframe.srcdoc = buildSrcdoc(DATA.html || "", DATA.app_state || {{}}, CARD.id);
         bodyEl.appendChild(iframe);
         activeIframe = iframe;
@@ -7359,8 +7369,8 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
             b.onclick = () => {{ DATA.active_id = n.id; drawNotes(); }};
             listEl.appendChild(b);
           }});
-          titleInp.value = cur.title || "";
-          ta.value = cur.body || "";
+          if (document.activeElement !== titleInp) titleInp.value = cur.title || "";
+          if (document.activeElement !== ta) ta.value = cur.body || "";
           ta.hidden = preview;
           prevEl.hidden = !preview;
           if (preview) prevEl.innerHTML = renderMarkdown(cur.body || "");
@@ -7402,7 +7412,15 @@ def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> st
           drawNotes();
           titleInp.focus();
         }};
-        titleInp.oninput = () => {{ const c = curNote(); c.title = titleInp.value; c.updated_at = "Edited now"; persist(); drawNotes(); }};
+        titleInp.oninput = () => {{
+          const c = curNote();
+          c.title = titleInp.value;
+          c.updated_at = "Edited now";
+          updEl.textContent = c.updated_at;
+          const sbActive = listEl.querySelector(".notes-sb-item.active .notes-sb-title");
+          if (sbActive) sbActive.textContent = `${{c.pinned ? "📌 " : ""}}${{c.title || "Untitled"}}`;
+          persist();
+        }};
         ta.oninput = () => {{ const c = curNote(); c.body = ta.value; c.updated_at = "Edited now"; persist(); const words = ta.value.trim() ? ta.value.trim().split(/\\s+/).length : 0; statsEl.textContent = `${{words}} words · ${{ta.value.length}} chars`; }};
         pinBtn.onclick = () => {{ const c = curNote(); c.pinned = !c.pinned; persist(); drawNotes(); }};
         modeBtn.onclick = () => {{ preview = !preview; drawNotes(); }};

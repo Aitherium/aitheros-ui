@@ -291,3 +291,70 @@ def test_legacy_shallow_stub_note_auto_upgrades_without_touching_user_cards(tmp_
     preserved = hd.load_space_data(user_card, spaces_dir)
     assert preserved["kind"] == "checklist"
     assert preserved["items"][0]["text"] == "Buy organic strawberries before 5pm"
+
+
+def test_standalone_app_injected_scripts_syntax_csp_sandbox_and_caret_safety(tmp_path: Path) -> None:
+    """Regression test for #619: valid JS after _inject_win_controls, clean CSP, safe sandbox flags, and non-jumping Notes title."""
+    import html.parser
+    import shutil
+    import subprocess
+
+    hd = _load_hearth_mod("awnix_hearth_desktop_standalone_qa")
+    hearth_js = (HEARTH_WEB_DIR / "hearth.js").read_text(encoding="utf-8")
+
+    # Both hearth.js and awnix-hearth-desktop allow form onsubmit + local downloads inside strict no-same-origin sandbox
+    assert 'setAttribute("sandbox", "allow-scripts allow-forms allow-downloads")' in hearth_js
+    assert "allow-same-origin" not in hearth_js.split("renderWebAppWidget", 1)[1][:900]
+    assert "form-action 'none'" in hearth_js
+    assert "form-action 'none'" in hd._WEBAPP_CSP
+
+    card = hd.infer_card_from_prompt("Note")
+    data = hd.default_space_data(card)
+    served = hd._inject_win_controls(hd.render_standalone_app_html(card, data))
+
+    # Zero HTML-entity mangling inside JS CSP constant
+    assert "&#x27;" not in served
+    assert "default-src 'none'" in served
+    assert "form-action 'none'" in served
+    assert 'setAttribute("sandbox", "allow-scripts allow-forms allow-downloads")' in served
+    assert "if (document.activeElement !== titleInp)" in served
+    assert "renderMarkdown(cur.body" in served
+
+    # Every <script> block in _inject_win_controls(render_standalone_app_html(...)) parses cleanly with node --check
+    class _ScriptCollector(html.parser.HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._in_script = False
+            self._buf: List[str] = []
+            self.scripts: List[str] = []
+
+        def handle_starttag(self, tag: str, attrs: Any) -> None:
+            if tag.lower() == "script":
+                self._in_script = True
+                self._buf = []
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag.lower() == "script" and self._in_script:
+                self._in_script = False
+                self.scripts.append("".join(self._buf))
+
+        def handle_data(self, chunk: str) -> None:
+            if self._in_script:
+                self._buf.append(chunk)
+
+    parser = _ScriptCollector()
+    parser.feed(served)
+    assert len(parser.scripts) >= 1, "expected standalone app <script> block"
+    # Win controls must NEVER be injected inside the standalone <script> block
+    assert "hearth-win-controls" not in parser.scripts[0]
+    assert served.count("</body>") == 1
+    assert served.count("</head>") == 1
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, script_src in enumerate(parser.scripts):
+            js_file = tmp_path / f"standalone_script_{idx}.js"
+            js_file.write_text(script_src, encoding="utf-8")
+            proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, timeout=10)
+            assert proc.returncode == 0, f"Script #{idx} syntax error:\n{proc.stderr}"
+

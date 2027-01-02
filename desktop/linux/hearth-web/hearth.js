@@ -1329,7 +1329,7 @@
   }
 
   // --- Interactive Card Widget Renderers ---
-  const WEBAPP_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;";
+  const WEBAPP_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none';";
   const activeTimerIntervals = new Map();
   const activeWebAppFrames = new Map();
 
@@ -1529,7 +1529,7 @@
     badgeEl.hidden = false;
     const iframe = document.createElement("iframe");
     iframe.className = "hearth-webapp-frame";
-    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads");
     iframe.setAttribute("title", card.title || "Interactive App");
     iframe.srcdoc = buildSandboxedWebAppSrcdoc(data.html || "", data.app_state || {}, card.id);
     activeWebAppFrames.set(card.id, iframe);
