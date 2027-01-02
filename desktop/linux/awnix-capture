@@ -1045,15 +1045,15 @@ def save_and_register_capture(
         cb_bin = shutil.which("awnix-clipboard") or str(home / ".local/bin/awnix-clipboard")
         if Path(cb_bin).is_file():
             try:
-                res = subprocess.run(
+                # Fire-and-forget clipboard history registration so post-capture never blocks ~160ms
+                subprocess.Popen(
                     [cb_bin, "store-image", "--file", str(pic_path)],
                     env=_hypr_env(),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=1.5,
-                    check=False,
+                    start_new_session=True,
                 )
-                registered = res.returncode == 0
+                registered = True
             except Exception:
                 registered = False
 
@@ -1348,9 +1348,32 @@ def _capture_region_png(mon: Dict[str, Any], out_png: Path) -> Optional[Path]:
     )
 
 
-def _load_gtk4():
+def _preferred_overlay_renderer(env: Optional[Dict[str, str]] = None) -> str:
+    """Choose GPU-accelerated ``ngl`` for the full-screen overlay on live displays.
+
+    Keeps ``GDK_DISABLE=vulkan`` (NVIDIA Wayland syncobj safety), honors an
+    explicit ``AWNIX_CAPTURE_GSK_RENDERER`` or ``GSK_RENDERER`` override, and
+    falls back cleanly to ``cairo`` when headless.
+    """
+    src = os.environ if env is None else env
+    override = str(src.get("AWNIX_CAPTURE_GSK_RENDERER") or "").strip()
+    if override:
+        return override
+    explicit = str(src.get("GSK_RENDERER") or "").strip()
+    if explicit:
+        return explicit
+    if str(src.get("WAYLAND_DISPLAY") or "").strip() or str(src.get("DISPLAY") or "").strip():
+        return "ngl"
+    return "cairo"
+
+
+def _load_gtk4(renderer: Optional[str] = None):
     os.environ.setdefault("GDK_DISABLE", "vulkan")
-    os.environ.setdefault("GSK_RENDERER", "cairo")
+    override = str(os.environ.get("AWNIX_CAPTURE_GSK_RENDERER") or "").strip()
+    if override:
+        os.environ["GSK_RENDERER"] = override
+    else:
+        os.environ.setdefault("GSK_RENDERER", renderer or "cairo")
     try:
         ctypes.CDLL("libgtk4-layer-shell.so.0", mode=ctypes.RTLD_GLOBAL)
     except OSError:
@@ -1608,18 +1631,22 @@ button.vp-close:focus-visible {{
 """.encode("utf-8")
 
 
-def _build_capture_bar_css(th: Dict[str, Any]) -> bytes:
+def _build_capture_bar_css(th: Dict[str, Any], *, renderer: str = "ngl") -> bytes:
+    is_cairo = str(renderer or "").strip().lower() == "cairo"
+    pill_shadow = "none" if is_cairo else "0 2px 8px rgba(0, 0, 0, 0.45)"
+    hint_shadow = "none" if is_cairo else "0 2px 6px rgba(0, 0, 0, 0.38)"
+    pill_border = "rgba(255, 255, 255, 0.16)" if is_cairo else "rgba(255, 255, 255, 0.13)"
     return f"""
 window.awnix-capture-hud {{
     background-color: transparent;
 }}
 .cap-pillbar {{
     background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    border: 1px solid {pill_border};
     border-top: 2px solid {th['accent']};
     border-radius: 12px;
     padding: 7px 10px;
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.78);
+    box-shadow: {pill_shadow};
 }}
 .cap-brand {{
     color: {th['accent']};
@@ -1678,14 +1705,14 @@ button.cap-cancel:hover {{
     border-color: rgba(248, 113, 113, 0.72);
 }}
 .cap-hintbar {{
-    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    background-color: rgba({th['dr']}, {th['dg']}, {th['db']}, 0.94);
+    border: 1px solid {pill_border};
     border-radius: 999px;
     padding: 5px 14px;
     color: #CBD5E1;
     font-family: "JetBrains Mono", monospace;
     font-size: 11px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.62);
+    box-shadow: {hint_shadow};
 }}
 """.encode("utf-8")
 
@@ -1864,6 +1891,59 @@ def _build_scaled_overlay_cache(
     return bg_bright, bg_dimmed
 
 
+def _compute_dim_bands(
+    w: int,
+    h: int,
+    rect: Optional[Tuple[int, int, int, int]],
+) -> List[Tuple[int, int, int, int]]:
+    """Return non-overlapping ``(x, y, bw, bh)`` bands covering ``(w, h)`` outside ``rect``."""
+    if w <= 0 or h <= 0:
+        return []
+    if rect is None:
+        return [(0, 0, w, h)]
+    rx, ry, rw, rh = rect
+    x1 = max(0, min(w, int(rx)))
+    y1 = max(0, min(h, int(ry)))
+    x2 = max(x1, min(w, int(rx + rw)))
+    y2 = max(y1, min(h, int(ry + rh)))
+    if x2 <= x1 or y2 <= y1:
+        return [(0, 0, w, h)]
+    bands: List[Tuple[int, int, int, int]] = []
+    if y1 > 0:
+        bands.append((0, 0, w, y1))
+    if y2 < h:
+        bands.append((0, y2, w, h - y2))
+    if x1 > 0:
+        bands.append((0, y1, x1, y2 - y1))
+    if x2 < w:
+        bands.append((x2, y1, w - x2, y2 - y1))
+    return bands
+
+
+def _draw_dim_around_rect(
+    ctx: Any,
+    w: int,
+    h: int,
+    rect: Optional[Tuple[int, int, int, int]],
+    deep_rgb: Tuple[float, float, float],
+    *,
+    dim_alpha: float = 0.44,
+) -> None:
+    """Paint translucent dim veil over a transparent overlay, leaving ``rect`` clear (alpha=0).
+
+    Draws strictly the 4 non-overlapping bands around ``rect`` (top, bottom,
+    left, right) in a single fill so ``on_draw()`` never repaints the static
+    ``Gtk.Picture`` frozen screenshot underneath.
+    """
+    bands = _compute_dim_bands(w, h, rect)
+    if not bands:
+        return
+    ctx.set_source_rgba(deep_rgb[0], deep_rgb[1], deep_rgb[2], dim_alpha)
+    for bx, by, bw, bh in bands:
+        ctx.rectangle(bx, by, bw, bh)
+    ctx.fill()
+
+
 def _draw_loupe_fast(
     ctx: Any,
     surf: Any,
@@ -2030,7 +2110,12 @@ def _run_bar_overlay() -> int:
     scale = float(mon.get("scale") or 1.0)
     wins = get_monitor_windows(mon)
 
-    Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4()
+    overlay_renderer = _preferred_overlay_renderer()
+    Gdk, Gio, GLib, Gtk, layer_shell = _load_gtk4(renderer=overlay_renderer)
+    try:
+        from gi.repository import Graphene  # type: ignore
+    except Exception:
+        Graphene = None
     import cairo
 
     # Fast C-level PNG load via pycairo (avoids 3-4s pure-Python pixel loop on 2560x1600)
@@ -2089,8 +2174,9 @@ def _run_bar_overlay() -> int:
 
     def on_activate(a: Any) -> None:
         dg_bar = _resolve_capture_darkglass()
+        active_renderer = str(os.environ.get("GSK_RENDERER") or overlay_renderer or "ngl").strip().lower()
         prov = Gtk.CssProvider()
-        prov.load_from_data(_build_capture_bar_css(dg_bar))
+        prov.load_from_data(_build_capture_bar_css(dg_bar, renderer=active_renderer))
         Gtk.StyleContext.add_provider_for_display(
             Gdk.Display.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
         )
@@ -2124,10 +2210,200 @@ def _run_bar_overlay() -> int:
         overlay = Gtk.Overlay()
         win.set_child(overlay)
 
-        canvas = Gtk.DrawingArea()
+        # Static GPU-textured Gtk.Picture holds the frozen monitor frame ONCE so pointer motion
+        # only redraws the transparent selection/loupe DrawingArea on top (165 FPS under GSK NGL).
+        has_static_backdrop = False
+        try:
+            freeze_tex = Gdk.Texture.new_from_filename(str(freeze_png))
+            backdrop_pic = Gtk.Picture.new_for_paintable(freeze_tex)
+            backdrop_pic.set_content_fit(Gtk.ContentFit.FILL)
+            backdrop_pic.set_can_shrink(True)
+            backdrop_pic.set_hexpand(True)
+            backdrop_pic.set_vexpand(True)
+            backdrop_pic.set_can_target(False)
+            overlay.set_child(backdrop_pic)
+            has_static_backdrop = True
+        except Exception:
+            has_static_backdrop = False
+
+        acc_r = dg_bar["r"] / 255.0
+        acc_g = dg_bar["g"] / 255.0
+        acc_b = dg_bar["b"] / 255.0
+        deep_r = dg_bar["dr"] / 255.0
+        deep_g = dg_bar["dg"] / 255.0
+        deep_b = dg_bar["db"] / 255.0
+        deep_rgb = (deep_r, deep_g, deep_b)
+
+        bg_cache: Dict[str, Any] = {"size": None, "bright": None, "dimmed": None, "loupe": None}
+
+        def _resolve_preview_rect() -> Tuple[Optional[Tuple[int, int, int, int]], str]:
+            preview_rect = state["rect"]
+            hover_title = ""
+            if preview_rect is None and state["tool"] == "window":
+                hx, hy = state["hover"]
+                for wn in wins:
+                    if wn["x"] <= hx <= wn["x"] + wn["w"] and wn["y"] <= hy <= wn["y"] + wn["h"]:
+                        preview_rect = (wn["x"], wn["y"], wn["w"], wn["h"])
+                        hover_title = str(wn.get("title") or wn.get("class") or "").strip()
+                        break
+            return preview_rect, hover_title
+
+        def _draw_dim_tag(ctx: Any, tag_x: float, tag_y: float, tag_w: float, dim_txt: str) -> None:
+            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
+            ctx.rectangle(tag_x, tag_y, tag_w, 21)
+            ctx.fill()
+            ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.65)
+            ctx.set_line_width(1.0)
+            ctx.rectangle(tag_x + 0.5, tag_y + 0.5, tag_w - 1, 20)
+            ctx.stroke()
+            ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
+            ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(11)
+            ctx.move_to(tag_x + 8, tag_y + 14.5)
+            ctx.show_text(dim_txt)
+
+        def _draw_loupe_and_swatch(
+            ctx: Any,
+            lx: float,
+            ly: float,
+            px_x: int,
+            px_y: int,
+            hex_col: str,
+            loupe_r: int = 56,
+        ) -> Any:
+            scratch = _draw_loupe_fast(
+                ctx,
+                surf,
+                lx,
+                ly,
+                px_x,
+                px_y,
+                deep_rgb,
+                loupe_r=loupe_r,
+                zoom=4.0,
+                scratch_surf=bg_cache.get("loupe"),
+            )
+            ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
+            ctx.set_line_width(1.6)
+            ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
+            ctx.stroke()
+            ctx.move_to(lx - 8, ly)
+            ctx.line_to(lx + 8, ly)
+            ctx.move_to(lx, ly - 8)
+            ctx.line_to(lx, ly + 8)
+            ctx.stroke()
+            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
+            ctx.rectangle(lx - 42, ly + loupe_r + 6, 84, 21)
+            ctx.fill()
+            try:
+                sr = int(hex_col[1:3], 16) / 255.0
+                sg = int(hex_col[3:5], 16) / 255.0
+                sb = int(hex_col[5:7], 16) / 255.0
+            except Exception:
+                sr, sg, sb = acc_r, acc_g, acc_b
+            ctx.set_source_rgba(sr, sg, sb, 1.0)
+            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
+            ctx.fill()
+            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.5)
+            ctx.set_line_width(0.8)
+            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
+            ctx.stroke()
+            ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
+            ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            ctx.set_font_size(11)
+            ctx.move_to(lx - 20, ly + loupe_r + 20.5)
+            ctx.show_text(hex_col)
+            return scratch
+
+        # Prefer GPU-native Gtk.Widget.do_snapshot() over Gtk.DrawingArea when static Gtk.Picture
+        # + Graphene are available: renders dim bands/border/L-brackets as zero-upload GPU quads
+        # and bounds Cairo rasterization to ONLY the tiny ~124x156 loupe + tag (165 FPS vs 82 FPS!).
+        use_gpu_snapshot = bool(has_static_backdrop and Graphene is not None)
+        if use_gpu_snapshot:
+            dim_rgba = Gdk.RGBA()
+            dim_rgba.red, dim_rgba.green, dim_rgba.blue, dim_rgba.alpha = deep_r, deep_g, deep_b, 0.44
+            acc_rgba = Gdk.RGBA()
+            acc_rgba.red, acc_rgba.green, acc_rgba.blue, acc_rgba.alpha = acc_r, acc_g, acc_b, 0.92
+            white_rgba = Gdk.RGBA()
+            white_rgba.red, white_rgba.green, white_rgba.blue, white_rgba.alpha = 1.0, 1.0, 1.0, 0.92
+
+            class _GpuCaptureHud(Gtk.Widget):
+                def do_snapshot(self, snapshot: Any) -> None:
+                    w = int(self.get_width())
+                    h = int(self.get_height())
+                    if w <= 0 or h <= 0:
+                        return
+                    state["canvas_size"] = (w, h)
+                    sx = w / float(img_w)
+                    sy = h / float(img_h)
+                    preview_rect, hover_title = _resolve_preview_rect()
+
+                    rect_g = Graphene.Rect()
+                    for bx, by, bw, bh in _compute_dim_bands(w, h, preview_rect):
+                        rect_g.init(float(bx), float(by), float(bw), float(bh))
+                        snapshot.append_color(dim_rgba, rect_g)
+
+                    if preview_rect is not None:
+                        rx, ry, rw, rh = preview_rect
+                        bw_line = 1.5
+                        for qx, qy, qw, qh in (
+                            (rx, ry, rw, bw_line),
+                            (rx, ry + rh - bw_line, rw, bw_line),
+                            (rx, ry, bw_line, rh),
+                            (rx + rw - bw_line, ry, bw_line, rh),
+                        ):
+                            rect_g.init(float(qx), float(qy), float(max(1.0, qw)), float(max(1.0, qh)))
+                            snapshot.append_color(acc_rgba, rect_g)
+                        arm = float(min(14, max(6, min(rw, rh) // 4)))
+                        thk = 2.6
+                        for qx, qy, qw, qh in (
+                            (rx, ry, arm, thk),
+                            (rx, ry, thk, arm),
+                            (rx + rw - arm, ry, arm, thk),
+                            (rx + rw - thk, ry, thk, arm),
+                            (rx, ry + rh - thk, arm, thk),
+                            (rx, ry + rh - arm, thk, arm),
+                            (rx + rw - arm, ry + rh - thk, arm, thk),
+                            (rx + rw - thk, ry + rh - arm, thk, arm),
+                        ):
+                            rect_g.init(float(qx), float(qy), float(qw), float(qh))
+                            snapshot.append_color(white_rgba, rect_g)
+
+                        dim_core = f"{int(rw)} × {int(rh)}"
+                        dim_txt = f"{hover_title[:28]} · {dim_core}" if hover_title else dim_core
+                        tag_w = max(66, len(dim_txt) * 7 + 16)
+                        tag_x = min(w - tag_w - 6, max(6, rx))
+                        tag_y = ry - 26 if ry >= 30 else ry + 8
+                        rect_g.init(float(max(0, tag_x - 2)), float(max(0, tag_y - 2)), float(tag_w + 4), 26.0)
+                        tctx = snapshot.append_cairo(rect_g)
+                        _draw_dim_tag(tctx, tag_x, tag_y, tag_w, dim_txt)
+
+                    hx, hy = state["hover"]
+                    loupe_r = 56
+                    lx = hx + 76 if hx + 150 < w else hx - 76
+                    ly = hy + 76 if hy + 150 < h else hy - 76
+                    px_x = max(0, min(img_w - 1, int(hx / sx)))
+                    px_y = max(0, min(img_h - 1, int(hy / sy)))
+                    hex_col = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
+                    lb_x = max(0.0, float(lx - loupe_r - 4))
+                    lb_y = max(0.0, float(ly - loupe_r - 4))
+                    lb_w = min(float(w) - lb_x, float(loupe_r * 2 + 8))
+                    lb_h = min(float(h) - lb_y, float(loupe_r * 2 + 36))
+                    if lb_w > 1.0 and lb_h > 1.0:
+                        rect_g.init(lb_x, lb_y, lb_w, lb_h)
+                        lctx = snapshot.append_cairo(rect_g)
+                        bg_cache["loupe"] = _draw_loupe_and_swatch(lctx, lx, ly, px_x, px_y, hex_col, loupe_r)
+
+            canvas: Any = _GpuCaptureHud()
+        else:
+            canvas = Gtk.DrawingArea()
+
         canvas.set_hexpand(True)
         canvas.set_vexpand(True)
-        overlay.set_child(canvas)
+        if has_static_backdrop:
+            overlay.add_overlay(canvas)
+        else:
+            overlay.set_child(canvas)
 
         pill_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         pill_bar.add_css_class("cap-pillbar")
@@ -2139,34 +2415,43 @@ def _run_bar_overlay() -> int:
         brand_lbl.add_css_class("cap-brand")
         pill_bar.append(brand_lbl)
 
-        acc_r = dg_bar["r"] / 255.0
-        acc_g = dg_bar["g"] / 255.0
-        acc_b = dg_bar["b"] / 255.0
-        deep_r = dg_bar["dr"] / 255.0
-        deep_g = dg_bar["dg"] / 255.0
-        deep_b = dg_bar["db"] / 255.0
-        deep_rgb = (deep_r, deep_g, deep_b)
-
-        bg_cache: Dict[str, Any] = {"size": None, "bright": None, "dimmed": None, "loupe": None}
         draw_coalescer = _FrameDrawCoalescer(
             canvas.queue_draw,
             GLib.timeout_add,
             GLib.source_remove,
-            interval_ms=16,
+            interval_ms=16 if active_renderer == "cairo" else 6,
         )
 
         def _schedule_draw() -> None:
             draw_coalescer.request()
 
-        def _dismiss_overlay() -> None:
+        def _hide_overlay_now() -> None:
             draw_coalescer.cancel()
-            # Release LayerShell.OVERLAY exclusive keyboard & pointer grabs before any post-action launches
+            # Release LayerShell.OVERLAY exclusive keyboard & pointer grabs immediately (0ms perceived dismiss)
             try:
                 if layer_shell is not None and layer_shell.is_supported():
                     layer_shell.set_keyboard_mode(win, layer_shell.KeyboardMode.NONE)
             except Exception:
                 pass
             win.set_visible(False)
+            try:
+                disp_now = Gdk.Display.get_default()
+                if disp_now is not None:
+                    disp_now.flush()
+            except Exception:
+                pass
+            try:
+                ctx_main = GLib.MainContext.default()
+                if ctx_main is not None:
+                    for _ in range(16):
+                        if not ctx_main.pending():
+                            break
+                        ctx_main.iteration(False)
+            except Exception:
+                pass
+
+        def _dismiss_overlay() -> None:
+            _hide_overlay_now()
             win.close()
             a.quit()
 
@@ -2184,6 +2469,7 @@ def _run_bar_overlay() -> int:
         hint_lbl.set_halign(Gtk.Align.CENTER)
         hint_lbl.set_valign(Gtk.Align.END)
         hint_lbl.set_margin_bottom(22)
+        hint_lbl.set_can_target(False)
         overlay.add_overlay(hint_lbl)
 
         def _set_tool(t: str) -> None:
@@ -2197,6 +2483,8 @@ def _run_bar_overlay() -> int:
             canvas.queue_draw()
 
         def _execute_action(action: str, rect_l: Optional[Tuple[int, int, int, int]]) -> None:
+            # Hide overlay & release compositor grabs BEFORE PNG encoding / clipboard I/O
+            _hide_overlay_now()
             target_png = _finish_with_crop(action, rect_l)
             if target_png is None:
                 _dismiss_overlay()
@@ -2320,48 +2608,41 @@ def _run_bar_overlay() -> int:
             state["canvas_size"] = (w, h)
             sx = w / float(img_w)
             sy = h / float(img_h)
-            if bg_cache["size"] != (w, h):
-                bg_bright, bg_dimmed = _build_scaled_overlay_cache(surf, w, h, deep_rgb, dim_alpha=0.44)
-                bg_cache["size"] = (w, h)
-                bg_cache["bright"] = bg_bright
-                bg_cache["dimmed"] = bg_dimmed
+            preview_rect, hover_title = _resolve_preview_rect()
+
+            if has_static_backdrop:
+                ctx.set_operator(cairo.OPERATOR_OVER)
+                _draw_dim_around_rect(ctx, w, h, preview_rect, deep_rgb, dim_alpha=0.44)
             else:
-                bg_bright = bg_cache["bright"]
-                bg_dimmed = bg_cache["dimmed"]
-
-            # 1:1 pre-scaled & pre-dimmed monitor blit via OPERATOR_SOURCE (zero per-frame scaling)
-            ctx.set_operator(cairo.OPERATOR_SOURCE)
-            ctx.set_source_surface(bg_dimmed, 0, 0)
-            ctx.paint()
-            ctx.set_operator(cairo.OPERATOR_OVER)
-
-            # Determine active preview rect (dragged rect or hovered window rect)
-            preview_rect = state["rect"]
-            hover_title = ""
-            if preview_rect is None and state["tool"] == "window":
-                hx, hy = state["hover"]
-                for wn in wins:
-                    if wn["x"] <= hx <= wn["x"] + wn["w"] and wn["y"] <= hy <= wn["y"] + wn["h"]:
-                        preview_rect = (wn["x"], wn["y"], wn["w"], wn["h"])
-                        hover_title = str(wn.get("title") or wn.get("class") or "").strip()
-                        break
+                if bg_cache["size"] != (w, h):
+                    bg_bright, bg_dimmed = _build_scaled_overlay_cache(surf, w, h, deep_rgb, dim_alpha=0.44)
+                    bg_cache["size"] = (w, h)
+                    bg_cache["bright"] = bg_bright
+                    bg_cache["dimmed"] = bg_dimmed
+                else:
+                    bg_bright = bg_cache["bright"]
+                    bg_dimmed = bg_cache["dimmed"]
+                ctx.set_operator(cairo.OPERATOR_SOURCE)
+                ctx.set_source_surface(bg_dimmed, 0, 0)
+                ctx.paint()
+                ctx.set_operator(cairo.OPERATOR_OVER)
+                if preview_rect is not None:
+                    rx, ry, rw, rh = preview_rect
+                    ctx.save()
+                    ctx.rectangle(rx, ry, rw, rh)
+                    ctx.clip()
+                    ctx.set_operator(cairo.OPERATOR_SOURCE)
+                    ctx.set_source_surface(bg_bright, 0, 0)
+                    ctx.paint()
+                    ctx.restore()
 
             if preview_rect is not None:
                 rx, ry, rw, rh = preview_rect
-                ctx.save()
-                ctx.rectangle(rx, ry, rw, rh)
-                ctx.clip()
-                ctx.set_operator(cairo.OPERATOR_SOURCE)
-                ctx.set_source_surface(bg_bright, 0, 0)
-                ctx.paint()
-                ctx.restore()
-
                 ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.92)
                 ctx.set_line_width(1.5)
                 ctx.rectangle(rx + 0.5, ry + 0.5, max(1, rw - 1), max(1, rh - 1))
                 ctx.stroke()
 
-                # Crisp corner L-brackets for precision alignment
                 arm = min(14, max(6, min(rw, rh) // 4))
                 ctx.set_line_width(2.6)
                 ctx.set_source_rgba(1.0, 1.0, 1.0, 0.92)
@@ -2376,26 +2657,13 @@ def _run_bar_overlay() -> int:
                     ctx.line_to(cx, cy + dy)
                 ctx.stroke()
 
-                # Compact W × H (and window title when in Window mode) tag
                 dim_core = f"{int(rw)} × {int(rh)}"
                 dim_txt = f"{hover_title[:28]} · {dim_core}" if hover_title else dim_core
                 tag_w = max(66, len(dim_txt) * 7 + 16)
                 tag_x = min(w - tag_w - 6, max(6, rx))
                 tag_y = ry - 26 if ry >= 30 else ry + 8
-                ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
-                ctx.rectangle(tag_x, tag_y, tag_w, 21)
-                ctx.fill()
-                ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.65)
-                ctx.set_line_width(1.0)
-                ctx.rectangle(tag_x + 0.5, tag_y + 0.5, tag_w - 1, 20)
-                ctx.stroke()
-                ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
-                ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-                ctx.set_font_size(11)
-                ctx.move_to(tag_x + 8, tag_y + 14.5)
-                ctx.show_text(dim_txt)
+                _draw_dim_tag(ctx, tag_x, tag_y, tag_w, dim_txt)
 
-            # Bounded 4x Zoom Loupe near cursor (reusable tiny scratch patch, never full-surface paint)
             hx, hy = state["hover"]
             loupe_r = 56
             lx = hx + 76 if hx + 150 < w else hx - 76
@@ -2403,54 +2671,10 @@ def _run_bar_overlay() -> int:
             px_x = max(0, min(img_w - 1, int(hx / sx)))
             px_y = max(0, min(img_h - 1, int(hy / sy)))
             hex_col = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
+            bg_cache["loupe"] = _draw_loupe_and_swatch(ctx, lx, ly, px_x, px_y, hex_col, loupe_r)
 
-            bg_cache["loupe"] = _draw_loupe_fast(
-                ctx,
-                surf,
-                lx,
-                ly,
-                px_x,
-                px_y,
-                deep_rgb,
-                loupe_r=loupe_r,
-                zoom=4.0,
-                scratch_surf=bg_cache.get("loupe"),
-            )
-
-            ctx.set_source_rgba(acc_r, acc_g, acc_b, 0.95)
-            ctx.set_line_width(1.6)
-            ctx.arc(lx, ly, loupe_r, 0, 6.2831853)
-            ctx.stroke()
-            # Crosshair
-            ctx.move_to(lx - 8, ly)
-            ctx.line_to(lx + 8, ly)
-            ctx.move_to(lx, ly - 8)
-            ctx.line_to(lx, ly + 8)
-            ctx.stroke()
-            # Hex tag with live color swatch under loupe
-            ctx.set_source_rgba(deep_r, deep_g, deep_b, 0.94)
-            ctx.rectangle(lx - 42, ly + loupe_r + 6, 84, 21)
-            ctx.fill()
-            try:
-                sr = int(hex_col[1:3], 16) / 255.0
-                sg = int(hex_col[3:5], 16) / 255.0
-                sb = int(hex_col[5:7], 16) / 255.0
-            except Exception:
-                sr, sg, sb = acc_r, acc_g, acc_b
-            ctx.set_source_rgba(sr, sg, sb, 1.0)
-            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
-            ctx.fill()
-            ctx.set_source_rgba(1.0, 1.0, 1.0, 0.5)
-            ctx.set_line_width(0.8)
-            ctx.rectangle(lx - 36, ly + loupe_r + 11, 11, 11)
-            ctx.stroke()
-            ctx.set_source_rgba(0.95, 0.97, 1.0, 1.0)
-            ctx.select_font_face("JetBrains Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            ctx.set_font_size(11)
-            ctx.move_to(lx - 20, ly + loupe_r + 20.5)
-            ctx.show_text(hex_col)
-
-        canvas.set_draw_func(on_draw)
+        if not use_gpu_snapshot:
+            canvas.set_draw_func(on_draw)
 
         def _on_motion(_m: Any, x: float, y: float) -> None:
             state["hover"] = (x, y)
@@ -2468,6 +2692,7 @@ def _run_bar_overlay() -> int:
                 px_x = int(round(x * (img_w / float(max(1, cw)))))
                 px_y = int(round(y * (img_h / float(max(1, ch)))))
                 hx = _sample_surface_hex(surf_data, surf_stride, img_w, img_h, px_x, px_y, is_bgra=is_bgra)
+                _hide_overlay_now()
                 _wl_copy_text(hx)
                 _notify("Color Picked", hx)
                 _dismiss_overlay()

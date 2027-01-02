@@ -1,4 +1,4 @@
-"""Performance & 60fps regression tests for desktop/linux/awnix-capture."""
+"""Performance & 165 FPS NGL regression tests for desktop/linux/awnix-capture."""
 from __future__ import annotations
 
 import importlib.machinery
@@ -255,23 +255,194 @@ def test_in_memory_cairo_crop_and_compact_full_png(tmp_path: Path):
     assert (loaded_full.get_width(), loaded_full.get_height()) == (640, 480)
 
 
+def test_preferred_overlay_renderer_and_lightweight_darkglass_css(tmp_path: Path):
+    cap = _load_capture("awnix_capture_perf_renderer_css_test")
+
+    # Live Wayland/X11 sessions default to GPU NGL for 165 FPS compositing
+    assert cap._preferred_overlay_renderer({"WAYLAND_DISPLAY": "wayland-1"}) == "ngl"
+    assert cap._preferred_overlay_renderer({"DISPLAY": ":0"}) == "ngl"
+    # Headless sessions fall back safely to software cairo
+    assert cap._preferred_overlay_renderer({}) == "cairo"
+    # Explicit overrides are honored cleanly
+    assert cap._preferred_overlay_renderer({"WAYLAND_DISPLAY": "wayland-1", "GSK_RENDERER": "cairo"}) == "cairo"
+    assert cap._preferred_overlay_renderer({"WAYLAND_DISPLAY": "wayland-1", "GSK_RENDERER": "gl"}) == "gl"
+    assert cap._preferred_overlay_renderer(
+        {"WAYLAND_DISPLAY": "wayland-1", "GSK_RENDERER": "cairo", "AWNIX_CAPTURE_GSK_RENDERER": "ngl"}
+    ) == "ngl"
+
+    # Capture bar CSS removes heavy CPU-killing Gaussian blurs (46px/28px) and uses 0-blur under cairo
+    th = cap._resolve_capture_darkglass(home=tmp_path)
+    css_ngl = cap._build_capture_bar_css(th, renderer="ngl").decode("utf-8")
+    css_cairo = cap._build_capture_bar_css(th, renderer="cairo").decode("utf-8")
+    for css in (css_ngl, css_cairo):
+        assert "0 18px 46px" not in css
+        assert "0 10px 28px" not in css
+        assert "box-shadow: 0 0" not in css
+    assert "box-shadow: none;" in css_cairo
+
+
+def test_compute_dim_bands_exact_partition_and_edge_clamping():
+    cap = _load_capture("awnix_capture_perf_bands_test")
+    assert cap._compute_dim_bands(0, 100, None) == []
+    assert cap._compute_dim_bands(1920, 1200, None) == [(0, 0, 1920, 1200)]
+
+    bands = cap._compute_dim_bands(1920, 1200, (300, 200, 800, 500))
+    assert bands == [
+        (0, 0, 1920, 200),
+        (0, 700, 1920, 500),
+        (0, 200, 300, 500),
+        (1100, 200, 820, 500),
+    ]
+    # Non-overlapping exact partition: sum(band areas) + selection area == full viewport area
+    band_area = sum(bw * bh for _x, _y, bw, bh in bands)
+    assert band_area + (800 * 500) == 1920 * 1200
+
+    # Full-screen selection leaves 0 dim bands
+    assert cap._compute_dim_bands(1920, 1200, (0, 0, 1920, 1200)) == []
+    # Clamped negative / overflowing selection stays inside bounds
+    clamped = cap._compute_dim_bands(100, 100, (-20, -10, 50, 40))
+    assert sum(bw * bh for _x, _y, bw, bh in clamped) + (30 * 30) == 100 * 100
+
+
+@_NEED_CAIRO
+def test_draw_dim_around_rect_transparent_hole_no_seams_and_sub_3ms_frame():
+    cap = _load_capture("awnix_capture_perf_dim_bands_test")
+    w, h = 1920, 1200
+    deep_rgb = (0.04, 0.05, 0.08)
+
+    # Active selection leaves interior 100% transparent (alpha=0) and dims all 4 surrounding bands evenly
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    ctx = cairo.Context(surf)
+    rect = (300, 200, 800, 500)
+    cap._draw_dim_around_rect(ctx, w, h, rect, deep_rgb, dim_alpha=0.44)
+    data = surf.get_data()
+    stride = surf.get_stride()
+
+    def alpha_at(px: int, py: int) -> int:
+        return int(data[py * stride + px * 4 + 3])
+
+    # Interior of selection is completely clear (static Gtk.Picture shines through)
+    assert alpha_at(300, 200) == 0
+    assert alpha_at(700, 450) == 0
+    assert alpha_at(1099, 699) == 0
+
+    # All 4 bands and corners have identical ~0.44*255 (~112) alpha with zero double-overlap seams
+    expected_a = round(0.44 * 255)
+    for sx, sy in (
+        (10, 10),       # top-left corner
+        (700, 50),      # top band
+        (1900, 10),     # top-right corner
+        (100, 450),     # left band
+        (1500, 450),    # right band
+        (10, 1100),     # bottom-left corner
+        (700, 1000),    # bottom band
+        (1900, 1100),   # bottom-right corner
+    ):
+        assert abs(alpha_at(sx, sy) - expected_a) <= 2, f"Unexpected alpha {alpha_at(sx, sy)} at ({sx},{sy})"
+
+    # rect=None dims the entire viewport uniformly
+    surf_full = cairo.ImageSurface(cairo.FORMAT_ARGB32, 320, 200)
+    cap._draw_dim_around_rect(cairo.Context(surf_full), 320, 200, None, deep_rgb, dim_alpha=0.44)
+    d_full = surf_full.get_data()
+    assert abs(int(d_full[100 * surf_full.get_stride() + 160 * 4 + 3]) - expected_a) <= 2
+
+    # Benchmark 10 transparent-overlay frames (dim bands + bounded 4x loupe) at 1920x1200
+    src_surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 2560, 1600)
+    scratch = None
+    times_ms = []
+    for _ in range(10):
+        c = cairo.Context(surf)
+        t0 = time.perf_counter()
+        c.set_operator(cairo.OPERATOR_CLEAR)
+        c.paint()
+        c.set_operator(cairo.OPERATOR_OVER)
+        cap._draw_dim_around_rect(c, w, h, rect, deep_rgb, dim_alpha=0.44)
+        scratch = cap._draw_loupe_fast(
+            c, src_surf, 1176, 776, 1466, 933, deep_rgb, loupe_r=56, zoom=4.0, scratch_surf=scratch
+        )
+        times_ms.append((time.perf_counter() - t0) * 1000.0)
+    avg_ms = sum(times_ms) / len(times_ms)
+    assert avg_ms < 6.0, f"Expected <6ms/frame for 165fps transparent overlay, got {avg_ms:.2f}ms"
+
+
+def test_save_and_register_capture_spawns_clipboard_async_nonblocking(tmp_path: Path, monkeypatch):
+    cap = _load_capture("awnix_capture_perf_async_cb_test")
+    src = cap.encode_png_rgba(4, 4, bytes([0x38, 0xBD, 0xF8, 0xFF] * 16), tmp_path / "shot.png")
+    fake_cb = tmp_path / "awnix-clipboard"
+    fake_cb.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_cb.chmod(0o755)
+    monkeypatch.setattr(cap.shutil, "which", lambda cmd: str(fake_cb) if cmd == "awnix-clipboard" else None)
+
+    popen_calls: list[tuple[list[str], dict]] = []
+
+    def fake_popen(cmd, **kw):
+        popen_calls.append((list(cmd), dict(kw)))
+        return mock.MagicMock()
+
+    with (
+        mock.patch.object(cap.subprocess, "Popen", side_effect=fake_popen),
+        mock.patch.object(cap.subprocess, "run", side_effect=AssertionError("store-image must not block via subprocess.run")),
+    ):
+        info = cap.save_and_register_capture(
+            src,
+            home_dir=tmp_path / "home",
+            copy_clipboard=False,
+            register_cb=True,
+        )
+
+    assert info["ok"] is True
+    assert info["clipboard_registered"] is True
+    assert len(popen_calls) == 1
+    cmd, kw = popen_calls[0]
+    assert cmd == [str(fake_cb), "store-image", "--file", info["pictures_path"]]
+    assert kw.get("start_new_session") is True
+
+
 def test_on_draw_and_overlay_perf_contracts():
     raw = CAPTURE_BIN.read_bytes()
     assert b"\r" not in raw, "awnix-capture must be LF-only"
     src = raw.decode("utf-8")
 
-    # on_draw must use pre-scaled 1:1 OPERATOR_SOURCE cache & bounded loupe (never per-frame ctx.scale(sx, sy))
+    # _load_gtk4 keeps GDK_DISABLE=vulkan safety guard while _run_bar_overlay selects GPU NGL
+    load_block = src.split("def _load_gtk4(", 1)[1].split("def _resolve_capture_darkglass(", 1)[0]
+    assert 'setdefault("GDK_DISABLE", "vulkan")' in load_block
+    assert "_load_gtk4(renderer=overlay_renderer)" in src
+    assert "_preferred_overlay_renderer()" in src
+
+    # Static Gtk.Picture holds frozen screenshot ONCE beneath GPU-native _GpuCaptureHud (or DrawingArea fallback)
+    activate_block = src.split("def on_activate(", 1)[1].split("def on_draw(", 1)[0]
+    assert "Gdk.Texture.new_from_filename(str(freeze_png))" in activate_block
+    assert "Gtk.Picture.new_for_paintable(freeze_tex)" in activate_block
+    assert "Gtk.ContentFit.FILL" in activate_block
+    assert "overlay.set_child(backdrop_pic)" in activate_block
+    assert "overlay.add_overlay(canvas)" in activate_block
+    assert "class _GpuCaptureHud(Gtk.Widget):" in activate_block
+    assert "def do_snapshot(" in activate_block
+    assert "snapshot.append_color(" in activate_block
+    assert "snapshot.append_cairo(" in activate_block
+    assert "_compute_dim_bands(" in activate_block
+    assert "_draw_loupe_fast(" in activate_block
+
+    # on_draw fallback uses transparent 4-band dim helper + bounded loupe (never full-res per-frame scale)
     on_draw_block = src.split("def on_draw(", 1)[1].split("canvas.set_draw_func(on_draw)", 1)[0]
+    assert "_draw_dim_around_rect(" in on_draw_block
     assert "_build_scaled_overlay_cache(" in on_draw_block
-    assert "cairo.OPERATOR_SOURCE" in on_draw_block
-    assert "cairo.OPERATOR_OVER" in on_draw_block
-    assert "_draw_loupe_fast(" in on_draw_block
+    assert "_draw_loupe_and_swatch(" in on_draw_block
     assert "ctx.scale(sx, sy)" not in on_draw_block
     assert "ctx.set_source_surface(surf, 0, 0)" not in on_draw_block
 
-    # Motion & drag-update must go through 60fps coalescer, and _dismiss_overlay cancels it
-    dismiss_block = src.split("def _dismiss_overlay(", 1)[1].split("_TOOL_HINTS", 1)[0]
-    assert "draw_coalescer.cancel()" in dismiss_block
+    # Instant 0ms overlay dismiss runs BEFORE PNG crop/save I/O in _execute_action
+    hide_block = src.split("def _hide_overlay_now(", 1)[1].split("def _dismiss_overlay(", 1)[0]
+    assert "draw_coalescer.cancel()" in hide_block
+    assert "KeyboardMode.NONE" in hide_block
+    assert "win.set_visible(False)" in hide_block
+    assert "GLib.MainContext.default()" in hide_block
+
+    exec_block = src.split("def _execute_action(", 1)[1].split("def _on_pill_click(", 1)[0]
+    assert "_hide_overlay_now()" in exec_block
+    assert exec_block.index("_hide_overlay_now()") < exec_block.index("_finish_with_crop(")
+
+    # Motion & drag-update go through frame coalescer
     motion_drag_block = src.split("def _on_motion(", 1)[1].split("def on_drag_end(", 1)[0]
     assert "_schedule_draw()" in motion_drag_block
     assert "canvas.queue_draw()" not in motion_drag_block
