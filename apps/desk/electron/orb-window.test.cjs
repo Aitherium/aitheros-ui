@@ -3523,18 +3523,23 @@ test("legacy year-2100 muteUntil sentinel is cleared on load and never displays 
   assert.equal(badge.label, "waiting", "single fairy shows waiting, never fake PAUSED");
 
   // With AWDESK_DISABLE_CARD_TOASTS=1 (awnix Linux), attentionTick suppresses Electron nudges without PAUSED
+  // even when cast.json overlay.doNotDisturb reports "Do not disturb" via the quiet hook.
   process.env.AWDESK_DISABLE_CARD_TOASTS = "1";
   try {
+    startAttention({ quiet: () => "Do not disturb" });
+    orbWindow.setAttentionCards([blockedCard({ id: "d-wait", agent: "atlas" })]);
     const plan = await orbWindow.attentionTick();
     assert.equal(plan.act, "none");
     assert.equal(plan.reason, "native card owner active");
     assert.equal(orbWindow.nudging(), null);
-    assert.equal(lastSent(orbWin(), "orb:badge").label, "waiting");
+    assert.equal(lastSent(orbWin(), "orb:badge").label, "waiting", "cast.json DND must not paint PAUSED on awnix");
   } finally {
     delete process.env.AWDESK_DISABLE_CARD_TOASTS;
   }
 
   // Genuine user quiet timer (1h) still marks the badge paused
+  startAttention();
+  orbWindow.setAttentionCards([blockedCard({ id: "d-wait", agent: "atlas" })]);
   orbWindow.setQuiet(Date.now() + 3600_000);
   assert.equal(lastSent(orbWin(), "orb:badge").label, "paused");
 });

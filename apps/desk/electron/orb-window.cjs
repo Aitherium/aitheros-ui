@@ -4890,9 +4890,11 @@ function currentCounts() {
 function currentQuietReason(nowMs = Date.now()) {
   const until = Number(state.muteUntil) || 0;
   const muted = until > nowMs && until < LEGACY_MUTE_SENTINEL_MS ? "nudges muted from the fairy's menu" : "";
+  const rawHookQuiet = String(hookValue("quiet") || "");
+  const hookQuiet = isCardNudgeMutedByEnv() && /^do not disturb$/i.test(rawHookQuiet.trim()) ? "" : rawHookQuiet;
   return !state.visible
     ? "the fairy is hidden"
-    : (stoodDownForAvatar ? "the body is carrying the cards" : muted || String(hookValue("quiet") || ""));
+    : (stoodDownForAvatar ? "the body is carrying the cards" : muted || hookQuiet);
 }
 
 /** The orb badge: the cards that need the owner. With none, the answers left to read.
@@ -5461,8 +5463,10 @@ async function attentionTick() {
       || bubbleBusy);
     const muteUntilVal = Number(state.muteUntil) || 0;
     const muted = muteUntilVal > nowMs && muteUntilVal < LEGACY_MUTE_SENTINEL_MS ? "nudges muted from the fairy's menu" : "";
+    const rawHookQuiet = String(hookValue("quiet") || "");
+    const hookQuiet = isCardNudgeMutedByEnv() && /^do not disturb$/i.test(rawHookQuiet.trim()) ? "" : rawHookQuiet;
     // The body carries the cards while it is up (one companion surface).
-    const quiet = !state.visible ? "the fairy is hidden" : (stoodDownForAvatar ? "the body is carrying the cards" : muted || String(hookValue("quiet") || ""));
+    const quiet = !state.visible ? "the fairy is hidden" : (stoodDownForAvatar ? "the body is carrying the cards" : muted || hookQuiet);
     if (quiet !== lastQuietBadge) {
       lastQuietBadge = quiet;
       sendBadge();
