@@ -54,7 +54,7 @@ def test_aither_studio_desktop_entry_parses_cleanly_and_is_portable():
     assert entry["Name"] == "Aither Studio"
     assert "Iris" in entry["GenericName"] and "Eusyra" in entry["GenericName"]
     assert entry["Exec"] == "awnix-studio %U"
-    assert entry["Icon"] == "applications-multimedia"
+    assert entry["Icon"] == "aither-eusyra"
     assert entry["Terminal"] == "false"
     assert "AudioVideo" in entry["Categories"] and "Graphics" in entry["Categories"]
     assert entry["StartupWMClass"] == "awnix-app-aither-studio"

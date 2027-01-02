@@ -535,3 +535,204 @@ def test_stage_monitor_cache_mtime_json_cache_and_idle_gates(tmp_path: Path, mon
     assert "def _sync_peek_timer(" in src
     assert "invalidate_monitor_cache()" in src
     assert "awnix-window-strip-snapshot.json" in src
+
+
+# ── 9. Unified Stage-Extended Top Bar & Interactive Hover Pop-Outs ───────────
+
+
+def test_stage_topbar_filters_pinned_overlays_truthful_stage_pill_and_consistent_apps(tmp_path: Path):
+    st = _load_script("stage_topbar_model_test", "awnix-stage")
+
+    # Simulate exact live awnix0 layout with pinned Desk overlays, awconnect sidepanel,
+    # maximized Antigravity (fullscreen=1), staged + minimized windows, and distinct web apps.
+    clients = [
+        {"address": "0xsw", "class": "Desk", "title": "Aither swarm", "pinned": True, "floating": True, "mapped": True, "workspace": {"id": 8, "name": "8"}, "size": [143, 143]},
+        {"address": "0xsp", "class": "Desk", "title": "Aither spirit", "pinned": True, "floating": True, "mapped": True, "workspace": {"id": 8, "name": "8"}, "size": [53, 53]},
+        {"address": "0xaw", "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "title": "awconnect", "pinned": False, "floating": True, "mapped": True, "workspace": {"id": -96, "name": "special:awnix-right"}},
+        {"address": "0xae", "class": "chrome-127.0.0.1__aeon-Default", "title": "Aither Command Center · Aeon Ops", "pinned": False, "mapped": True, "workspace": {"id": 1, "name": "1"}},
+        {"address": "0xo1", "class": "chrome-www.openaw.org__-Default", "title": "openAW", "pinned": False, "mapped": True, "workspace": {"id": 3, "name": "3"}},
+        {"address": "0xo2", "class": "chrome-www.openaw.org__-Default", "title": "openAW — Agents", "pinned": False, "mapped": True, "workspace": {"id": 3, "name": "3"}},
+        {"address": "0xo3", "class": "chrome-www.openaw.org__-Default", "title": "openAW — Docs", "pinned": False, "mapped": True, "workspace": {"id": 3, "name": "3"}},
+        {"address": "0xac", "class": "artcraft", "title": "ArtCraft", "pinned": False, "mapped": True, "workspace": {"id": 4, "name": "4"}},
+        {"address": "0xfl", "class": "chrome-127.0.0.1__-Default", "title": "Fleet & Tenant Drift Matrix · AitherOS Native", "pinned": False, "mapped": True, "workspace": {"id": 6, "name": "6"}},
+        {"address": "0xag", "class": "antigravity", "title": "Massive Swarm OS Polish", "pinned": False, "mapped": True, "fullscreen": 1, "workspace": {"id": 8, "name": "8"}},
+        {"address": "0xst8", "class": "foot", "title": "AitherShell", "pinned": False, "mapped": True, "workspace": {"id": -88, "name": "special:stage-8"}},
+        {"address": "0xmn8", "class": "chrome-127.0.0.1__strata-Default", "title": "AitherStrata — File Manager", "pinned": False, "mapped": True, "workspace": {"id": -98, "name": "special:minimized"}},
+    ]
+    homes = {"0xmn8": {"home_ws": 8, "class": "chrome-127.0.0.1__strata-Default", "title": "AitherStrata — File Manager"}}
+
+    # Switching across desktops 8 -> 3 -> 4 -> 8 MUST NEVER carry ghost pinned Desk overlays
+    for active_ws in (8, 3, 4, 8):
+        m_off = st.build_stage_topbar_model(clients, active_ws_id=active_ws, active_win_addr="0xag" if active_ws == 8 else "", stage_mode="tile", homes=homes)
+        m_on = st.build_stage_topbar_model(clients, active_ws_id=active_ws, active_win_addr="0xag" if active_ws == 8 else "", stage_mode="cascade", homes=homes)
+        all_addrs = {w["address"] for d in m_off["desktops"] for w in d["windows"]}
+        assert "0xsw" not in all_addrs and "0xsp" not in all_addrs and "0xaw" not in all_addrs
+        # Current-desktop app pills MUST stay 100% consistent between Stage OFF and Stage ON
+        assert [w["address"] for w in m_off["current_apps"]] == [w["address"] for w in m_on["current_apps"]]
+        # Truthful Stage Manager pill text
+        assert m_off["stage_pill"]["text"] == "◫ Stage" and m_off["stage_pill"]["active"] is False
+        assert m_on["stage_pill"]["text"].startswith("◧ Stage · ") and m_on["stage_pill"]["active"] is True
+
+    m8_off = st.build_stage_topbar_model(clients, active_ws_id=8, active_win_addr="0xag", stage_mode="tile", homes=homes)
+    m8_on = st.build_stage_topbar_model(clients, active_ws_id=8, active_win_addr="0xag", stage_mode="cascade", homes=homes)
+    assert m8_off["hide_topbar"] is False, "Maximized (fullscreen==1) must keep top bar visible"
+    assert [w["state"] for w in m8_off["current_apps"]] == ["active", "staged", "minimized"]
+    assert m8_on["stage_pill"]["text"] == "◧ Stage · 2"
+
+    # True fullscreen (fullscreen==2) DOES hide top bar cleanly
+    fs_clients = [dict(c, fullscreen=2) if c["address"] == "0xag" else c for c in clients]
+    m8_fs = st.build_stage_topbar_model(fs_clients, active_ws_id=8, active_win_addr="0xag", stage_mode="tile", homes=homes)
+    assert m8_fs["hide_topbar"] is True
+
+    # Desktop 3 has 3 identical openAW windows -> capped at 1 unique glyph + '+2' extra badge (never 3 Chrome icons!)
+    d3 = next(d for d in m8_off["desktops"] if d["ws_id"] == 3)
+    assert d3["unique_glyphs"] == ["◎"] and d3["extra_count"] == 2
+    d1 = next(d for d in m8_off["desktops"] if d["ws_id"] == 1)
+    assert d1["unique_glyphs"] == ["◈"] and d1["windows"][0]["app_name"] == "Aeon Ops"
+    d6 = next(d for d in m8_off["desktops"] if d["ws_id"] == 6)
+    assert d6["unique_glyphs"] == ["◈"] and d6["windows"][0]["app_name"] == "Fleet Matrix"
+
+    # Untruncated long titles (>90 chars) survive into the App Hover Card cleanly
+    long_title = "Massive Swarm OS Polish Pass - Outside of Project - Antigravity Engineering Workspace Architecture Review"
+    long_clients = [dict(c, title=long_title) if c["address"] == "0xag" else c for c in clients]
+    m8_long = st.build_stage_topbar_model(long_clients, active_ws_id=8, active_win_addr="0xag", stage_mode="tile", homes=homes)
+    long_card = st.build_topbar_hover_card_model(m8_long, "app", "0xag")
+    assert long_card is not None and long_card["window"]["title"] == long_title
+
+    # Hover Pop-Out card models: desktop, stage (this + all), app (addr + index)
+    desk_card = st.build_topbar_hover_card_model(m8_off, "desktop", "8")
+    assert desk_card is not None and desk_card["window_count"] == 3
+    stage_this = st.build_topbar_hover_card_model(m8_on, "stage", scope="this")
+    assert stage_this is not None and stage_this["stage_on"] is True and len(stage_this["other_desktops"]) == 4
+    stage_all = st.build_topbar_hover_card_model(m8_off, "stage", scope="all")
+    assert stage_all is not None and stage_all["total_apps"] == 9
+    app_card = st.build_topbar_hover_card_model(m8_off, "app", "0")
+    assert app_card is not None and app_card["window"]["address"] == "0xag" and app_card["window"]["app_name"] == "Antigravity"
+
+    # Geometry clamp reserves Waybar right modules and keeps pop-outs inside monitor bounds
+    assert st.compute_topbar_max_width(1920) <= 1110
+    assert st.compute_popout_left_margin(1850, 424, 1920) <= 1920 - 424 - 8
+    assert st.compute_popout_left_margin(-20, 344, 1920) == 6
+
+    # Mode pill resolves Zen / HomeOS / UprizeOS / FAIRIES / AitherOS cleanly
+    dcfg = tmp_path / "desktop.json"
+    for payload, exp in (
+        ({"layout_mode": "zen", "ui_shell": "uprizeos"}, "✦ Zen ▾"),
+        ({"layout_mode": "command", "ui_shell": "hearth"}, "⌂ HomeOS ▾"),
+        ({"layout_mode": "command", "ui_shell": "uprizeos"}, "▲ UprizeOS ▾"),
+        ({"layout_mode": "command", "ui_shell": "fairies"}, "✦ FAIRIES ▾"),
+        ({"layout_mode": "command", "ui_shell": "aitheros"}, "✦ AitherOS ▾"),
+    ):
+        dcfg.write_text(json.dumps(payload), encoding="utf-8")
+        st._invalidate_json_cache(dcfg)
+        assert st.resolve_topbar_mode_pill(dcfg)["text"] == exp
+
+    # Zero-focus-steal LayerShell + exclusive_zone(-1) + hover bridge + IPC contracts in awnix-stage source
+    src = (LINUX_DIR / "awnix-stage").read_text(encoding="utf-8")
+    assert 'set_namespace(topbar_win, "awnix-stage-topbar")' in src
+    assert 'set_namespace(pop_win, "awnix-stage-popout")' in src
+    assert "set_exclusive_zone(topbar_win, -1)" in src
+    assert "set_exclusive_zone(pop_win, -1)" in src
+    assert src.count("layer_shell.KeyboardMode.NONE") >= 3
+    assert "TOPBAR_HOVER_LEAVE_MS = 220" in src
+    assert 'if cmd == "topbar-hover":' in src
+    assert "import awnix_app_icons as _awnix_app_icons" in src
+    assert "make_gtk_icon_widget(" in src
+    assert "⌘" not in src, "Apple command glyph ⌘ must never appear in awnix-stage"
+
+    # Canonical #23 radii ({6, 8, 12, 16, 999}px) and Inter vs JetBrains Mono hierarchy in topbar/popout CSS
+    tb_css = src.split("/* -- Unified Stage-Extended Top Bar", 1)[1].split('"""', 1)[0]
+    radii_found = {int(m) for m in re.findall(r"border-radius:\s*(\d+)px", tb_css)}
+    assert radii_found <= {6, 8, 12, 16, 999}, f"Non-canonical topbar/popout border-radius values: {radii_found}"
+    for sel in (".tb-stage-lbl", ".tb-pop-toggle", ".tb-pop-seg-btn", ".tb-pop-app", ".tb-pop-btn"):
+        block = tb_css.split(f"{sel} {{", 1)[1].split("}", 1)[0]
+        assert 'font-family: "Inter"' in block, f"{sel} must lead with Inter sans-serif, got: {block}"
+    for sel in (".tb-desk-num", ".tb-pop-kicker", ".tb-pop-badge", ".tb-pop-kbd"):
+        block = tb_css.split(f"{sel} {{", 1)[1].split("}", 1)[0]
+        assert 'font-family: "JetBrains Mono"' in block, f"{sel} must use JetBrains Mono, got: {block}"
+
+    # Real bespoke SVG/PNG icon resolution via awnix_app_icons across all live Aitherium & 3rd-party apps
+    for ws_id_chk, exp_icon_sub in (
+        (1, "aither-aeon.svg"),
+        (3, "aither-openaw.svg"),
+        (6, "aither-fleet.svg"),
+    ):
+        dk = next(d for d in m8_off["desktops"] if d["ws_id"] == ws_id_chk)
+        assert dk["unique_icons"], f"Desktop {ws_id_chk} missing unique_icons"
+        assert exp_icon_sub in dk["unique_icons"][0]["icon_path"], (
+            f"Expected bespoke {exp_icon_sub} on D{ws_id_chk}, got {dk['unique_icons'][0]}"
+        )
+    # Desktop scrubber also imports awnix_app_icons for Super+O Mission Overview icons
+    scrubber_src = (LINUX_DIR / "awnix-desktop-scrubber").read_text(encoding="utf-8")
+    assert "import awnix_app_icons as _awnix_app_icons" in scrubber_src
+    assert "make_gtk_icon_widget(" in scrubber_src
+
+    # Lockscreen thumbnail guard: never overwrite app previews while swaylock/hyprlock is running
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "123").mkdir(parents=True)
+    (fake_proc / "123" / "comm").write_text("waybar\n", encoding="utf-8")
+    assert st._is_screen_locked(proc_root=fake_proc) is False
+    (fake_proc / "456").mkdir(parents=True)
+    (fake_proc / "456" / "comm").write_text("swaylock\n", encoding="utf-8")
+    assert st._is_screen_locked(proc_root=fake_proc) is True
+
+
+def test_waybar_fallback_overlay_filtering_truthful_nav_left_and_fleet_handoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    # 1. Both waybar.jsonc & waybar-unified.jsonc strip pinned Desk overlays to "" ahead of catch-all rules
+    for fname in ("waybar.jsonc", "waybar-unified.jsonc"):
+        cfg = json.loads((LINUX_DIR / fname).read_text(encoding="utf-8"))
+        rw = cfg["hyprland/workspaces"]["window-rewrite"]
+        keys = list(rw.keys())
+        ov_key = "title<^(Aither spirit.*|Aither swarm|Aither pinned fairy|awconnect)$>"
+        assert rw.get(ov_key) == ""
+        assert keys.index(ov_key) < keys.index("class<Desk|desk|aitheros>")
+        assert keys.index(ov_key) < keys.index("class<chromium-browser|chromium|google-chrome|brave-browser|firefox|chrome-.*>")
+        assert rw.get("class<chrome-.*openaw.*>") == " ◎"
+        assert rw.get("class<chrome-.*aeon.*>") == " ◈"
+        assert "⌘" not in (LINUX_DIR / fname).read_text(encoding="utf-8")
+
+    # 2. waybar-unified.jsonc hands modules-left cleanly to awnix-stage while keeping modules-right untouched
+    uni = json.loads((LINUX_DIR / "waybar-unified.jsonc").read_text(encoding="utf-8"))
+    dual = json.loads((LINUX_DIR / "waybar.jsonc").read_text(encoding="utf-8"))
+    assert uni["modules-left"] == []
+    assert uni["modules-right"] == dual["modules-right"]
+
+    # 3. awnix-window-strip nav-left NEVER lies and says "Staged" while Stage Manager is OFF
+    ws = _load_script("winstrip_truthful_nav_test", "awnix-window-strip")
+    st_file = tmp_path / "strip.json"
+    st_file.write_text(json.dumps({"offset": 0, "compact": False, "layer": "stage"}), encoding="utf-8")
+    monkeypatch.setattr(ws, "STATE_FILE", st_file)
+    monkeypatch.setattr(ws, "_stage_mode_active", lambda: False)
+    monkeypatch.setattr(ws, "load_minimized_homes", lambda path=None: {})
+    monkeypatch.setattr(
+        ws,
+        "_hypr_json",
+        lambda cmd: {"id": 8}
+        if cmd == "activeworkspace"
+        else [{"address": "0xag", "class": "antigravity", "title": "Antigravity", "mapped": True, "workspace": {"id": 8, "name": "8"}}],
+    )
+    assert ws.main(["awnix-window-strip", "nav-left", "--unified"]) == 0
+    nav_off = json.loads(capsys.readouterr().out)
+    assert "Staged" not in nav_off["text"] and nav_off["text"] == "◫ Stage"
+    assert "active" not in nav_off["class"]
+
+    # 4. fleet-checkin single-bar migrator seamlessly transitions legacy modules-left -> []
+    fc = _load_script("fc_topbar_handoff_test", "awnix-fleet-checkin")
+    live_cfg = tmp_path / "config.jsonc"
+    live_cfg.write_text(
+        json.dumps({
+            "height": 32,
+            "modules-left": ["custom/workspace", "hyprland/workspaces", "custom/nav-left", "custom/win-0"],
+            "modules-right": uni["modules-right"],
+            "hyprland/workspaces": {"window-rewrite": {"class<Desk|desk|aitheros>": " ✦"}},
+        }),
+        encoding="utf-8",
+    )
+    assert fc._migrate_single_bar_omni_pills(live_cfg, LINUX_DIR / "waybar-unified.jsonc") is True
+    migrated = json.loads(live_cfg.read_text(encoding="utf-8"))
+    assert migrated["modules-left"] == []
+    assert migrated["hyprland/workspaces"]["window-rewrite"]["title<^(Aither spirit.*|Aither swarm|Aither pinned fairy|awconnect)$>"] == ""

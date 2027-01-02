@@ -702,11 +702,15 @@ def sync_boot_surfaces(
     ) and has_hearth_bin
 
     has_systemctl = bool(shutil.which("systemctl"))
-    hearth_stops_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
+    hearth_suspend_stage = is_hearth and (not is_zen) and (not _stage_hearth_opt_in(h))
+    # In unified single-bar mode, awnix-stage.service powers the native left Stage-Extended Top Bar
+    # (even in Zen mode and Hearth single-bar mode — Hearth suspends Stage layout via `awnix-stage off`
+    # without killing the daemon so the top bar never disappears).
+    hearth_stops_stage = hearth_suspend_stage and (eff_mode != "single")
     if has_systemctl:
         stop_units: List[str] = ["awnix-waybar-top.service", "awnix-taskbar-top.service", "awnix-os-overlay.service"]
         if is_hearth:
-            if hearth_stops_stage:
+            if hearth_suspend_stage:
                 stage_bin = h / ".local" / "bin" / "awnix-stage"
                 if stage_bin.is_file():
                     try:
@@ -831,6 +835,8 @@ def sync_boot_surfaces(
     start_batch: List[str] = []
     if has_systemctl and not unified_flag:
         start_batch.append("awnix-waybar-top.service")
+        if eff_mode == "single":
+            start_batch.append("awnix-stage.service")
 
     if has_systemctl and not is_zen and canvas_enabled:
         if use_spatial_desktop:

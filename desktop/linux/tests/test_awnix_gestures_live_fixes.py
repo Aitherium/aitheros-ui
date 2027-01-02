@@ -200,6 +200,7 @@ def test_desktop_scrubber_unit_and_fleet_checkin_wiring(tmp_path: Path, monkeypa
         "awnix-desktop-scrubber",
         "awnix-desktop-scrubber.service",
         "awnix_wm.py",
+        "awnix_app_icons.py",
         "awnix_theme_loader.py",
         "shell-contract",
     })

@@ -174,6 +174,7 @@ BIN_FILES: Tuple[str, ...] = (
     "awnix_studio_native.py",
     "awnix_window_classify.py",
     "awnix_win_controls.py",
+    "awnix_app_icons.py",
     "awnix_wm.py",
     "awnix_workspace_sync.py",
     "awnix-layout-mode",
@@ -1116,7 +1117,7 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
         ),
     ),
     ("awnix-desktop-canvas.service", frozenset({"awnix-desktop-canvas"})),
-    ("awnix-desktop-scrubber.service", frozenset({"awnix-desktop-scrubber", "awnix-desktop-scrubber.service", "awnix_wm.py", "awnix_theme_loader.py", "shell-contract"})),
+    ("awnix-desktop-scrubber.service", frozenset({"awnix-desktop-scrubber", "awnix-desktop-scrubber.service", "awnix_app_icons.py", "awnix_wm.py", "awnix_theme_loader.py", "shell-contract"})),
     ("awnix-hearth-desktop.service", frozenset({"awnix-hearth-desktop", "awnix-hearth-desktop.service", "awnix_hearth_telemetry.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "hearth-web"})),
     ("awnix-uprize-desktop.service", frozenset({"awnix-uprize-desktop", "awnix-uprize-desktop.service", "awnix_a30_search_bridge.py", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_extensions_api.py", "awnix_enterprise_stack.py", "awnix_workos_bridge.py", "awnix_occupysaas_suite.py", "awnix_server_manager.py", "awnix_hydra_a2a.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract", "uprizeos-web"})),
     ("awnix-a2ui-host.service", frozenset({"awnix-a2ui-host", "awnix-a2ui-host.service", "awnix_enterprise_stack.py", "awnix_context_envelope.py", "awnix_model_router.py"})),
@@ -1125,15 +1126,15 @@ ACTIVE_UNIT_RESTART_TRIGGERS: Tuple[Tuple[str, frozenset[str]], ...] = (
     ("awnix-clipboard-images.service", frozenset({"awnix-clipboard", "awnix-clipboard-images.service"})),
     ("awnix-clipboard-sync.service", frozenset({"awnix-clipboard", "awnix-clipboard-sync.service"})),
     ("awnix-contextd.service", frozenset({"awnix-contextd", "awnix-contextd.service", "awnix_vision_predict.py"})),
-    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_mesh_controller.py", "awnix_workspace_sync.py", "awnix_os_control.py", "awnix_tier_profiles.py", "shell-contract"})),
+    ("awnix-control-center.service", frozenset({"awnix-control-center", "awnix-control-center.service", "awnix_app_icons.py", "awnix_platform_bridge.py", "awnix_awpack_manager.py", "awnix_mesh_controller.py", "awnix_workspace_sync.py", "awnix_os_control.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-gestures.service", frozenset({"awnix-gestures", "awnix-gestures.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-idle.service", frozenset({"awnix-power", "awnix-idle.service"})),
     ("awnix-power-guard.service", frozenset({"awnix-power", "awnix-power-guard.service"})),
-    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_a30_search_bridge.py", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
+    ("awnix-palette.service", frozenset({"awnix-palette", "awnix-palette.service", "awnix_app_icons.py", "awnix_a30_search_bridge.py", "awnix_context_envelope.py", "awnix_model_router.py", "awnix_tier_profiles.py", "shell-contract"})),
     ("awnix-radial.service", frozenset({"awnix-radial", "awnix-radial.service"})),
     ("awnix-right-handle.service", frozenset({"awnix-shell-mode", "awnix-right-handle.service", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-snapshot.service", frozenset({"awnix-snapshot", "awnix-snapshot.service", "awnix_window_classify.py", "awnix_wm.py"})),
-    ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode", "awnix_window_classify.py", "awnix_wm.py"})),
+    ("awnix-stage.service", frozenset({"awnix-stage", "awnix-stage.service", "awnix-layout-mode", "awnix_app_icons.py", "awnix_window_classify.py", "awnix_wm.py"})),
     ("awnix-window-fx.service", frozenset({"awnix-window-fx", "awnix-window-fx.service"})),
     ("xdg-desktop-portal-hyprland.service", frozenset({"10-awnix-picker.conf"})),
     ("awsh-agent.service", frozenset({"awsh_fast_runner.py", "awnix-resolve-llm-env"})),
@@ -3544,7 +3545,16 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         and (
             ws_cfg.get("window-rewrite-default") == " 󰖯"
             or "class<org.aitheros.a2ui>" not in (ws_cfg.get("window-rewrite") or {})
+            or "title<^(Aither spirit.*|Aither swarm|Aither pinned fairy|awconnect)$>" not in (ws_cfg.get("window-rewrite") or {})
         )
+    )
+    m_left = cur.get("modules-left")
+    uni_left = uni.get("modules-left")
+    needs_stage_topbar_handoff = (
+        isinstance(m_left, list)
+        and isinstance(uni_left, list)
+        and len(uni_left) == 0
+        and any(k in m_left for k in ("hyprland/workspaces", "custom/nav-left", "custom/win-0", "custom/minimized"))
     )
     if (
         (has_omni or not has_legacy)
@@ -3553,6 +3563,7 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         and not needs_terminal_purge
         and not needs_win_maxlen_fix
         and not needs_ws_rewrite_upgrade
+        and not needs_stage_topbar_handoff
     ):
         return False
     if has_legacy and not has_omni:
@@ -3594,6 +3605,8 @@ def _migrate_single_bar_omni_pills(live_cfg: Path, unified_src: Path) -> bool:
         ws_cfg["window-rewrite-default"] = uni_ws.get("window-rewrite-default", " ◈")
         if isinstance(uni_ws.get("window-rewrite"), dict):
             ws_cfg["window-rewrite"] = uni_ws["window-rewrite"]
+    if needs_stage_topbar_handoff:
+        cur["modules-left"] = []
     _atomic_write_bytes(live_cfg, (json.dumps(cur, indent=4) + "\n").encode("utf-8"), 0o644)
     return True
 
@@ -8473,6 +8486,7 @@ def run_checkin(
     wake_changed = False
     hypr_changed = False
     extensions_changed = False
+    icons_changed = False
 
     aitherd_rt_pre: Dict[str, Any] = {}
     superseded_unit_files: set[str] = set()
@@ -8527,9 +8541,17 @@ def run_checkin(
             hypr_changed = True
         if group == "extensions":
             extensions_changed = True
+        if group == "icons":
+            icons_changed = True
 
         if not dry_run:
             _atomic_write_bytes(dst, src_bytes, mode=mode)
+
+    if icons_changed and not dry_run and h.resolve() == Path.home().resolve():
+        hicolor_dir = h / ".local" / "share" / "icons" / "hicolor"
+        icon_cache_bin = shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache")
+        if icon_cache_bin and hicolor_dir.is_dir():
+            run_cmd([icon_cache_bin, "-f", "-t", str(hicolor_dir)], timeout=8)
 
     ext_root_dir = h / ".local" / "share" / "awnix" / "extensions"
     ext_conf_file = h / ".config" / "hypr" / "conf.d" / "95-awnix-extensions.conf"

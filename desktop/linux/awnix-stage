@@ -131,6 +131,11 @@ except Exception:
     _awnix_wm = None
 
 try:
+    import awnix_app_icons as _awnix_app_icons
+except Exception:
+    _awnix_app_icons = None
+
+try:
     from awnix_window_classify import is_desk_chrome_window as _is_desk_chrome_window
 except Exception:
     _is_desk_chrome_window = None
@@ -160,6 +165,8 @@ def is_desk_overlay_window(c: Dict[str, Any]) -> bool:
 
 APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("antigravity", "✦"),
+    ("openaw", "◎"),
+    ("aeon", "◈"),
     ("calendar", "◷"),
     ("strata", "▤"),
     ("thunar", "▤"),
@@ -187,9 +194,9 @@ APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
     ("kitty", "▸"),
     ("alacritty", "▸"),
     ("wezterm", "▸"),
-    ("code", "⌘"),
-    ("cursor", "⌘"),
-    ("awcode", "⌘"),
+    ("code", "◈"),
+    ("cursor", "◈"),
+    ("awcode", "◈"),
     ("discord", "◉"),
     ("spotify", "♪"),
     ("vlc", "▶"),
@@ -213,6 +220,7 @@ _LOOPBACK_TITLE_RE = re.compile(
     re.I,
 )
 _CHROME_PWA_SLUGS: Dict[str, str] = {
+    "aeon": "Aeon Ops",
     "calendar": "Calendar",
     "strata": "Files",
     "capture-studio": "Capture Studio",
@@ -222,8 +230,10 @@ _CHROME_PWA_SLUGS: Dict[str, str] = {
     "hearth": "HomeOS",
     "homeos": "HomeOS",
     "fairies": "FAIRIES",
+    "openaw": "openAW",
     "mail": "AitherMail",
     "aithermail": "AitherMail",
+    "aitherone": "AitherOne",
     "command": "Command Center",
     "mission-control": "Command Center",
     "salescompel": "SalesCompel",
@@ -889,21 +899,26 @@ def clean_app_label(cls: str, title: str, max_len: int = 24) -> Tuple[str, str]:
     elif low in ("org.aitheros.a2ui", "a2ui") or low.endswith(".a2ui"):
         app = "A2UI"
     elif pwa_m is not None:
+        host_raw = (pwa_m.group(1) or "").strip().lower()
         slug_raw = (pwa_m.group(2) or "").strip().strip("_/")
         slug_key = re.sub(r"\.html?$", "", slug_raw, flags=re.I).lower()
         t = re.sub(r"\s*[-—]\s*(Chromium|Google Chrome|Brave)$", "", t, flags=re.I)
         if slug_key in _CHROME_PWA_SLUGS:
             app = _CHROME_PWA_SLUGS[slug_key]
+        elif "openaw" in host_raw or "openaw" in tlow:
+            app = "openAW"
         elif slug_key:
             app = re.sub(r"[_-]+", " ", slug_key).strip().title()[:16] or "Web App"
-        elif "aither command" in tlow:
-            app = "Command Center"
-        elif "fleet & tenant" in tlow:
+        elif "aither command" in tlow or "aeon" in tlow:
+            app = "Aeon Ops"
+        elif "fleet & tenant" in tlow or "fleet" in tlow:
             app = "Fleet Matrix"
         elif "uprize" in tlow:
             app = "UprizeOS"
         elif "hearth" in tlow or "homeos" in tlow:
             app = "HomeOS"
+        elif "fairies" in tlow:
+            app = "FAIRIES"
         elif "aitheros" in tlow:
             app = "AitherOS"
         else:
@@ -1193,6 +1208,24 @@ def compute_window_capture_rect(
     return (x0, y0, w, h)
 
 
+def _is_screen_locked(proc_root: Optional[Path] = None) -> bool:
+    """Fast zero-fork `/proc` check so `grim` NEVER overwrites app previews with a lockscreen (`swaylock`/`hyprlock`)."""
+    root = proc_root or Path("/proc")
+    try:
+        for entry in root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if comm in ("swaylock", "hyprlock", "gtklock"):
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return False
+
+
 def capture_window_thumbnail(
     win: Dict[str, Any],
     *,
@@ -1203,9 +1236,8 @@ def capture_window_thumbnail(
 ) -> Optional[Path]:
     """Capture a crisp scaled PNG thumbnail of a visible, unoccluded window via `grim` (~15ms).
 
-    Fail-closed on occlusion: if another window already sits on top of `win` (e.g., a newly
-    launched app triggering auto-park), refuses to overwrite any clean cached thumbnail with
-    polluted pixels.
+    Fail-closed on occlusion and screen lock: if a lockscreen (`swaylock`/`hyprlock`) is active
+    or another window sits on top of `win`, refuses to overwrite any clean cached thumbnail.
     """
     if not load_stage_config().get("capture_thumbnails", True):
         return None
@@ -1213,6 +1245,8 @@ def capture_window_thumbnail(
     if not addr:
         return None
     out_path = _thumb_path_for_client(win)
+    if _is_screen_locked():
+        return out_path if out_path.is_file() else None
     if clients is None:
         clients = hypr_json(["clients"]) or []
     if mons is None:
@@ -1617,6 +1651,556 @@ def build_other_desktop_stacks(
             "overflow_apps": overflow_apps,
         })
     return stacks
+
+
+# ---------------------------------------------------------------------------
+# Stage-Extended Unified Top Bar & Interactive Hover Pop-Out Data Model
+# ---------------------------------------------------------------------------
+
+TOPBAR_H = 31
+TOPBAR_POP_TOP_MARGIN = 34
+TOPBAR_HOVER_LEAVE_MS = 220
+
+TOPBAR_IGNORE_TITLES_LOW = frozenset(
+    DESK_OVERLAY_TITLES
+    | {
+        "awconnect",
+        "aither command",
+        "aither quick menu",
+        "aither pinned fairy",
+        "aither spirit",
+        "aither spirit trail",
+        "aither swarm",
+        "aither nudge",
+        "aither taskbar",
+        "aither taskbar · open",
+    }
+)
+
+_HEARTH_SHELL_SET = frozenset({"hearth", "homeos", "home", "family", "seed", "aither-hearth"})
+_UPRIZE_SHELL_SET = frozenset({"uprizeos", "uprize", "enterprise", "business", "activity", "spatial"})
+_FAIRIES_SHELL_SET = frozenset({
+    "fairies", "fairiesos", "fairies.space", "hpc", "cluster", "supercomputer", "server", "server-os", "awnix-hpc",
+})
+
+
+TOPBAR_APP_GLYPHS: Tuple[Tuple[str, str], ...] = (
+    ("antigravity", "⚡"),
+    ("openaw", "◎"),
+    ("aeon", "◈"),
+    ("command center", "◈"),
+    ("fleet", "◈"),
+    ("calendar", "◷"),
+    ("strata", "󰉋"),
+    ("thunar", "󰉋"),
+    ("nautilus", "󰉋"),
+    ("dolphin", "󰉋"),
+    ("zeroauthy", "◆"),
+    ("uprize", "▲"),
+    ("hearth", "⌂"),
+    ("homeos", "⌂"),
+    ("fairies", "✦"),
+    ("aithermail", "✉"),
+    ("mail", "✉"),
+    ("aitherone", "󰈙"),
+    ("capture-studio", "󰄀"),
+    ("capture studio", "󰄀"),
+    ("eusyra", "󰕧"),
+    ("comfy", "󰕧"),
+    ("salescompel", "󰢻"),
+    ("artcraft", "✦"),
+    ("aithershell", "󰆍"),
+    ("foot", "󰆍"),
+    ("kitty", "󰆍"),
+    ("alacritty", "󰆍"),
+    ("wezterm", "󰆍"),
+    ("ghostty", "󰆍"),
+    ("awsh", "󰆍"),
+    ("code", "󰨞"),
+    ("cursor", "󰨞"),
+    ("awcode", "󰨞"),
+    ("obsidian", "󱓧"),
+    ("discord", "󰙯"),
+    ("vesktop", "󰙯"),
+    ("blender", "󰂫"),
+    ("spotify", "󰓇"),
+    ("vlc", "󰐌"),
+    ("mpv", "󰐌"),
+    ("gimp", "󰏘"),
+    ("chuzz", "◉"),
+    ("aitherbrowser", "󰊯"),
+    ("chromium", "󰊯"),
+    ("chrome", "󰊯"),
+    ("firefox", "󰊯"),
+    ("brave", "󰊯"),
+    ("a2ui", "✦"),
+)
+
+
+def topbar_glyph_for_window(cls: str, title: str = "") -> str:
+    """Distinct monochrome glyph for Stage Top Bar pills (zero duplicate Chrome icon spam)."""
+    low = f"{str(cls or '').lower()} {str(title or '').lower()}"
+    for key, glyph in TOPBAR_APP_GLYPHS:
+        if key in low:
+            return glyph
+    return glyph_for_class(cls, title)
+
+
+def resolve_window_app_identity(c: Dict[str, Any]) -> Dict[str, str]:
+    """Resolve canonical bespoke/system app identity via `awnix_app_icons` with clean fallback."""
+    cls = str(c.get("class") or "").strip()
+    raw_title = str(c.get("title") or "").strip()
+    init_cls = str(c.get("initialClass") or "").strip()
+    fallback_app, _ = clean_app_label(cls, raw_title, max_len=48)
+    fallback_glyph = topbar_glyph_for_window(cls, raw_title)
+    if _awnix_app_icons is not None and hasattr(_awnix_app_icons, "resolve_app_identity"):
+        try:
+            ident = _awnix_app_icons.resolve_app_identity(cls, title=raw_title, initial_class=init_cls)
+            if isinstance(ident, dict):
+                return {
+                    "app_id": str(ident.get("app_id") or "").strip(),
+                    "name": str(ident.get("name") or fallback_app).strip() or fallback_app,
+                    "icon_path": str(ident.get("icon_path") or "").strip(),
+                    "icon_name": str(ident.get("icon_name") or "").strip(),
+                    "accent": str(ident.get("accent") or "#38BDF8").strip(),
+                    "glyph": str(ident.get("glyph") or fallback_glyph).strip() or fallback_glyph,
+                }
+        except Exception:
+            pass
+    return {
+        "app_id": fallback_app.lower().replace(" ", "-"),
+        "name": fallback_app,
+        "icon_path": "",
+        "icon_name": "",
+        "accent": "#38BDF8",
+        "glyph": fallback_glyph,
+    }
+
+
+def is_topbar_visible_window(c: Dict[str, Any]) -> bool:
+    """Strictly exclude pinned overlays (`Aither swarm`, `Aither spirit`), portals, popups, and side-rails.
+
+    Guarantees ZERO ghost/following icons across desktops while preserving all real user apps
+    whether active on a real workspace, staged in `special:stage-<N>`, or minimized.
+    """
+    if not isinstance(c, dict):
+        return False
+    addr = str(c.get("address") or "").strip()
+    if not addr:
+        return False
+    if c.get("mapped") is False:
+        return False
+    if bool(c.get("pinned")):
+        return False
+    cls = str(c.get("class") or "").strip()
+    cls_low = cls.lower()
+    title_low = str(c.get("title") or "").strip().lower()
+    if is_desk_overlay_window(c) or is_shell_ignored_class(cls):
+        return False
+    if is_portal_or_modal(c) or is_transient_popup(c):
+        return False
+    if title_low in TOPBAR_IGNORE_TITLES_LOW and (not cls_low or cls_low in ("desk", "aitheros") or "copilot_sidepanel" in cls_low):
+        return False
+    if title_low in ("aither swarm", "aither spirit", "aither spirit trail", "aither pinned fairy", "awconnect"):
+        return False
+    if _awnix_wm is not None:
+        try:
+            info = _awnix_wm.classify_window(c)
+            if not info.get("manageable", True):
+                return False
+        except Exception:
+            pass
+    wobj = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
+    ws_name = str(wobj.get("name") or "")
+    ws_id = int(wobj.get("id") or 0)
+    if ws_name.startswith("special:"):
+        if parse_stage_ws_id(ws_name) is not None:
+            return True
+        if _is_docked_minimized(c):
+            return True
+        # Explicitly reject special:awnix-right (awconnect) and other private special workspaces
+        return False
+    return ws_id > 0
+
+
+def is_unified_topbar_active(
+    desktop_cfg: Optional[Path] = None,
+    *,
+    home: Optional[Path] = None,
+) -> bool:
+    """True when `awnix-stage` owns the left unified 32px Top Bar (single bar / Zen / Hearth / FAIRIES)."""
+    h = home or Path.home()
+    if (h / ".config" / "awnix" / "unified-shell").is_file() or os.environ.get("AWKIT_UNIFIED_SHELL") == "1":
+        return False
+    cfg_p = desktop_cfg or (h / ".config" / "awnix" / "desktop.json")
+    raw = _read_desktop_json_cached(cfg_p)
+    if not raw:
+        return True
+    tbm = str(raw.get("top_bar_mode") or "single").strip().lower()
+    lm = str(raw.get("layout_mode") or "").strip().lower()
+    sh = str(raw.get("ui_shell") or "aitheros").strip().lower()
+    mods = raw.get("modules") if isinstance(raw.get("modules"), dict) else {}
+    is_zen = (lm in ("zen", "minimal")) or (
+        raw.get("layout_mode") is None
+        and sh not in _HEARTH_SHELL_SET
+        and sh not in _FAIRIES_SHELL_SET
+        and not mods.get("left_rail", True)
+        and not mods.get("mmo_hotbar", True)
+    )
+    return bool(tbm == "single" or is_zen or sh in _HEARTH_SHELL_SET or sh in _FAIRIES_SHELL_SET)
+
+
+def resolve_topbar_mode_pill(
+    desktop_cfg: Optional[Path] = None,
+    *,
+    home: Optional[Path] = None,
+) -> Dict[str, str]:
+    """Mirror `awnix-shell-mode workspace-pill` natively from mtime-cached `desktop.json`."""
+    h = home or Path.home()
+    cfg_p = desktop_cfg or (h / ".config" / "awnix" / "desktop.json")
+    raw = _read_desktop_json_cached(cfg_p)
+    sh = str(raw.get("ui_shell") or "aitheros").strip().lower()
+    lm = str(raw.get("layout_mode") or "command").strip().lower()
+    brand = str(raw.get("brand") or "").strip()
+    is_custom_brand = bool(
+        brand and brand.lower() not in ("aither", "aitheros", "aitherium", "hearth", "homeos", "uprizeos", "uprize", "fairies")
+    )
+    if lm in ("zen", "minimal"):
+        glyph, name, mode_key = "✦", "Zen", "zen"
+    elif sh in _HEARTH_SHELL_SET:
+        glyph, name, mode_key = "⌂", "HomeOS", "hearth"
+    elif sh in _UPRIZE_SHELL_SET:
+        glyph, name, mode_key = "▲", "UprizeOS", "uprizeos"
+    elif sh in _FAIRIES_SHELL_SET:
+        glyph, name, mode_key = "✦", "FAIRIES", "fairies"
+    else:
+        glyph, name, mode_key = "✦", "AitherOS", "aitheros"
+    label = brand if (is_custom_brand and mode_key != "zen") else name
+    return {
+        "glyph": glyph,
+        "label": label,
+        "mode_name": name,
+        "mode_key": mode_key,
+        "text": f"{glyph} {label} ▾",
+        "tooltip": f"{name} Mode · Left-click: Switch Mode & Workspace · Right-click: Palette · Middle-click: Radial",
+    }
+
+
+def compute_topbar_max_width(mon_logical_w: int) -> int:
+    """Clamp left unified top bar cleanly before Waybar's right-side telemetry modules (zero overlap)."""
+    mw = max(800, int(mon_logical_w or 1920))
+    if mw >= 1800:
+        right_reserve = max(810, int(mw * 0.43))
+    elif mw >= 1400:
+        right_reserve = max(690, int(mw * 0.45))
+    else:
+        right_reserve = max(540, int(mw * 0.46))
+    return max(380, mw - right_reserve)
+
+
+def compute_popout_left_margin(anchor_x: int, card_w: int, mon_logical_w: int) -> int:
+    """Align hover pop-out card cleanly under the hovered pill's X, clamped inside monitor bounds."""
+    mw = max(640, int(mon_logical_w or 1920))
+    cw = max(220, int(card_w or 320))
+    max_x = max(6, mw - cw - 8)
+    return max(6, min(int(anchor_x), max_x))
+
+
+def build_stage_topbar_model(
+    clients: Optional[List[Dict[str, Any]]],
+    workspaces: Optional[List[Dict[str, Any]]] = None,
+    *,
+    active_ws_id: int = 1,
+    active_win_addr: str = "",
+    stage_mode: str = "tile",
+    homes: Optional[Dict[str, Dict[str, Any]]] = None,
+    thumb_path_fn: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Build deterministic unified Stage Top Bar model:
+    - Zero ghost/pinned icons across desktops
+    - Desktops include active, staged (`special:stage-N`), AND minimized (`special:minimized`) apps
+    - Truthful Stage pill (`◫ Stage` when OFF vs `◧ Stage · N` when ON)
+    - Consistent Current-Desktop App Pills across Stage ON and Stage OFF
+    - Hides topbar ONLY on true fullscreen (`fullscreen == 2`), NEVER on maximized (`fullscreen == 1`)
+    """
+    cur_ws = max(1, int(active_ws_id or 1))
+    focused_addr = str(active_win_addr or "").strip()
+    stage_on = str(stage_mode or "tile").strip().lower() in ("cascade", "stage")
+    resolve_thumb = thumb_path_fn or _thumb_path_for_client
+    home_map = (
+        homes
+        if homes is not None
+        else (_awnix_wm.load_minimized_homes() if _awnix_wm is not None else {})
+    )
+
+    by_ws: Dict[int, List[Dict[str, Any]]] = {}
+    all_windows: List[Dict[str, Any]] = []
+    hide_topbar = False
+
+    for c in (clients or []):
+        if not is_topbar_visible_window(c):
+            continue
+        addr = str(c.get("address") or "").strip()
+        wobj = c.get("workspace") if isinstance(c.get("workspace"), dict) else {}
+        ws_name = str(wobj.get("name") or "")
+        raw_ws_id = int(wobj.get("id") or 0)
+        stage_wid = parse_stage_ws_id(ws_name)
+        is_min = _is_docked_minimized(c)
+
+        if stage_wid is not None and stage_wid > 0:
+            owner_ws = stage_wid
+            win_state = "staged"
+        elif is_min:
+            norm = addr.lower() if addr.lower().startswith("0x") else f"0x{addr.lower()}"
+            owner_ws = int((home_map.get(norm) or {}).get("home_ws") or 0)
+            if owner_ws <= 0:
+                owner_ws = cur_ws
+            win_state = "minimized"
+        elif raw_ws_id > 0:
+            owner_ws = raw_ws_id
+            win_state = "active"
+        else:
+            continue
+
+        # ONLY hide top bar on true fullscreen (fullscreen == 2), NEVER on maximized (fullscreen == 1)
+        if win_state == "active" and owner_ws == cur_ws and int(c.get("fullscreen") or 0) == 2:
+            hide_topbar = True
+
+        cls = str(c.get("class") or "")
+        init_cls = str(c.get("initialClass") or "")
+        raw_title = str(c.get("title") or "")
+        app_name, full_title = clean_app_label(cls, raw_title, max_len=240)
+        short_title = short_stack_label(cls, raw_title, max_len=20)
+        ident = resolve_window_app_identity(c)
+        if ident.get("name") and ident["name"].lower() not in ("app", "browser", "aither web"):
+            app_name = ident["name"]
+        glyph = topbar_glyph_for_window(cls, raw_title)
+        try:
+            tp = resolve_thumb(c)
+            thumb_p = Path(tp) if (tp is not None and Path(tp).is_file()) else None
+            thumb_mt = int(thumb_p.stat().st_mtime_ns) if thumb_p is not None else 0
+        except Exception:
+            thumb_p = None
+            thumb_mt = 0
+
+        rec: Dict[str, Any] = {
+            "address": addr,
+            "pid": int(c.get("pid") or 0),
+            "ws_id": owner_ws,
+            "class": cls,
+            "initial_class": init_cls,
+            "app_id": ident["app_id"],
+            "app_name": app_name,
+            "icon_path": ident["icon_path"],
+            "icon_name": ident["icon_name"],
+            "accent": ident["accent"],
+            "title": full_title,
+            "raw_title": raw_title,
+            "short_title": short_title,
+            "glyph": glyph,
+            "state": win_state,
+            "focused": bool(win_state == "active" and owner_ws == cur_ws and focused_addr and addr == focused_addr),
+            "fullscreen": int(c.get("fullscreen") or 0),
+            "thumb_path": str(thumb_p) if thumb_p is not None else "",
+            "thumb_mtime_ns": thumb_mt,
+            "focus_history": int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999),
+        }
+        by_ws.setdefault(owner_ws, []).append(rec)
+        all_windows.append(rec)
+
+    state_rank = {"active": 0, "staged": 1, "minimized": 2}
+    for wid in list(by_ws.keys()):
+        by_ws[wid].sort(key=lambda r: (state_rank.get(r["state"], 9), r["app_name"].lower(), r["address"]))
+
+    # Always include active workspace + every desktop owning >=1 real app (active, staged, or minimized)
+    desk_ids = sorted(set(by_ws.keys()) | {cur_ws})
+    desktops: List[Dict[str, Any]] = []
+    for wid in desk_ids:
+        wins = by_ws.get(wid, [])
+        unique_glyphs: List[str] = []
+        unique_icons: List[Dict[str, str]] = []
+        seen_icon_keys: set[str] = set()
+        for w in wins:
+            g = w["glyph"]
+            if g not in unique_glyphs and len(unique_glyphs) < 2:
+                unique_glyphs.append(g)
+            ikey = w.get("app_id") or w.get("icon_path") or w.get("icon_name") or g
+            if ikey not in seen_icon_keys and len(unique_icons) < 2:
+                seen_icon_keys.add(ikey)
+                unique_icons.append({
+                    "app_id": w.get("app_id", ""),
+                    "class": w.get("class", ""),
+                    "initial_class": w.get("initial_class", ""),
+                    "raw_title": w.get("raw_title", ""),
+                    "icon_path": w.get("icon_path", ""),
+                    "icon_name": w.get("icon_name", ""),
+                    "glyph": g,
+                })
+        shown_n = len(unique_icons) if unique_icons else len(unique_glyphs)
+        extra_count = max(0, len(wins) - shown_n)
+        active_cnt = sum(1 for w in wins if w["state"] == "active")
+        staged_cnt = sum(1 for w in wins if w["state"] == "staged")
+        min_cnt = sum(1 for w in wins if w["state"] == "minimized")
+        desktops.append({
+            "ws_id": wid,
+            "active": wid == cur_ws,
+            "windows": wins,
+            "window_count": len(wins),
+            "unique_glyphs": unique_glyphs,
+            "unique_icons": unique_icons,
+            "extra_count": extra_count,
+            "active_count": active_cnt,
+            "staged_count": staged_cnt,
+            "minimized_count": min_cnt,
+            "has_staged": staged_cnt > 0,
+            "has_minimized": min_cnt > 0,
+        })
+
+    current_apps = list(by_ws.get(cur_ws, []))
+    # If focused window wasn't explicitly set by activewindow, mark first active app on cur_ws as focused when lone
+    if current_apps and not any(w["focused"] for w in current_apps):
+        cur_active = [w for w in current_apps if w["state"] == "active"]
+        if len(cur_active) == 1:
+            cur_active[0]["focused"] = True
+
+    cur_active_apps = [w for w in current_apps if w["state"] == "active"]
+    cur_staged_apps = [w for w in current_apps if w["state"] == "staged"]
+    cur_min_apps = [w for w in current_apps if w["state"] == "minimized"]
+    total_staged = sum(1 for w in all_windows if w["state"] == "staged")
+    total_min = sum(1 for w in all_windows if w["state"] == "minimized")
+
+    if stage_on:
+        cur_parked = len(cur_staged_apps) + len(cur_min_apps)
+        all_parked = total_staged + total_min
+        stage_badge_n = cur_parked if cur_parked > 0 else (all_parked if all_parked > 0 else len(current_apps))
+        stage_text = f"◧ Stage · {stage_badge_n}"
+    else:
+        stage_badge_n = 0
+        stage_text = "◫ Stage"
+
+    other_desktops_list = [
+        {"ws_id": d["ws_id"], "windows": d["windows"], "window_count": d["window_count"]}
+        for d in desktops
+        if d["ws_id"] != cur_ws and d["window_count"] > 0
+    ]
+
+    all_windows_sorted = sorted(
+        all_windows,
+        key=lambda r: (0 if r["ws_id"] == cur_ws else 1, r["ws_id"], state_rank.get(r["state"], 9), r["app_name"].lower(), r["address"]),
+    )
+
+    return {
+        "active_ws_id": cur_ws,
+        "active_win_addr": focused_addr,
+        "stage_on": stage_on,
+        "stage_mode": "cascade" if stage_on else "tile",
+        "hide_topbar": hide_topbar,
+        "stage_pill": {
+            "text": stage_text,
+            "active": stage_on,
+            "badge_count": stage_badge_n,
+            "cur_staged_count": len(cur_staged_apps),
+            "cur_minimized_count": len(cur_min_apps),
+            "total_staged_count": total_staged,
+            "total_minimized_count": total_min,
+            "total_apps": len(all_windows),
+        },
+        "desktops": desktops,
+        "current_apps": current_apps,
+        "all_apps_grouped": {
+            "active_on_stage": cur_active_apps,
+            "staged_and_minimized": cur_staged_apps + cur_min_apps,
+            "other_desktops": other_desktops_list,
+            "all_windows": all_windows_sorted,
+        },
+        "total_apps": len(all_windows),
+        "total_desktops": len(desktops),
+    }
+
+
+def build_topbar_hover_card_model(
+    model: Dict[str, Any],
+    kind: str,
+    target: str = "",
+    *,
+    scope: str = "this",
+) -> Optional[Dict[str, Any]]:
+    """Build deterministic data model for Desktop, Stage Manager Overview, or App Preview hover pop-out."""
+    k = str(kind or "").strip().lower()
+    if k == "desktop":
+        try:
+            ws_id = int(str(target or model.get("active_ws_id") or 1))
+        except ValueError:
+            ws_id = int(model.get("active_ws_id") or 1)
+        desk = next((d for d in (model.get("desktops") or []) if int(d.get("ws_id") or 0) == ws_id), None)
+        if desk is None:
+            desk = {
+                "ws_id": ws_id,
+                "active": ws_id == int(model.get("active_ws_id") or 1),
+                "windows": [],
+                "window_count": 0,
+                "active_count": 0,
+                "staged_count": 0,
+                "minimized_count": 0,
+            }
+        return {
+            "kind": "desktop",
+            "target": str(ws_id),
+            "ws_id": ws_id,
+            "active": bool(desk.get("active")),
+            "title": f"Desktop {ws_id}",
+            "windows": list(desk.get("windows") or []),
+            "window_count": int(desk.get("window_count") or 0),
+            "card_width": 344,
+        }
+    if k == "stage":
+        sc = "all" if str(scope or "").strip().lower() == "all" else "this"
+        grouped = model.get("all_apps_grouped") or {}
+        return {
+            "kind": "stage",
+            "target": sc,
+            "scope": sc,
+            "stage_on": bool(model.get("stage_on")),
+            "stage_pill": dict(model.get("stage_pill") or {}),
+            "active_ws_id": int(model.get("active_ws_id") or 1),
+            "active_on_stage": list(grouped.get("active_on_stage") or []),
+            "staged_and_minimized": list(grouped.get("staged_and_minimized") or []),
+            "other_desktops": list(grouped.get("other_desktops") or []),
+            "all_windows": list(grouped.get("all_windows") or []),
+            "desktops": list(model.get("desktops") or []),
+            "total_apps": int(model.get("total_apps") or 0),
+            "total_desktops": int(model.get("total_desktops") or 0),
+            "card_width": 424,
+        }
+    if k == "app":
+        cur_apps = list(model.get("current_apps") or [])
+        all_apps = list((model.get("all_apps_grouped") or {}).get("all_windows") or [])
+        t = str(target or "").strip()
+        win_rec: Optional[Dict[str, Any]] = None
+        if t.isdigit():
+            idx = int(t)
+            if 0 <= idx < len(cur_apps):
+                win_rec = cur_apps[idx]
+            elif 0 <= idx < len(all_apps):
+                win_rec = all_apps[idx]
+        if win_rec is None and t:
+            t_low = t.lower()
+            win_rec = next(
+                (w for w in (cur_apps + all_apps) if str(w.get("address") or "").lower() == t_low),
+                None,
+            )
+        if win_rec is None and cur_apps:
+            win_rec = cur_apps[0]
+        if win_rec is None:
+            return None
+        return {
+            "kind": "app",
+            "target": str(win_rec.get("address") or ""),
+            "window": dict(win_rec),
+            "stage_on": bool(model.get("stage_on")),
+            "card_width": 320,
+        }
+    return None
 
 
 def _record_stage_homes(parked_wins: List[Dict[str, Any]], ws_id: int) -> None:
@@ -2589,7 +3173,15 @@ def send_ipc(payload: Dict[str, Any], timeout: float = 0.4) -> Optional[Dict[str
     try:
         s.connect(str(SOCK_PATH))
         s.sendall((json.dumps(payload) + "\n").encode("utf-8"))
-        data = s.recv(8192).decode("utf-8", errors="ignore").strip()
+        chunks: List[bytes] = []
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        data = b"".join(chunks).decode("utf-8", errors="ignore").strip()
         if data:
             return json.loads(data)
         return {"ok": True}
@@ -3021,6 +3613,443 @@ window, .background {
     color: #7B8BA1;
     padding: 1px 4px;
 }
+
+/* -- Unified Stage-Extended Top Bar (31px flush inside 32px Waybar) -------- */
+.stage-topbar {
+    background-color: transparent;
+    padding: 0 4px 0 6px;
+    min-height: 31px;
+}
+.tb-sep {
+    background-color: rgba(255, 255, 255, 0.10);
+    min-width: 1px;
+    margin: 7px 4px;
+}
+.tb-mode-pill {
+    background-color: rgba(12, 14, 19, 0.90);
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    color: #F1F5F9;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 0 9px;
+    margin: 3px 2px 3px 0;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-mode-pill:hover {
+    background-color: #141824;
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #F1F5F9;
+}
+.tb-icon-btn {
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    box-shadow: none;
+    color: #CBD5E1;
+    font-family: "Symbols Nerd Font Mono", "JetBrains Mono", "Inter", sans-serif;
+    font-size: 12.5px;
+    padding: 0 7px;
+    margin: 3px 1px;
+    min-height: 24px;
+    min-width: 26px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-icon-btn:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #F1F5F9;
+}
+.tb-desk-pill {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    padding: 0 7px;
+    margin: 3px 1px;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-desk-pill:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+}
+.tb-desk-pill.is-active {
+    background-color: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.28);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), inset 0 -2px 0 #38BDF8;
+}
+.tb-desk-pill.is-hovered {
+    background-color: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.45);
+}
+.tb-desk-num {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 11px;
+    font-weight: 700;
+    color: #7B8BA1;
+}
+.tb-desk-pill:hover .tb-desk-num,
+.tb-desk-pill.is-active .tb-desk-num {
+    color: #F1F5F9;
+}
+.tb-desk-glyph {
+    font-family: "Symbols Nerd Font Mono", "JetBrains Mono", "Inter", sans-serif;
+    font-size: 11.5px;
+    color: #94A3B8;
+}
+.tb-desk-pill.is-active .tb-desk-glyph {
+    color: #38BDF8;
+}
+.tb-desk-extra {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    color: #94A3B8;
+    background-color: rgba(255, 255, 255, 0.06);
+    border-radius: 6px;
+    padding: 0 4px;
+}
+.tb-desk-dot-staged {
+    font-size: 9px;
+    color: #818CF8;
+}
+.tb-desk-dot-min {
+    font-size: 9px;
+    color: #F5A642;
+}
+.tb-desk-add {
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    box-shadow: none;
+    color: #7B8BA1;
+    font-family: "JetBrains Mono", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    padding: 0 6px;
+    margin: 3px 1px;
+    min-height: 24px;
+    min-width: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-desk-add:hover {
+    background-color: rgba(255, 255, 255, 0.07);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #F1F5F9;
+}
+.tb-stage-pill {
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 0 8px;
+    margin: 3px 2px;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-stage-pill:hover {
+    background-color: #141824;
+    border-color: rgba(255, 255, 255, 0.22);
+}
+.tb-stage-pill.is-on {
+    background-color: rgba(56, 189, 248, 0.13);
+    border-color: rgba(56, 189, 248, 0.45);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+.tb-stage-pill.is-on:hover {
+    background-color: rgba(56, 189, 248, 0.20);
+    border-color: rgba(56, 189, 248, 0.65);
+}
+.tb-stage-lbl {
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 11px;
+    font-weight: 600;
+    color: #CBD5E1;
+}
+.tb-stage-pill.is-on .tb-stage-lbl {
+    color: #38BDF8;
+}
+.tb-app-pill {
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 6px;
+    padding: 0 8px;
+    margin: 3px 2px;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-app-pill:hover {
+    background-color: #141824;
+    border-color: rgba(255, 255, 255, 0.18);
+}
+.tb-app-pill.is-focused {
+    background-color: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.42);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 -2px 0 #38BDF8;
+}
+.tb-app-pill.is-staged {
+    background-color: rgba(129, 140, 248, 0.09);
+    border-color: rgba(129, 140, 248, 0.30);
+}
+.tb-app-pill.is-staged:hover {
+    background-color: rgba(129, 140, 248, 0.16);
+    border-color: rgba(129, 140, 248, 0.52);
+}
+.tb-app-pill.is-minimized {
+    background-color: rgba(245, 166, 66, 0.09);
+    border-color: rgba(245, 166, 66, 0.34);
+}
+.tb-app-pill.is-minimized:hover {
+    background-color: rgba(245, 166, 66, 0.17);
+    border-color: rgba(245, 166, 66, 0.56);
+}
+.tb-app-dot-active {
+    font-size: 9px;
+    color: #38BDF8;
+}
+.tb-app-dot-inactive {
+    font-size: 9px;
+    color: #64748B;
+}
+.tb-app-dot-staged {
+    font-size: 10px;
+    color: #818CF8;
+}
+.tb-app-dot-min {
+    font-size: 10px;
+    color: #F5A642;
+}
+.tb-app-glyph {
+    font-family: "Symbols Nerd Font Mono", "JetBrains Mono", "Inter", sans-serif;
+    font-size: 11.5px;
+    color: #CBD5E1;
+}
+.tb-app-icon {
+    margin: 0;
+    padding: 0;
+}
+.tb-app-pill.is-focused .tb-app-glyph {
+    color: #F1F5F9;
+}
+.tb-app-title {
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 11px;
+    font-weight: 500;
+    color: #CBD5E1;
+}
+.tb-app-pill.is-focused .tb-app-title {
+    color: #F1F5F9;
+    font-weight: 600;
+}
+.tb-app-pill.is-minimized .tb-app-title {
+    color: #FDE68A;
+}
+
+/* -- Interactive Stage Top Bar Hover Pop-Out Cards ------------------------ */
+.tb-popout {
+    background-color: rgba(9, 11, 16, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    padding: 10px;
+}
+.tb-pop-hdr {
+    padding-bottom: 6px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+.tb-pop-kicker {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.10em;
+    color: #94A3B8;
+}
+.tb-pop-title-lg {
+    font-family: "Inter", sans-serif;
+    font-size: 13px;
+    font-weight: 700;
+    color: #F1F5F9;
+}
+.tb-pop-sub {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 10px;
+    color: #7B8BA1;
+}
+.tb-pop-toggle {
+    background-color: #0C0E13;
+    background-image: none;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 999px;
+    box-shadow: none;
+    color: #94A3B8;
+    font-family: "Inter", sans-serif;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 3px 10px;
+    min-height: 24px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-pop-toggle:hover {
+    background-color: #141824;
+    border-color: rgba(255, 255, 255, 0.24);
+    color: #F1F5F9;
+}
+.tb-pop-toggle.is-on {
+    background-color: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.52);
+    color: #38BDF8;
+}
+.tb-pop-seg {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    padding: 2px;
+}
+.tb-pop-seg-btn {
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    box-shadow: none;
+    color: #94A3B8;
+    font-family: "Inter", sans-serif;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 9px;
+    min-height: 22px;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-pop-seg-btn:hover {
+    color: #F1F5F9;
+}
+.tb-pop-seg-btn.is-active {
+    background-color: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.36);
+    color: #38BDF8;
+}
+.tb-pop-sec-lbl {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.11em;
+    color: #7B8BA1;
+    margin-top: 4px;
+}
+.tb-pop-scroll-body {
+    padding-bottom: 8px;
+}
+.tb-pop-item {
+    background-color: #0C0E13;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    padding: 7px;
+    transition: background-color 150ms cubic-bezier(0.22, 1, 0.36, 1), border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-pop-item:hover {
+    background-color: #141824;
+    border-color: rgba(56, 189, 248, 0.42);
+}
+.tb-pop-item.is-focused {
+    border-color: rgba(56, 189, 248, 0.45);
+    background-color: rgba(56, 189, 248, 0.07);
+}
+.tb-pop-item.is-staged {
+    border-color: rgba(129, 140, 248, 0.28);
+}
+.tb-pop-item.is-minimized {
+    border-color: rgba(245, 166, 66, 0.30);
+}
+.tb-pop-app {
+    font-family: "Inter", sans-serif;
+    font-size: 11px;
+    font-weight: 700;
+    color: #E2E8F0;
+}
+.tb-pop-win-title {
+    font-family: "Inter", sans-serif;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: #F1F5F9;
+}
+.tb-pop-badge {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    border-radius: 6px;
+    padding: 1px 5px;
+}
+.tb-pop-badge.is-active {
+    color: #38BDF8;
+    background-color: rgba(56, 189, 248, 0.14);
+    border: 1px solid rgba(56, 189, 248, 0.34);
+}
+.tb-pop-badge.is-staged {
+    color: #A5B4FC;
+    background-color: rgba(129, 140, 248, 0.15);
+    border: 1px solid rgba(129, 140, 248, 0.36);
+}
+.tb-pop-badge.is-minimized {
+    color: #F5A642;
+    background-color: rgba(245, 166, 66, 0.14);
+    border: 1px solid rgba(245, 166, 66, 0.36);
+}
+.tb-pop-btn {
+    background-color: rgba(255, 255, 255, 0.045);
+    background-image: none;
+    box-shadow: none;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    color: #CBD5E1;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 8px;
+    min-height: 22px;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), border-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.tb-pop-kbd {
+    font-family: "JetBrains Mono", monospace;
+    font-size: 9px;
+    font-weight: 600;
+    color: #94A3B8;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 0 4px;
+}
+.tb-pop-btn:hover {
+    background-color: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #F1F5F9;
+}
+.tb-pop-btn.primary {
+    background-color: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.36);
+    color: #38BDF8;
+}
+.tb-pop-btn.primary:hover {
+    background-color: rgba(56, 189, 248, 0.22);
+    border-color: rgba(56, 189, 248, 0.62);
+    color: #F1F5F9;
+}
+.tb-pop-btn.danger:hover {
+    background-color: rgba(248, 113, 113, 0.18);
+    border-color: rgba(248, 113, 113, 0.55);
+    color: #F87171;
+}
+.tb-pop-preview-frame {
+    background-color: #07080B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+}
 """
 
 
@@ -3316,6 +4345,40 @@ def _run_daemon() -> int:
         except Exception:
             _cairo_mod = None
         _surf_cache: Dict[Tuple[str, int], Any] = {}
+        _icon_surf_cache: Dict[Tuple[str, int], Any] = {}
+        _gdk_pixbuf_mod: Any = None
+        try:
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf as _gdk_pixbuf_mod  # type: ignore
+        except Exception:
+            _gdk_pixbuf_mod = None
+
+        def _load_cairo_icon(icon_path_str: str, size_px: int = 34) -> Any:
+            if _cairo_mod is None or not icon_path_str:
+                return None
+            ip = Path(icon_path_str)
+            if not ip.is_file():
+                return None
+            key = (str(ip), int(size_px))
+            if key in _icon_surf_cache:
+                return _icon_surf_cache[key]
+            surf = None
+            try:
+                if _gdk_pixbuf_mod is not None:
+                    pb = _gdk_pixbuf_mod.Pixbuf.new_from_file_at_scale(str(ip), size_px * 2, size_px * 2, True)
+                    if pb is not None:
+                        ok_b, png_bytes = pb.save_to_bufferv("png", [], [])
+                        if ok_b and png_bytes:
+                            import io as _io
+                            surf = _cairo_mod.ImageSurface.create_from_png(_io.BytesIO(bytes(png_bytes)))
+                elif ip.suffix.lower() == ".png":
+                    surf = _cairo_mod.ImageSurface.create_from_png(str(ip))
+            except Exception:
+                surf = None
+            if len(_icon_surf_cache) > 96:
+                _icon_surf_cache.clear()
+            _icon_surf_cache[key] = surf
+            return surf
 
         def _load_cairo_png(path: Optional[Path]) -> Any:
             if _cairo_mod is None or path is None or not path.is_file():
@@ -3358,6 +4421,7 @@ def _run_daemon() -> int:
             alpha: float = 1.0,
             border_rgba: Tuple[float, float, float, float] = (1.0, 1.0, 1.0, 0.14),
             fallback_glyph: str = "◈",
+            icon_surf: Any = None,
         ) -> None:
             cr.save()
             _rounded_rect_path(cr, x, y, w, h, radius)
@@ -3409,19 +4473,33 @@ def _run_daemon() -> int:
                 cr.fill()
                 _rounded_rect_path(cr, x + w - 14.0, y + 5.5, 6.0, 4.0, 1.5)
                 cr.fill()
-                # Crisp Cairo vector Aitherium diamond emblem (zero toy-font tofu rectangles)
+                # Center emblem: bespoke full-color app icon when available, crisp Aitherium diamond fallback otherwise
                 cx = x + w * 0.5
                 cy = y + 15.0 + (h - 15.0) * 0.5
-                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.16)
-                cr.arc(cx, cy, 13.5, 0.0, 6.2831853)
-                cr.fill()
-                cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.78)
-                cr.move_to(cx, cy - 7.0)
-                cr.line_to(cx + 7.0, cy)
-                cr.line_to(cx, cy + 7.0)
-                cr.line_to(cx - 7.0, cy)
-                cr.close_path()
-                cr.fill()
+                if icon_surf is not None:
+                    ic_w = max(1, int(icon_surf.get_width()))
+                    ic_h = max(1, int(icon_surf.get_height()))
+                    target_ic = min(44.0 if h >= 100.0 else 30.0, max(22.0, min(w, h - 18.0) * 0.52))
+                    sc_ic = target_ic / float(max(ic_w, ic_h))
+                    dw_ic = ic_w * sc_ic
+                    dh_ic = ic_h * sc_ic
+                    cr.save()
+                    cr.translate(cx - dw_ic * 0.5, cy - dh_ic * 0.5)
+                    cr.scale(sc_ic, sc_ic)
+                    cr.set_source_surface(icon_surf, 0.0, 0.0)
+                    cr.paint_with_alpha(alpha * 0.96)
+                    cr.restore()
+                else:
+                    cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.16)
+                    cr.arc(cx, cy, 13.5, 0.0, 6.2831853)
+                    cr.fill()
+                    cr.set_source_rgba(float(ar) / 255.0, float(ag) / 255.0, float(ab) / 255.0, alpha * 0.78)
+                    cr.move_to(cx, cy - 7.0)
+                    cr.line_to(cx + 7.0, cy)
+                    cr.line_to(cx, cy + 7.0)
+                    cr.line_to(cx - 7.0, cy)
+                    cr.close_path()
+                    cr.fill()
             cr.restore()
             _rounded_rect_path(cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0, radius)
             cr.set_source_rgba(*border_rgba)
@@ -3564,6 +4642,36 @@ def _run_daemon() -> int:
                     break
                 box.remove(ch)
 
+        def _make_app_icon_widget(
+            cls: str,
+            title: str = "",
+            *,
+            size: int = 16,
+            initial_class: str = "",
+            fallback_glyph: str = "◈",
+            fallback_css_class: str = "tb-app-glyph",
+        ) -> Gtk.Widget:
+            """Render real bespoke/system full-color icon via `awnix_app_icons` with crisp glyph fallback."""
+            if _awnix_app_icons is not None and hasattr(_awnix_app_icons, "make_gtk_icon_widget"):
+                try:
+                    w = _awnix_app_icons.make_gtk_icon_widget(
+                        cls,
+                        title=title,
+                        size=size,
+                        initial_class=initial_class,
+                    )
+                    if w is not None:
+                        w.add_css_class("tb-app-icon")
+                        w.set_valign(Gtk.Align.CENTER)
+                        return w
+                except Exception:
+                    pass
+            gl = Gtk.Label(label=fallback_glyph or topbar_glyph_for_window(cls, title))
+            if fallback_css_class:
+                gl.add_css_class(fallback_css_class)
+            gl.set_valign(Gtk.Align.CENTER)
+            return gl
+
         def _update_top_margin(*, has_staged: bool = True, has_desks: bool = False) -> None:
             if layer_shell is None or not layer_shell.is_supported():
                 return
@@ -3602,6 +4710,25 @@ def _run_daemon() -> int:
             else:
                 btn_auto.add_css_class("active")
 
+            aw_ws = hypr_json(["activeworkspace"]) or {}
+            ws_id = int(aw_ws.get("id") or 1)
+            aw_win = hypr_json(["activewindow"]) or {}
+            focused_addr = str(aw_win.get("address") or "") if isinstance(aw_win, dict) else ""
+            clients = hypr_json(["clients"]) or []
+
+            tb_render = state.get("render_topbar")
+            if callable(tb_render):
+                try:
+                    tb_render(
+                        ws_id=ws_id,
+                        focused_addr=focused_addr,
+                        clients=clients,
+                        stage_mode=mode,
+                        force=force,
+                    )
+                except Exception:
+                    pass
+
             if mode != "cascade":
                 if state["visible"]:
                     state["visible"] = False
@@ -3611,11 +4738,6 @@ def _run_daemon() -> int:
                 _call_sync_peek_timer()
                 return False
 
-            aw_ws = hypr_json(["activeworkspace"]) or {}
-            ws_id = int(aw_ws.get("id") or 1)
-            aw_win = hypr_json(["activewindow"]) or {}
-            focused_addr = str(aw_win.get("address") or "") if isinstance(aw_win, dict) else ""
-            clients = hypr_json(["clients"]) or []
             active_wins, staged_wins = collect_workspace_stage_state(ws_id, clients)
             minimized_wins = collect_workspace_minimized_state(ws_id, clients)
             other_desktops = collect_other_desktop_windows(ws_id, clients)
@@ -3717,7 +4839,15 @@ def _run_daemon() -> int:
                     chip.add_css_class("stage-active-chip")
                     if addr and (addr == focused_addr or len(active_wins) == 1):
                         chip.add_css_class("is-focused")
-                    lbl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {title}", xalign=0.0)
+                    a_ico = _make_app_icon_widget(
+                        cls,
+                        str(c.get("title") or ""),
+                        size=15,
+                        initial_class=str(c.get("initialClass") or ""),
+                        fallback_glyph=glyph_for_class(cls, str(c.get("title") or "")),
+                    )
+                    chip.append(a_ico)
+                    lbl = Gtk.Label(label=title, xalign=0.0)
                     lbl.add_css_class("stage-active-title")
                     lbl.set_ellipsize(Pango.EllipsizeMode.END)
                     lbl.set_hexpand(True)
@@ -3778,13 +4908,21 @@ def _run_daemon() -> int:
                     )
                     card.append(tframe)
 
-                    # Footer: App badge + action buttons (+ pair, close)
-                    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                    # Footer: App icon + badge + action buttons (+ pair, close)
+                    foot = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    s_ico = _make_app_icon_widget(
+                        cls,
+                        raw_t,
+                        size=16,
+                        initial_class=str(c.get("initialClass") or ""),
+                        fallback_glyph=glyph_for_class(cls, raw_t),
+                    )
+                    foot.append(s_ico)
                     meta = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
                     meta.set_hexpand(True)
                     meta.set_cursor_from_name("pointer")
                     tframe.set_cursor_from_name("pointer")
-                    albl = Gtk.Label(label=f"{glyph_for_class(cls, str(c.get('title') or ''))} {app_name}", xalign=0.0)
+                    albl = Gtk.Label(label=app_name, xalign=0.0)
                     albl.add_css_class("stage-card-app")
                     albl.set_ellipsize(Pango.EllipsizeMode.END)
                     meta.append(albl)
@@ -3879,7 +5017,15 @@ def _run_daemon() -> int:
                         mbadge = Gtk.Label(label="⬇ UNHOMED" if is_orphan else "⬇ MINIMIZED", xalign=0.0)
                         mbadge.add_css_class("stage-min-badge")
                         top_row.append(mbadge)
-                        malbl = Gtk.Label(label=f"{glyph_for_class(mcls)} {mapp}", xalign=0.0)
+                        m_ico = _make_app_icon_widget(
+                            mcls,
+                            str(mc.get("title") or ""),
+                            size=15,
+                            initial_class=str(mc.get("initialClass") or ""),
+                            fallback_glyph=glyph_for_class(mcls),
+                        )
+                        top_row.append(m_ico)
+                        malbl = Gtk.Label(label=mapp, xalign=0.0)
                         malbl.add_css_class("stage-card-app")
                         malbl.set_ellipsize(Pango.EllipsizeMode.END)
                         malbl.set_hexpand(True)
@@ -4074,7 +5220,14 @@ def _run_daemon() -> int:
                             + f" [{state_desc}] — click to jump & focus"
                         )
 
-                        al = Gtk.Label(label=f"{item['glyph']} {item['label']}", xalign=0.0)
+                        o_ico = _make_app_icon_widget(
+                            str(item.get("class") or ""),
+                            str(item.get("raw_title") or item.get("full_title") or ""),
+                            size=14,
+                            fallback_glyph=str(item.get("glyph") or "◈"),
+                        )
+                        arow.append(o_ico)
+                        al = Gtk.Label(label=str(item["label"]), xalign=0.0)
                         al.add_css_class("stage-desk-app-lbl")
                         al.set_ellipsize(Pango.EllipsizeMode.END)
                         al.set_hexpand(True)
@@ -4197,12 +5350,13 @@ def _run_daemon() -> int:
         _thumb_timer_ref: List[Optional[threading.Timer]] = [None]
 
         def _capture_active_stage_thumbs(force: bool = False) -> None:
-            if load_layout_mode() != "cascade":
+            if load_layout_mode() != "cascade" and not is_unified_topbar_active():
                 return
             if not load_stage_config().get("capture_thumbnails", True):
                 return
             if not _thumb_lock.acquire(blocking=False):
                 return
+            captured_any = False
             try:
                 aw_ws_now = hypr_json(["activeworkspace"]) or {}
                 ws_now = int(aw_ws_now.get("id") or 0)
@@ -4230,10 +5384,13 @@ def _run_daemon() -> int:
                     )
                     if res is not None and res.is_file():
                         _thumb_last_ts[key] = time.monotonic()
+                        captured_any = True
             except Exception:
                 pass
             finally:
                 _thumb_lock.release()
+            if captured_any:
+                GLib.idle_add(lambda: (_schedule_refresh(force=False, delay_ms=40), False)[1])
 
         def _schedule_active_thumb_capture(delay_s: float = 0.75, force: bool = False) -> None:
             old_t = _thumb_timer_ref[0]
@@ -4285,8 +5442,9 @@ def _run_daemon() -> int:
                             if line.startswith(("workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>", "closewindow>>", "movewindow>>", "movewindowv2>>")):
                                 GLib.idle_add(lambda: (_schedule_refresh(delay_ms=55), False)[1])
                                 _notify_waybar_strip()
+                                if line.startswith(("workspace>>", "workspacev2>>")):
+                                    _schedule_active_thumb_capture(delay_s=0.65)
                                 if line.startswith(("workspace>>", "workspacev2>>")) and load_layout_mode() == "cascade":
-                                    _schedule_active_thumb_capture(delay_s=0.80)
                                     def _stage_visited_ws() -> None:
                                         time.sleep(0.10)
                                         try:
@@ -4485,11 +5643,15 @@ def _run_daemon() -> int:
                                 mode = load_layout_mode()
                                 if mode == "tile":
                                     auto_raise_window(addr)
+                                    GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
+                                    _schedule_active_thumb_capture(delay_s=0.80)
                                 elif mode == "cascade":
                                     enforce_stage_on_focus(addr)
                                     GLib.idle_add(lambda: (_schedule_refresh(delay_ms=60), False)[1])
                                     _schedule_active_thumb_capture(delay_s=0.80)
                                 _notify_waybar_strip()
+                            elif line.startswith(("windowtitle>>", "windowtitlev2>>")):
+                                GLib.idle_add(lambda: (_schedule_refresh(delay_ms=140), False)[1])
                 except OSError:
                     time.sleep(1.5)
 
@@ -4572,6 +5734,1204 @@ def _run_daemon() -> int:
             return True
 
         GLib.timeout_add_seconds(20, _periodic_active_thumb_tick)
+
+        # ── Unified Stage-Extended Top Bar + Interactive Hover Pop-Out ────────
+        topbar_win = Gtk.ApplicationWindow(application=a)
+        topbar_win.set_title("Aither Stage Top Bar")
+        topbar_win.set_decorated(False)
+        topbar_win.set_resizable(False)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(topbar_win)
+            layer_shell.set_namespace(topbar_win, "awnix-stage-topbar")
+            layer_shell.set_layer(topbar_win, layer_shell.Layer.OVERLAY)
+            # -1 tells wlroots/Hyprland to ignore Waybar's 32px exclusive zone and anchor flush at y=0
+            layer_shell.set_exclusive_zone(topbar_win, -1)
+            layer_shell.set_keyboard_mode(topbar_win, layer_shell.KeyboardMode.NONE)
+            layer_shell.set_anchor(topbar_win, layer_shell.Edge.TOP, True)
+            layer_shell.set_anchor(topbar_win, layer_shell.Edge.LEFT, True)
+            layer_shell.set_margin(topbar_win, layer_shell.Edge.TOP, 0)
+            layer_shell.set_margin(topbar_win, layer_shell.Edge.LEFT, 0)
+        else:
+            topbar_win.set_default_size(960, TOPBAR_H)
+
+        tb_shell = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        tb_shell.add_css_class("stage-topbar")
+        tb_shell.set_valign(Gtk.Align.CENTER)
+        tb_shell.set_size_request(-1, TOPBAR_H)
+        topbar_win.set_child(tb_shell)
+
+        pop_win = Gtk.ApplicationWindow(application=a)
+        pop_win.set_title("Aither Stage Pop-Out")
+        pop_win.set_decorated(False)
+        pop_win.set_resizable(False)
+        if layer_shell is not None and layer_shell.is_supported():
+            layer_shell.init_for_window(pop_win)
+            layer_shell.set_namespace(pop_win, "awnix-stage-popout")
+            layer_shell.set_layer(pop_win, layer_shell.Layer.OVERLAY)
+            # -1 anchors margin_top=34 directly from monitor top (2px below 32px top bar)
+            layer_shell.set_exclusive_zone(pop_win, -1)
+            layer_shell.set_keyboard_mode(pop_win, layer_shell.KeyboardMode.NONE)
+            layer_shell.set_anchor(pop_win, layer_shell.Edge.TOP, True)
+            layer_shell.set_anchor(pop_win, layer_shell.Edge.LEFT, True)
+            layer_shell.set_margin(pop_win, layer_shell.Edge.TOP, TOPBAR_POP_TOP_MARGIN)
+            layer_shell.set_margin(pop_win, layer_shell.Edge.LEFT, 8)
+        else:
+            pop_win.set_default_size(360, 260)
+
+        pop_shell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        pop_shell.add_css_class("tb-popout")
+        pop_win.set_child(pop_shell)
+
+        tb_state: Dict[str, Any] = {
+            "visible": False,
+            "pop_visible": False,
+            "model": None,
+            "mode_pill": resolve_topbar_mode_pill(),
+            "mon_w": 1920,
+            "max_w": compute_topbar_max_width(1920),
+            "hover_kind": "",
+            "hover_target": "",
+            "hover_scope": "this",
+            "hover_anchor_x": 8,
+            "pop_left_m": 8,
+            "hover_sticky_until": 0.0,
+            "hide_source_id": 0,
+            "tb_pointer_inside": False,
+            "pop_pointer_inside": False,
+            "pill_widgets": {},
+            "pill_est_x": {},
+            "last_tb_key": "",
+            "last_pop_key": "",
+            "last_scroll_ts": 0.0,
+        }
+
+        def _spawn_cmd(argv_cmd: List[str]) -> None:
+            try:
+                subprocess.Popen(
+                    argv_cmd,
+                    env=_hypr_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+
+        def _cancel_popout_hide() -> None:
+            hid = int(tb_state.get("hide_source_id") or 0)
+            if hid:
+                try:
+                    GLib.source_remove(hid)
+                except Exception:
+                    pass
+                tb_state["hide_source_id"] = 0
+
+        def _set_hovered_pill_class(kind: str, target: str) -> None:
+            for (pk, pt), wdg in list(tb_state["pill_widgets"].items()):
+                try:
+                    if pk == kind and str(pt) == str(target):
+                        wdg.add_css_class("is-hovered")
+                    else:
+                        wdg.remove_css_class("is-hovered")
+                except Exception:
+                    pass
+
+        def _close_popout_now() -> None:
+            _cancel_popout_hide()
+            tb_state["hover_kind"] = ""
+            tb_state["hover_target"] = ""
+            tb_state["hover_sticky_until"] = 0.0
+            tb_state["last_pop_key"] = ""
+            tb_state["pop_visible"] = False
+            _set_hovered_pill_class("", "")
+            pop_win.set_visible(False)
+
+        def _popout_hide_tick() -> bool:
+            tb_state["hide_source_id"] = 0
+            if tb_state["pop_pointer_inside"] or tb_state["tb_pointer_inside"]:
+                return False
+            if time.monotonic() < float(tb_state.get("hover_sticky_until") or 0.0):
+                return False
+            _close_popout_now()
+            return False
+
+        def _schedule_popout_hide(delay_ms: int = TOPBAR_HOVER_LEAVE_MS) -> None:
+            _cancel_popout_hide()
+            tb_state["hide_source_id"] = GLib.timeout_add(delay_ms, _popout_hide_tick)
+
+        def _pill_anchor_x(kind: str, target: str, fallback_x: int = 8) -> int:
+            key = (kind, str(target))
+            wdg = tb_state["pill_widgets"].get(key)
+            est_x = tb_state["pill_est_x"].get(key)
+            if wdg is None and kind == "app":
+                for (pk, pt), candidate in tb_state["pill_widgets"].items():
+                    if pk == "app":
+                        wdg = candidate
+                        est_x = tb_state["pill_est_x"].get((pk, pt), est_x)
+                        break
+            if wdg is not None:
+                try:
+                    ok, rect = wdg.compute_bounds(tb_shell)
+                    if ok:
+                        rx = int(round(rect.get_x()))
+                        if rx > 4:
+                            return rx
+                except Exception:
+                    pass
+            if est_x is not None and int(est_x) > 4:
+                return int(est_x)
+            return max(6, int(fallback_x))
+
+        def _make_pop_thumb_widget(
+            thumb_path_str: str,
+            w_px: int,
+            h_px: int,
+            fallback_glyph: str,
+            *,
+            icon_path_str: str = "",
+        ) -> Gtk.Widget:
+            tp = Path(thumb_path_str) if thumb_path_str else None
+            surf = _load_cairo_png(tp if (tp is not None and tp.is_file()) else None)
+            ic_surf = _load_cairo_icon(icon_path_str, 44 if h_px >= 100 else 30) if (surf is None and icon_path_str) else None
+            if _cairo_mod is not None:
+                da = Gtk.DrawingArea()
+                da.set_content_width(w_px)
+                da.set_content_height(h_px)
+                da.set_hexpand(False)
+                da.set_vexpand(False)
+
+                def _draw(
+                    _area: Any,
+                    cr: Any,
+                    cw: int,
+                    ch: int,
+                    s: Any = surf,
+                    g: str = fallback_glyph,
+                    ics: Any = ic_surf,
+                ) -> None:
+                    _draw_cover_card(
+                        cr,
+                        s,
+                        0.0,
+                        0.0,
+                        float(cw),
+                        float(ch),
+                        radius=7.0,
+                        alpha=1.0,
+                        border_rgba=(1.0, 1.0, 1.0, 0.14),
+                        fallback_glyph=g,
+                        icon_surf=ics,
+                    )
+
+                da.set_draw_func(_draw)
+                return da
+            gl = Gtk.Label(label=fallback_glyph)
+            gl.add_css_class("stage-thumb-glyph")
+            gl.set_size_request(w_px, h_px)
+            return gl
+
+        def _focus_or_promote_win(w_rec: Dict[str, Any]) -> None:
+            addr = str(w_rec.get("address") or "")
+            wid = int(w_rec.get("ws_id") or 1)
+            wstate = str(w_rec.get("state") or "active")
+            if not addr:
+                return
+            if wstate == "minimized":
+                if load_layout_mode() == "cascade":
+                    restore_minimized_onto_stage(addr, ws_id=wid, pair=False)
+                elif _awnix_wm is not None:
+                    _awnix_wm.restore_window(
+                        addr,
+                        target_ws=wid,
+                        retile_if_tile_mode=True,
+                        focus=True,
+                        _hypr_batch_fn=hypr_batch,
+                        _sleep_fn=time.sleep,
+                    )
+                else:
+                    hypr_batch([
+                        f"dispatch movetoworkspacesilent {wid},address:{addr}",
+                        f"dispatch workspace {wid}",
+                        f"dispatch setprop address:{addr} alpha 1.00 lock",
+                        f"dispatch alterzorder top,address:{addr}",
+                        f"dispatch focuswindow address:{addr}",
+                    ])
+                _notify_waybar_strip()
+                return
+            if wstate == "staged":
+                if load_layout_mode() == "cascade":
+                    stage_workspace(ws_id=wid, focus_addr=addr)
+                else:
+                    hypr_batch([
+                        f"dispatch movetoworkspacesilent {wid},address:{addr}",
+                        f"dispatch workspace {wid}",
+                        f"dispatch settiled address:{addr}",
+                        f"dispatch alterzorder top,address:{addr}",
+                        f"dispatch focuswindow address:{addr}",
+                    ])
+                    _notify_waybar_strip()
+                return
+            hypr_batch([
+                f"dispatch workspace {wid}",
+                f"dispatch alterzorder top,address:{addr}",
+                f"dispatch focuswindow address:{addr}",
+            ])
+            _notify_waybar_strip()
+
+        def _pair_win_action(w_rec: Dict[str, Any]) -> None:
+            addr = str(w_rec.get("address") or "")
+            wid = int(w_rec.get("ws_id") or 1)
+            wstate = str(w_rec.get("state") or "active")
+            if not addr:
+                return
+            cur_ws_now = int((tb_state.get("model") or {}).get("active_ws_id") or state.get("ws_id") or 1)
+            if load_layout_mode() != "cascade":
+                save_layout_mode("cascade", manual=True)
+            if wstate == "minimized":
+                restore_minimized_onto_stage(addr, ws_id=cur_ws_now, pair=True)
+                return
+            if wid != cur_ws_now:
+                hypr_batch([f"dispatch movetoworkspacesilent {cur_ws_now},address:{addr}"])
+                time.sleep(0.04)
+            pair_window_onto_stage(addr)
+
+        def _park_or_restore_win(w_rec: Dict[str, Any]) -> None:
+            addr = str(w_rec.get("address") or "")
+            wstate = str(w_rec.get("state") or "active")
+            if not addr:
+                return
+            if wstate == "active":
+                if load_layout_mode() != "cascade":
+                    save_layout_mode("cascade", manual=True)
+                park_active_window(addr)
+            else:
+                _focus_or_promote_win(w_rec)
+
+        def _minimize_win_action(w_rec: Dict[str, Any]) -> None:
+            addr = str(w_rec.get("address") or "")
+            if not addr:
+                return
+            if _awnix_wm is not None and hasattr(_awnix_wm, "minimize_window"):
+                _awnix_wm.minimize_window(addr, _hypr_batch_fn=hypr_batch)
+            else:
+                ws_bin = Path.home() / ".local/bin/awnix-window-strip"
+                if ws_bin.is_file():
+                    subprocess.run(
+                        [str(ws_bin), "minimize-match", str(w_rec.get("class") or ""), str(w_rec.get("raw_title") or "")],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    hypr_batch([f"dispatch movetoworkspacesilent special:minimized,address:{addr}"])
+            _notify_waybar_strip()
+
+        def _close_win_action(w_rec: Dict[str, Any]) -> None:
+            addr = str(w_rec.get("address") or "")
+            if not addr:
+                return
+            if _awnix_wm is not None:
+                _awnix_wm.close_window(addr)
+            else:
+                hypr_batch([f"dispatch closewindow address:{addr}"])
+            _notify_waybar_strip()
+
+        def _toggle_stage_from_topbar(*, keep_popout: bool = False) -> None:
+            def _do() -> None:
+                raw_st = _read_layout_state_raw()
+                hearth_suspended = _is_hearth_ui_shell() and not _is_zen_desktop() and not bool(raw_st.get("hearth_opt_in"))
+                if load_layout_mode() == "cascade" and not hearth_suspended:
+                    save_layout_mode("tile", manual=True)
+                    restore_all_staged_windows(retile=True)
+                    _osd("◫ Auto-Tile", "Stage Manager off · all windows restored")
+                else:
+                    save_layout_mode("cascade", manual=True)
+                    res = stage_workspace()
+                    if (int(res.get("staged_count") or 0) + int(res.get("minimized_count") or 0)) == 0:
+                        state["peek_until"] = time.monotonic() + 3.5
+                    _osd(
+                        "◧ Stage Manager ON",
+                        f"{res.get('staged_count', 0)} staged · {res.get('minimized_count', 0)} minimized",
+                    )
+            if not keep_popout:
+                _close_popout_now()
+            _async_action(_do)
+
+        def _make_pop_window_row(w_rec: Dict[str, Any], *, show_ws_tag: bool = False) -> Gtk.Widget:
+            wstate = str(w_rec.get("state") or "active")
+            is_foc = bool(w_rec.get("focused"))
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.add_css_class("tb-pop-item")
+            if is_foc:
+                row.add_css_class("is-focused")
+            elif wstate == "staged":
+                row.add_css_class("is-staged")
+            elif wstate == "minimized":
+                row.add_css_class("is-minimized")
+
+            # Clickable thumbnail preview
+            tbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            tbox.add_css_class("tb-pop-preview-frame")
+            tbox.set_overflow(Gtk.Overflow.HIDDEN)
+            tbox.set_cursor_from_name("pointer")
+            tbox.append(
+                _make_pop_thumb_widget(
+                    str(w_rec.get("thumb_path") or ""),
+                    104,
+                    60,
+                    str(w_rec.get("glyph") or "◈"),
+                    icon_path_str=str(w_rec.get("icon_path") or ""),
+                )
+            )
+            tclick = Gtk.GestureClick.new()
+            tclick.connect("pressed", lambda _g, _n, _x, _y, wr=w_rec: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(wr))))
+            tbox.add_controller(tclick)
+            row.append(tbox)
+
+            # Right column: App + status badge, full readable title, 1-click actions
+            info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            info.set_hexpand(True)
+
+            top_meta = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+            top_meta.set_cursor_from_name("pointer")
+            if show_ws_tag:
+                dtag = Gtk.Label(label=f"D{int(w_rec.get('ws_id') or 1)}")
+                dtag.add_css_class("stage-other-ws")
+                top_meta.append(dtag)
+            r_ico = _make_app_icon_widget(
+                str(w_rec.get("class") or ""),
+                str(w_rec.get("raw_title") or w_rec.get("title") or ""),
+                size=18,
+                initial_class=str(w_rec.get("initial_class") or ""),
+                fallback_glyph=str(w_rec.get("glyph") or "◈"),
+            )
+            top_meta.append(r_ico)
+            app_lbl = Gtk.Label(label=str(w_rec.get("app_name") or "App"), xalign=0.0)
+            app_lbl.add_css_class("tb-pop-app")
+            app_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            app_lbl.set_hexpand(True)
+            top_meta.append(app_lbl)
+
+            badge_txt = "ACTIVE" if wstate == "active" else ("STAGED" if wstate == "staged" else "MINIMIZED")
+            badge = Gtk.Label(label=badge_txt)
+            badge.add_css_class("tb-pop-badge")
+            badge.add_css_class(f"is-{wstate}")
+            top_meta.append(badge)
+            mclick = Gtk.GestureClick.new()
+            mclick.connect("pressed", lambda _g, _n, _x, _y, wr=w_rec: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(wr))))
+            top_meta.add_controller(mclick)
+            info.append(top_meta)
+
+            raw_t_disp = str(w_rec.get("title") or w_rec.get("app_name") or "Window")
+            app_n_disp = str(w_rec.get("app_name") or "")
+            is_dup_title = bool(app_n_disp and raw_t_disp.strip().lower() == app_n_disp.strip().lower())
+            if is_dup_title:
+                ws_n_d = int(w_rec.get("ws_id") or 1)
+                sub_t = (
+                    f"Desktop {ws_n_d} · Active window"
+                    if wstate == "active"
+                    else (f"Desktop {ws_n_d} · Staged window" if wstate == "staged" else f"Desktop {ws_n_d} · Minimized window")
+                )
+                title_lbl = Gtk.Label(label=sub_t, xalign=0.0)
+                title_lbl.add_css_class("tb-pop-sub")
+            else:
+                title_lbl = Gtk.Label(label=raw_t_disp, xalign=0.0)
+                title_lbl.add_css_class("tb-pop-win-title")
+            title_lbl.set_wrap(True)
+            title_lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            title_lbl.set_hexpand(True)
+            title_lbl.set_lines(2)
+            title_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            title_lbl.set_cursor_from_name("pointer")
+            tl_click = Gtk.GestureClick.new()
+            tl_click.connect("pressed", lambda _g, _n, _x, _y, wr=w_rec: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(wr))))
+            title_lbl.add_controller(tl_click)
+            info.append(title_lbl)
+
+            acts = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            pri_lbl = "Focus" if wstate == "active" else ("Promote" if wstate == "staged" else "Restore")
+            b_pri = Gtk.Button(label=pri_lbl)
+            b_pri.add_css_class("tb-pop-btn")
+            b_pri.add_css_class("primary")
+            b_pri.connect("clicked", lambda _b, wr=w_rec: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(wr))))
+            acts.append(b_pri)
+
+            b_pair = Gtk.Button(label="+ Pair")
+            b_pair.add_css_class("tb-pop-btn")
+            b_pair.set_tooltip_text("Pair side-by-side onto current Stage")
+            b_pair.connect("clicked", lambda _b, wr=w_rec: (_close_popout_now(), _async_action(lambda: _pair_win_action(wr))))
+            acts.append(b_pair)
+
+            b_stage = Gtk.Button(label="◫ Park" if wstate == "active" else "◫ Stage")
+            b_stage.add_css_class("tb-pop-btn")
+            b_stage.set_tooltip_text("Park onto Stage Strip" if wstate == "active" else "Restore onto Stage")
+            b_stage.connect("clicked", lambda _b, wr=w_rec: (_close_popout_now(), _async_action(lambda: _park_or_restore_win(wr))))
+            acts.append(b_stage)
+
+            b_close = Gtk.Button(label="✕")
+            b_close.add_css_class("tb-pop-btn")
+            b_close.add_css_class("danger")
+            b_close.set_tooltip_text("Close window")
+            b_close.connect("clicked", lambda _b, wr=w_rec: (_close_popout_now(), _async_action(lambda: _close_win_action(wr))))
+            acts.append(b_close)
+
+            info.append(acts)
+            row.append(info)
+            return row
+
+        def _render_popout(*, force: bool = False) -> None:
+            kind = str(tb_state.get("hover_kind") or "")
+            target = str(tb_state.get("hover_target") or "")
+            model = tb_state.get("model")
+            if not kind or not isinstance(model, dict) or not tb_state.get("visible"):
+                if tb_state.get("pop_visible"):
+                    _close_popout_now()
+                return
+
+            card = build_topbar_hover_card_model(
+                model,
+                kind,
+                target,
+                scope=str(tb_state.get("hover_scope") or "this"),
+            )
+            if card is None:
+                _close_popout_now()
+                return
+
+            card_w = int(card.get("card_width") or 344)
+            mon_w = int(tb_state.get("mon_w") or 1920)
+            anchor_x = _pill_anchor_x(kind, target, int(tb_state.get("hover_anchor_x") or 8))
+            left_m = compute_popout_left_margin(anchor_x, card_w, mon_w)
+            tb_state["pop_left_m"] = left_m
+
+            pop_key = json.dumps({
+                "kind": kind,
+                "target": card.get("target"),
+                "scope": card.get("scope"),
+                "left_m": left_m,
+                "stage_on": model.get("stage_on"),
+                "active_ws": model.get("active_ws_id"),
+                "wins": [
+                    (w.get("address"), w.get("ws_id"), w.get("state"), w.get("focused"), w.get("title"), w.get("thumb_mtime_ns"))
+                    for w in (model.get("all_apps_grouped") or {}).get("all_windows", [])
+                ],
+            })
+            if not force and tb_state["pop_visible"] and pop_key == tb_state["last_pop_key"]:
+                return
+            tb_state["last_pop_key"] = pop_key
+
+            if layer_shell is not None and layer_shell.is_supported():
+                layer_shell.set_margin(pop_win, layer_shell.Edge.TOP, TOPBAR_POP_TOP_MARGIN)
+                layer_shell.set_margin(pop_win, layer_shell.Edge.LEFT, left_m)
+
+            _clear_box(pop_shell)
+            pop_shell.set_size_request(card_w, -1)
+
+            if kind == "desktop":
+                ws_id = int(card["ws_id"])
+                wins = list(card["windows"])
+                hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                hdr_row.add_css_class("tb-pop-hdr")
+                d_badge = Gtk.Label(label=f"D{ws_id}")
+                d_badge.add_css_class("stage-ws-pill" if card["active"] else "stage-other-ws")
+                hdr_row.append(d_badge)
+                t_lbl = Gtk.Label(label=f"Desktop {ws_id}", xalign=0.0)
+                t_lbl.add_css_class("tb-pop-title-lg")
+                t_lbl.set_hexpand(True)
+                hdr_row.append(t_lbl)
+                cnt_lbl = Gtk.Label(label=f"{len(wins)} {'app' if len(wins) == 1 else 'apps'}")
+                cnt_lbl.add_css_class("stage-desk-count")
+                hdr_row.append(cnt_lbl)
+                if not card["active"]:
+                    sw_btn = Gtk.Button(label="Switch ↗")
+                    sw_btn.add_css_class("tb-pop-btn")
+                    sw_btn.add_css_class("primary")
+                    sw_btn.connect("clicked", lambda _b, w_t=ws_id: (_close_popout_now(), _async_action(lambda: (hypr_batch([f"dispatch workspace {w_t}"]), _notify_waybar_strip()))))
+                    hdr_row.append(sw_btn)
+                else:
+                    act_tag = Gtk.Label(label="CURRENT")
+                    act_tag.add_css_class("tb-pop-badge")
+                    act_tag.add_css_class("is-active")
+                    hdr_row.append(act_tag)
+                pop_shell.append(hdr_row)
+
+                if not wins:
+                    empty_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                    eh = Gtk.Label(label="Empty desktop — click to switch or open a terminal", xalign=0.0)
+                    eh.add_css_class("stage-empty-hint")
+                    eh.set_hexpand(True)
+                    empty_row.append(eh)
+                    pop_shell.append(empty_row)
+                else:
+                    sc = Gtk.ScrolledWindow()
+                    sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+                    sc.set_max_content_height(420)
+                    sc.set_propagate_natural_height(True)
+                    lbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                    lbox.add_css_class("tb-pop-scroll-body")
+                    for wr in wins:
+                        lbox.append(_make_pop_window_row(wr, show_ws_tag=False))
+                    sc.set_child(lbox)
+                    pop_shell.append(sc)
+
+            elif kind == "stage":
+                stage_on = bool(card["stage_on"])
+                scope = str(card["scope"])
+                cur_ws = int(card["active_ws_id"])
+
+                hdr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                hdr_row.add_css_class("tb-pop-hdr")
+                hcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                hcol.set_hexpand(True)
+                hlbl = Gtk.Label(label="◧ STAGE MANAGER", xalign=0.0)
+                hlbl.add_css_class("tb-pop-kicker")
+                hsub = Gtk.Label(
+                    label=f"{card['total_apps']} open {'app' if card['total_apps'] == 1 else 'apps'} · {card['total_desktops']} {'desktop' if card['total_desktops'] == 1 else 'desktops'}",
+                    xalign=0.0,
+                )
+                hsub.add_css_class("tb-pop-sub")
+                hcol.append(hlbl)
+                hcol.append(hsub)
+                hdr_row.append(hcol)
+
+                tog_btn = Gtk.Button(label="● Stage ON" if stage_on else "○ Stage OFF")
+                tog_btn.add_css_class("tb-pop-toggle")
+                if stage_on:
+                    tog_btn.add_css_class("is-on")
+                tog_btn.set_tooltip_text("Toggle Stage Manager ON / OFF")
+                tog_btn.connect("clicked", lambda _b: _toggle_stage_from_topbar(keep_popout=True))
+                hdr_row.append(tog_btn)
+                pop_shell.append(hdr_row)
+
+                # Scope switch + All Desktops launcher
+                bar_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                seg.add_css_class("tb-pop-seg")
+                n_cur = len(card["active_on_stage"]) + len(card["staged_and_minimized"])
+                b_this = Gtk.Button(label=f"This Desktop ({n_cur})")
+                b_this.add_css_class("tb-pop-seg-btn")
+                if scope == "this":
+                    b_this.add_css_class("is-active")
+                b_this.connect("clicked", lambda _b: (tb_state.__setitem__("hover_scope", "this"), _render_popout(force=True)))
+                b_all = Gtk.Button(label=f"All Open Apps ({card['total_apps']})")
+                b_all.add_css_class("tb-pop-seg-btn")
+                if scope == "all":
+                    b_all.add_css_class("is-active")
+                b_all.connect("clicked", lambda _b: (tb_state.__setitem__("hover_scope", "all"), _render_popout(force=True)))
+                seg.append(b_this)
+                seg.append(b_all)
+                bar_row.append(seg)
+
+                spacer = Gtk.Box()
+                spacer.set_hexpand(True)
+                bar_row.append(spacer)
+
+                b_ov = Gtk.Button()
+                b_ov.add_css_class("tb-pop-btn")
+                ov_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                ov_row.append(Gtk.Label(label="All Desktops"))
+                ov_kbd = Gtk.Label(label="Super+O")
+                ov_kbd.add_css_class("tb-pop-kbd")
+                ov_row.append(ov_kbd)
+                b_ov.set_child(ov_row)
+                b_ov.connect("clicked", lambda _b: (_close_popout_now(), _spawn_cmd([str(Path.home() / ".local/bin/awnix-desktop-scrubber"), "toggle"])))
+                bar_row.append(b_ov)
+                pop_shell.append(bar_row)
+
+                sc = Gtk.ScrolledWindow()
+                sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+                sc.set_max_content_height(480)
+                sc.set_propagate_natural_height(True)
+                body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                body.add_css_class("tb-pop-scroll-body")
+
+                if scope == "this":
+                    act_list = list(card["active_on_stage"])
+                    stg_list = list(card["staged_and_minimized"])
+                    oth_list = list(card["other_desktops"])
+
+                    lbl_a = Gtk.Label(label=f"ON STAGE · ACTIVE (DESKTOP {cur_ws})", xalign=0.0)
+                    lbl_a.add_css_class("tb-pop-sec-lbl")
+                    body.append(lbl_a)
+                    if act_list:
+                        for wr in act_list:
+                            body.append(_make_pop_window_row(wr, show_ws_tag=False))
+                    else:
+                        eh = Gtk.Label(label="No active windows on this desktop", xalign=0.0)
+                        eh.add_css_class("stage-empty-hint")
+                        body.append(eh)
+
+                    if stg_list:
+                        lbl_s = Gtk.Label(label=f"STAGED & MINIMIZED ({len(stg_list)})", xalign=0.0)
+                        lbl_s.add_css_class("tb-pop-sec-lbl")
+                        body.append(lbl_s)
+                        for wr in stg_list:
+                            body.append(_make_pop_window_row(wr, show_ws_tag=False))
+
+                    if oth_list:
+                        lbl_o = Gtk.Label(label=f"OTHER DESKTOPS ({len(oth_list)})", xalign=0.0)
+                        lbl_o.add_css_class("tb-pop-sec-lbl")
+                        body.append(lbl_o)
+                        for od in oth_list:
+                            for wr in od["windows"]:
+                                body.append(_make_pop_window_row(wr, show_ws_tag=True))
+                else:
+                    # All Open Apps grouped by Desktop (current desktop first)
+                    ordered_desks = sorted(
+                        [d for d in card["desktops"] if d.get("windows")],
+                        key=lambda d: (0 if int(d["ws_id"]) == cur_ws else 1, int(d["ws_id"])),
+                    )
+                    if not ordered_desks:
+                        eh = Gtk.Label(label="No open apps across desktops", xalign=0.0)
+                        eh.add_css_class("stage-empty-hint")
+                        body.append(eh)
+                    else:
+                        for d in ordered_desks:
+                            wid_d = int(d["ws_id"])
+                            tag_cur = " · CURRENT" if wid_d == cur_ws else ""
+                            sl = Gtk.Label(label=f"DESKTOP {wid_d}{tag_cur} ({len(d['windows'])})", xalign=0.0)
+                            sl.add_css_class("tb-pop-sec-lbl")
+                            body.append(sl)
+                            for wr in d["windows"]:
+                                body.append(_make_pop_window_row(wr, show_ws_tag=False))
+
+                sc.set_child(body)
+                pop_shell.append(sc)
+
+            elif kind == "app":
+                wr = card["window"]
+                wstate = str(wr.get("state") or "active")
+                wid = int(wr.get("ws_id") or 1)
+
+                # Large crisp live thumbnail preview
+                pframe = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                pframe.add_css_class("tb-pop-preview-frame")
+                pframe.set_overflow(Gtk.Overflow.HIDDEN)
+                pframe.set_cursor_from_name("pointer")
+                pframe.append(
+                    _make_pop_thumb_widget(
+                        str(wr.get("thumb_path") or ""),
+                        298,
+                        152,
+                        str(wr.get("glyph") or "◈"),
+                        icon_path_str=str(wr.get("icon_path") or ""),
+                    )
+                )
+                pclick = Gtk.GestureClick.new()
+                pclick.connect("pressed", lambda _g, _n, _x, _y, w_item=wr: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(w_item))))
+                pframe.add_controller(pclick)
+                pop_shell.append(pframe)
+
+                # App metadata + real 20px icon + desktop & state pills
+                mrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+                a_ico = _make_app_icon_widget(
+                    str(wr.get("class") or ""),
+                    str(wr.get("raw_title") or wr.get("title") or ""),
+                    size=20,
+                    initial_class=str(wr.get("initial_class") or ""),
+                    fallback_glyph=str(wr.get("glyph") or "◈"),
+                )
+                mrow.append(a_ico)
+                albl = Gtk.Label(label=str(wr.get("app_name") or "App"), xalign=0.0)
+                albl.add_css_class("tb-pop-app")
+                albl.set_hexpand(True)
+                mrow.append(albl)
+                dlbl = Gtk.Label(label=f"Desktop {wid}")
+                dlbl.add_css_class("stage-desk-count")
+                mrow.append(dlbl)
+                blbl = Gtk.Label(label="ACTIVE" if wstate == "active" else ("STAGED" if wstate == "staged" else "MINIMIZED"))
+                blbl.add_css_class("tb-pop-badge")
+                blbl.add_css_class(f"is-{wstate}")
+                mrow.append(blbl)
+                pop_shell.append(mrow)
+
+                # Full untruncated readable title
+                tlbl = Gtk.Label(label=str(wr.get("title") or wr.get("app_name") or "Window"), xalign=0.0)
+                tlbl.add_css_class("tb-pop-title-lg")
+                tlbl.set_wrap(True)
+                tlbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+                tlbl.set_hexpand(True)
+                tlbl.set_max_width_chars(-1)
+                tlbl.set_lines(3)
+                tlbl.set_ellipsize(Pango.EllipsizeMode.END)
+                pop_shell.append(tlbl)
+
+                # 1-click action footer
+                arow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                b_foc = Gtk.Button(label="Focus" if wstate == "active" else ("Promote" if wstate == "staged" else "Restore"))
+                b_foc.add_css_class("tb-pop-btn")
+                b_foc.add_css_class("primary")
+                b_foc.connect("clicked", lambda _b, w_item=wr: (_close_popout_now(), _async_action(lambda: _focus_or_promote_win(w_item))))
+                arow.append(b_foc)
+
+                b_pair = Gtk.Button(label="+ Pair")
+                b_pair.add_css_class("tb-pop-btn")
+                b_pair.connect("clicked", lambda _b, w_item=wr: (_close_popout_now(), _async_action(lambda: _pair_win_action(w_item))))
+                arow.append(b_pair)
+
+                b_pk = Gtk.Button(label="◫ Park" if wstate == "active" else "◫ Stage")
+                b_pk.add_css_class("tb-pop-btn")
+                b_pk.connect("clicked", lambda _b, w_item=wr: (_close_popout_now(), _async_action(lambda: _park_or_restore_win(w_item))))
+                arow.append(b_pk)
+
+                if wstate != "minimized":
+                    b_min = Gtk.Button(label="↓ Min")
+                    b_min.add_css_class("tb-pop-btn")
+                    b_min.connect("clicked", lambda _b, w_item=wr: (_close_popout_now(), _async_action(lambda: _minimize_win_action(w_item))))
+                    arow.append(b_min)
+
+                sp_a = Gtk.Box()
+                sp_a.set_hexpand(True)
+                arow.append(sp_a)
+
+                b_cls = Gtk.Button(label="✕")
+                b_cls.add_css_class("tb-pop-btn")
+                b_cls.add_css_class("danger")
+                b_cls.set_tooltip_text("Close window")
+                b_cls.connect("clicked", lambda _b, w_item=wr: (_close_popout_now(), _async_action(lambda: _close_win_action(w_item))))
+                arow.append(b_cls)
+                pop_shell.append(arow)
+
+            tb_state["pop_visible"] = True
+            _set_hovered_pill_class(kind, str(card.get("target") or target))
+            pop_win.set_visible(True)
+
+        def _open_hover_popout(
+            kind: str,
+            target: str,
+            *,
+            anchor_x: Optional[int] = None,
+            scope: Optional[str] = None,
+            sticky_s: float = 0.0,
+        ) -> None:
+            _cancel_popout_hide()
+            tb_state["hover_kind"] = str(kind)
+            tb_state["hover_target"] = str(target)
+            if scope in ("this", "all"):
+                tb_state["hover_scope"] = scope
+            if anchor_x is not None:
+                tb_state["hover_anchor_x"] = int(anchor_x)
+            else:
+                tb_state["hover_anchor_x"] = _pill_anchor_x(kind, target, int(tb_state.get("hover_anchor_x") or 8))
+            if sticky_s > 0.0:
+                tb_state["hover_sticky_until"] = time.monotonic() + float(sticky_s)
+            elif sticky_s == 0.0:
+                tb_state["hover_sticky_until"] = 0.0
+            # Lazily capture a fresh live thumbnail if hovering the active desktop and none exists yet
+            cur_model = tb_state.get("model")
+            if isinstance(cur_model, dict) and kind in ("desktop", "app", "stage"):
+                cur_ws_now = int(cur_model.get("active_ws_id") or 1)
+                cur_apps_now = cur_model.get("current_apps") or []
+                if any(w.get("state") == "active" and not w.get("thumb_path") for w in cur_apps_now):
+                    _schedule_active_thumb_capture(delay_s=0.15, force=False)
+            _render_popout(force=True)
+
+        pop_motion = Gtk.EventControllerMotion.new()
+
+        def _on_pop_enter(_c: Any, _x: float, _y: float) -> None:
+            tb_state["pop_pointer_inside"] = True
+            _cancel_popout_hide()
+
+        def _on_pop_leave(_c: Any) -> None:
+            tb_state["pop_pointer_inside"] = False
+            _schedule_popout_hide()
+
+        pop_motion.connect("enter", _on_pop_enter)
+        pop_motion.connect("leave", _on_pop_leave)
+        pop_shell.add_controller(pop_motion)
+
+        tb_motion = Gtk.EventControllerMotion.new()
+        tb_motion.connect("enter", lambda _c, _x, _y: (tb_state.__setitem__("tb_pointer_inside", True), _cancel_popout_hide()))
+        tb_motion.connect("leave", lambda _c: (tb_state.__setitem__("tb_pointer_inside", False), _schedule_popout_hide()))
+        tb_shell.add_controller(tb_motion)
+
+        def _attach_pill_hover(wdg: Gtk.Widget, kind: str, target: str) -> None:
+            mc = Gtk.EventControllerMotion.new()
+
+            def _on_enter(_c: Any, _x: float, _y: float, w: Gtk.Widget = wdg, k: str = kind, t: str = target) -> None:
+                tb_state["tb_pointer_inside"] = True
+                ax = 8
+                try:
+                    ok, rect = w.compute_bounds(tb_shell)
+                    if ok:
+                        ax = int(round(rect.get_x()))
+                except Exception:
+                    pass
+                _open_hover_popout(k, t, anchor_x=ax, sticky_s=0.0)
+
+            def _on_leave(_c: Any) -> None:
+                tb_state["tb_pointer_inside"] = False
+                _schedule_popout_hide()
+
+            mc.connect("enter", _on_enter)
+            mc.connect("leave", _on_leave)
+            wdg.add_controller(mc)
+
+        def _render_topbar(
+            *,
+            ws_id: int,
+            focused_addr: str,
+            clients: List[Dict[str, Any]],
+            stage_mode: str,
+            force: bool = False,
+        ) -> None:
+            if not is_unified_topbar_active():
+                if tb_state["visible"]:
+                    tb_state["visible"] = False
+                    topbar_win.set_visible(False)
+                    _close_popout_now()
+                return
+
+            mons = _get_cached_monitors()
+            mon = next((m for m in mons if m.get("focused")), mons[0] if mons else None)
+            _, _, _, mw, _ = monitor_logical_rect(mon)
+            max_tb_w = compute_topbar_max_width(mw)
+            tb_state["mon_w"] = mw
+            tb_state["max_w"] = max_tb_w
+
+            mode_pill = resolve_topbar_mode_pill()
+            tb_state["mode_pill"] = mode_pill
+            model = build_stage_topbar_model(
+                clients,
+                active_ws_id=ws_id,
+                active_win_addr=focused_addr,
+                stage_mode=stage_mode,
+            )
+            tb_state["model"] = model
+
+            if model.get("hide_topbar"):
+                if tb_state["visible"]:
+                    tb_state["visible"] = False
+                    topbar_win.set_visible(False)
+                    _close_popout_now()
+                return
+
+            tb_key = json.dumps({
+                "mode": mode_pill["text"],
+                "max_w": max_tb_w,
+                "active_ws": model["active_ws_id"],
+                "stage_text": model["stage_pill"]["text"],
+                "stage_on": model["stage_on"],
+                "desks": [
+                    (d["ws_id"], d["active"], d["unique_glyphs"], d["extra_count"], d["has_staged"], d["has_minimized"])
+                    for d in model["desktops"]
+                ],
+                "cur_apps": [
+                    (w["address"], w["state"], w["focused"], w["glyph"], w["short_title"])
+                    for w in model["current_apps"]
+                ],
+            })
+            if not force and tb_state["visible"] and tb_key == tb_state["last_tb_key"]:
+                if tb_state["pop_visible"]:
+                    _render_popout(force=False)
+                return
+            tb_state["last_tb_key"] = tb_key
+
+            _clear_box(tb_shell)
+            tb_state["pill_widgets"] = {}
+            tb_state["pill_est_x"] = {}
+            est_w = 12
+
+            # 1. Mode Pill (exact parity with waybar-unified custom/workspace)
+            btn_mode = Gtk.Button(label=mode_pill["text"])
+            btn_mode.add_css_class("tb-mode-pill")
+            btn_mode.set_tooltip_text(mode_pill["tooltip"])
+            m_click = Gtk.GestureClick.new()
+            m_click.set_button(0)
+
+            def _on_mode_click(g: Any, _n: int, _x: float, _y: float) -> None:
+                bnum = int(g.get_current_button() or 1)
+                _close_popout_now()
+                if bnum == 3:
+                    _spawn_cmd([str(Path.home() / ".local/bin/awnix-palette")])
+                elif bnum == 2:
+                    _spawn_cmd([str(Path.home() / ".local/bin/awnix-radial")])
+                else:
+                    _spawn_cmd([str(Path.home() / ".local/bin/awnix-shell-mode"), "workspace-menu"])
+
+            m_click.connect("pressed", _on_mode_click)
+            btn_mode.add_controller(m_click)
+            tb_shell.append(btn_mode)
+            est_w += 84
+
+            # Files icon button
+            btn_files = Gtk.Button(label="󰉋")
+            btn_files.add_css_class("tb-icon-btn")
+            btn_files.set_tooltip_text("Files (AitherStrata · Super+E)")
+            btn_files.connect("clicked", lambda _b: (_close_popout_now(), _spawn_cmd([str(Path.home() / ".local/bin/awnix-strata-files")])))
+            tb_shell.append(btn_files)
+            est_w += 30
+
+            # Terminal icon button
+            btn_term = Gtk.Button(label="󰆍")
+            btn_term.add_css_class("tb-icon-btn")
+            btn_term.set_tooltip_text("AitherShell · Left: Terminal · Middle: Aither Shell · Right: New Tab")
+            t_click = Gtk.GestureClick.new()
+            t_click.set_button(0)
+
+            def _on_term_click(g: Any, _n: int, _x: float, _y: float) -> None:
+                bnum = int(g.get_current_button() or 1)
+                _close_popout_now()
+                awd = str(Path.home() / ".local/bin/awdesk")
+                if bnum == 3:
+                    _spawn_cmd(["hyprctl", "dispatch", "exec", "--", awd, "terminal", "--new-tab"])
+                elif bnum == 2:
+                    _spawn_cmd(["hyprctl", "dispatch", "exec", "--", awd, "terminal", "--awsh"])
+                else:
+                    _spawn_cmd(["hyprctl", "dispatch", "exec", "--", awd, "terminal"])
+
+            t_click.connect("pressed", _on_term_click)
+            btn_term.add_controller(t_click)
+            tb_shell.append(btn_term)
+            est_w += 32
+
+            sep1 = Gtk.Box()
+            sep1.add_css_class("tb-sep")
+            tb_shell.append(sep1)
+            est_w += 10
+
+            # 2. Clean Desktop Pills (1..N, +) — zero ghost icons, hover opens Desktop Stage Pop-Out!
+            desks_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            desk_scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+
+            def _on_desk_scroll(_c: Any, dx: float, dy: float) -> bool:
+                now_s = time.monotonic()
+                if (now_s - float(tb_state.get("last_scroll_ts") or 0.0)) < 0.30:
+                    return True
+                tb_state["last_scroll_ts"] = now_s
+                if abs(dx) > abs(dy) and dx != 0:
+                    hypr_batch([f"dispatch workspace {'r+1' if dx > 0 else 'r-1'}"])
+                elif dy != 0:
+                    if load_layout_mode() == "cascade":
+                        _async_action(lambda d=(1 if dy > 0 else -1): cycle_staged_window(d))
+                    else:
+                        hypr_batch([f"dispatch workspace {'r+1' if dy > 0 else 'r-1'}"])
+                return True
+
+            desk_scroll.connect("scroll", _on_desk_scroll)
+            desks_row.add_controller(desk_scroll)
+
+            for d in model["desktops"]:
+                wid = int(d["ws_id"])
+                dpill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                dpill.add_css_class("tb-desk-pill")
+                dpill.set_cursor_from_name("pointer")
+                if d["active"]:
+                    dpill.add_css_class("is-active")
+
+                nlbl = Gtk.Label(label=str(wid))
+                nlbl.add_css_class("tb-desk-num")
+                dpill.append(nlbl)
+                pill_w = 24
+
+                desk_icons = list(d.get("unique_icons") or [])
+                if desk_icons:
+                    for ic in desk_icons:
+                        iw = _make_app_icon_widget(
+                            str(ic.get("class") or ""),
+                            str(ic.get("raw_title") or ""),
+                            size=15,
+                            initial_class=str(ic.get("initial_class") or ""),
+                            fallback_glyph=str(ic.get("glyph") or "◈"),
+                            fallback_css_class="tb-desk-glyph",
+                        )
+                        dpill.append(iw)
+                        pill_w += 18
+                else:
+                    for g in d["unique_glyphs"]:
+                        gl = Gtk.Label(label=g)
+                        gl.add_css_class("tb-desk-glyph")
+                        dpill.append(gl)
+                        pill_w += 15
+
+                if d["extra_count"] > 0:
+                    el = Gtk.Label(label=f"+{d['extra_count']}")
+                    el.add_css_class("tb-desk-extra")
+                    dpill.append(el)
+                    pill_w += 22
+                if d["has_staged"]:
+                    sd = Gtk.Label(label="◧")
+                    sd.add_css_class("tb-desk-dot-staged")
+                    dpill.append(sd)
+                    pill_w += 12
+                if d["has_minimized"]:
+                    md = Gtk.Label(label="↓")
+                    md.add_css_class("tb-desk-dot-min")
+                    dpill.append(md)
+                    pill_w += 10
+
+                dclick = Gtk.GestureClick.new()
+                dclick.set_button(0)
+
+                def _on_desk_click(g: Any, _n: int, _x: float, _y: float, w_t: int = wid) -> None:
+                    bnum = int(g.get_current_button() or 1)
+                    _close_popout_now()
+                    if bnum == 2:
+                        _spawn_cmd([str(Path.home() / ".local/bin/awnix-desktop-scrubber"), "toggle"])
+                    else:
+                        _async_action(lambda: (hypr_batch([f"dispatch workspace {w_t}"]), _notify_waybar_strip()))
+
+                dclick.connect("pressed", _on_desk_click)
+                dpill.add_controller(dclick)
+                _attach_pill_hover(dpill, "desktop", str(wid))
+                tb_state["pill_widgets"][("desktop", str(wid))] = dpill
+                tb_state["pill_est_x"][("desktop", str(wid))] = est_w
+                desks_row.append(dpill)
+                est_w += pill_w + 4
+
+            btn_add = Gtk.Button(label="+")
+            btn_add.add_css_class("tb-desk-add")
+            btn_add.set_tooltip_text("New Desktop Workspace")
+            btn_add.connect("clicked", lambda _b: (_close_popout_now(), _async_action(lambda: hypr_batch(["dispatch workspace empty"]))))
+            desks_row.append(btn_add)
+            est_w += 28
+            tb_shell.append(desks_row)
+
+            sep2 = Gtk.Box()
+            sep2.add_css_class("tb-sep")
+            tb_shell.append(sep2)
+            est_w += 10
+
+            # 3. Truthful Unified Stage Manager Pill (◫ Stage when OFF · ◧ Stage · N when ON)
+            sp_info = model["stage_pill"]
+            stage_pill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+            stage_pill.add_css_class("tb-stage-pill")
+            stage_pill.set_cursor_from_name("pointer")
+            if sp_info["active"]:
+                stage_pill.add_css_class("is-on")
+            slbl = Gtk.Label(label=sp_info["text"])
+            slbl.add_css_class("tb-stage-lbl")
+            stage_pill.append(slbl)
+
+            sclick = Gtk.GestureClick.new()
+            sclick.set_button(0)
+
+            def _on_stage_pill_click(g: Any, _n: int, _x: float, _y: float) -> None:
+                bnum = int(g.get_current_button() or 1)
+                if bnum in (2, 3):
+                    _close_popout_now()
+                    _spawn_cmd([str(Path.home() / ".local/bin/awnix-desktop-scrubber"), "toggle"])
+                else:
+                    _toggle_stage_from_topbar(keep_popout=False)
+
+            sclick.connect("pressed", _on_stage_pill_click)
+            stage_pill.add_controller(sclick)
+            _attach_pill_hover(stage_pill, "stage", "this")
+            tb_state["pill_widgets"][("stage", "this")] = stage_pill
+            tb_state["pill_widgets"][("stage", "all")] = stage_pill
+            tb_state["pill_widgets"][("stage", "")] = stage_pill
+            tb_state["pill_est_x"][("stage", "this")] = est_w
+            tb_state["pill_est_x"][("stage", "all")] = est_w
+            tb_state["pill_est_x"][("stage", "")] = est_w
+            tb_shell.append(stage_pill)
+            est_w += 96 if sp_info["active"] else 76
+
+            # 4. Consistent Current-Desktop App Pills (Active + Staged + Minimized, identical in Stage ON & OFF!)
+            cur_apps = list(model["current_apps"])
+            rem_w = max(0, max_tb_w - est_w - 16)
+            if cur_apps and rem_w >= 110:
+                if len(cur_apps) == 1:
+                    max_slots = 1
+                    char_cap = min(28, max(14, (rem_w - 48) // 7))
+                else:
+                    per_pill_est = 148
+                    max_slots = max(1, min(4, rem_w // per_pill_est))
+                    per_pill_w = max(108, (rem_w - (44 if len(cur_apps) > max_slots else 0)) // max_slots)
+                    char_cap = min(20, max(10, (per_pill_w - 44) // 7))
+
+                visible_apps = cur_apps[:max_slots]
+                overflow_apps_n = max(0, len(cur_apps) - len(visible_apps))
+
+                for wr in visible_apps:
+                    wstate = str(wr.get("state") or "active")
+                    is_foc = bool(wr.get("focused"))
+                    apill = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=5)
+                    apill.add_css_class("tb-app-pill")
+                    apill.set_cursor_from_name("pointer")
+                    if is_foc:
+                        apill.add_css_class("is-focused")
+                    elif wstate == "staged":
+                        apill.add_css_class("is-staged")
+                    elif wstate == "minimized":
+                        apill.add_css_class("is-minimized")
+
+                    if wstate == "active":
+                        dot = Gtk.Label(label="●" if is_foc else "○")
+                        dot.add_css_class("tb-app-dot-active" if is_foc else "tb-app-dot-inactive")
+                    elif wstate == "staged":
+                        dot = Gtk.Label(label="◫")
+                        dot.add_css_class("tb-app-dot-staged")
+                    else:
+                        dot = Gtk.Label(label="↓")
+                        dot.add_css_class("tb-app-dot-min")
+                    apill.append(dot)
+
+                    app_ic_w = _make_app_icon_widget(
+                        str(wr.get("class") or ""),
+                        str(wr.get("raw_title") or wr.get("title") or ""),
+                        size=16,
+                        initial_class=str(wr.get("initial_class") or ""),
+                        fallback_glyph=str(wr.get("glyph") or "◈"),
+                        fallback_css_class="tb-app-glyph",
+                    )
+                    apill.append(app_ic_w)
+
+                    pill_lbl_text = str(wr.get("title") or wr.get("short_title") or wr.get("app_name") or "App")
+                    tl = Gtk.Label(label=pill_lbl_text, xalign=0.0)
+                    tl.add_css_class("tb-app-title")
+                    tl.set_ellipsize(Pango.EllipsizeMode.END)
+                    tl.set_max_width_chars(char_cap)
+                    apill.append(tl)
+
+                    aclick = Gtk.GestureClick.new()
+                    aclick.set_button(0)
+
+                    def _on_app_click(g: Any, _n: int, _x: float, _y: float, w_item: Dict[str, Any] = wr) -> None:
+                        bnum = int(g.get_current_button() or 1)
+                        _close_popout_now()
+                        if bnum == 2:
+                            _async_action(lambda: _close_win_action(w_item))
+                        elif bnum == 3:
+                            if str(w_item.get("state")) == "active":
+                                if load_layout_mode() == "cascade":
+                                    _async_action(lambda: _park_or_restore_win(w_item))
+                                else:
+                                    _async_action(lambda: _minimize_win_action(w_item))
+                            else:
+                                _async_action(lambda: _pair_win_action(w_item))
+                        else:
+                            _async_action(lambda: _focus_or_promote_win(w_item))
+
+                    aclick.connect("pressed", _on_app_click)
+                    apill.add_controller(aclick)
+                    addr_s = str(wr.get("address") or "")
+                    _attach_pill_hover(apill, "app", addr_s)
+                    tb_state["pill_widgets"][("app", addr_s)] = apill
+                    tb_state["pill_est_x"][("app", addr_s)] = est_w
+                    est_w += min(210, 44 + min(len(str(wr.get("short_title") or "")), char_cap) * 7) + 4
+                    tb_shell.append(apill)
+
+                if overflow_apps_n > 0:
+                    ov = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+                    ov.add_css_class("tb-stage-pill")
+                    ov.set_cursor_from_name("pointer")
+                    ov_l = Gtk.Label(label=f"+{overflow_apps_n}")
+                    ov_l.add_css_class("tb-stage-lbl")
+                    ov.append(ov_l)
+                    ov_c = Gtk.GestureClick.new()
+                    ov_c.connect("pressed", lambda _g, _n, _x, _y: _open_hover_popout("stage", "this", scope="this", sticky_s=4.0))
+                    ov.add_controller(ov_c)
+                    _attach_pill_hover(ov, "stage", "this")
+                    tb_shell.append(ov)
+
+            tb_state["visible"] = True
+            topbar_win.set_visible(True)
+            if tb_state["pop_visible"]:
+                _render_popout(force=False)
+
+        state["render_topbar"] = _render_topbar
 
         # IPC command handler
         def _handle_ipc_cmd(msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -4674,6 +7034,127 @@ def _run_daemon() -> int:
                 GLib.idle_add(lambda: (_schedule_refresh(force=True, delay_ms=20), False)[1])
                 _osd("◧ Stage Strip: " + ("Auto-Hide" if cfg["autohide"] else "Pinned"))
                 return {"ok": True, "autohide": cfg["autohide"]}
+            if cmd == "topbar-hover":
+                kind_req = str(msg.get("kind") or "").strip().lower()
+                target_req = str(msg.get("target") or "").strip()
+                secs = float(msg.get("seconds") or 8.0)
+                if kind_req in ("close", "hide", "clear", "off", "none", ""):
+                    GLib.idle_add(lambda: (_close_popout_now(), False)[1])
+                    return {"ok": True, "open": False}
+                if kind_req not in ("desktop", "stage", "app"):
+                    return {"ok": False, "error": f"invalid topbar-hover kind: {kind_req}"}
+                scope_req = target_req if (kind_req == "stage" and target_req in ("this", "all")) else None
+
+                def _apply_hover() -> bool:
+                    _render_strip(force=False)
+                    cur_m = tb_state.get("model")
+                    resolved_t = target_req
+                    if kind_req == "app" and isinstance(cur_m, dict):
+                        card_preview = build_topbar_hover_card_model(cur_m, "app", target_req)
+                        if card_preview is not None:
+                            resolved_t = str(card_preview.get("target") or target_req)
+                    _open_hover_popout(
+                        kind_req,
+                        resolved_t,
+                        scope=scope_req,
+                        sticky_s=max(0.5, secs),
+                    )
+                    return False
+
+                GLib.idle_add(_apply_hover)
+                return {"ok": True, "open": True, "kind": kind_req, "target": target_req, "seconds": secs}
+            if cmd == "topbar-snapshot":
+                out_raw = str(msg.get("path") or "/tmp/awnix-stage-topbar-snap.png").strip()
+                out_p = Path(out_raw)
+                scale_i = max(1, min(2, int(msg.get("scale") or 2)))
+                done_ev = threading.Event()
+                snap_res: Dict[str, Any] = {"ok": False, "error": "cairo_unavailable"}
+
+                def _do_snapshot() -> bool:
+                    try:
+                        if _cairo_mod is None:
+                            snap_res.update({"ok": False, "error": "cairo_unavailable"})
+                            return False
+                        tb_w = max(1, int(tb_shell.get_width() or 760))
+                        tb_h = max(32, int(tb_shell.get_height() or 32))
+                        pop_vis = bool(tb_state.get("pop_visible")) and bool(pop_win.get_visible())
+                        pop_w = max(1, int(pop_shell.get_width() or 0)) if pop_vis else 0
+                        pop_h = max(1, int(pop_shell.get_height() or 0)) if pop_vis else 0
+                        pop_x = int(tb_state.get("pop_left_m") or 8) if pop_vis else 0
+                        canvas_w = max(tb_w + 24, (pop_x + pop_w + 16) if pop_vis else (tb_w + 24))
+                        canvas_h = (TOPBAR_POP_TOP_MARGIN + pop_h + 16) if pop_vis else (tb_h + 12)
+                        surf = _cairo_mod.ImageSurface(_cairo_mod.FORMAT_ARGB32, canvas_w * scale_i, canvas_h * scale_i)
+                        surf.set_device_scale(scale_i, scale_i)
+                        cr = _cairo_mod.Context(surf)
+                        # Authentic desktop + 32px Obsidian DarkGlass Waybar backdrop
+                        cr.set_source_rgba(0.035, 0.047, 0.071, 1.0)
+                        cr.rectangle(0, 0, canvas_w, canvas_h)
+                        cr.fill()
+                        cr.set_source_rgba(0.027, 0.031, 0.043, 0.96)
+                        cr.rectangle(0, 0, canvas_w, 32)
+                        cr.fill()
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.08)
+                        cr.rectangle(0, 31, canvas_w, 1)
+                        cr.fill()
+
+                        def _paint_widget(wdg: Gtk.Widget, ox: float, oy: float, ww: int, wh: int) -> None:
+                            paintable = Gtk.WidgetPaintable.new(wdg)
+                            gs = Gtk.Snapshot()
+                            paintable.snapshot(gs, float(ww), float(wh))
+                            node = gs.to_node()
+                            if node is not None:
+                                cr.save()
+                                cr.translate(ox, oy)
+                                node.draw(cr)
+                                cr.restore()
+
+                        _paint_widget(tb_shell, 0.0, 0.0, tb_w, tb_h)
+                        if pop_vis and pop_w > 10 and pop_h > 10:
+                            _paint_widget(pop_shell, float(pop_x), float(TOPBAR_POP_TOP_MARGIN), pop_w, pop_h)
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        surf.write_to_png(str(out_p))
+                        snap_res.clear()
+                        snap_res.update({
+                            "ok": True,
+                            "path": str(out_p),
+                            "size": [canvas_w, canvas_h],
+                            "topbar": [0, 0, tb_w, tb_h],
+                            "popout": [pop_x, TOPBAR_POP_TOP_MARGIN, pop_w, pop_h] if pop_vis else None,
+                        })
+                    except Exception as exc:
+                        snap_res.clear()
+                        snap_res.update({"ok": False, "error": str(exc)})
+                    finally:
+                        done_ev.set()
+                    return False
+
+                GLib.idle_add(_do_snapshot)
+                done_ev.wait(timeout=2.0)
+                return snap_res
+            if cmd == "topbar-status":
+                aw_ws_now = hypr_json(["activeworkspace"]) or {}
+                ws_now = int(aw_ws_now.get("id") or state["ws_id"] or 1)
+                aw_win_now = hypr_json(["activewindow"]) or {}
+                foc_now = str(aw_win_now.get("address") or "") if isinstance(aw_win_now, dict) else ""
+                cls_now = hypr_json(["clients"]) or []
+                live_model = build_stage_topbar_model(
+                    cls_now,
+                    active_ws_id=ws_now,
+                    active_win_addr=foc_now,
+                    stage_mode=load_layout_mode(),
+                )
+                return {
+                    "ok": True,
+                    "unified_active": is_unified_topbar_active(),
+                    "topbar_visible": bool(tb_state.get("visible")),
+                    "popout_visible": bool(tb_state.get("pop_visible")),
+                    "hover_kind": str(tb_state.get("hover_kind") or ""),
+                    "hover_target": str(tb_state.get("hover_target") or ""),
+                    "mon_w": int(tb_state.get("mon_w") or 1920),
+                    "max_w": int(tb_state.get("max_w") or compute_topbar_max_width(1920)),
+                    "mode_pill": resolve_topbar_mode_pill(),
+                    "model": live_model,
+                }
             return {"ok": False, "error": f"unknown cmd: {cmd}"}
 
         def _ipc_server() -> None:
@@ -4712,6 +7193,8 @@ def _run_daemon() -> int:
         threading.Thread(target=_socket2_watcher, daemon=True).start()
         threading.Thread(target=_ipc_server, daemon=True).start()
         win.set_visible(False)
+        topbar_win.set_visible(False)
+        pop_win.set_visible(False)
 
         def _startup_auto_stage() -> None:
             time.sleep(0.18)
@@ -4770,7 +7253,31 @@ def _self_test() -> int:
     _configure_gtk_renderer_env(e)
     assert e["GDK_DISABLE"] == "vulkan" and e["GSK_RENDERER"] == "cairo"
 
-    print("awnix-stage --self-test: PASS (per-workspace special:stage-<ws> + snap planner + Dark Glass CSS + Vulkan guard)")
+    # 3. Verify Stage-Extended Top Bar model (zero ghost pinned icons, truthful Stage pill, consistent apps, hover cards)
+    sample_clients = [
+        {"address": "0xsw", "class": "Desk", "title": "Aither swarm", "pinned": True, "mapped": True, "workspace": {"id": 8, "name": "8"}, "size": [143, 143]},
+        {"address": "0xsp", "class": "Desk", "title": "Aither spirit", "pinned": True, "mapped": True, "workspace": {"id": 8, "name": "8"}, "size": [53, 53]},
+        {"address": "0xaw", "class": "chrome-127.0.0.1__copilot_sidepanel.html-Default", "title": "awconnect", "pinned": False, "mapped": True, "workspace": {"id": -96, "name": "special:awnix-right"}},
+        {"address": "0xag", "class": "antigravity", "title": "Massive Swarm OS Polish", "pinned": False, "mapped": True, "fullscreen": 1, "workspace": {"id": 8, "name": "8"}},
+        {"address": "0xst", "class": "chrome-www.openaw.org__-Default", "title": "openAW", "pinned": False, "mapped": True, "workspace": {"id": -88, "name": "special:stage-8"}},
+        {"address": "0xmn", "class": "artcraft", "title": "ArtCraft", "pinned": False, "mapped": True, "workspace": {"id": -98, "name": "special:minimized"}},
+        {"address": "0xae", "class": "chrome-127.0.0.1__aeon-Default", "title": "Aither Command Center · Aeon Ops", "pinned": False, "mapped": True, "workspace": {"id": 1, "name": "1"}},
+    ]
+    sample_homes = {"0xmn": {"home_ws": 8, "class": "artcraft", "title": "ArtCraft"}}
+    m_off = build_stage_topbar_model(sample_clients, active_ws_id=8, active_win_addr="0xag", stage_mode="tile", homes=sample_homes)
+    m_on = build_stage_topbar_model(sample_clients, active_ws_id=8, active_win_addr="0xag", stage_mode="cascade", homes=sample_homes)
+    assert m_off["hide_topbar"] is False, "Maximized fullscreen=1 must NEVER hide topbar"
+    assert m_off["stage_pill"]["text"] == "◫ Stage" and m_off["stage_pill"]["active"] is False
+    assert m_on["stage_pill"]["text"] == "◧ Stage · 2" and m_on["stage_pill"]["active"] is True
+    assert [w["address"] for w in m_off["current_apps"]] == [w["address"] for w in m_on["current_apps"]] == ["0xag", "0xst", "0xmn"]
+    d8 = next(d for d in m_off["desktops"] if d["ws_id"] == 8)
+    assert all(w["address"] not in ("0xsw", "0xsp", "0xaw") for w in d8["windows"])
+    assert len(d8["unique_glyphs"]) <= 2 and d8["extra_count"] == 1
+    assert build_topbar_hover_card_model(m_off, "desktop", "8")["window_count"] == 3
+    assert build_topbar_hover_card_model(m_on, "stage", scope="all")["total_apps"] == 4
+    assert build_topbar_hover_card_model(m_off, "app", "0xag")["window"]["app_name"] == "Antigravity"
+
+    print("awnix-stage --self-test: PASS (per-workspace special:stage-<ws> + snap planner + Stage Top Bar + Hover Pop-Outs + Dark Glass CSS + Vulkan guard)")
     return 0
 
 
@@ -4804,6 +7311,41 @@ def main(argv: List[str]) -> int:
                 "active_stage": [str(c["address"]) for c in active_w],
                 "strip_visible": False,
                 "autohide": bool(load_stage_config().get("autohide", False)),
+            }
+        print(json.dumps(res))
+        return 0
+    if cmd == "topbar-hover":
+        _ensure_daemon_running()
+        kind_arg = argv[2] if len(argv) > 2 else "close"
+        target_arg = argv[3] if len(argv) > 3 else ""
+        secs_arg = float(argv[4]) if len(argv) > 4 else 8.0
+        res = send_ipc(
+            {"cmd": "topbar-hover", "kind": kind_arg, "target": target_arg, "seconds": secs_arg},
+            timeout=1.8,
+        ) or {"ok": False, "error": "daemon_offline"}
+        print(json.dumps(res))
+        return 0
+    if cmd == "topbar-snapshot":
+        _ensure_daemon_running()
+        out_arg = argv[2] if len(argv) > 2 else "/tmp/awnix-stage-topbar-snap.png"
+        res = send_ipc({"cmd": "topbar-snapshot", "path": out_arg}, timeout=3.0) or {"ok": False, "error": "daemon_offline"}
+        print(json.dumps(res))
+        return 0
+    if cmd == "topbar-status":
+        res = send_ipc({"cmd": "topbar-status"}, timeout=1.5)
+        if not res:
+            aw_ws = hypr_json(["activeworkspace"]) or {}
+            ws_id = int(aw_ws.get("id") or 1)
+            aw_win = hypr_json(["activewindow"]) or {}
+            foc = str(aw_win.get("address") or "") if isinstance(aw_win, dict) else ""
+            clients = hypr_json(["clients"]) or []
+            res = {
+                "ok": True,
+                "unified_active": is_unified_topbar_active(),
+                "topbar_visible": False,
+                "popout_visible": False,
+                "mode_pill": resolve_topbar_mode_pill(),
+                "model": build_stage_topbar_model(clients, active_ws_id=ws_id, active_win_addr=foc, stage_mode=load_layout_mode()),
             }
         print(json.dumps(res))
         return 0

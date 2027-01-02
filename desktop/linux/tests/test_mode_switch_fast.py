@@ -259,8 +259,8 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
     assert "awnix-waybar-top.service" in start_cmds[0]
     assert "awnix-uprize-desktop.service" in start_cmds[0]
 
-    # Hearth stops awnix-stage.service (and kills stray awnix-stage), whereas Zen Mode on AitherOS/UprizeOS
-    # MUST keep awnix-stage.service alive so Stage Manager never gets murdered mid-session!
+    # In unified single-bar mode, Hearth keeps awnix-stage.service alive to power the native
+    # left Stage-Extended Top Bar (suspending Stage layout via `awnix-stage off` without killing the bar).
     killed_pats.clear()
     hearth_act = bs.sync_boot_surfaces(
         {"ui_shell": "hearth", "is_zen": False, "top_bar_mode": "single", "canvas_enabled": True, "brand": "Hearth"},
@@ -268,9 +268,10 @@ def test_awnix_bars_sync_uprizeos_stops_hotbar_and_zen_hearth_stop_stage(tmp_pat
         script_dir=LINUX_DIR,
         sleep_fn=lambda _s: None,
     )
-    assert "awnix-stage.service" in hearth_act["stopped_units"]
+    assert "awnix-stage.service" not in hearth_act["stopped_units"]
+    assert "awnix-stage.service" in hearth_act["started_units"]
     assert "awnix-mmo-hotbar.service" in hearth_act["stopped_units"]
-    assert "awnix-stage" in killed_pats
+    assert "awnix-stage" not in killed_pats
     assert "awnix-mmo-hotbar" in killed_pats
 
     killed_pats.clear()

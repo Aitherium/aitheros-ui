@@ -293,6 +293,71 @@ def local_bin_dir(home: Optional[Path] = None) -> Path:
     return d
 
 
+def _refresh_icon_cache(home: Optional[Path] = None) -> bool:
+    """Refresh user hicolor icon theme cache when gtk-update-icon-cache is installed."""
+    h = home or Path.home()
+    hicolor_dir = h / ".local" / "share" / "icons" / "hicolor"
+    if not hicolor_dir.is_dir():
+        return False
+    cache_bin = shutil.which("gtk-update-icon-cache") or shutil.which("gtk4-update-icon-cache")
+    if not cache_bin:
+        return False
+    try:
+        subprocess.run(
+            [cache_bin, "-f", "-t", str(hicolor_dir)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            check=False,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def install_aither_app_icons(
+    *,
+    home: Optional[Path] = None,
+    source_linux: Optional[Path] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Install bespoke Aitherium SVG icons (`desktop/linux/icons/*.svg`) and `awnix_app_icons.py`."""
+    h = home or Path.home()
+    src_root = source_linux or Path(__file__).resolve().parent
+    src_icons = src_root / "icons"
+    dst_icons = h / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps"
+    src_helper = src_root / "awnix_app_icons.py"
+    dst_helper = h / ".local" / "bin" / "awnix_app_icons.py"
+
+    installed_icons: List[str] = []
+    if src_icons.is_dir():
+        if not dry_run:
+            dst_icons.mkdir(parents=True, exist_ok=True)
+        for svg in sorted(src_icons.glob("*.svg")):
+            if not dry_run:
+                shutil.copy2(svg, dst_icons / svg.name)
+            installed_icons.append(svg.name)
+
+    helper_copied = False
+    if src_helper.is_file():
+        if not dry_run:
+            dst_helper.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_helper, dst_helper)
+            os.chmod(dst_helper, 0o755)
+        helper_copied = True
+
+    cache_refreshed = _refresh_icon_cache(h) if (installed_icons and not dry_run) else False
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "icons_dir": str(dst_icons),
+        "installed_icons": installed_icons,
+        "helper_installed": helper_copied,
+        "cache_refreshed": cache_refreshed,
+    }
+
+
 def quadlet_dir(home: Optional[Path] = None) -> Path:
     d = (home or Path.home()) / ".config" / "containers" / "systemd"
     d.mkdir(parents=True, exist_ok=True)
@@ -688,6 +753,7 @@ def install_official_app(
         if src_icon.is_file():
             icon_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_icon, icon_path)
+            _refresh_icon_cache(h)
 
     flags = " ".join(shlex.quote(f) for f in (spec.get("wayland_flags") or ()))
     exec_rel = str(spec["rpm_exec_rel"])
