@@ -1832,7 +1832,7 @@ pub(crate) fn open_browser(
         }
         return;
     }
-    if let Ok(nb) = spawn_native_browser(
+    match spawn_native_browser(
         elwt,
         proxy.clone(),
         port,
@@ -1845,7 +1845,8 @@ pub(crate) fn open_browser(
         scale,
         browser_arc,
     ) {
-        *browser_slot = Some(nb);
+        Ok(nb) => *browser_slot = Some(nb),
+        Err(e) => crate::log_startup(&format!("AitherBrowser spawn failed: {e}")),
     }
 }
 

@@ -22,12 +22,46 @@ use std::fs;
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 pub const DEFAULT_AWDESK_PORT: u16 = 47931;
+pub const DEFAULT_OPENAW_BROWSER_URL: &str = "https://www.openaw.org/";
+
+/// Decide whether X11/Win32 `GlobalHotKeyManager` should be initialized.
+///
+/// On Linux, `global-hotkey` calls X11 `XOpenDisplay`/`XGrabKey` without an X error handler,
+/// which aborts with `BadAccess` when another shell/WM (Hyprland or Electron Desk) already
+/// grabbed the chord on XWayland and SIGSEGVs when `DISPLAY` is unset. Skip it on Linux
+/// whenever Wayland is active, `DISPLAY` is absent, `--browser-only` is enabled, or this
+/// process is not the primary `:47931` shell owner.
+#[allow(dead_code)]
+pub fn should_enable_global_hotkeys(
+    is_linux: bool,
+    wayland_display: Option<&str>,
+    x11_display: Option<&str>,
+    browser_only: bool,
+    owns_47931: bool,
+) -> bool {
+    if browser_only {
+        return false;
+    }
+    if is_linux {
+        let has_wayland = wayland_display
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        let has_x11 = x11_display.map(|s| !s.trim().is_empty()).unwrap_or(false);
+        if has_wayland || !has_x11 || !owns_47931 {
+            return false;
+        }
+    }
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionCard {
@@ -203,6 +237,7 @@ pub struct TelemetryCache {
 pub struct AwdeskDaemonHandle {
     pub port: u16,
     pub owns_47931: bool,
+    pub browser_only: Arc<AtomicBool>,
     pub ui_dir: PathBuf,
     pub sidecar_cap: String,
     pub state: Arc<Mutex<ShellState>>,
@@ -3352,6 +3387,7 @@ pub fn start_awdesk_daemon(
     let recorder = workspace_tools::new_recorder_state();
     let latest_voice_audio: Arc<Mutex<Option<(String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
     let webview_metrics: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let browser_only = Arc::new(AtomicBool::new(false));
 
     control_plane.push_event(
         "ready",
@@ -3366,6 +3402,7 @@ pub fn start_awdesk_daemon(
     let ctx = Arc::new(DaemonCtx {
         port,
         owns_47931,
+        browser_only: browser_only.clone(),
         ui_dir: ui_dir.clone(),
         sidecar_cap: sidecar_cap.clone(),
         state: state.clone(),
@@ -3476,6 +3513,7 @@ pub fn start_awdesk_daemon(
     Ok(AwdeskDaemonHandle {
         port,
         owns_47931,
+        browser_only,
         ui_dir,
         sidecar_cap,
         state,
@@ -3492,6 +3530,7 @@ pub fn start_awdesk_daemon(
 struct DaemonCtx {
     port: u16,
     owns_47931: bool,
+    browser_only: Arc<AtomicBool>,
     ui_dir: PathBuf,
     sidecar_cap: String,
     state: Arc<Mutex<ShellState>>,
@@ -3616,6 +3655,7 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                         .map(|s| s.house.clone())
                         .unwrap_or_else(|_| "Aitherium".to_string());
                     let waiting = fetch_waiting_count_fast(owns_47931, dec_clone);
+                    let is_browser_only = ctx.browser_only.load(Ordering::Relaxed);
                     json_resp(
                         200,
                         &json!({
@@ -3624,6 +3664,7 @@ fn handle_http_request(mut req: tiny_http::Request, ctx: &DaemonCtx) {
                             "runtime": "rust-wry",
                             "version": env!("CARGO_PKG_VERSION"),
                             "owns47931": owns_47931,
+                            "browserOnly": is_browser_only,
                             "house": house,
                             "user": resolve_user_label(),
                             "decisionsWaiting": waiting
@@ -6011,5 +6052,50 @@ mod tests {
         for h in slow_handles {
             let _ = h.join();
         }
+    }
+
+    #[test]
+    fn health_exposes_version_0_8_2_and_browser_only_flag() {
+        let ui = PathBuf::from("/var/mnt/d/aitheros-ui/desktop/windows");
+        let handle = start_awdesk_daemon(ui, Some(0)).expect("daemon starts");
+        let base = format!("http://127.0.0.1:{}", handle.port);
+
+        let h0: Value = ureq::get(&format!("{base}/health"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(h0["ok"], true);
+        assert_eq!(h0["service"], "awdesk-shell");
+        assert_eq!(h0["version"], "0.8.2");
+        assert_eq!(h0["browserOnly"], false);
+
+        handle.browser_only.store(true, Ordering::Relaxed);
+        let h1: Value = ureq::get(&format!("{base}/health"))
+            .call()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(h1["browserOnly"], true);
+        assert_eq!(h1["version"], "0.8.2");
+    }
+
+    #[test]
+    fn global_hotkey_policy_skips_linux_wayland_secondary_and_browser_only() {
+        // Linux Wayland (Hyprland/Sway) must NEVER call XGrabKey even when DISPLAY=:0 (XWayland) is set
+        assert!(!should_enable_global_hotkeys(true, Some("wayland-1"), Some(":0"), false, true));
+        // Linux without DISPLAY must NEVER invoke global-hotkey (prevents XOpenDisplay(NULL) SIGSEGV)
+        assert!(!should_enable_global_hotkeys(true, None, None, false, true));
+        assert!(!should_enable_global_hotkeys(true, None, Some("  "), false, true));
+        // Linux secondary instance (!owns_47931, e.g. :47941 beside Electron Desk) skips XGrabKey
+        assert!(!should_enable_global_hotkeys(true, None, Some(":0"), false, false));
+        // Pure Linux X11 primary (:47931, no Wayland, not browser-only) keeps hotkeys enabled
+        assert!(should_enable_global_hotkeys(true, None, Some(":0"), false, true));
+        // --browser-only always skips global hotkeys on BOTH Linux and Windows
+        assert!(!should_enable_global_hotkeys(true, None, Some(":0"), true, true));
+        assert!(!should_enable_global_hotkeys(false, None, None, true, true));
+        // Windows normal desktop shell preserves global hotkeys
+        assert!(should_enable_global_hotkeys(false, None, None, false, true));
+        assert!(should_enable_global_hotkeys(false, None, None, false, false));
     }
 }
