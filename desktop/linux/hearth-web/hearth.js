@@ -162,6 +162,10 @@
     if (emb === "1" || emb === "true") return true;
     try { return window.self !== window.top; } catch (_) { return true; }
   })();
+  const HAS_NATIVE_TOPBAR = (() => {
+    const nt = String(URL_PARAMS.get("native_topbar") || "").trim().toLowerCase();
+    return nt === "1" || nt === "true" || nt === "yes";
+  })();
   const IS_LOCALHOST = /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)$/i.test(window.location.hostname || "");
   const OPENAW_WEB_ORIGIN = "https://www.openaw.org";
   const _pendingParentAi = new Map();
@@ -1214,8 +1218,8 @@
     const gapX = 20;
     const gapY = 18;
 
-    const maxCardW = count === 1 ? 430 : cols === 2 ? 390 : 356;
-    const maxCardH = rows === 1 ? 300 : rows === 2 ? 276 : 232;
+    const maxCardW = count === 1 ? 720 : cols === 2 ? 440 : 376;
+    const maxCardH = count === 1 ? 500 : rows === 1 ? 360 : rows === 2 ? 290 : 240;
 
     const availW = Math.max(260, stageW - gapX * (cols - 1) - 16);
     const availH = Math.max(190, stageH - gapY * (rows - 1) - 16);
@@ -1252,8 +1256,8 @@
       const el = dom.cardsStage.querySelector(`.hearth-card[data-card-id="${CSS.escape(card.id)}"]`);
       if (!el) return;
       if (state.expandedCardId === card.id) {
-        const ew = Math.round(Math.min(680, Math.max(360, stageRect.width * 0.72)));
-        const eh = Math.round(Math.min(500, Math.max(320, stageRect.height * 0.78)));
+        const ew = Math.round(Math.min(1040, Math.max(460, stageRect.width * 0.88)));
+        const eh = Math.round(Math.min(740, Math.max(380, stageRect.height * 0.84)));
         const eleft = Math.round(Math.max(8, (stageRect.width - ew) / 2));
         const etop = Math.round(Math.max(6, (stageRect.height - eh) / 2));
         el.style.left = `${eleft}px`;
@@ -1325,12 +1329,183 @@
   }
 
   // --- Interactive Card Widget Renderers ---
+  const WEBAPP_SANDBOX_CSP = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; form-action 'none';";
+  const activeTimerIntervals = new Map();
+  const activeWebAppFrames = new Map();
+
+  window.addEventListener("message", (ev) => {
+    const msg = ev && ev.data;
+    if (!msg || msg.type !== "hearth:webapp:save") return;
+    const cid = String(msg.cardId || "").trim();
+    if (!cid) return;
+    const frame = activeWebAppFrames.get(cid);
+    if (!frame || ev.source !== frame.contentWindow) return;
+    const data = state.spaces[cid] || {};
+    data.app_state = msg.state && typeof msg.state === "object" ? msg.state : {};
+    state.spaces[cid] = data;
+    persistSpaceData(cid);
+  });
+
+  function buildSandboxedWebAppSrcdoc(rawHtml, appState, cardId) {
+    let doc = String(rawHtml || "").trim() || "<!DOCTYPE html><html><head></head><body></body></html>";
+    doc = doc.replace(/<meta[^>]+http-equiv\s*=\s*['"]?refresh['"]?[^>]*>/gi, "");
+    const safeState = JSON.stringify(appState && typeof appState === "object" ? appState : {}).replace(/<\//g, "<\\/");
+    const safeCid = JSON.stringify(String(cardId || "")).replace(/<\//g, "<\\/");
+    const injected =
+      `<meta http-equiv="Content-Security-Policy" content="${WEBAPP_SANDBOX_CSP}" />` +
+      `<script>(function(){var _s=${safeState};var _cid=${safeCid};` +
+      "window.hearthState={load:function(){try{return JSON.parse(JSON.stringify(_s));}catch(_){return {};}}," +
+      "save:function(o){try{_s=(o&&typeof o==='object')?JSON.parse(JSON.stringify(o)):{};}catch(_){_s={};}" +
+      "try{window.parent.postMessage({type:'hearth:webapp:save',cardId:_cid,state:_s},'*');}catch(_){}return _s;}};" +
+      "})();<" + "/script>";
+    if (/<head[^>]*>/i.test(doc)) return doc.replace(/<head[^>]*>/i, (m) => `${m}\n${injected}\n`);
+    if (/<html[^>]*>/i.test(doc)) return doc.replace(/<html[^>]*>/i, (m) => `${m}<head>${injected}</head>`);
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8" />${injected}</head><body>${doc}</body></html>`;
+  }
+
+  function renderSafeMarkdownHtml(md) {
+    const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+    const out = [];
+    let inList = false;
+    const inline = (txt) => escapeHtml(txt)
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    for (const line of lines) {
+      const task = line.match(/^\s*-\s*\[([ xX])\]\s+(.*)$/);
+      const bullet = line.match(/^\s*[-*]\s+(.*)$/);
+      const hdr = line.match(/^(#{1,3})\s+(.*)$/);
+      if (task) {
+        if (!inList) { out.push('<ul class="md-list">'); inList = true; }
+        const checked = task[1].toLowerCase() === "x";
+        out.push(`<li class="md-task${checked ? " done" : ""}"><span>${checked ? "☑" : "☐"}</span> ${inline(task[2])}</li>`);
+      } else if (bullet) {
+        if (!inList) { out.push('<ul class="md-list">'); inList = true; }
+        out.push(`<li>${inline(bullet[1])}</li>`);
+      } else {
+        if (inList) { out.push("</ul>"); inList = false; }
+        if (hdr) {
+          const lvl = Math.min(4, hdr[1].length + 1);
+          out.push(`<h${lvl} class="md-h">${inline(hdr[2])}</h${lvl}>`);
+        } else if (line.trim()) {
+          out.push(`<p class="md-p">${inline(line)}</p>`);
+        }
+      }
+    }
+    if (inList) out.push("</ul>");
+    return out.join("") || '<p class="md-p md-empty">Start writing Markdown…</p>';
+  }
+
+  function triggerLocalDownload(filename, content, mimeType) {
+    try {
+      const a = document.createElement("a");
+      a.href = String(content || "").startsWith("data:")
+        ? content
+        : URL.createObjectURL(new Blob([content], { type: mimeType || "text/plain" }));
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch (_) {}
+  }
+
+  function popoutSpaceApp(card) {
+    if (!card || !card.id) return;
+    const port = Number(window.location.port || 47942) || 47942;
+    if (isRemoteWebRuntime()) {
+      window.open(`/app/${encodeURIComponent(card.id)}`, "_blank", "noopener");
+      return;
+    }
+    invokeNativeAction("hearth.popout_app", { card_id: card.id, port });
+  }
+
+  async function refineCardApp(card, instruction, cardEl) {
+    const inst = String(instruction || "").trim();
+    if (!card || !card.id || !inst) return;
+    const inp = cardEl && cardEl.querySelector(".card-refine-input");
+    const btn = cardEl && cardEl.querySelector(".card-refine-submit");
+    if (btn) { btn.disabled = true; btn.textContent = "Refining…"; }
+    if (dom.privacyCaption) {
+      dom.privacyCaption.textContent = `✦ Refining ${card.title} locally…`;
+    }
+    try {
+      const res = await api(`/api/spaces/${encodeURIComponent(card.id)}/refine`, {
+        method: "POST",
+        body: JSON.stringify({ instruction: inst, use_llm: true }),
+      });
+      if (res && res.ok && res.data) {
+        if (res.state && Array.isArray(res.state.cards)) {
+          state.cards = res.state.cards;
+        } else {
+          card.kind = res.data.kind || "webapp";
+        }
+        state.spaces[card.id] = res.data;
+        state.expandedCardId = card.id;
+        if (inp) inp.value = "";
+        renderCardsStage();
+        if (dom.privacyCaption) {
+          dom.privacyCaption.textContent = `✦ Refined ${card.title} · ${res.engine || "$0 local"}`;
+          setTimeout(restorePrivacyCaption, 3800);
+        }
+      }
+    } catch (_) {
+      if (dom.privacyCaption) {
+        dom.privacyCaption.textContent = "Refinement paused — local server unavailable";
+        setTimeout(restorePrivacyCaption, 3200);
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "✦ Refine"; }
+    }
+  }
+
+  async function revertCardApp(card) {
+    if (!card || !card.id) return;
+    try {
+      const res = await api(`/api/spaces/${encodeURIComponent(card.id)}/revert`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (res && res.ok && res.data) {
+        if (res.state && Array.isArray(res.state.cards)) {
+          state.cards = res.state.cards;
+        } else {
+          card.kind = res.data.kind || card.kind;
+        }
+        state.spaces[card.id] = res.data;
+        renderCardsStage();
+        if (dom.privacyCaption) {
+          dom.privacyCaption.textContent = `↶ Reverted ${card.title} to previous version`;
+          setTimeout(restorePrivacyCaption, 3200);
+        }
+      }
+    } catch (_) {}
+  }
+
   function renderCardBody(card, bodyEl, badgeEl) {
+    if (activeTimerIntervals.has(card.id)) {
+      clearInterval(activeTimerIntervals.get(card.id));
+      activeTimerIntervals.delete(card.id);
+    }
+    activeWebAppFrames.delete(card.id);
     const data = state.spaces[card.id] || {};
-    const kind = String(card.kind || "lines");
+    const kind = String(data.kind || card.kind || "lines").toLowerCase();
     bodyEl.innerHTML = "";
 
-    if (kind === "tiles" || card.id === "recipes") {
+    if (kind === "webapp") {
+      renderWebAppWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "notes") {
+      renderNotesWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "kanban") {
+      renderKanbanWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "timer") {
+      renderTimerWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "table") {
+      renderTableWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "canvas") {
+      renderCanvasWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "flashcards") {
+      renderFlashcardsWidget(card, data, bodyEl, badgeEl);
+    } else if (kind === "tiles" || card.id === "recipes") {
       renderRecipesWidget(card, data, bodyEl, badgeEl);
     } else if (kind === "bars" || card.id === "invoices") {
       renderInvoicesWidget(card, data, bodyEl, badgeEl);
@@ -1340,11 +1515,799 @@
       renderBudgetWidget(card, data, bodyEl, badgeEl);
     } else if (kind === "heatmap" || card.id === "workouts") {
       renderWorkoutsWidget(card, data, bodyEl, badgeEl);
-    } else if (card.id === "journal" || (Array.isArray(data.entries) && !Array.isArray(data.items))) {
+    } else if (kind === "journal" || card.id === "journal" || (Array.isArray(data.entries) && !Array.isArray(data.items))) {
       renderJournalWidget(card, data, bodyEl, badgeEl);
     } else {
       renderCustomChecklistWidget(card, data, bodyEl, badgeEl);
     }
+  }
+
+  function renderWebAppWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    const vCnt = Array.isArray(data.versions) ? data.versions.length : 0;
+    badgeEl.textContent = vCnt > 0 ? `Interactive App · v${vCnt + 1}` : "Interactive App · $0 Local";
+    badgeEl.hidden = false;
+    const iframe = document.createElement("iframe");
+    iframe.className = "hearth-webapp-frame";
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads");
+    iframe.setAttribute("title", card.title || "Interactive App");
+    iframe.srcdoc = buildSandboxedWebAppSrcdoc(data.html || "", data.app_state || {}, card.id);
+    activeWebAppFrames.set(card.id, iframe);
+    bodyEl.appendChild(iframe);
+  }
+
+  function renderNotesWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    if (!Array.isArray(data.notes) || !data.notes.length) {
+      data.notes = [{
+        id: "n1",
+        title: card.title || "Note",
+        body: `# ${card.title || "Notes"}\n\nStart writing in **Markdown** — toggle Preview anytime.\n`,
+        tags: ["local"],
+        pinned: true,
+        updated_at: "Now",
+      }];
+    }
+    let query = "";
+    let previewMode = false;
+
+    const wrap = document.createElement("div");
+    wrap.className = "hearth-notes-app";
+    wrap.innerHTML = `
+      <aside class="notes-sidebar">
+        <div class="notes-sb-top">
+          <input class="inline-input notes-search" type="text" placeholder="Search…" aria-label="Search notes" />
+          <button type="button" class="inline-add-btn notes-new" title="Create new note">+ New</button>
+        </div>
+        <div class="notes-list"></div>
+      </aside>
+      <section class="notes-editor">
+        <div class="notes-ed-head">
+          <input class="notes-title-inp" type="text" placeholder="Note title…" aria-label="Note title" />
+          <button type="button" class="notes-tool-btn notes-pin" title="Pin note">Pin</button>
+          <button type="button" class="notes-tool-btn notes-mode" title="Toggle Markdown preview">Preview</button>
+          <button type="button" class="notes-tool-btn notes-export" title="Export Markdown (.md)">.md</button>
+          <button type="button" class="notes-tool-btn notes-del" title="Delete note">×</button>
+        </div>
+        <div class="notes-tags-row"></div>
+        <textarea class="notes-textarea" placeholder="Write in Markdown (# Heading, **bold**, - [ ] task)…"></textarea>
+        <div class="notes-preview" hidden></div>
+        <div class="notes-ed-foot">
+          <span class="notes-stats">0 words · 0 chars</span>
+          <span class="notes-updated">Local</span>
+        </div>
+      </section>
+    `;
+    bodyEl.appendChild(wrap);
+
+    const listEl = wrap.querySelector(".notes-list");
+    const titleInp = wrap.querySelector(".notes-title-inp");
+    const ta = wrap.querySelector(".notes-textarea");
+    const prevEl = wrap.querySelector(".notes-preview");
+    const tagsRow = wrap.querySelector(".notes-tags-row");
+    const statsEl = wrap.querySelector(".notes-stats");
+    const updEl = wrap.querySelector(".notes-updated");
+    const pinBtn = wrap.querySelector(".notes-pin");
+    const modeBtn = wrap.querySelector(".notes-mode");
+
+    const activeNote = () => data.notes.find((n) => n.id === data.active_id) || data.notes[0];
+
+    const syncStats = (txt) => {
+      const s = String(txt || "");
+      const words = s.trim() ? s.trim().split(/\s+/).length : 0;
+      statsEl.textContent = `${words} word${words === 1 ? "" : "s"} · ${s.length} chars`;
+    };
+
+    const draw = () => {
+      const cur = activeNote();
+      data.active_id = cur.id;
+      badgeEl.textContent = `${data.notes.length} note${data.notes.length === 1 ? "" : "s"}`;
+      badgeEl.hidden = false;
+
+      const sorted = [...data.notes].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+      const filtered = sorted.filter((n) => {
+        if (!query) return true;
+        return `${n.title || ""} ${n.body || ""} ${(n.tags || []).join(" ")}`.toLowerCase().includes(query);
+      });
+      listEl.innerHTML = "";
+      filtered.forEach((n) => {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = `notes-sb-item${n.id === cur.id ? " active" : ""}`;
+        const snippet = String(n.body || "").replace(/[#*_`[\]]/g, "").trim().slice(0, 44);
+        item.innerHTML = `
+          <div class="notes-sb-title">${n.pinned ? "📌 " : ""}${escapeHtml(n.title || "Untitled")}</div>
+          <div class="notes-sb-sub">${escapeHtml(snippet || "Empty note")}</div>
+        `;
+        item.addEventListener("click", () => {
+          data.active_id = n.id;
+          state.spaces[card.id] = data;
+          draw();
+        });
+        listEl.appendChild(item);
+      });
+
+      if (document.activeElement !== titleInp) titleInp.value = cur.title || "";
+      if (document.activeElement !== ta) ta.value = cur.body || "";
+      ta.hidden = previewMode;
+      prevEl.hidden = !previewMode;
+      if (previewMode) prevEl.innerHTML = renderSafeMarkdownHtml(cur.body || "");
+      modeBtn.textContent = previewMode ? "Edit" : "Preview";
+      pinBtn.textContent = cur.pinned ? "Unpin" : "Pin";
+      syncStats(cur.body || "");
+      updEl.textContent = cur.updated_at || "Local";
+
+      tagsRow.innerHTML = "";
+      (Array.isArray(cur.tags) ? cur.tags : []).forEach((tg, ti) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "notes-tag-chip";
+        chip.textContent = `#${tg} ×`;
+        chip.addEventListener("click", () => {
+          cur.tags.splice(ti, 1);
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          draw();
+        });
+        tagsRow.appendChild(chip);
+      });
+      const tagInp = document.createElement("input");
+      tagInp.type = "text";
+      tagInp.className = "notes-tag-inp";
+      tagInp.placeholder = "+ tag";
+      tagInp.maxLength = 18;
+      tagInp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && tagInp.value.trim()) {
+          ev.preventDefault();
+          cur.tags = Array.isArray(cur.tags) ? cur.tags : [];
+          const clean = tagInp.value.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+          if (clean && !cur.tags.includes(clean)) cur.tags.push(clean);
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          draw();
+        }
+      });
+      tagsRow.appendChild(tagInp);
+    };
+
+    wrap.querySelector(".notes-search").addEventListener("input", (e) => {
+      query = e.target.value.trim().toLowerCase();
+      draw();
+    });
+    wrap.querySelector(".notes-new").addEventListener("click", () => {
+      const nowStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      const nn = { id: `n_${Date.now()}`, title: "Untitled Note", body: "", tags: [], pinned: false, updated_at: `Today · ${nowStr}` };
+      data.notes.unshift(nn);
+      data.active_id = nn.id;
+      previewMode = false;
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+      titleInp.focus();
+      titleInp.select();
+    });
+    titleInp.addEventListener("input", () => {
+      const cur = activeNote();
+      cur.title = titleInp.value;
+      cur.updated_at = `Today · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      const sbActive = listEl.querySelector(".notes-sb-item.active .notes-sb-title");
+      if (sbActive) sbActive.textContent = `${cur.pinned ? "📌 " : ""}${cur.title || "Untitled"}`;
+    });
+    ta.addEventListener("input", () => {
+      const cur = activeNote();
+      cur.body = ta.value;
+      cur.updated_at = `Today · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+      state.spaces[card.id] = data;
+      syncStats(ta.value);
+      updEl.textContent = cur.updated_at;
+      persistSpaceData(card.id);
+    });
+    pinBtn.addEventListener("click", () => {
+      const cur = activeNote();
+      cur.pinned = !cur.pinned;
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+    });
+    modeBtn.addEventListener("click", () => {
+      previewMode = !previewMode;
+      draw();
+    });
+    wrap.querySelector(".notes-export").addEventListener("click", () => {
+      const cur = activeNote();
+      const slug = (cur.title || card.id || "note").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "note";
+      triggerLocalDownload(`${slug}.md`, `# ${cur.title || "Note"}\n\n${cur.body || ""}\n`, "text/markdown");
+    });
+    wrap.querySelector(".notes-del").addEventListener("click", () => {
+      if (data.notes.length <= 1) return;
+      const idx = data.notes.findIndex((n) => n.id === data.active_id);
+      if (idx >= 0) data.notes.splice(idx, 1);
+      data.active_id = data.notes[0].id;
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+    });
+    draw();
+  }
+
+  function renderKanbanWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    const cols = Array.isArray(data.columns) && data.columns.length
+      ? data.columns
+      : [{ id: "todo", title: "To Do" }, { id: "doing", title: "In Progress" }, { id: "done", title: "Done" }];
+    if (!Array.isArray(data.cards)) data.cards = [];
+    const doneCnt = data.cards.filter((c) => c.col === "done").length;
+    const pct = data.cards.length ? Math.round((doneCnt / data.cards.length) * 100) : 0;
+    badgeEl.textContent = `${doneCnt}/${data.cards.length} done (${pct}%)`;
+    badgeEl.hidden = false;
+
+    const prog = document.createElement("div");
+    prog.className = "kanban-prog-bar";
+    prog.innerHTML = `<div class="kanban-prog-fill" style="width:${pct}%"></div>`;
+    bodyEl.appendChild(prog);
+
+    const grid = document.createElement("div");
+    grid.className = "kanban-grid";
+    cols.forEach((col, cIdx) => {
+      const colEl = document.createElement("div");
+      colEl.className = "kanban-col";
+      const colCards = data.cards.filter((c) => c.col === col.id);
+      colEl.innerHTML = `
+        <div class="kanban-col-head"><span>${escapeHtml(col.title)}</span><span class="kanban-col-cnt">${colCards.length}</span></div>
+        <div class="kanban-col-body"></div>
+      `;
+      const cBody = colEl.querySelector(".kanban-col-body");
+      colCards.forEach((kc) => {
+        const el = document.createElement("div");
+        el.className = "kanban-card";
+        const pri = String(kc.priority || "Med");
+        el.innerHTML = `
+          <div class="kanban-card-top">
+            <span class="kanban-pri pri-${escapeHtml(pri.toLowerCase())}">${escapeHtml(pri)}</span>
+            <button type="button" class="recipe-del" title="Remove card">×</button>
+          </div>
+          <div class="kanban-card-title">${escapeHtml(kc.title || "Task")}</div>
+          <div class="kanban-card-moves">
+            ${cIdx > 0 ? '<button type="button" class="kb-mv" data-d="-1" title="Move left">←</button>' : ""}
+            ${cIdx < cols.length - 1 ? '<button type="button" class="kb-mv" data-d="1" title="Move right">→</button>' : ""}
+          </div>
+        `;
+        el.querySelector(".recipe-del").addEventListener("click", () => {
+          data.cards = data.cards.filter((x) => x.id !== kc.id);
+          state.spaces[card.id] = data;
+          renderKanbanWidget(card, data, bodyEl, badgeEl);
+          persistSpaceData(card.id);
+        });
+        el.querySelectorAll(".kb-mv").forEach((mv) => {
+          mv.addEventListener("click", () => {
+            const targetCol = cols[cIdx + Number(mv.dataset.d || 0)];
+            if (targetCol) {
+              kc.col = targetCol.id;
+              state.spaces[card.id] = data;
+              renderKanbanWidget(card, data, bodyEl, badgeEl);
+              persistSpaceData(card.id);
+            }
+          });
+        });
+        cBody.appendChild(el);
+      });
+      grid.appendChild(colEl);
+    });
+    bodyEl.appendChild(grid);
+
+    const form = document.createElement("form");
+    form.className = "inline-add-form";
+    form.innerHTML = `
+      <input class="inline-input" data-f="title" type="text" placeholder="Add task to ${escapeHtml(cols[0].title)}…" maxlength="90" />
+      <select class="inline-select" data-f="pri" aria-label="Priority">
+        <option value="High">High</option>
+        <option value="Med" selected>Med</option>
+        <option value="Low">Low</option>
+      </select>
+      <button type="submit" class="inline-add-btn">+ Card</button>
+    `;
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = form.querySelector('[data-f="title"]');
+      const pri = form.querySelector('[data-f="pri"]').value || "Med";
+      const val = inp.value.trim();
+      if (!val) return;
+      data.cards.unshift({ id: `k_${Date.now()}`, col: cols[0].id, title: val, priority: pri });
+      state.spaces[card.id] = data;
+      renderKanbanWidget(card, data, bodyEl, badgeEl);
+      persistSpaceData(card.id);
+    });
+    bodyEl.appendChild(form);
+  }
+
+  function renderTimerWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    const presets = Array.isArray(data.presets) && data.presets.length
+      ? data.presets
+      : [{ label: "Focus 25m", minutes: 25 }, { label: "Short 5m", minutes: 5 }, { label: "Long 15m", minutes: 15 }];
+    if (!Array.isArray(data.sessions)) data.sessions = [];
+    let totalSecs = Math.max(60, Number(data.selected_minutes || 25) * 60);
+    let remSecs = totalSecs;
+    let running = false;
+
+    const wrap = document.createElement("div");
+    wrap.className = "hearth-timer-app";
+    wrap.innerHTML = `
+      <div class="timer-ring-wrap">
+        <svg class="timer-svg" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="timer-track" cx="60" cy="60" r="52" />
+          <circle class="timer-arc" cx="60" cy="60" r="52" stroke-dasharray="326.73" stroke-dashoffset="0" />
+        </svg>
+        <div class="timer-readout">25:00</div>
+      </div>
+      <div class="timer-presets"></div>
+      <div class="timer-controls">
+        <button type="button" class="inline-add-btn timer-start">Start</button>
+        <button type="button" class="notes-tool-btn timer-reset">Reset</button>
+        <label class="timer-custom-lbl">Min <input class="inline-input timer-custom" type="number" min="1" max="180" value="${Math.round(totalSecs / 60)}" /></label>
+      </div>
+      <div class="timer-log"></div>
+    `;
+    bodyEl.appendChild(wrap);
+
+    const arc = wrap.querySelector(".timer-arc");
+    const readout = wrap.querySelector(".timer-readout");
+    const startBtn = wrap.querySelector(".timer-start");
+    const logEl = wrap.querySelector(".timer-log");
+    const customInp = wrap.querySelector(".timer-custom");
+
+    const playChime = () => {
+      try {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        const ctx = new AC();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(660, ctx.currentTime);
+        gain.gain.setValueAtTime(0.14, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.65);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.65);
+      } catch (_) {}
+    };
+
+    const draw = () => {
+      const m = Math.floor(remSecs / 60);
+      const s = remSecs % 60;
+      readout.textContent = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+      const frac = totalSecs > 0 ? (1 - remSecs / totalSecs) : 0;
+      arc.setAttribute("stroke-dashoffset", String((326.73 * frac).toFixed(2)));
+      badgeEl.textContent = `${data.sessions.length} session${data.sessions.length === 1 ? "" : "s"}`;
+      badgeEl.hidden = false;
+      logEl.innerHTML = data.sessions.slice(0, 5).map((ses) =>
+        `<div class="timer-log-row"><span>✓ ${escapeHtml(ses.label || "Focus")}</span><span>${escapeHtml(ses.ts || "")}</span></div>`
+      ).join("") || '<div class="timer-log-empty">Completed sessions are logged locally.</div>';
+    };
+
+    const stopInterval = () => {
+      if (activeTimerIntervals.has(card.id)) {
+        clearInterval(activeTimerIntervals.get(card.id));
+        activeTimerIntervals.delete(card.id);
+      }
+      running = false;
+    };
+
+    presets.forEach((p) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "notes-tool-btn";
+      btn.textContent = p.label;
+      btn.addEventListener("click", () => {
+        stopInterval();
+        startBtn.textContent = "Start";
+        data.selected_minutes = p.minutes;
+        totalSecs = Math.max(60, Number(p.minutes || 25) * 60);
+        remSecs = totalSecs;
+        customInp.value = String(p.minutes);
+        state.spaces[card.id] = data;
+        persistSpaceData(card.id);
+        draw();
+      });
+      wrap.querySelector(".timer-presets").appendChild(btn);
+    });
+
+    customInp.addEventListener("change", () => {
+      const mins = Math.max(1, Math.min(180, parseInt(customInp.value, 10) || 25));
+      stopInterval();
+      startBtn.textContent = "Start";
+      data.selected_minutes = mins;
+      totalSecs = mins * 60;
+      remSecs = totalSecs;
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+    });
+
+    startBtn.addEventListener("click", () => {
+      if (running) {
+        stopInterval();
+        startBtn.textContent = "Resume";
+        return;
+      }
+      running = true;
+      startBtn.textContent = "Pause";
+      const handle = setInterval(() => {
+        if (!document.body.contains(wrap)) { stopInterval(); return; }
+        if (remSecs > 0) {
+          remSecs -= 1;
+          draw();
+        } else {
+          stopInterval();
+          startBtn.textContent = "Start";
+          playChime();
+          const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          data.sessions.unshift({ label: `${Math.round(totalSecs / 60)}m Focus`, ts });
+          data.sessions = data.sessions.slice(0, 30);
+          remSecs = totalSecs;
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          draw();
+        }
+      }, 1000);
+      activeTimerIntervals.set(card.id, handle);
+    });
+
+    wrap.querySelector(".timer-reset").addEventListener("click", () => {
+      stopInterval();
+      startBtn.textContent = "Start";
+      remSecs = totalSecs;
+      draw();
+    });
+    draw();
+  }
+
+  function renderTableWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    if (!Array.isArray(data.columns) || !data.columns.length) data.columns = ["Item", "Category", "Value", "Notes"];
+    if (!Array.isArray(data.rows)) data.rows = [];
+    let filterQ = "";
+
+    const bar = document.createElement("div");
+    bar.className = "table-toolbar";
+    bar.innerHTML = `
+      <input class="inline-input table-filter" type="text" placeholder="Filter rows…" aria-label="Filter table" />
+      <button type="button" class="notes-tool-btn tbl-row">+ Row</button>
+      <button type="button" class="notes-tool-btn tbl-col">+ Col</button>
+      <button type="button" class="notes-tool-btn tbl-csv">CSV</button>
+    `;
+    bodyEl.appendChild(bar);
+
+    const sc = document.createElement("div");
+    sc.className = "table-scroll";
+    bodyEl.appendChild(sc);
+
+    const sumBar = document.createElement("div");
+    sumBar.className = "table-summary";
+    bodyEl.appendChild(sumBar);
+
+    const updateSummary = () => {
+      const parts = [`COUNT: ${data.rows.length}`];
+      data.columns.forEach((col, ci) => {
+        const nums = data.rows
+          .map((r) => parseFloat(String(r[ci] == null ? "" : r[ci]).replace(/[$,]/g, "")))
+          .filter((n) => Number.isFinite(n));
+        if (nums.length > 0 && nums.length >= Math.ceil(data.rows.length * 0.5)) {
+          const sum = nums.reduce((a, b) => a + b, 0);
+          parts.push(`${col}: SUM ${Number(sum.toFixed(2))} · AVG ${Number((sum / nums.length).toFixed(2))}`);
+        }
+      });
+      sumBar.textContent = parts.join("   |   ");
+    };
+
+    const draw = () => {
+      badgeEl.textContent = `${data.rows.length}×${data.columns.length} sheet`;
+      badgeEl.hidden = false;
+      const rows = data.rows
+        .map((r, i) => ({ r, i }))
+        .filter((x) => !filterQ || x.r.join(" ").toLowerCase().includes(filterQ));
+
+      const tbl = document.createElement("table");
+      tbl.className = "hearth-sheet";
+      const thead = document.createElement("thead");
+      const htr = document.createElement("tr");
+      data.columns.forEach((col, ci) => {
+        const th = document.createElement("th");
+        const inp = document.createElement("input");
+        inp.className = "sheet-hdr-inp";
+        inp.value = col;
+        inp.addEventListener("change", () => {
+          data.columns[ci] = inp.value.trim() || `Col ${ci + 1}`;
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          updateSummary();
+        });
+        th.appendChild(inp);
+        htr.appendChild(th);
+      });
+      htr.appendChild(document.createElement("th"));
+      thead.appendChild(htr);
+      tbl.appendChild(thead);
+
+      const tbody = document.createElement("tbody");
+      rows.forEach(({ r, i }) => {
+        const tr = document.createElement("tr");
+        data.columns.forEach((_, ci) => {
+          const td = document.createElement("td");
+          const inp = document.createElement("input");
+          inp.className = "sheet-cell-inp";
+          inp.value = r[ci] != null ? String(r[ci]) : "";
+          inp.addEventListener("input", () => {
+            r[ci] = inp.value;
+            state.spaces[card.id] = data;
+            persistSpaceData(card.id);
+            updateSummary();
+          });
+          td.appendChild(inp);
+          tr.appendChild(td);
+        });
+        const dtd = document.createElement("td");
+        const dbtn = document.createElement("button");
+        dbtn.type = "button";
+        dbtn.className = "recipe-del";
+        dbtn.textContent = "×";
+        dbtn.addEventListener("click", () => {
+          data.rows.splice(i, 1);
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          draw();
+        });
+        dtd.appendChild(dbtn);
+        tr.appendChild(dtd);
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      sc.innerHTML = "";
+      sc.appendChild(tbl);
+      updateSummary();
+    };
+
+    bar.querySelector(".table-filter").addEventListener("input", (e) => {
+      filterQ = e.target.value.trim().toLowerCase();
+      draw();
+    });
+    bar.querySelector(".tbl-row").addEventListener("click", () => {
+      data.rows.push(data.columns.map(() => ""));
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+    });
+    bar.querySelector(".tbl-col").addEventListener("click", () => {
+      data.columns.push(`Col ${data.columns.length + 1}`);
+      data.rows.forEach((r) => r.push(""));
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+      draw();
+    });
+    bar.querySelector(".tbl-csv").addEventListener("click", () => {
+      const csvLine = (arr) => arr.map((v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`).join(",");
+      const csv = [csvLine(data.columns), ...data.rows.map(csvLine)].join("\n") + "\n";
+      triggerLocalDownload(`${card.id || "sheet"}.csv`, csv, "text/csv");
+    });
+    draw();
+  }
+
+  function renderCanvasWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    const colors = ["#f4a261", "#ffcf5c", "#38bdf8", "#34d399", "#a78bfa", "#f8fafc"];
+    const sizes = [2, 5, 10];
+    let curColor = data.brush_color || colors[0];
+    let curSize = Number(data.brush_size || 5);
+    let erasing = false;
+    const undoStack = [];
+    badgeEl.textContent = "Sketch Canvas";
+    badgeEl.hidden = false;
+
+    const tb = document.createElement("div");
+    tb.className = "canvas-toolbar";
+    colors.forEach((c) => {
+      const sw = document.createElement("button");
+      sw.type = "button";
+      sw.className = `canvas-swatch${c === curColor ? " active" : ""}`;
+      sw.style.background = c;
+      sw.title = c;
+      sw.addEventListener("click", () => {
+        erasing = false;
+        curColor = c;
+        data.brush_color = c;
+        tb.querySelectorAll(".canvas-swatch").forEach((x) => x.classList.remove("active"));
+        sw.classList.add("active");
+        erBtn.classList.remove("active");
+      });
+      tb.appendChild(sw);
+    });
+    sizes.forEach((sz) => {
+      const sb = document.createElement("button");
+      sb.type = "button";
+      sb.className = `notes-tool-btn canvas-sz${sz === curSize ? " active" : ""}`;
+      sb.textContent = `${sz}px`;
+      sb.addEventListener("click", () => {
+        curSize = sz;
+        data.brush_size = sz;
+        tb.querySelectorAll(".canvas-sz").forEach((x) => x.classList.remove("active"));
+        sb.classList.add("active");
+      });
+      tb.appendChild(sb);
+    });
+    const erBtn = document.createElement("button");
+    erBtn.type = "button"; erBtn.className = "notes-tool-btn"; erBtn.textContent = "Eraser";
+    erBtn.addEventListener("click", () => {
+      erasing = !erasing;
+      erBtn.classList.toggle("active", erasing);
+    });
+    const unBtn = document.createElement("button");
+    unBtn.type = "button"; unBtn.className = "notes-tool-btn"; unBtn.textContent = "Undo";
+    const clBtn = document.createElement("button");
+    clBtn.type = "button"; clBtn.className = "notes-tool-btn"; clBtn.textContent = "Clear";
+    const pngBtn = document.createElement("button");
+    pngBtn.type = "button"; pngBtn.className = "notes-tool-btn"; pngBtn.textContent = "PNG";
+    tb.append(erBtn, unBtn, clBtn, pngBtn);
+    bodyEl.appendChild(tb);
+
+    const cv = document.createElement("canvas");
+    cv.className = "hearth-draw-canvas";
+    cv.width = 860;
+    cv.height = 460;
+    bodyEl.appendChild(cv);
+
+    const ctx = cv.getContext("2d");
+    const bg = data.bg || "#0b0d13";
+    if (ctx) {
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      if (data.data_url) {
+        const im = new Image();
+        im.onload = () => ctx.drawImage(im, 0, 0, cv.width, cv.height);
+        im.src = data.data_url;
+      }
+    }
+    let drawing = false;
+    const toCanvasPt = (e) => {
+      const r = cv.getBoundingClientRect();
+      return [
+        (e.clientX - r.left) * (cv.width / Math.max(1, r.width)),
+        (e.clientY - r.top) * (cv.height / Math.max(1, r.height)),
+      ];
+    };
+    cv.addEventListener("pointerdown", (e) => {
+      if (!ctx) return;
+      e.stopPropagation();
+      undoStack.push(cv.toDataURL("image/png"));
+      if (undoStack.length > 18) undoStack.shift();
+      drawing = true;
+      const [x, y] = toCanvasPt(e);
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = erasing ? bg : curColor;
+      ctx.lineWidth = erasing ? curSize * 3 : curSize;
+      try { cv.setPointerCapture(e.pointerId); } catch (_) {}
+    });
+    cv.addEventListener("pointermove", (e) => {
+      if (!drawing || !ctx) return;
+      const [x, y] = toCanvasPt(e);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+    });
+    const finishStroke = () => {
+      if (!drawing) return;
+      drawing = false;
+      data.data_url = cv.toDataURL("image/png");
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+    };
+    cv.addEventListener("pointerup", finishStroke);
+    cv.addEventListener("pointercancel", finishStroke);
+
+    unBtn.addEventListener("click", () => {
+      const prev = undoStack.pop();
+      if (!prev || !ctx) return;
+      const im = new Image();
+      im.onload = () => {
+        ctx.clearRect(0, 0, cv.width, cv.height);
+        ctx.drawImage(im, 0, 0);
+        data.data_url = prev;
+        state.spaces[card.id] = data;
+        persistSpaceData(card.id);
+      };
+      im.src = prev;
+    });
+    clBtn.addEventListener("click", () => {
+      if (!ctx) return;
+      undoStack.push(cv.toDataURL("image/png"));
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, cv.width, cv.height);
+      data.data_url = "";
+      state.spaces[card.id] = data;
+      persistSpaceData(card.id);
+    });
+    pngBtn.addEventListener("click", () => {
+      triggerLocalDownload(`${card.id || "sketch"}.png`, cv.toDataURL("image/png"), "image/png");
+    });
+  }
+
+  function renderFlashcardsWidget(card, data, bodyEl, badgeEl) {
+    bodyEl.innerHTML = "";
+    if (!Array.isArray(data.cards) || !data.cards.length) {
+      data.cards = [{ id: "f1", front: "Front", back: "Back", level: 0 }];
+    }
+    let flipped = false;
+    const wrap = document.createElement("div");
+    wrap.className = "hearth-flash-app";
+    bodyEl.appendChild(wrap);
+
+    const draw = () => {
+      const idx = Math.max(0, Math.min(data.cards.length - 1, Number(data.current_index || 0)));
+      data.current_index = idx;
+      const fc = data.cards[idx];
+      const mastered = data.cards.filter((c) => Number(c.level || 0) >= 2).length;
+      badgeEl.textContent = `${mastered}/${data.cards.length} mastered`;
+      badgeEl.hidden = false;
+      wrap.innerHTML = `
+        <div class="fc-meta">
+          <span>Card ${idx + 1} / ${data.cards.length}</span>
+          <button type="button" class="notes-tool-btn fc-shuf">Shuffle</button>
+        </div>
+        <button type="button" class="fc-stage${flipped ? " flipped" : ""}">
+          <span class="fc-side-lbl">${flipped ? "BACK" : "FRONT"}</span>
+          <span class="fc-text">${escapeHtml(flipped ? (fc.back || "") : (fc.front || ""))}</span>
+          <span class="fc-hint">Click to flip</span>
+        </button>
+        <div class="fc-rate-row">
+          <button type="button" class="notes-tool-btn fc-rate" data-lvl="0">Again</button>
+          <button type="button" class="notes-tool-btn fc-rate" data-lvl="1">Good</button>
+          <button type="button" class="inline-add-btn fc-rate" data-lvl="2">Easy</button>
+        </div>
+        <form class="inline-add-form fc-add">
+          <input class="inline-input" data-f="front" type="text" placeholder="Front…" maxlength="120" />
+          <input class="inline-input" data-f="back" type="text" placeholder="Back…" maxlength="120" />
+          <button type="submit" class="inline-add-btn">+ Card</button>
+        </form>
+      `;
+      wrap.querySelector(".fc-stage").addEventListener("click", () => {
+        flipped = !flipped;
+        draw();
+      });
+      wrap.querySelector(".fc-shuf").addEventListener("click", () => {
+        data.cards.sort(() => Math.random() - 0.5);
+        data.current_index = 0;
+        flipped = false;
+        state.spaces[card.id] = data;
+        persistSpaceData(card.id);
+        draw();
+      });
+      wrap.querySelectorAll(".fc-rate").forEach((b) => {
+        b.addEventListener("click", () => {
+          fc.level = Number(b.dataset.lvl || 0);
+          data.current_index = (idx + 1) % data.cards.length;
+          flipped = false;
+          state.spaces[card.id] = data;
+          persistSpaceData(card.id);
+          draw();
+        });
+      });
+      wrap.querySelector(".fc-add").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const f = wrap.querySelector('[data-f="front"]').value.trim();
+        const bk = wrap.querySelector('[data-f="back"]').value.trim();
+        if (!f || !bk) return;
+        data.cards.push({ id: `f_${Date.now()}`, front: f, back: bk, level: 0 });
+        state.spaces[card.id] = data;
+        persistSpaceData(card.id);
+        draw();
+      });
+    };
+    draw();
   }
 
   function renderRecipesWidget(card, data, bodyEl, badgeEl) {
@@ -2040,7 +3003,7 @@
         }
       });
       btn.addEventListener("dblclick", () => {
-        invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title });
+        popoutSpaceApp(card);
       });
       dom.leafList.appendChild(btn);
     });
@@ -2060,6 +3023,8 @@
 
       const pipColor = state.activeTheme === "aitheros" ? anim.theme.hexPri : (card.accent || anim.theme.hexPri);
       const isExp = state.expandedCardId === card.id;
+      const spaceData = state.spaces[card.id] || {};
+      const verCount = Array.isArray(spaceData.versions) ? spaceData.versions.length : 0;
       const head = document.createElement("div");
       head.className = "card-head";
       head.innerHTML = `
@@ -2067,10 +3032,11 @@
           <span class="card-accent-pip" style="background:${escapeHtml(pipColor)}"></span>
           <span class="card-title" title="${escapeHtml(card.title)}">${escapeHtml(card.title)}</span>
           <div class="card-actions">
+            <button type="button" class="card-act-btn" data-act="refine" title="Refine &amp; evolve this app with local AI">✦</button>
             <button type="button" class="card-act-btn" data-act="expand" title="${isExp ? "Collapse back to grid (Esc)" : "Focus & expand space (double-click header)"}">${isExp ? "⤡" : "⤢"}</button>
             <button type="button" class="card-act-btn" data-act="share-brain" title="Share to Company Brain (requires confirmation)">🏢</button>
             <button type="button" class="card-act-btn card-drive-btn" data-act="drive" title="Ask Drive / Guide to help with ${escapeHtml(card.title)}">◎</button>
-            <button type="button" class="card-act-btn" data-act="popout" title="Open full dynamic app window">↗</button>
+            <button type="button" class="card-act-btn" data-act="popout" title="Open standalone app window">↗</button>
             <button type="button" class="card-act-btn" data-act="prune" title="Remove ${escapeHtml(card.title)}">×</button>
           </div>
         </div>
@@ -2083,6 +3049,16 @@
       head.addEventListener("dblclick", (e) => {
         if (e.target.closest("button")) return;
         expandCard(card.id);
+      });
+      head.querySelector('[data-act="refine"]').addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.expandedCardId !== card.id) {
+          expandCard(card.id);
+        }
+        setTimeout(() => {
+          const rInp = cardEl.querySelector(".card-refine-input");
+          if (rInp) rInp.focus();
+        }, 40);
       });
       head.querySelector('[data-act="expand"]').addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2112,7 +3088,7 @@
       });
       head.querySelector('[data-act="popout"]').addEventListener("click", (e) => {
         e.stopPropagation();
-        invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title });
+        popoutSpaceApp(card);
       });
       head.querySelector('[data-act="prune"]').addEventListener("click", (e) => {
         e.stopPropagation();
@@ -2122,8 +3098,31 @@
       const bodyEl = document.createElement("div");
       bodyEl.className = "card-body";
 
+      const refineBar = document.createElement("form");
+      refineBar.className = "card-refine-bar";
+      refineBar.autocomplete = "off";
+      refineBar.innerHTML = `
+        <input class="card-refine-input" type="text" placeholder="✦ Refine this app… (e.g. 'add dark chart' or 'add export button')" maxlength="300" aria-label="Refine ${escapeHtml(card.title)}" />
+        <button type="submit" class="card-refine-submit">✦ Refine</button>
+        ${verCount > 0 ? `<button type="button" class="card-refine-undo" title="Undo last refinement">↶ Undo</button>` : ""}
+      `;
+      refineBar.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const rInp = refineBar.querySelector(".card-refine-input");
+        const val = rInp ? rInp.value.trim() : "";
+        if (val) refineCardApp(card, val, cardEl);
+      });
+      const undoBtn = refineBar.querySelector(".card-refine-undo");
+      if (undoBtn) {
+        undoBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          revertCardApp(card);
+        });
+      }
+
       cardEl.appendChild(head);
       cardEl.appendChild(bodyEl);
+      cardEl.appendChild(refineBar);
       dom.cardsStage.appendChild(cardEl);
 
       renderCardBody(card, bodyEl, badgeEl);
@@ -2342,6 +3341,8 @@
         state.scene = res.state.scene || "cards";
         if (res.card && res.space) {
           state.spaces[res.card.id] = res.space;
+          state.expandedCardId = res.card.id;
+          state.focusedCardId = res.card.id;
         }
         renderScene(res.card ? [res.card.id] : []);
         dom.privacyCaption.textContent = `✿ Grew ${res.card?.title || "space"} · $0 local`;
@@ -12089,7 +13090,7 @@
         expandCard(cid);
       } else if (act === "card-popout" && cid) {
         const card = (state.cards || []).find((c) => String(c.id) === cid);
-        if (card) invokeNativeAction("a2ui.spawn", { prompt: card.prompt || card.title || "" });
+        if (card) popoutSpaceApp(card);
       } else if (act === "card-remove" && cid) {
         const cardEl = dom.cardsStage && dom.cardsStage.querySelector(`.hearth-card[data-card-id="${CSS.escape(cid)}"]`);
         pruneCard(cid, cardEl);
@@ -13438,6 +14439,9 @@
   // Boot
   if (IS_EMBEDDED && dom.body) {
     dom.body.classList.add("is-embedded");
+  }
+  if (HAS_NATIVE_TOPBAR && !IS_EMBEDDED && dom.body) {
+    dom.body.classList.add("has-native-topbar");
   }
   if (INITIAL_SHELL) {
     show(INITIAL_SHELL);

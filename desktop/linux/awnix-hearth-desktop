@@ -30,6 +30,7 @@ import argparse
 import concurrent.futures
 import copy
 import ctypes
+import html
 import http.server
 import importlib.machinery
 import importlib.util
@@ -177,8 +178,10 @@ def _inject_win_controls(html_doc: str) -> str:
             ".hearth-win-controls:hover,.hearth-win-controls:focus-within{opacity:1}"
             '[data-hearth-native="1"] .hearth-win-controls{display:none!important}\n'
         )
-        if "</head>" in out:
-            out = out.replace("</head>", f"<style>{extra_css}</style></head>", 1)
+        head_limit = out.lower().find("<body")
+        head_idx = out.rfind("</head>", 0, head_limit if head_limit >= 0 else len(out))
+        if head_idx >= 0:
+            out = out[:head_idx] + f"<style>{extra_css}</style>" + out[head_idx:]
     tail = ""
     if 'id="btn-win-close"' not in out:
         tail += f'<div class="hearth-win-controls">{controls}</div>'
@@ -187,8 +190,9 @@ def _inject_win_controls(html_doc: str) -> str:
     if js and "__awnixWinControlsInit" not in out:
         tail += f"<script>{js}</script>"
     if tail:
-        if "</body>" in out:
-            out = out.replace("</body>", f"{tail}</body>", 1)
+        body_idx = out.rfind("</body>")
+        if body_idx >= 0:
+            out = out[:body_idx] + tail + out[body_idx:]
         else:
             out += tail
     return out
@@ -468,13 +472,77 @@ def resolve_hearth_web_dir(
     return None
 
 
+def build_native_webkit_url(
+    local_url: str,
+    *,
+    platform: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+) -> str:
+    """Append ?native_topbar=1 for native Linux LayerShell WebKitGTK windows.
+
+    Standalone browser URLs (without ?native_topbar=1) preserve the full standalone menubar,
+    while native Linux Wayland/Hyprland LayerShell windows hide duplicate topbar chrome so
+    Waybar + awnix-stage-topbar cleanly own y = 0..32px.
+    """
+    raw = str(local_url or "").strip()
+    if not raw:
+        return raw
+    plat = str(sys.platform if platform is None else platform).lower()
+    env_src = os.environ if env is None else env
+    if not plat.startswith("linux"):
+        return raw
+    if str(env_src.get("HEARTH_NATIVE_TOPBAR", "1")).strip().lower() in ("0", "false", "no", "off"):
+        return raw
+    parts = urllib.parse.urlsplit(raw)
+    qs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    if not any(k == "native_topbar" for k, _ in qs):
+        qs.append(("native_topbar", "1"))
+    new_query = urllib.parse.urlencode(qs)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
 def sanitize_card_id(card_id: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", str(card_id or "").strip().lower()).strip("-_")
     return slug[:48]
 
 
+_NATIVE_ENGINE_KINDS = frozenset({
+    "tiles",
+    "bars",
+    "calendar",
+    "progress",
+    "heatmap",
+    "journal",
+    "notes",
+    "kanban",
+    "timer",
+    "table",
+    "canvas",
+    "flashcards",
+})
+
+_WEBAPP_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "script-src 'unsafe-inline'; "
+    "img-src data: blob:; "
+    "font-src data:; "
+    "form-action 'none';"
+)
+
+
+def _prompt_has_kw(low: str, keywords: Tuple[str, ...]) -> bool:
+    for kw in keywords:
+        if " " in kw:
+            if kw in low:
+                return True
+        elif re.search(rf"\b{re.escape(kw)}(?:s|es|ing|ed|pad|book|er|or)?\b", low):
+            return True
+    return False
+
+
 def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
-    """Derive a clean Hearth seed card spec from a natural-language family prompt."""
+    """Derive a clean Hearth seed card spec from a natural-language prompt across 12 native engines + custom webapps."""
     clean = " ".join(str(prompt or "").split()).strip()
     low = clean.lower()
     stripped = re.sub(
@@ -491,18 +559,59 @@ def infer_card_from_prompt(prompt: str) -> Dict[str, Any]:
         title = title[0].upper() + title[1:]
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or f"seed-{int(time.time()) % 10000}"
 
-    if any(k in low for k in ("recipe", "meal", "dinner", "cook", "grocery", "pantry", "food")):
+    explicit_checklist = bool(re.search(r"\bchecklist\b", low))
+
+    if _prompt_has_kw(low, ("flashcard", "quiz", "trivia", "vocab", "vocabulary", "language", "memorize", "deck")):
+        kind, accent, secondary = "flashcards", "#a78bfa", "#38bdf8"
+    elif _prompt_has_kw(low, ("draw", "sketch", "whiteboard", "paint", "canvas", "diagram", "doodle", "wireframe")):
+        kind, accent, secondary = "canvas", "#38bdf8", "#f4a261"
+    elif _prompt_has_kw(low, ("timer", "pomodoro", "stopwatch", "interval", "focus", "meditation", "countdown", "alarm", "clock")):
+        kind, accent, secondary = "timer", "#f4a261", "#ffcf5c"
+    elif _prompt_has_kw(low, ("journal", "diary", "gratitude", "reflection")):
+        kind, accent, secondary = "journal", "#ffcf5c", "#f4a261"
+    elif _prompt_has_kw(low, ("note", "memo", "wiki", "scratchpad", "writing", "outline", "doc", "notebook", "markdown")):
+        kind, accent, secondary = "notes", "#ffcf5c", "#f4a261"
+    elif not explicit_checklist and (
+        _prompt_has_kw(low, ("kanban", "sprint", "project", "roadmap", "pipeline", "crm", "task", "todo", "to-do", "workflow"))
+        or (bool(re.search(r"\bboard\b", low)) and "board game" not in low)
+    ):
+        kind, accent, secondary = "kanban", "#38bdf8", "#60a5fa"
+    elif _prompt_has_kw(
+        low,
+        (
+            "sheet",
+            "spreadsheet",
+            "table",
+            "inventory",
+            "catalog",
+            "tracker",
+            "ledger",
+            "calc",
+            "calculator",
+            "mortgage",
+            "macro",
+            "calorie",
+            "contact",
+            "library",
+            "book",
+            "movie",
+        ),
+    ) or (bool(re.search(r"\blog\b", low)) and not _prompt_has_kw(low, ("workout", "habit"))):
+        kind, accent, secondary = "table", "#34d399", "#38bdf8"
+    elif _prompt_has_kw(low, ("recipe", "meal", "dinner", "cook", "grocery", "pantry", "food")):
         kind, accent, secondary = "tiles", "#f4a261", "#e07a5f"
-    elif any(k in low for k in ("invoice", "bill", "tax", "expense", "finance", "money")):
+    elif _prompt_has_kw(low, ("invoice", "bill", "tax", "expense", "finance", "money")):
         kind, accent, secondary = "bars", "#ffcf5c", "#f4a261"
-    elif any(k in low for k in ("study", "homework", "school", "class", "schedule", "calendar", "chore")):
+    elif _prompt_has_kw(low, ("study", "homework", "school", "class", "schedule", "calendar", "chore")):
         kind, accent, secondary = "calendar", "#e07a5f", "#ffcf5c"
-    elif any(k in low for k in ("budget", "saving", "goal", "allowance")):
+    elif _prompt_has_kw(low, ("budget", "saving", "goal", "allowance")):
         kind, accent, secondary = "progress", "#f4a261", "#ffcf5c"
-    elif any(k in low for k in ("workout", "run", "gym", "habit", "streak", "health", "garden")):
+    elif _prompt_has_kw(low, ("workout", "run", "gym", "habit", "streak", "health", "garden")):
         kind, accent, secondary = "heatmap", "#e07a5f", "#ffcf5c"
-    else:
+    elif explicit_checklist:
         kind, accent, secondary = "lines", "#ffcf5c", "#f4a261"
+    else:
+        kind, accent, secondary = "webapp", "#38bdf8", "#f4a261"
 
     return {
         "id": slug,
@@ -700,7 +809,7 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
             ],
         }
 
-    if cid == "journal" or any(k in prompt_low for k in ("journal", "diary", "gratitude", "reflection")):
+    if kind == "journal" or cid == "journal" or any(k in prompt_low for k in ("journal", "diary", "gratitude", "reflection")):
         return {
             **local_meta,
             "kind": "journal",
@@ -724,6 +833,163 @@ def default_space_data(card: Dict[str, Any]) -> Dict[str, Any]:
                     "accent": "#e07a5f",
                 },
             ],
+        }
+
+    if kind == "notes":
+        now_label = time.strftime("%b %d · %H:%M")
+        return {
+            **local_meta,
+            "kind": "notes",
+            "active_id": "n1",
+            "notes": [
+                {
+                    "id": "n1",
+                    "title": title,
+                    "body": (
+                        f"# {title}\n\n"
+                        "Write freely in **Markdown** — switch to *Preview* anytime, tag topics, or export `.md`.\n\n"
+                        "## Quick Checklist\n"
+                        "- [ ] Capture key thoughts or meeting notes\n"
+                        "- [ ] Add tags to organize by project\n"
+                        "- [x] Stored 100% locally on this PC"
+                    ),
+                    "tags": ["local"],
+                    "pinned": True,
+                    "updated_at": now_label,
+                },
+                {
+                    "id": "n2",
+                    "title": "Scratchpad",
+                    "body": "## Ideas & Snippets\n\n- Use `+ New Note` in the left rail to start a fresh page.\n- Pin important notes so they stay at the top.",
+                    "tags": ["ideas"],
+                    "pinned": False,
+                    "updated_at": now_label,
+                },
+            ],
+            "items": [
+                {"id": "n1", "text": f"{title} — Markdown notes workspace", "tag": "NOTES", "done": False},
+                {"id": "n2", "text": "Pop out into its own window anytime", "tag": "POPOUT", "done": False},
+                {"id": "n3", "text": "Stored 100% locally on this PC", "tag": "LOCAL", "done": True},
+            ],
+        }
+
+    if kind == "kanban":
+        return {
+            **local_meta,
+            "kind": "kanban",
+            "columns": [
+                {"id": "todo", "title": "To Do"},
+                {"id": "doing", "title": "In Progress"},
+                {"id": "done", "title": "Done"},
+            ],
+            "cards": [
+                {"id": "k1", "col": "todo", "title": f"Define milestones for {title}", "priority": "High"},
+                {"id": "k2", "col": "todo", "title": "Gather references & next steps", "priority": "Med"},
+                {"id": "k3", "col": "doing", "title": "Active priority deliverable", "priority": "High"},
+                {"id": "k4", "col": "done", "title": "Board initialized locally ($0)", "priority": "Low"},
+            ],
+        }
+
+    if kind == "timer":
+        return {
+            **local_meta,
+            "kind": "timer",
+            "label": f"{title} Session",
+            "selected_minutes": 25,
+            "presets": [
+                {"id": "focus", "label": "Focus 25m", "minutes": 25},
+                {"id": "short", "label": "Short 5m", "minutes": 5},
+                {"id": "long", "label": "Long 15m", "minutes": 15},
+            ],
+            "sessions": [],
+        }
+
+    if kind == "table":
+        if any(k in prompt_low for k in ("expense", "ledger", "cost", "spend", "budget", "finance", "receipt")):
+            cols = ["Item", "Category", "Amount", "Notes"]
+            rows = [
+                ["Groceries & Produce", "Essentials", "64.50", "Local market"],
+                ["Fiber Internet", "Utilities", "75.00", "Monthly"],
+                ["USB-C Dock Cable", "Gear", "24.99", "Workstation"],
+            ]
+        elif any(k in prompt_low for k in ("calorie", "macro", "nutrition", "meal")):
+            cols = ["Food", "Protein (g)", "Carbs (g)", "Calories"]
+            rows = [
+                ["Greek Yogurt Bowl", "22", "28", "290"],
+                ["Grilled Salmon & Rice", "42", "45", "560"],
+                ["Mixed Berries & Nuts", "8", "24", "240"],
+            ]
+        elif any(k in prompt_low for k in ("book", "movie", "library", "catalog", "contact")):
+            cols = ["Title", "Category", "Rating", "Status"]
+            rows = [
+                [f"First {title} Entry", "Favorite", "5", "Active"],
+                ["Weekend Pick", "Queue", "4", "Planned"],
+            ]
+        else:
+            cols = ["Item", "Category", "Value", "Notes"]
+            rows = [
+                [f"{title} Entry 1", "Primary", "100", "Editable cell"],
+                [f"{title} Entry 2", "Secondary", "250", "Click any cell"],
+                [f"{title} Entry 3", "Archive", "175", "Export CSV anytime"],
+            ]
+        return {
+            **local_meta,
+            "kind": "table",
+            "columns": cols,
+            "rows": rows,
+        }
+
+    if kind == "canvas":
+        return {
+            **local_meta,
+            "kind": "canvas",
+            "data_url": "",
+            "brush_color": "#f4a261",
+            "brush_size": 4,
+            "bg": "#0b0d13",
+        }
+
+    if kind == "flashcards":
+        if "spanish" in prompt_low or "espanol" in prompt_low or "español" in prompt_low:
+            deck = [
+                {"id": "f1", "front": "Buenos días", "back": "Good morning", "level": 0},
+                {"id": "f2", "front": "Muchas gracias", "back": "Thank you very much", "level": 0},
+                {"id": "f3", "front": "¿Dónde está la estación?", "back": "Where is the station?", "level": 0},
+                {"id": "f4", "front": "Hasta luego", "back": "See you later", "level": 0},
+            ]
+        elif "french" in prompt_low or "français" in prompt_low:
+            deck = [
+                {"id": "f1", "front": "Bonjour", "back": "Hello / Good day", "level": 0},
+                {"id": "f2", "front": "Merci beaucoup", "back": "Thank you very much", "level": 0},
+                {"id": "f3", "front": "À bientôt", "back": "See you soon", "level": 0},
+            ]
+        elif "japanese" in prompt_low or "nihongo" in prompt_low:
+            deck = [
+                {"id": "f1", "front": "おはよう (Ohayou)", "back": "Good morning", "level": 0},
+                {"id": "f2", "front": "ありがとう (Arigatou)", "back": "Thank you", "level": 0},
+                {"id": "f3", "front": "すみません (Sumimasen)", "back": "Excuse me / Sorry", "level": 0},
+            ]
+        else:
+            deck = [
+                {"id": "f1", "front": f"Key concept #1 ({title})", "back": "Tap the card to flip and rate Again / Good / Easy.", "level": 0},
+                {"id": "f2", "front": "Active Recall", "back": "Testing yourself strengthens memory far more than passive rereading.", "level": 0},
+                {"id": "f3", "front": "Spaced Repetition", "back": "Review harder cards sooner and mastered cards at longer intervals.", "level": 0},
+            ]
+        return {
+            **local_meta,
+            "kind": "flashcards",
+            "current_index": 0,
+            "cards": deck,
+        }
+
+    if kind == "webapp":
+        raw_prompt = str(card.get("prompt") or title)
+        return {
+            **local_meta,
+            "kind": "webapp",
+            "html": _build_offline_webapp_html(raw_prompt, title),
+            "app_state": {},
+            "versions": [],
         }
 
     return {
@@ -778,6 +1044,84 @@ def _select_fast_local_model(models_data: List[Dict[str, Any]], fallback_id: str
     return candidates[0] if candidates else fallback_id
 
 
+def _query_local_endpoint_model(base_url: str, fallback_id: str) -> str:
+    """Query GET {base_url}/v1/models and select the best available $0 local model."""
+    try:
+        with urllib.request.urlopen(f"{base_url}/v1/models", timeout=0.35) as mr:
+            mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
+            data_models = mj.get("data") or []
+            if isinstance(data_models, list):
+                return _select_fast_local_model(data_models, fallback_id)
+    except Exception:
+        pass
+    return fallback_id
+
+
+def _discover_local_llm_endpoints(*, home: Optional[Path] = None) -> List[Tuple[str, str]]:
+    """Discover reachable loopback $0 local LLM endpoints (:8150 router and :10000 awzeal) with live /v1/models lookup."""
+    env_router = os.environ.get("AITHER_ROUTER_URL", "").strip()
+    env_awzeal = os.environ.get("AWZEAL_URL", "").strip()
+    allow_network_local = (
+        os.environ.get("AITHER_TEST_OFFLINE") != "1"
+        or bool(env_router)
+        or bool(env_awzeal)
+    )
+    if not allow_network_local or os.environ.get("HEARTH_LOCAL_LLM_ENABLED", "1") == "0":
+        return []
+
+    router_url = (env_router or "http://127.0.0.1:8150").rstrip("/")
+    awzeal_url = (env_awzeal or os.environ.get("AWZEAL_LOCAL_URL", "") or "http://127.0.0.1:10000").rstrip("/")
+    default_model = os.environ.get("HEARTH_LOCAL_MODEL", "aitherbits-4b")
+    attempts: List[Tuple[str, str]] = []
+
+    if not env_router and not env_awzeal:
+        try:
+            import awnix_model_router as _amr
+            _tier_now = str(load_active_shell_profile(home).get("stage") or "hearth")
+            _route = _amr.select_route("hearth_card", os_tier=_tier_now, needs_vision=False, needs_audio=False)
+            if isinstance(_route, dict):
+                _rurl = str(_route.get("base_url") or _route.get("url") or "").strip().rstrip("/")
+                _rmod = str(_route.get("model") or "").strip()
+                if _rurl:
+                    _rurl = re.sub(r"/v1(?:/chat/completions)?$", "", _rurl)
+                    _rp = urllib.parse.urlparse(_rurl)
+                    _rport = int(_rp.port or (443 if _rp.scheme == "https" else 80))
+                    if (_rp.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(_rport, timeout=0.08):
+                        resolved = _query_local_endpoint_model(_rurl, _rmod or default_model)
+                        attempts.append((_rurl, resolved))
+        except Exception:
+            pass
+
+    for ep_url in (router_url, awzeal_url):
+        if any(existing_u == ep_url for existing_u, _ in attempts):
+            continue
+        parsed = urllib.parse.urlparse(ep_url)
+        port = int(parsed.port or (443 if parsed.scheme == "https" else 80))
+        if (parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(port, timeout=0.08):
+            model_id = _query_local_endpoint_model(ep_url, default_model)
+            attempts.append((ep_url, model_id))
+
+    return attempts
+
+
+def _record_local_llm_usage(body: Dict[str, Any], used_model: str, dt_ms: float, *, home: Optional[Path] = None) -> None:
+    usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+    pt = _safe_nonneg_int(usage.get("prompt_tokens"))
+    ct = _safe_nonneg_int(usage.get("completion_tokens"))
+    try:
+        tmod = _load_telemetry_module()
+        if tmod is not None and hasattr(tmod, "record_hearth_local_usage"):
+            tmod.record_hearth_local_usage(
+                model=used_model,
+                prompt_tokens=pt,
+                completion_tokens=ct,
+                latency_ms=dt_ms,
+                home=home,
+            )
+    except Exception:
+        pass
+
+
 def _call_local_openai_chat(
     base_url: str,
     model_id: str,
@@ -814,6 +1158,300 @@ def _call_local_openai_chat(
     return (body if isinstance(body, dict) else {}), dt_ms
 
 
+def _call_local_webapp_llm(
+    base_url: str,
+    model_id: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    max_tokens: int = 2600,
+    timeout: float = 24.0,
+) -> Optional[Tuple[Dict[str, Any], float]]:
+    req_body = json.dumps({
+        "model": model_id,
+        "temperature": 0.35,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/v1/chat/completions",
+        data=req_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return (body if isinstance(body, dict) else {}), dt_ms
+
+
+def _extract_html_document(raw: str) -> str:
+    """Extract a clean self-contained HTML document from an LLM response."""
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    fenced = re.search(r"```(?:html)?\s*([\s\S]*?)```", txt, flags=re.IGNORECASE)
+    if fenced:
+        txt = fenced.group(1).strip()
+    m_doc = re.search(r"(<!DOCTYPE\s+html[\s\S]*?</html>|<html[\s\S]*?</html>)", txt, flags=re.IGNORECASE)
+    if m_doc:
+        txt = m_doc.group(1).strip()
+    low = txt.lower()
+    if not any(tok in low for tok in ("<script", "<button", "<input", "<canvas", "<svg", "<select", "<textarea")):
+        return ""
+    if "<html" not in low:
+        txt = f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /></head><body>{txt}</body></html>"
+    return txt
+
+
+def build_sandboxed_webapp_srcdoc(raw_html: str, app_state: Any, card_id: str) -> str:
+    """Inject strict CSP and the window.hearthState postMessage bridge into a webapp HTML doc."""
+    doc = str(raw_html or "").strip()
+    if not doc:
+        doc = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /></head><body></body></html>"
+    # Strip external script/link network tags and meta refresh for clean sandbox hygiene
+    doc = re.sub(r"<meta[^>]+http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", "", doc, flags=re.IGNORECASE)
+    doc = re.sub(r"<script[^>]+src\s*=\s*['\"]https?://[^'\"]+['\"][^>]*>\s*</script>", "", doc, flags=re.IGNORECASE)
+    doc = re.sub(r"<link[^>]+href\s*=\s*['\"]https?://[^'\"]+['\"][^>]*>", "", doc, flags=re.IGNORECASE)
+
+    safe_state_json = json.dumps(app_state if isinstance(app_state, dict) else {}).replace("</", "<\\/")
+    safe_cid_json = json.dumps(sanitize_card_id(card_id) or "app").replace("</", "<\\/")
+    injected = (
+        f'<meta http-equiv="Content-Security-Policy" content="{_WEBAPP_CSP}" />'
+        "<script>(function(){"
+        f"var _s={safe_state_json};"
+        f"var _cid={safe_cid_json};"
+        "window.hearthState={"
+        "load:function(){try{return JSON.parse(JSON.stringify(_s));}catch(_){return {};}},"
+        "save:function(obj){"
+        "try{_s=(obj&&typeof obj==='object')?JSON.parse(JSON.stringify(obj)):{};}catch(_){_s={};}"
+        "try{window.parent.postMessage({type:'hearth:webapp:save',cardId:_cid,state:_s},'*');}catch(_){}"
+        "return _s;}"
+        "};"
+        "})();</script>"
+    )
+    head_m = re.search(r"<head[^>]*>", doc, flags=re.IGNORECASE)
+    if head_m:
+        idx = head_m.end()
+        return doc[:idx] + "\n" + injected + "\n" + doc[idx:]
+    html_m = re.search(r"<html[^>]*>", doc, flags=re.IGNORECASE)
+    if html_m:
+        idx = html_m.end()
+        return doc[:idx] + f"<head>{injected}</head>" + doc[idx:]
+    return f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" />{injected}</head><body>{doc}</body></html>"
+
+
+def _build_offline_webapp_html(prompt: str, title: str) -> str:
+    """Build a genuinely interactive, domain-tailored Obsidian DarkGlass micro-app without cloud calls."""
+    low = str(prompt or title or "").lower()
+    safe_title = html.escape(str(title or "Custom App"))
+    safe_prompt = html.escape(str(prompt or title or "Local App")[:180])
+    base_css = (
+        ":root{color-scheme:dark;--bg:#07080b;--surface:#13151a;--surface2:#191d26;--fg:#f4f6fa;--muted:#94a3b8;--accent:#f5a642;--accent2:#38bdf8;--border:rgba(255,255,255,0.10);}"
+        "*{box-sizing:border-box}html,body{margin:0;padding:0;min-height:100%;background:var(--bg);color:var(--fg);font:13px/1.45 -apple-system,BlinkMacSystemFont,'Inter','Segoe UI',sans-serif;}"
+        "body{padding:14px;display:flex;flex-direction:column;gap:12px;}"
+        ".hd{display:flex;align-items:center;justify-content:space-between;gap:8px;padding-bottom:8px;border-bottom:1px solid var(--border);}"
+        ".hd h2{margin:0;font-size:15px;font-weight:600;letter-spacing:-0.01em}.pill{font-size:11px;padding:3px 8px;border-radius:999px;background:rgba(56,189,248,0.14);color:#7dd3fc;border:1px solid rgba(56,189,248,0.28);}"
+        ".panel{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:10px;}"
+        ".row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}"
+        "button{cursor:pointer;border:1px solid var(--border);background:var(--surface2);color:var(--fg);border-radius:9px;padding:7px 12px;font:600 12px/1 inherit;transition:all .14s ease}"
+        "button:hover{border-color:rgba(245,166,66,0.55);background:rgba(245,166,66,0.14)}"
+        "button.pri{background:linear-gradient(135deg,#f5a642,#e87a45);color:#0b0d12;border-color:transparent}"
+        "input,select{background:#0c0e14;color:var(--fg);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font:13px/1.3 inherit;outline:none}"
+        "input:focus,select:focus{border-color:var(--accent2)}"
+        ".big{font-size:34px;font-weight:700;letter-spacing:-0.03em;color:var(--accent);font-variant-numeric:tabular-nums}"
+        ".muted{color:var(--muted);font-size:11.5px}"
+        ".list{display:flex;flex-direction:column;gap:6px;max-height:210px;overflow:auto}"
+        ".item{display:flex;justify-content:space-between;align-items:center;padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06)}"
+    )
+
+    if any(k in low for k in ("dice", "dnd", "d&d", "d20", "rpg", "roll")):
+        return (
+            f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}</style></head><body>"
+            f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">Polyhedral Dice · Local</span></div>"
+            "<div class=\"panel\"><div class=\"row\" id=\"dice\"></div>"
+            "<div class=\"row\"><label class=\"muted\">Modifier</label><input id=\"mod\" type=\"number\" value=\"0\" style=\"width:72px\" />"
+            "<select id=\"mode\"><option value=\"normal\">Normal</option><option value=\"adv\">Advantage</option><option value=\"dis\">Disadvantage</option></select>"
+            "<button id=\"clear\" type=\"button\">Clear Log</button></div>"
+            "<div class=\"row\" style=\"justify-content:space-between\"><div><div class=\"muted\">Latest Roll</div><div class=\"big\" id=\"out\">—</div></div><div class=\"muted\" id=\"detail\">Pick any die above to roll</div></div></div>"
+            "<div class=\"panel\"><div class=\"muted\">Roll History</div><div class=\"list\" id=\"hist\"></div></div>"
+            "<script>(function(){var st=(window.hearthState&&window.hearthState.load())||{};if(!Array.isArray(st.history))st.history=[];"
+            "var sides=[4,6,8,10,12,20,100],diceEl=document.getElementById('dice'),outEl=document.getElementById('out'),detEl=document.getElementById('detail'),histEl=document.getElementById('hist'),modEl=document.getElementById('mod'),modeEl=document.getElementById('mode');"
+            "function save(){window.hearthState&&window.hearthState.save(st);}"
+            "function render(){histEl.innerHTML=st.history.slice(0,24).map(function(h){return '<div class=\"item\"><span><strong>'+h.label+'</strong> <span class=\"muted\">'+h.detail+'</span></span><strong>'+h.total+'</strong></div>';}).join('')||'<div class=\"muted\">No rolls yet.</div>';}"
+            "sides.forEach(function(s){var b=document.createElement('button');b.type='button';b.className=s===20?'pri':'';b.textContent='d'+s;b.onclick=function(){"
+            "var m=parseInt(modEl.value||'0',10)||0,mode=modeEl.value,r1=1+Math.floor(Math.random()*s),r2=1+Math.floor(Math.random()*s),base=mode==='adv'?Math.max(r1,r2):mode==='dis'?Math.min(r1,r2):r1,tot=base+m;"
+            "var dTxt=(mode==='normal'?'['+r1+']':'['+r1+', '+r2+' → '+base+']')+(m?(m>0?' +'+m:' '+m):'');"
+            "outEl.textContent=String(tot);detEl.textContent='d'+s+' '+dTxt;st.history.unshift({label:'d'+s,detail:dTxt,total:tot});st.history=st.history.slice(0,40);save();render();};diceEl.appendChild(b);});"
+            "document.getElementById('clear').onclick=function(){st.history=[];outEl.textContent='—';detEl.textContent='Cleared';save();render();};"
+            "if(st.history[0]){outEl.textContent=String(st.history[0].total);detEl.textContent=st.history[0].label+' '+st.history[0].detail;}render();})();</script></body></html>"
+        )
+
+    if any(k in low for k in ("tip", "split")):
+        return (
+            f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}.grid3{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}.stat{{background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:10px}}</style></head><body>"
+            f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">Live Split · Local</span></div>"
+            "<div class=\"panel\"><div class=\"row\"><label class=\"muted\">Bill $</label><input id=\"bill\" type=\"number\" step=\"0.01\" value=\"86.00\" style=\"width:110px\" />"
+            "<label class=\"muted\">People</label><input id=\"ppl\" type=\"number\" min=\"1\" max=\"50\" value=\"4\" style=\"width:72px\" />"
+            "<label class=\"muted\">Tip %</label><input id=\"tip\" type=\"number\" min=\"0\" max=\"100\" value=\"20\" style=\"width:72px\" /></div>"
+            "<div class=\"row\" id=\"presets\"></div></div>"
+            "<div class=\"grid3\"><div class=\"stat\"><div class=\"muted\">Per Person</div><div class=\"big\" id=\"per\">$0.00</div></div>"
+            "<div class=\"stat\"><div class=\"muted\">Tip Amount</div><div class=\"big\" style=\"font-size:24px;color:#7dd3fc\" id=\"tipAmt\">$0.00</div></div>"
+            "<div class=\"stat\"><div class=\"muted\">Grand Total</div><div class=\"big\" style=\"font-size:24px;color:#f4f6fa\" id=\"tot\">$0.00</div></div></div>"
+            "<script>(function(){var st=(window.hearthState&&window.hearthState.load())||{bill:86,ppl:4,tip:20};"
+            "var bEl=document.getElementById('bill'),pEl=document.getElementById('ppl'),tEl=document.getElementById('tip'),pre=document.getElementById('presets');"
+            "bEl.value=st.bill||86;pEl.value=st.ppl||4;tEl.value=st.tip!=null?st.tip:20;"
+            "function calc(){var b=Math.max(0,parseFloat(bEl.value)||0),p=Math.max(1,parseInt(pEl.value,10)||1),tp=Math.max(0,parseFloat(tEl.value)||0);"
+            "var ta=b*(tp/100),gt=b+ta,pp=gt/p;document.getElementById('per').textContent='$'+pp.toFixed(2);document.getElementById('tipAmt').textContent='$'+ta.toFixed(2);document.getElementById('tot').textContent='$'+gt.toFixed(2);"
+            "window.hearthState&&window.hearthState.save({bill:b,ppl:p,tip:tp});}"
+            "[15,18,20,22,25].forEach(function(v){var btn=document.createElement('button');btn.type='button';btn.textContent=v+'%';btn.onclick=function(){tEl.value=v;calc();};pre.appendChild(btn);});"
+            "[bEl,pEl,tEl].forEach(function(el){el.addEventListener('input',calc);});calc();})();</script></body></html>"
+        )
+
+    if any(k in low for k in ("guitar", "chord", "tuner", "metronome", "bpm", "piano", "synth", "music")):
+        return (
+            f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}.str-btn{{min-width:68px;padding:10px 8px;display:flex;flex-direction:column;align-items:center;gap:3px}}.str-btn small{{color:var(--muted);font-weight:500}}</style></head><body>"
+            f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">WebAudio Synth · Local</span></div>"
+            "<div class=\"panel\"><div class=\"muted\">Standard Tuning Reference Tones (click to pluck)</div><div class=\"row\" id=\"strings\"></div></div>"
+            "<div class=\"panel\"><div class=\"muted\">Chord Voicings</div><div class=\"row\" id=\"chords\"></div>"
+            "<div class=\"row\" style=\"margin-top:4px\"><label class=\"muted\">Metronome BPM</label><input id=\"bpm\" type=\"number\" min=\"40\" max=\"220\" value=\"100\" style=\"width:76px\" /><button id=\"metro\" class=\"pri\" type=\"button\">Start Metronome</button><span class=\"muted\" id=\"status\">Ready</span></div></div>"
+            "<script>(function(){var ctx=null,tid=0,st=(window.hearthState&&window.hearthState.load())||{bpm:100};"
+            "var bpmEl=document.getElementById('bpm'),statEl=document.getElementById('status');bpmEl.value=st.bpm||100;"
+            "function ac(){if(!ctx){var A=window.AudioContext||window.webkitAudioContext;if(A)ctx=new A();}if(ctx&&ctx.state==='suspended')ctx.resume();return ctx;}"
+            "function playTone(freq,dur){var c=ac();if(!c)return;var o=c.createOscillator(),g=c.createGain();o.type='triangle';o.frequency.value=freq;g.gain.setValueAtTime(0.18,c.currentTime);g.gain.exponentialRampToValueAtTime(0.0008,c.currentTime+(dur||1.1));o.connect(g);g.connect(c.destination);o.start();o.stop(c.currentTime+(dur||1.1));}"
+            "var strs=[['E2',82.41],['A2',110],['D3',146.83],['G3',196],['B3',246.94],['E4',329.63]];"
+            "strs.forEach(function(s){var b=document.createElement('button');b.type='button';b.className='str-btn';b.innerHTML='<span>'+s[0]+'</span><small>'+s[1]+' Hz</small>';b.onclick=function(){playTone(s[1],1.4);statEl.textContent='Playing '+s[0]+' ('+s[1]+' Hz)';};document.getElementById('strings').appendChild(b);});"
+            "var chords={C:[261.63,329.63,392],G:[196,246.94,392],D:[146.83,220,293.66,369.99],Em:[164.81,246.94,329.63],Am:[220,261.63,329.63],F:[174.61,220,261.63]};"
+            "Object.keys(chords).forEach(function(name){var b=document.createElement('button');b.type='button';b.textContent=name+' Chord';b.onclick=function(){chords[name].forEach(function(f,i){setTimeout(function(){playTone(f,1.2);},i*45);});statEl.textContent='Strummed '+name;};document.getElementById('chords').appendChild(b);});"
+            "var mBtn=document.getElementById('metro');mBtn.onclick=function(){if(tid){clearInterval(tid);tid=0;mBtn.textContent='Start Metronome';statEl.textContent='Stopped';return;}var b=Math.max(40,Math.min(220,parseInt(bpmEl.value,10)||100));window.hearthState&&window.hearthState.save({bpm:b});playTone(880,0.06);tid=setInterval(function(){playTone(880,0.06);},Math.round(60000/b));mBtn.textContent='Stop Metronome';statEl.textContent=b+' BPM';};})();</script></body></html>"
+        )
+
+    if any(k in low for k in ("pixel", "sprite", "8-bit", "8bit")):
+        return (
+            f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}.px-grid{{display:grid;grid-template-columns:repeat(16,1fr);gap:1px;background:rgba(255,255,255,0.08);padding:2px;border-radius:8px;max-width:340px;aspect-ratio:1}}.px-cell{{background:#0b0d13;cursor:crosshair}}.sw{{width:22px;height:22px;border-radius:6px;padding:0;border:2px solid transparent}}.sw.on{{border-color:#fff}}</style></head><body>"
+            f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">16×16 Pixel Studio</span></div>"
+            "<div class=\"panel\"><div class=\"row\" id=\"pal\"></div><div class=\"px-grid\" id=\"grid\"></div>"
+            "<div class=\"row\"><button id=\"erase\" type=\"button\">Eraser</button><button id=\"clear\" type=\"button\">Clear</button><button id=\"exp\" class=\"pri\" type=\"button\">Export PNG</button></div></div>"
+            "<script>(function(){var st=(window.hearthState&&window.hearthState.load())||{};var px=Array.isArray(st.px)&&st.px.length===256?st.px:new Array(256).fill('');"
+            "var colors=['#f5a642','#e07a5f','#ffcf5c','#38bdf8','#34d399','#a78bfa','#f472b6','#f8fafc','#94a3b8','#334155','#ef4444','#0b0d13'],cur=colors[0],down=false;"
+            "var pal=document.getElementById('pal'),grid=document.getElementById('grid');"
+            "function save(){window.hearthState&&window.hearthState.save({px:px});}"
+            "colors.forEach(function(c,i){var b=document.createElement('button');b.type='button';b.className='sw'+(i===0?' on':'');b.style.background=c;b.onclick=function(){cur=c;pal.querySelectorAll('.sw').forEach(function(x){x.classList.remove('on');});b.classList.add('on');};pal.appendChild(b);});"
+            "px.forEach(function(val,i){var cell=document.createElement('div');cell.className='px-cell';if(val)cell.style.background=val;function paint(){px[i]=cur;cell.style.background=cur||'#0b0d13';}"
+            "cell.onpointerdown=function(){down=true;paint();};cell.onpointerenter=function(){if(down)paint();};grid.appendChild(cell);});"
+            "window.addEventListener('pointerup',function(){if(down){down=false;save();}});"
+            "document.getElementById('erase').onclick=function(){cur='';};document.getElementById('clear').onclick=function(){px.fill('');grid.querySelectorAll('.px-cell').forEach(function(c){c.style.background='#0b0d13';});save();};"
+            "document.getElementById('exp').onclick=function(){var cv=document.createElement('canvas');cv.width=256;cv.height=256;var g=cv.getContext('2d');g.fillStyle='#0b0d13';g.fillRect(0,0,256,256);px.forEach(function(c,i){if(c){g.fillStyle=c;g.fillRect((i%16)*16,Math.floor(i/16)*16,16,16);}});var a=document.createElement('a');a.href=cv.toDataURL('image/png');a.download='pixel-art.png';a.click();};})();</script></body></html>"
+        )
+
+    if any(k in low for k in ("unit", "convert", "temp", "celsius", "fahrenheit", "metric", "currency")):
+        return (
+            f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}</style></head><body>"
+            f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">Live Converter · Local</span></div>"
+            "<div class=\"panel\"><div class=\"row\"><select id=\"cat\"><option value=\"len\">Length (m ↔ ft ↔ km ↔ mi)</option><option value=\"mass\">Weight (kg ↔ lb ↔ oz)</option><option value=\"temp\">Temperature (°C ↔ °F ↔ K)</option></select></div>"
+            "<div class=\"row\"><input id=\"val\" type=\"number\" step=\"any\" value=\"10\" style=\"width:120px\" /><select id=\"from\"></select><span class=\"muted\">→</span><select id=\"to\"></select></div>"
+            "<div><div class=\"muted\">Converted Result</div><div class=\"big\" id=\"res\">—</div></div></div>"
+            "<script>(function(){var units={len:{m:1,km:1000,cm:0.01,ft:0.3048,in:0.0254,mi:1609.344},mass:{kg:1,g:0.001,lb:0.45359237,oz:0.02834952},temp:{C:1,F:1,K:1}};"
+            "var st=(window.hearthState&&window.hearthState.load())||{cat:'len',val:10};var cEl=document.getElementById('cat'),vEl=document.getElementById('val'),fEl=document.getElementById('from'),tEl=document.getElementById('to'),rEl=document.getElementById('res');"
+            "cEl.value=st.cat||'len';vEl.value=st.val!=null?st.val:10;"
+            "function fill(){var ks=Object.keys(units[cEl.value]);fEl.innerHTML=ks.map(function(k){return '<option>'+k+'</option>';}).join('');tEl.innerHTML=fEl.innerHTML;tEl.selectedIndex=Math.min(1,ks.length-1);calc();}"
+            "function calc(){var v=parseFloat(vEl.value)||0,c=cEl.value,f=fEl.value,t=tEl.value,out=v;"
+            "if(c==='temp'){var cel=f==='C'?v:f==='F'?(v-32)*5/9:v-273.15;out=t==='C'?cel:t==='F'?cel*9/5+32:cel+273.15;}else{out=v*units[c][f]/units[c][t];}"
+            "rEl.textContent=Number(out.toFixed(4))+' '+t;window.hearthState&&window.hearthState.save({cat:c,val:v,from:f,to:t});}"
+            "cEl.onchange=fill;[vEl,fEl,tEl].forEach(function(el){el.oninput=calc;});fill();})();</script></body></html>"
+        )
+
+    # Interactive general-purpose micro-workbench tailored to the prompt (NEVER a 4-item dummy checklist!)
+    return (
+        f"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><style>{base_css}.metrics{{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}}.mcard{{background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:10px;padding:9px}}.mval{{font-size:20px;font-weight:700;color:var(--accent);font-variant-numeric:tabular-nums}}.tag{{font-size:10.5px;padding:2px 7px;border-radius:999px;background:rgba(245,166,66,0.14);color:#ffd479}}</style></head><body>"
+        f"<div class=\"hd\"><h2>{safe_title}</h2><span class=\"pill\">Interactive Micro-App · $0 Local</span></div>"
+        f"<div class=\"muted\">Prompt: {safe_prompt} — use <strong>✦ Refine</strong> below to customize controls or layout with local AI.</div>"
+        "<div class=\"metrics\"><div class=\"mcard\"><div class=\"muted\">Entries</div><div class=\"mval\" id=\"mCnt\">0</div></div>"
+        "<div class=\"mcard\"><div class=\"muted\">Total Value</div><div class=\"mval\" id=\"mSum\">0</div></div>"
+        "<div class=\"mcard\"><div class=\"muted\">Average</div><div class=\"mval\" id=\"mAvg\">0</div></div></div>"
+        "<div class=\"panel\"><form id=\"addForm\" class=\"row\"><input id=\"lbl\" placeholder=\"Entry label…\" style=\"flex:2;min-width:140px\" />"
+        "<input id=\"num\" type=\"number\" step=\"any\" placeholder=\"Value\" style=\"width:95px\" />"
+        "<input id=\"tag\" placeholder=\"Tag\" style=\"width:90px\" />"
+        "<button class=\"pri\" type=\"submit\">+ Add</button></form>"
+        "<div class=\"row\"><input id=\"q\" placeholder=\"Filter entries…\" style=\"flex:1\" /><button id=\"exp\" type=\"button\">Export JSON</button></div>"
+        "<div class=\"list\" id=\"list\"></div></div>"
+        "<script>(function(){var st=(window.hearthState&&window.hearthState.load())||{};"
+        "if(!Array.isArray(st.entries))st.entries=[{id:'e1',label:'Primary Preset',num:10,tag:'CORE'},{id:'e2',label:'Secondary Preset',num:25,tag:'LIVE'}];"
+        "var listEl=document.getElementById('list'),qEl=document.getElementById('q');"
+        "function save(){window.hearthState&&window.hearthState.save(st);}"
+        "function render(){var q=(qEl.value||'').trim().toLowerCase();var rows=st.entries.filter(function(r){return !q||(r.label+' '+r.tag).toLowerCase().indexOf(q)>=0;});"
+        "var sum=rows.reduce(function(a,r){return a+(Number(r.num)||0);},0);"
+        "document.getElementById('mCnt').textContent=String(rows.length);document.getElementById('mSum').textContent=String(Number(sum.toFixed(2)));document.getElementById('mAvg').textContent=rows.length?String(Number((sum/rows.length).toFixed(2))):'0';"
+        "listEl.innerHTML='';rows.forEach(function(r){var d=document.createElement('div');d.className='item';"
+        "d.innerHTML='<div><strong>'+String(r.label||'').replace(/</g,'&lt;')+'</strong> <span class=\"tag\">'+String(r.tag||'ITEM').replace(/</g,'&lt;')+'</span></div><div class=\"row\"><strong>'+r.num+'</strong><button type=\"button\" data-del=\"'+r.id+'\">×</button></div>';"
+        "d.querySelector('[data-del]').onclick=function(){st.entries=st.entries.filter(function(x){return x.id!==r.id;});save();render();};listEl.appendChild(d);});}"
+        "document.getElementById('addForm').onsubmit=function(e){e.preventDefault();var l=document.getElementById('lbl').value.trim();if(!l)return;var n=parseFloat(document.getElementById('num').value||'0')||0;var t=document.getElementById('tag').value.trim()||'ITEM';st.entries.unshift({id:'e_'+Date.now(),label:l,num:n,tag:t.toUpperCase().slice(0,10)});document.getElementById('lbl').value='';document.getElementById('num').value='';save();render();};"
+        "qEl.oninput=render;document.getElementById('exp').onclick=function(){var b=new Blob([JSON.stringify(st,null,2)],{type:'application/json'});var a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='hearth-app-data.json';a.click();};render();})();</script></body></html>"
+    )
+
+
+def _synthesize_webapp_via_llm(
+    prompt: str,
+    title: str,
+    *,
+    existing_html: str = "",
+    instruction: str = "",
+    home: Optional[Path] = None,
+) -> Optional[Tuple[str, str]]:
+    """Synthesize or refine a self-contained Obsidian DarkGlass interactive HTML micro-app via local $0 LLM."""
+    attempts = _discover_local_llm_endpoints(home=home)
+    if not attempts:
+        return None
+    sys_msg = (
+        "You build complete, self-contained, single-file HTML5 interactive micro-apps for Aither HomeOS. "
+        "Output ONLY a single complete HTML document (`<!DOCTYPE html><html>...</html>`) with inline <style> and <script>. "
+        "Style in Aitherium Obsidian DarkGlass (#07080b background, #13151a cards, #f4f6fa text, #f5a642 amber and #38bdf8 sky accents, rounded controls). "
+        "Zero external CDN URLs, zero fetch() calls, zero markdown explanation. "
+        "Use window.hearthState.load() on boot and window.hearthState.save(stateObj) whenever state changes."
+    )
+    if existing_html and instruction:
+        user_msg = (
+            f"App Title: {title}\n"
+            f"Original Request: {prompt[:260]}\n"
+            f"Refinement Instruction: {instruction[:420]}\n\n"
+            f"Current HTML:\n{existing_html[:6500]}\n\n"
+            "Return the complete upgraded single-file HTML document implementing the refinement."
+        )
+    else:
+        user_msg = (
+            f"Build a rich, genuinely interactive local app titled '{title}' for: {prompt[:360]}. "
+            "Include real working controls, live feedback, helpful presets, and persistent state via window.hearthState."
+        )
+
+    for ep_url, chosen_model in attempts:
+        try:
+            llm_res = _call_local_webapp_llm(
+                ep_url,
+                chosen_model,
+                sys_msg,
+                user_msg,
+                max_tokens=2600,
+                timeout=24.0,
+            )
+            if not llm_res:
+                continue
+            body, dt_ms = llm_res
+            used_model = str(body.get("model") or chosen_model).strip()
+            raw = str(((body.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+            extracted = _extract_html_document(raw)
+            if extracted:
+                _record_local_llm_usage(body, used_model, dt_ms, home=home)
+                return extracted, used_model
+        except Exception:
+            continue
+    return None
+
+
 def _safe_nonneg_int(val: Any) -> int:
     if isinstance(val, bool) or val is None:
         return 0
@@ -835,14 +1473,14 @@ def synthesize_custom_space(
     home: Optional[Path] = None,
     specialist: str = "",
 ) -> Dict[str, Any]:
-    """Build interactive items/metrics for a custom prompt via fast local $0 LLM or smart fallback."""
+    """Build rich interactive app data via 12 native engines, local $0 LLM webapp synthesis, or interactive fallback."""
     cid = sanitize_card_id(str(card.get("id") or ""))
     kind = str(card.get("kind") or "lines").lower()
     prompt_low = str(prompt or "").lower()
     spec_clean = " ".join(str(specialist or "").split()).strip()[:64]
 
-    # Known built-in interactive card families get their native structured widget immediately
-    if kind in ("tiles", "bars", "calendar", "progress", "heatmap") or cid in (
+    # All 12 built-in native rich interactive engines get their native workspace immediately
+    if kind in _NATIVE_ENGINE_KINDS or cid in (
         "recipes",
         "invoices",
         "study-planner",
@@ -855,61 +1493,41 @@ def synthesize_custom_space(
             base_d["specialist"] = spec_clean
         return base_d
 
-    # Fast local $0 LLM synthesis on :8150 -> fallback :10000 (awzeal) with strict 2.8s timeout
-    env_router = os.environ.get("AITHER_ROUTER_URL", "").strip()
-    env_awzeal = os.environ.get("AWZEAL_URL", "").strip()
-    allow_network_local = (
-        os.environ.get("AITHER_TEST_OFFLINE") != "1"
-        or bool(env_router)
-        or bool(env_awzeal)
-    )
-    if (
-        allow_llm
-        and allow_network_local
-        and os.environ.get("HEARTH_LOCAL_LLM_ENABLED", "1") != "0"
-    ):
-        router_url = (env_router or "http://127.0.0.1:8150").rstrip("/")
-        awzeal_url = (env_awzeal or os.environ.get("AWZEAL_LOCAL_URL", "") or "http://127.0.0.1:10000").rstrip("/")
-        default_model = os.environ.get("HEARTH_LOCAL_MODEL", "aitherbits-4b")
-        attempts: List[Tuple[str, str]] = []
+    # Open-ended custom app prompts synthesize a full interactive Obsidian DarkGlass webapp
+    if kind == "webapp":
+        title = str(card.get("title") or "Custom App")
+        if allow_llm:
+            synth = _synthesize_webapp_via_llm(prompt, title, home=home)
+            if synth is not None:
+                html_doc, used_model = synth
+                out_wa: Dict[str, Any] = {
+                    "kind": "webapp",
+                    "engine": f"local-llm:{used_model}",
+                    "billing": "$0 Sovereign Local",
+                    "cost_usd": 0.0,
+                    "html": html_doc,
+                    "app_state": {},
+                    "versions": [],
+                }
+                if spec_clean:
+                    out_wa["specialist"] = spec_clean
+                return out_wa
+        out_wa_fb: Dict[str, Any] = {
+            "kind": "webapp",
+            "engine": "local-structured",
+            "billing": "$0 Sovereign Local",
+            "cost_usd": 0.0,
+            "html": _build_offline_webapp_html(prompt, title),
+            "app_state": {},
+            "versions": [],
+        }
+        if spec_clean:
+            out_wa_fb["specialist"] = spec_clean
+        return out_wa_fb
 
-        if not env_router and not env_awzeal:
-            try:
-                import awnix_model_router as _amr
-                _tier_now = str(load_active_shell_profile().get("stage") or "hearth")
-                _route = _amr.select_route("hearth_card", os_tier=_tier_now, needs_vision=False, needs_audio=False)
-                if isinstance(_route, dict):
-                    _rurl = str(_route.get("base_url") or _route.get("url") or "").strip().rstrip("/")
-                    _rmod = str(_route.get("model") or "").strip()
-                    if _rurl:
-                        _rurl = re.sub(r"/v1(?:/chat/completions)?$", "", _rurl)
-                        _rp = urllib.parse.urlparse(_rurl)
-                        _rport = int(_rp.port or (443 if _rp.scheme == "https" else 80))
-                        if (_rp.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(_rport, timeout=0.08):
-                            attempts.append((_rurl, _rmod or default_model))
-            except Exception:
-                pass
-
-        r_parsed = urllib.parse.urlparse(router_url)
-        r_port = int(r_parsed.port or (443 if r_parsed.scheme == "https" else 80))
-        if (r_parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(r_port, timeout=0.08):
-            model_id = default_model
-            try:
-                with urllib.request.urlopen(f"{router_url}/v1/models", timeout=0.35) as mr:
-                    mj = json.loads(mr.read().decode("utf-8", errors="ignore"))
-                    data_models = mj.get("data") or []
-                    if isinstance(data_models, list):
-                        model_id = _select_fast_local_model(data_models, default_model)
-            except Exception:
-                pass
-            if all(existing_u != router_url for existing_u, _ in attempts):
-                attempts.append((router_url, model_id))
-
-        z_parsed = urllib.parse.urlparse(awzeal_url)
-        z_port = int(z_parsed.port or (443 if z_parsed.scheme == "https" else 80))
-        if (z_parsed.hostname or "").lower() in ("127.0.0.1", "localhost", "::1") and _probe_port(z_port, timeout=0.08):
-            attempts.append((awzeal_url, default_model))
-
+    # Explicit checklist / lines path: fast local $0 LLM on :8150 / :10000 with live /v1/models discovery
+    if allow_llm:
+        attempts = _discover_local_llm_endpoints(home=home)
         for ep_url, chosen_model in attempts:
             try:
                 llm_res = _call_local_openai_chat(ep_url, chosen_model, prompt, timeout=2.8)
@@ -934,21 +1552,7 @@ def synthesize_custom_space(
                                 "done": bool(it.get("done", False)),
                             })
                     if clean_items:
-                        usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
-                        pt = _safe_nonneg_int(usage.get("prompt_tokens"))
-                        ct = _safe_nonneg_int(usage.get("completion_tokens"))
-                        try:
-                            tmod = _load_telemetry_module()
-                            if tmod is not None and hasattr(tmod, "record_hearth_local_usage"):
-                                tmod.record_hearth_local_usage(
-                                    model=used_model,
-                                    prompt_tokens=pt,
-                                    completion_tokens=ct,
-                                    latency_ms=dt_ms,
-                                    home=home,
-                                )
-                        except Exception:
-                            pass
+                        _record_local_llm_usage(body, used_model, dt_ms, home=home)
                         raw_metrics = parsed.get("metrics") or []
                         clean_metrics = [
                             {"label": str(m.get("label") or "Status")[:14], "value": str(m.get("value") or "Live")[:14]}
@@ -969,7 +1573,7 @@ def synthesize_custom_space(
             except Exception:
                 continue
 
-    # Deterministic, domain-aware instant local fallback
+    # Deterministic, domain-aware instant local fallback for explicit checklists
     title = str(card.get("title") or "Workspace")
     if any(k in prompt_low for k in ("trip", "vacation", "travel", "flight", "pack")):
         items = [
@@ -1016,6 +1620,129 @@ def synthesize_custom_space(
     return out_fb
 
 
+def _apply_offline_refinement_html(base_html: str, instruction: str, title: str) -> str:
+    """Apply a clean, visible interactive refinement patch to a webapp HTML doc when offline."""
+    clean_inst = html.escape(str(instruction or "").strip()[:180])
+    doc = str(base_html or "").strip() or _build_offline_webapp_html(instruction, title)
+    banner = (
+        f'<div class="hearth-refine-patch" style="margin-top:8px;padding:8px 10px;border-radius:10px;'
+        f'background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);font-size:12px;'
+        f'display:flex;align-items:center;justify-content:space-between;gap:8px">'
+        f'<span><strong>✦ Refined:</strong> {clean_inst}</span>'
+        f'<span style="font-size:10.5px;color:#7dd3fc">Local v+1</span></div>'
+    )
+    body_close = re.search(r"</body>", doc, flags=re.IGNORECASE)
+    if body_close:
+        return doc[:body_close.start()] + "\n" + banner + "\n" + doc[body_close.start():]
+    return doc + "\n" + banner
+
+
+def refine_space_app(
+    card: Dict[str, Any],
+    current_data: Dict[str, Any],
+    instruction: str,
+    *,
+    allow_llm: bool = True,
+    home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Evolve ANY Hearth app (native -> webapp or webapp -> richer webapp) with version history for 1-click Undo."""
+    inst = " ".join(str(instruction or "").split()).strip()
+    if not inst:
+        raise ValueError("instruction is required")
+    title = str(card.get("title") or "Custom App")
+    orig_prompt = str(card.get("prompt") or title)
+
+    existing_versions = list(current_data.get("versions") or [])
+    prev_snapshot = {k: copy.deepcopy(v) for k, v in current_data.items() if k != "versions"}
+    existing_versions.append({
+        "ts": round(time.time(), 2),
+        "label": f"Before: {inst[:48]}",
+        "kind": str(current_data.get("kind") or card.get("kind") or "webapp"),
+        "snapshot": prev_snapshot,
+    })
+    if len(existing_versions) > 10:
+        existing_versions = existing_versions[-10:]
+
+    base_html = str(current_data.get("html") or "").strip()
+    if not base_html:
+        base_html = _build_offline_webapp_html(f"{orig_prompt} — {inst}", title)
+
+    engine_tag = "local-structured"
+    new_html = ""
+    if allow_llm:
+        synth = _synthesize_webapp_via_llm(
+            orig_prompt,
+            title,
+            existing_html=base_html,
+            instruction=inst,
+            home=home,
+        )
+        if synth is not None:
+            new_html, used_model = synth
+            engine_tag = f"local-llm:{used_model}"
+    if not new_html:
+        new_html = _apply_offline_refinement_html(base_html, inst, title)
+
+    app_state = copy.deepcopy(current_data.get("app_state")) if isinstance(current_data.get("app_state"), dict) else {}
+    refinements = list(current_data.get("refinements") or [])
+    refinements.append({"ts": round(time.time(), 2), "instruction": inst[:220]})
+    out: Dict[str, Any] = {
+        "kind": "webapp",
+        "engine": engine_tag,
+        "billing": "$0 Sovereign Local",
+        "cost_usd": 0.0,
+        "html": new_html,
+        "app_state": app_state,
+        "refinements": refinements[-20:],
+        "versions": existing_versions,
+    }
+    if current_data.get("specialist"):
+        out["specialist"] = current_data["specialist"]
+    return out
+
+
+def revert_space_app(current_data: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+    """Restore the most recent prior version from versions[] (1-click Undo)."""
+    versions = list(current_data.get("versions") or [])
+    if not versions:
+        return False, current_data
+    prev = versions.pop()
+    snap = prev.get("snapshot") if isinstance(prev, dict) else None
+    if not isinstance(snap, dict):
+        return False, current_data
+    restored = copy.deepcopy(snap)
+    restored["versions"] = versions
+    return True, restored
+
+
+_LEGACY_STUB_EXACT_TEXTS = frozenset({
+    "Capture quick items or check off inline",
+    "Pop out into its own window anytime",
+    "Stored 100% locally on this PC",
+    "Add family notes, tasks, or items below",
+    "Saved privately on this PC (zero cloud)",
+})
+
+
+def _is_legacy_shallow_stub_space(data: Dict[str, Any]) -> bool:
+    """Return True strictly when a saved checklist space has ONLY old default boilerplate items (0 user items)."""
+    if not isinstance(data, dict) or str(data.get("kind") or "").lower() != "checklist":
+        return False
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return False
+    for it in items:
+        if not isinstance(it, dict):
+            return False
+        txt = str(it.get("text") or "").strip()
+        if txt in _LEGACY_STUB_EXACT_TEXTS:
+            continue
+        if txt.startswith("First step for ") or txt.startswith("Define goals for "):
+            continue
+        return False
+    return True
+
+
 def _space_file_path(card_id: str, spaces_dir: Optional[Path] = None) -> Path:
     sdir = (spaces_dir or HEARTH_SPACES_DIR).resolve()
     cid = sanitize_card_id(card_id)
@@ -1027,7 +1754,7 @@ def _space_file_path(card_id: str, spaces_dir: Optional[Path] = None) -> Path:
 
 
 def load_space_data(card: Dict[str, Any], spaces_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Load persisted space widget JSON, creating default interactive content if absent."""
+    """Load persisted space widget JSON, auto-upgrading legacy shallow stub cards to their real rich engine."""
     cid = sanitize_card_id(str(card.get("id") or ""))
     if not cid:
         return default_space_data(card)
@@ -1036,6 +1763,21 @@ def load_space_data(card: Dict[str, Any], spaces_dir: Optional[Path] = None) -> 
         if fp.is_file():
             raw = json.loads(fp.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(raw, dict):
+                if _is_legacy_shallow_stub_space(raw):
+                    re_inferred = infer_card_from_prompt(str(card.get("prompt") or card.get("title") or cid))
+                    new_kind = str(re_inferred.get("kind") or "lines").lower()
+                    if new_kind in _NATIVE_ENGINE_KINDS or new_kind == "webapp":
+                        upgraded_card = dict(card)
+                        upgraded_card["kind"] = new_kind
+                        card["kind"] = new_kind
+                        upgraded = default_space_data(upgraded_card)
+                        if raw.get("specialist"):
+                            upgraded["specialist"] = raw["specialist"]
+                        try:
+                            save_space_data(cid, upgraded, spaces_dir)
+                        except Exception:
+                            pass
+                        return upgraded
                 return raw
     except Exception:
         pass
@@ -2045,6 +2787,23 @@ def resolve_hearth_action(action: str, payload: Optional[Dict[str, Any]] = None,
         if not prompt:
             return None
         return [str(lbin / "awnix-a2ui-host"), "spawn", prompt]
+    if act == "hearth.popout_app":
+        cid = sanitize_card_id(str(p.get("card_id") or p.get("id") or ""))
+        if not cid:
+            return None
+        raw_port = p.get("port")
+        try:
+            port_n = int(raw_port) if raw_port is not None else DEFAULT_LOCAL_PORT
+        except (TypeError, ValueError):
+            port_n = DEFAULT_LOCAL_PORT
+        if not (1024 <= port_n <= 65535):
+            port_n = DEFAULT_LOCAL_PORT
+        app_url = f"http://127.0.0.1:{port_n}/app/{cid}"
+        open_app = lbin / "awnix-open-app"
+        open_browser = lbin / "awnix-open-browser"
+        if open_app.exists() or not open_browser.exists():
+            return [str(open_app), app_url, f"hearth-app-{cid}"]
+        return [str(open_browser), app_url]
     if act == "shell.switch":
         target = str(p.get("target") or "").strip().lower()
         if target in ("aitheros", "hearth", "uprizeos", "fairies"):
@@ -6224,6 +6983,834 @@ def _hearth_safe_float(
     return v
 
 
+def render_standalone_app_html(card: Dict[str, Any], data: Dict[str, Any]) -> str:
+    """Render a full-viewport standalone runner for ANY grown Hearth app (all 12 native kinds + sandboxed webapp)."""
+    cid = sanitize_card_id(str(card.get("id") or ""))
+    title = str(card.get("title") or "Hearth App")
+    safe_title = html.escape(title)
+    accent = str(card.get("accent") or "#f5a642")
+    safe_accent = html.escape(accent)
+    kind = str(data.get("kind") or card.get("kind") or "checklist").lower()
+    safe_card_json = json.dumps(card, default=str).replace("</", "<\\/")
+    safe_data_json = json.dumps(data, default=str).replace("</", "<\\/")
+    safe_csp_js = json.dumps(_WEBAPP_CSP).replace("</", "<\\/")
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{safe_title} — Aither Hearth App</title>
+  <link rel="stylesheet" href="/hearth.css" />
+  <style>
+    html, body {{
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #07080b;
+      color: #f4f6fa;
+      font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'Inter', sans-serif);
+    }}
+    .standalone-app-shell {{
+      display: flex;
+      flex-direction: column;
+      width: 100vw;
+      height: 100vh;
+      background: radial-gradient(circle at 50% -10%, rgba(56, 189, 248, 0.08), transparent 52%), #07080b;
+    }}
+    .standalone-app-bar {{
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: rgba(12, 14, 20, 0.90);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      backdrop-filter: blur(20px);
+    }}
+    .standalone-app-id {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }}
+    .standalone-pip {{
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: {safe_accent};
+      box-shadow: 0 0 12px {safe_accent};
+      flex: 0 0 auto;
+    }}
+    .standalone-title {{
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .standalone-pill {{
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(245, 166, 66, 0.14);
+      border: 1px solid rgba(245, 166, 66, 0.28);
+      color: #ffd479;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }}
+    .standalone-actions {{
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }}
+    .sa-btn {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 11px;
+      border-radius: 9px;
+      border: 1px solid rgba(255, 255, 255, 0.11);
+      background: rgba(255, 255, 255, 0.05);
+      color: #f4f6fa;
+      font: 600 12px/1 inherit;
+      text-decoration: none;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }}
+    .sa-btn:hover {{
+      border-color: rgba(245, 166, 66, 0.45);
+      background: rgba(245, 166, 66, 0.15);
+    }}
+    .sa-btn:disabled {{
+      opacity: 0.45;
+      cursor: default;
+    }}
+    .standalone-viewport {{
+      flex: 1 1 auto;
+      min-height: 0;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }}
+    .standalone-card-body {{
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: rgba(15, 18, 25, 0.84);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 16px;
+      padding: 16px;
+      overflow: hidden;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }}
+    .standalone-refine-bar {{
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 20px 14px 20px;
+      background: rgba(10, 12, 18, 0.92);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+    }}
+    .standalone-refine-input {{
+      flex: 1 1 auto;
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      color: #f4f6fa;
+      padding: 8px 12px;
+      font: 13px/1.3 inherit;
+      outline: none;
+    }}
+    .standalone-refine-input:focus {{
+      border-color: rgba(56, 189, 248, 0.65);
+    }}
+    .sa-status {{
+      font-size: 11.5px;
+      color: #94a3b8;
+      margin-left: 4px;
+    }}
+  </style>
+</head>
+<body class="hearth-standalone-app" data-shell="hearth" data-app-id="{html.escape(cid)}" data-app-kind="{html.escape(kind)}">
+  <div class="standalone-app-shell">
+    <header class="standalone-app-bar">
+      <div class="standalone-app-id">
+        <span class="standalone-pip" aria-hidden="true"></span>
+        <span id="sa-title" class="standalone-title">{safe_title}</span>
+        <span id="sa-badge" class="standalone-pill">{html.escape(kind)}</span>
+        <span class="sa-status" id="sa-status">$0 Sovereign Local</span>
+      </div>
+      <div class="standalone-actions">
+        <button type="button" id="sa-export" class="sa-btn">⤓ Export</button>
+        <button type="button" id="sa-undo" class="sa-btn" hidden>↶ Undo</button>
+        <a class="sa-btn" href="/">← Hearth</a>
+      </div>
+    </header>
+    <main class="standalone-viewport">
+      <div id="sa-body" class="standalone-card-body"></div>
+    </main>
+    <form id="sa-refine-form" class="standalone-refine-bar" autocomplete="off">
+      <input id="sa-refine-input" class="standalone-refine-input" type="text" placeholder="✦ Refine this app in plain English (e.g. 'add dark chart' or 'add keyboard shortcuts')…" maxlength="360" />
+      <button type="submit" id="sa-refine-btn" class="sa-btn">✦ Refine</button>
+    </form>
+  </div>
+  <script>
+  (() => {{
+    "use strict";
+    const CARD = {safe_card_json};
+    let DATA = {safe_data_json};
+    const CSP = {safe_csp_js};
+    const bodyEl = document.getElementById("sa-body");
+    const badgeEl = document.getElementById("sa-badge");
+    const statusEl = document.getElementById("sa-status");
+    const undoBtn = document.getElementById("sa-undo");
+    const exportBtn = document.getElementById("sa-export");
+    const refineForm = document.getElementById("sa-refine-form");
+    const refineInput = document.getElementById("sa-refine-input");
+    const refineBtn = document.getElementById("sa-refine-btn");
+    let activeIframe = null;
+    let saveTimer = 0;
+
+    function esc(s) {{
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }}
+
+    function setStatus(txt) {{
+      if (statusEl) statusEl.textContent = txt;
+    }}
+
+    function syncUndo() {{
+      const n = Array.isArray(DATA.versions) ? DATA.versions.length : 0;
+      undoBtn.hidden = n === 0;
+      undoBtn.textContent = n > 0 ? `↶ Undo (${{n}})` : "↶ Undo";
+    }}
+
+    function persist() {{
+      if (saveTimer) clearTimeout(saveTimer);
+      setStatus("Saving locally…");
+      saveTimer = setTimeout(() => {{
+        fetch(`/api/spaces/${{encodeURIComponent(CARD.id)}}`, {{
+          method: "PATCH",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ data: DATA }}),
+        }}).then(() => setStatus("Saved · $0 Local")).catch(() => setStatus("Offline save pending"));
+      }}, 140);
+    }}
+
+    function renderMarkdown(md) {{
+      const lines = String(md || "").replace(/\\r\\n/g, "\\n").split("\\n");
+      const out = [];
+      let inList = false;
+      const inline = (t) => esc(t)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>")
+        .replace(/\\*([^*]+)\\*/g, "<em>$1</em>");
+      for (const line of lines) {{
+        const task = line.match(/^\\s*-\\s*\\[([ xX])\\]\\s+(.*)$/);
+        const bul = line.match(/^\\s*[-*]\\s+(.*)$/);
+        const hdr = line.match(/^(#{{1,3}})\\s+(.*)$/);
+        if (task) {{
+          if (!inList) {{ out.push('<ul class="md-list">'); inList = true; }}
+          const chk = task[1].toLowerCase() === "x";
+          out.push(`<li class="md-task${{chk ? " done" : ""}}"><span>${{chk ? "☑" : "☐"}}</span> ${{inline(task[2])}}</li>`);
+        }} else if (bul) {{
+          if (!inList) {{ out.push('<ul class="md-list">'); inList = true; }}
+          out.push(`<li>${{inline(bul[1])}}</li>`);
+        }} else {{
+          if (inList) {{ out.push("</ul>"); inList = false; }}
+          if (hdr) {{
+            const lvl = hdr[1].length;
+            out.push(`<h${{lvl + 1}} class="md-h">${{inline(hdr[2])}}</h${{lvl + 1}}>`);
+          }} else if (line.trim()) {{
+            out.push(`<p class="md-p">${{inline(line)}}</p>`);
+          }}
+        }}
+      }}
+      if (inList) out.push("</ul>");
+      return out.join("") || '<p class="md-p" style="opacity:.6">Nothing to preview yet.</p>';
+    }}
+
+    function buildSrcdoc(rawHtml, appState, cardId) {{
+      const closeHead = "<" + "/head>";
+      const closeBody = "<" + "/body>";
+      const closeHtml = "<" + "/html>";
+      const closeScript = "<" + "/script>";
+      let doc = String(rawHtml || "").trim() || ("<!DOCTYPE html><html><head>" + closeHead + "<body>" + closeBody + closeHtml);
+      const safeState = JSON.stringify(appState && typeof appState === "object" ? appState : {{}}).replace(/<\\//g, "<\\\\/");
+      const safeId = JSON.stringify(String(cardId || "")).replace(/<\\//g, "<\\\\/");
+      const inj = '<meta http-equiv="Content-Security-Policy" content="' + CSP.replace(/"/g, "&quot;") + '" />'
+        + "<script>(function(){{var _s=" + safeState + ";var _cid=" + safeId
+        + ";window.hearthState={{load:function(){{return JSON.parse(JSON.stringify(_s));}},save:function(o){{_s=(o&&typeof o==='object')?JSON.parse(JSON.stringify(o)):{{}};try{{window.parent.postMessage({{type:'hearth:webapp:save',cardId:_cid,state:_s}},'*');}}catch(_){{}}return _s;}}}};}})();" + closeScript;
+      if (/<head[^>]*>/i.test(doc)) return doc.replace(/<head[^>]*>/i, (m) => m + "\\n" + inj);
+      if (/<html[^>]*>/i.test(doc)) return doc.replace(/<html[^>]*>/i, (m) => m + "<head>" + inj + closeHead);
+      return "<!DOCTYPE html><html><head>" + inj + closeHead + "<body>" + doc + closeBody + closeHtml;
+    }}
+
+    window.addEventListener("message", (ev) => {{
+      if (!activeIframe || ev.source !== activeIframe.contentWindow) return;
+      const msg = ev.data;
+      if (msg && msg.type === "hearth:webapp:save" && String(msg.cardId || "") === String(CARD.id)) {{
+        DATA.app_state = msg.state && typeof msg.state === "object" ? msg.state : {{}};
+        persist();
+      }}
+    }});
+
+    function downloadFile(name, content, mime) {{
+      const a = document.createElement("a");
+      a.href = content.startsWith("data:") ? content : URL.createObjectURL(new Blob([content], {{ type: mime }}));
+      a.download = name;
+      a.click();
+    }}
+
+    exportBtn.addEventListener("click", () => {{
+      const k = String(DATA.kind || CARD.kind || "checklist");
+      if (k === "notes") {{
+        const notes = Array.isArray(DATA.notes) ? DATA.notes : [];
+        const cur = notes.find((n) => n.id === DATA.active_id) || notes[0];
+        downloadFile(`${{CARD.id}}.md`, cur ? `# ${{cur.title}}\\n\\n${{cur.body || ""}}\\n` : "", "text/markdown");
+      }} else if (k === "table") {{
+        const cols = Array.isArray(DATA.columns) ? DATA.columns : [];
+        const rows = Array.isArray(DATA.rows) ? DATA.rows : [];
+        const csvLine = (arr) => arr.map((v) => `"${{String(v == null ? "" : v).replace(/"/g, '""')}}"`).join(",");
+        downloadFile(`${{CARD.id}}.csv`, [csvLine(cols), ...rows.map(csvLine)].join("\\n") + "\\n", "text/csv");
+      }} else if (k === "canvas" && DATA.data_url) {{
+        downloadFile(`${{CARD.id}}.png`, DATA.data_url, "image/png");
+      }} else {{
+        downloadFile(`${{CARD.id}}.json`, JSON.stringify(DATA, null, 2), "application/json");
+      }}
+    }});
+
+    let timerHandle = 0;
+    let timerSecs = 0;
+    let timerRunning = false;
+
+    function render() {{
+      if (timerHandle) {{ clearInterval(timerHandle); timerHandle = 0; timerRunning = false; }}
+      activeIframe = null;
+      syncUndo();
+      const k = String(DATA.kind || CARD.kind || "checklist").toLowerCase();
+      bodyEl.innerHTML = "";
+      badgeEl.textContent = k;
+
+      if (k === "webapp") {{
+        const iframe = document.createElement("iframe");
+        iframe.className = "hearth-webapp-frame";
+        iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads");
+        iframe.srcdoc = buildSrcdoc(DATA.html || "", DATA.app_state || {{}}, CARD.id);
+        bodyEl.appendChild(iframe);
+        activeIframe = iframe;
+        return;
+      }}
+
+      if (k === "notes") {{
+        if (!Array.isArray(DATA.notes) || !DATA.notes.length) {{
+          DATA.notes = [{{ id: "n1", title: CARD.title, body: "", tags: [], pinned: false, updated_at: "Now" }}];
+        }}
+        let query = "";
+        let preview = false;
+        const wrap = document.createElement("div");
+        wrap.className = "hearth-notes-app";
+        wrap.style.flex = "1";
+        wrap.innerHTML = `
+          <aside class="notes-sidebar">
+            <div class="notes-sb-top">
+              <input class="inline-input notes-search" type="text" placeholder="Search notes…" />
+              <button type="button" class="inline-add-btn notes-new">+ New</button>
+            </div>
+            <div class="notes-list"></div>
+          </aside>
+          <section class="notes-editor">
+            <div class="notes-ed-head">
+              <input class="notes-title-inp" type="text" placeholder="Note title…" />
+              <button type="button" class="sa-btn notes-pin">Pin</button>
+              <button type="button" class="sa-btn notes-mode">Preview</button>
+              <button type="button" class="sa-btn notes-del">Delete</button>
+            </div>
+            <div class="notes-tags-row"></div>
+            <textarea class="notes-textarea" placeholder="Write in Markdown…"></textarea>
+            <div class="notes-preview" hidden></div>
+            <div class="notes-ed-foot"><span class="notes-stats"></span><span class="notes-updated"></span></div>
+          </section>`;
+        bodyEl.appendChild(wrap);
+        const listEl = wrap.querySelector(".notes-list");
+        const titleInp = wrap.querySelector(".notes-title-inp");
+        const ta = wrap.querySelector(".notes-textarea");
+        const prevEl = wrap.querySelector(".notes-preview");
+        const tagsRow = wrap.querySelector(".notes-tags-row");
+        const statsEl = wrap.querySelector(".notes-stats");
+        const updEl = wrap.querySelector(".notes-updated");
+        const pinBtn = wrap.querySelector(".notes-pin");
+        const modeBtn = wrap.querySelector(".notes-mode");
+        const curNote = () => DATA.notes.find((n) => n.id === DATA.active_id) || DATA.notes[0];
+        const drawNotes = () => {{
+          const cur = curNote();
+          DATA.active_id = cur.id;
+          badgeEl.textContent = `${{DATA.notes.length}} notes`;
+          const sorted = [...DATA.notes].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+          const filt = sorted.filter((n) => !query || `${{n.title}} ${{n.body}} ${{(n.tags || []).join(" ")}}`.toLowerCase().includes(query));
+          listEl.innerHTML = "";
+          filt.forEach((n) => {{
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = `notes-sb-item${{n.id === cur.id ? " active" : ""}}`;
+            b.innerHTML = `<div class="notes-sb-title">${{n.pinned ? "📌 " : ""}}${{esc(n.title || "Untitled")}}</div><div class="notes-sb-sub">${{esc((n.body || "").replace(/[#*_`]/g, "").slice(0, 48))}}</div>`;
+            b.onclick = () => {{ DATA.active_id = n.id; drawNotes(); }};
+            listEl.appendChild(b);
+          }});
+          if (document.activeElement !== titleInp) titleInp.value = cur.title || "";
+          if (document.activeElement !== ta) ta.value = cur.body || "";
+          ta.hidden = preview;
+          prevEl.hidden = !preview;
+          if (preview) prevEl.innerHTML = renderMarkdown(cur.body || "");
+          modeBtn.textContent = preview ? "Edit" : "Preview";
+          pinBtn.textContent = cur.pinned ? "Unpin" : "Pin";
+          const words = (cur.body || "").trim() ? (cur.body || "").trim().split(/\\s+/).length : 0;
+          statsEl.textContent = `${{words}} words · ${{(cur.body || "").length}} chars`;
+          updEl.textContent = cur.updated_at || "Local";
+          tagsRow.innerHTML = "";
+          (Array.isArray(cur.tags) ? cur.tags : []).forEach((tg, ti) => {{
+            const sp = document.createElement("button");
+            sp.type = "button";
+            sp.className = "notes-tag-chip";
+            sp.textContent = `#${{tg}} ×`;
+            sp.onclick = () => {{ cur.tags.splice(ti, 1); persist(); drawNotes(); }};
+            tagsRow.appendChild(sp);
+          }});
+          const addTag = document.createElement("input");
+          addTag.className = "notes-tag-inp";
+          addTag.placeholder = "+ tag";
+          addTag.onkeydown = (e) => {{
+            if (e.key === "Enter" && addTag.value.trim()) {{
+              e.preventDefault();
+              cur.tags = Array.isArray(cur.tags) ? cur.tags : [];
+              cur.tags.push(addTag.value.trim().toLowerCase().slice(0, 18));
+              persist();
+              drawNotes();
+            }}
+          }};
+          tagsRow.appendChild(addTag);
+        }};
+        wrap.querySelector(".notes-search").oninput = (e) => {{ query = e.target.value.trim().toLowerCase(); drawNotes(); }};
+        wrap.querySelector(".notes-new").onclick = () => {{
+          const nn = {{ id: `n_${{Date.now()}}`, title: "Untitled Note", body: "", tags: [], pinned: false, updated_at: new Date().toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit" }}) }};
+          DATA.notes.unshift(nn);
+          DATA.active_id = nn.id;
+          preview = false;
+          persist();
+          drawNotes();
+          titleInp.focus();
+        }};
+        titleInp.oninput = () => {{
+          const c = curNote();
+          c.title = titleInp.value;
+          c.updated_at = "Edited now";
+          updEl.textContent = c.updated_at;
+          const sbActive = listEl.querySelector(".notes-sb-item.active .notes-sb-title");
+          if (sbActive) sbActive.textContent = `${{c.pinned ? "📌 " : ""}}${{c.title || "Untitled"}}`;
+          persist();
+        }};
+        ta.oninput = () => {{ const c = curNote(); c.body = ta.value; c.updated_at = "Edited now"; persist(); const words = ta.value.trim() ? ta.value.trim().split(/\\s+/).length : 0; statsEl.textContent = `${{words}} words · ${{ta.value.length}} chars`; }};
+        pinBtn.onclick = () => {{ const c = curNote(); c.pinned = !c.pinned; persist(); drawNotes(); }};
+        modeBtn.onclick = () => {{ preview = !preview; drawNotes(); }};
+        wrap.querySelector(".notes-del").onclick = () => {{
+          if (DATA.notes.length <= 1) return;
+          const idx = DATA.notes.findIndex((n) => n.id === DATA.active_id);
+          if (idx >= 0) DATA.notes.splice(idx, 1);
+          DATA.active_id = DATA.notes[0].id;
+          persist();
+          drawNotes();
+        }};
+        drawNotes();
+        return;
+      }}
+
+      if (k === "kanban") {{
+        const cols = Array.isArray(DATA.columns) && DATA.columns.length ? DATA.columns : [{{ id: "todo", title: "To Do" }}, {{ id: "doing", title: "In Progress" }}, {{ id: "done", title: "Done" }}];
+        if (!Array.isArray(DATA.cards)) DATA.cards = [];
+        const doneCnt = DATA.cards.filter((c) => c.col === "done").length;
+        const pct = DATA.cards.length ? Math.round((doneCnt / DATA.cards.length) * 100) : 0;
+        badgeEl.textContent = `${{doneCnt}}/${{DATA.cards.length}} done (${{pct}}%)`;
+        const prog = document.createElement("div");
+        prog.className = "kanban-prog-bar";
+        prog.innerHTML = `<div class="kanban-prog-fill" style="width:${{pct}}%"></div>`;
+        bodyEl.appendChild(prog);
+        const grid = document.createElement("div");
+        grid.className = "kanban-grid";
+        grid.style.flex = "1";
+        cols.forEach((col, cIdx) => {{
+          const colEl = document.createElement("div");
+          colEl.className = "kanban-col";
+          const colCards = DATA.cards.filter((c) => c.col === col.id);
+          colEl.innerHTML = `<div class="kanban-col-head"><span>${{esc(col.title)}}</span><span class="kanban-col-cnt">${{colCards.length}}</span></div><div class="kanban-col-body"></div>`;
+          const cBody = colEl.querySelector(".kanban-col-body");
+          colCards.forEach((kc) => {{
+            const el = document.createElement("div");
+            el.className = "kanban-card";
+            el.innerHTML = `<div class="kanban-card-top"><span class="kanban-pri pri-${{esc(String(kc.priority || "Med").toLowerCase())}}">${{esc(kc.priority || "Med")}}</span><button type="button" class="recipe-del">×</button></div><div class="kanban-card-title">${{esc(kc.title)}}</div><div class="kanban-card-moves">${{cIdx > 0 ? '<button type="button" class="kb-mv" data-d="-1">←</button>' : ""}}${{cIdx < cols.length - 1 ? '<button type="button" class="kb-mv" data-d="1">→</button>' : ""}}</div>`;
+            el.querySelector(".recipe-del").onclick = () => {{ DATA.cards = DATA.cards.filter((x) => x.id !== kc.id); persist(); render(); }};
+            el.querySelectorAll(".kb-mv").forEach((mv) => {{ mv.onclick = () => {{ const next = cols[cIdx + Number(mv.dataset.d)]; if (next) {{ kc.col = next.id; persist(); render(); }} }}; }});
+            cBody.appendChild(el);
+          }});
+          grid.appendChild(colEl);
+        }});
+        bodyEl.appendChild(grid);
+        const form = document.createElement("form");
+        form.className = "inline-add-form";
+        form.innerHTML = `<input class="inline-input" name="title" placeholder="New task card…" maxlength="90" /><select class="inline-select" name="pri"><option>High</option><option selected>Med</option><option>Low</option></select><button type="submit" class="inline-add-btn">+ Card</button>`;
+        form.onsubmit = (e) => {{
+          e.preventDefault();
+          const t = form.title.value.trim();
+          if (!t) return;
+          DATA.cards.unshift({{ id: `k_${{Date.now()}}`, col: cols[0].id, title: t, priority: form.pri.value || "Med" }});
+          persist();
+          render();
+        }};
+        bodyEl.appendChild(form);
+        return;
+      }}
+
+      if (k === "timer") {{
+        const presets = Array.isArray(DATA.presets) && DATA.presets.length ? DATA.presets : [{{ label: "Focus 25m", minutes: 25 }}, {{ label: "Short 5m", minutes: 5 }}, {{ label: "Long 15m", minutes: 15 }}];
+        if (!Array.isArray(DATA.sessions)) DATA.sessions = [];
+        let totalSecs = Math.max(60, Number(DATA.selected_minutes || 25) * 60);
+        timerSecs = totalSecs;
+        const wrap = document.createElement("div");
+        wrap.className = "hearth-timer-app";
+        wrap.innerHTML = `
+          <div class="timer-ring-wrap">
+            <svg class="timer-svg" viewBox="0 0 120 120"><circle class="timer-track" cx="60" cy="60" r="52" /><circle class="timer-arc" cx="60" cy="60" r="52" stroke-dasharray="326.73" stroke-dashoffset="0" /></svg>
+            <div class="timer-readout">25:00</div>
+          </div>
+          <div class="timer-presets"></div>
+          <div class="timer-controls">
+            <button type="button" class="inline-add-btn timer-start">Start</button>
+            <button type="button" class="sa-btn timer-reset">Reset</button>
+            <input type="number" class="inline-input timer-custom" min="1" max="180" value="${{Math.round(totalSecs / 60)}}" style="width:74px" />
+          </div>
+          <div class="timer-log"></div>`;
+        bodyEl.appendChild(wrap);
+        const arc = wrap.querySelector(".timer-arc");
+        const readout = wrap.querySelector(".timer-readout");
+        const startBtn = wrap.querySelector(".timer-start");
+        const logEl = wrap.querySelector(".timer-log");
+        const drawTimer = () => {{
+          const m = Math.floor(timerSecs / 60);
+          const s = timerSecs % 60;
+          readout.textContent = `${{String(m).padStart(2, "0")}}:${{String(s).padStart(2, "0")}}`;
+          const frac = totalSecs > 0 ? (1 - timerSecs / totalSecs) : 0;
+          arc.setAttribute("stroke-dashoffset", String((326.73 * frac).toFixed(2)));
+          badgeEl.textContent = `${{DATA.sessions.length}} sessions`;
+          logEl.innerHTML = DATA.sessions.slice(0, 6).map((x) => `<div class="timer-log-row"><span>✓ ${{esc(x.label || "Session")}}</span><span>${{esc(x.ts || "")}}</span></div>`).join("") || '<div style="opacity:.55;font-size:12px">Completed focus sessions appear here.</div>';
+        }};
+        const chime = () => {{
+          try {{
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return;
+            const c = new AC();
+            const o = c.createOscillator();
+            const g = c.createGain();
+            o.type = "sine"; o.frequency.value = 660;
+            g.gain.setValueAtTime(0.15, c.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + 0.6);
+            o.connect(g); g.connect(c.destination); o.start(); o.stop(c.currentTime + 0.6);
+          }} catch (_) {{}}
+        }};
+        presets.forEach((p) => {{
+          const b = document.createElement("button");
+          b.type = "button"; b.className = "sa-btn"; b.textContent = p.label;
+          b.onclick = () => {{
+            if (timerHandle) {{ clearInterval(timerHandle); timerHandle = 0; timerRunning = false; startBtn.textContent = "Start"; }}
+            DATA.selected_minutes = p.minutes; totalSecs = p.minutes * 60; timerSecs = totalSecs;
+            wrap.querySelector(".timer-custom").value = p.minutes;
+            persist(); drawTimer();
+          }};
+          wrap.querySelector(".timer-presets").appendChild(b);
+        }});
+        wrap.querySelector(".timer-custom").onchange = (e) => {{
+          const mins = Math.max(1, Math.min(180, parseInt(e.target.value, 10) || 25));
+          DATA.selected_minutes = mins; totalSecs = mins * 60; timerSecs = totalSecs; persist(); drawTimer();
+        }};
+        startBtn.onclick = () => {{
+          if (timerRunning) {{
+            clearInterval(timerHandle); timerHandle = 0; timerRunning = false; startBtn.textContent = "Resume";
+            return;
+          }}
+          timerRunning = true; startBtn.textContent = "Pause";
+          timerHandle = setInterval(() => {{
+            if (timerSecs > 0) {{ timerSecs -= 1; drawTimer(); }}
+            else {{
+              clearInterval(timerHandle); timerHandle = 0; timerRunning = false; startBtn.textContent = "Start";
+              chime();
+              DATA.sessions.unshift({{ label: `${{Math.round(totalSecs / 60)}}m Focus`, ts: new Date().toLocaleTimeString([], {{ hour: "2-digit", minute: "2-digit" }}) }});
+              timerSecs = totalSecs; persist(); drawTimer();
+            }}
+          }}, 1000);
+        }};
+        wrap.querySelector(".timer-reset").onclick = () => {{
+          if (timerHandle) {{ clearInterval(timerHandle); timerHandle = 0; timerRunning = false; }}
+          startBtn.textContent = "Start"; timerSecs = totalSecs; drawTimer();
+        }};
+        drawTimer();
+        return;
+      }}
+
+      if (k === "table") {{
+        if (!Array.isArray(DATA.columns) || !DATA.columns.length) DATA.columns = ["Item", "Value", "Notes"];
+        if (!Array.isArray(DATA.rows)) DATA.rows = [];
+        let filterQ = "";
+        const bar = document.createElement("div");
+        bar.className = "table-toolbar";
+        bar.innerHTML = `<input class="inline-input table-filter" placeholder="Filter rows…" /><button type="button" class="sa-btn tbl-row">+ Row</button><button type="button" class="sa-btn tbl-col">+ Column</button>`;
+        bodyEl.appendChild(bar);
+        const sc = document.createElement("div");
+        sc.className = "table-scroll";
+        sc.style.flex = "1";
+        bodyEl.appendChild(sc);
+        const sumBar = document.createElement("div");
+        sumBar.className = "table-summary";
+        bodyEl.appendChild(sumBar);
+        const drawTbl = () => {{
+          const filt = DATA.rows.map((r, i) => ({{ r, i }})).filter((x) => !filterQ || x.r.join(" ").toLowerCase().includes(filterQ));
+          badgeEl.textContent = `${{DATA.rows.length}} rows · ${{DATA.columns.length}} cols`;
+          const tbl = document.createElement("table");
+          tbl.className = "hearth-sheet";
+          const thead = document.createElement("thead");
+          const htr = document.createElement("tr");
+          DATA.columns.forEach((col, ci) => {{
+            const th = document.createElement("th");
+            const inp = document.createElement("input");
+            inp.className = "sheet-hdr-inp"; inp.value = col;
+            inp.onchange = () => {{ DATA.columns[ci] = inp.value.trim() || `Col ${{ci + 1}}`; persist(); drawTbl(); }};
+            th.appendChild(inp); htr.appendChild(th);
+          }});
+          htr.appendChild(document.createElement("th"));
+          thead.appendChild(htr); tbl.appendChild(thead);
+          const tbody = document.createElement("tbody");
+          filt.forEach(({{ r, i }}) => {{
+            const tr = document.createElement("tr");
+            DATA.columns.forEach((_, ci) => {{
+              const td = document.createElement("td");
+              const inp = document.createElement("input");
+              inp.className = "sheet-cell-inp"; inp.value = r[ci] != null ? String(r[ci]) : "";
+              inp.oninput = () => {{ r[ci] = inp.value; persist(); updateSums(); }};
+              td.appendChild(inp); tr.appendChild(td);
+            }});
+            const delTd = document.createElement("td");
+            const db = document.createElement("button");
+            db.type = "button"; db.className = "recipe-del"; db.textContent = "×";
+            db.onclick = () => {{ DATA.rows.splice(i, 1); persist(); drawTbl(); }};
+            delTd.appendChild(db); tr.appendChild(delTd);
+            tbody.appendChild(tr);
+          }});
+          tbl.appendChild(tbody);
+          sc.innerHTML = ""; sc.appendChild(tbl);
+          updateSums();
+        }};
+        const updateSums = () => {{
+          const chips = [`COUNT: ${{DATA.rows.length}}`];
+          DATA.columns.forEach((col, ci) => {{
+            const nums = DATA.rows.map((r) => parseFloat(String(r[ci] || "").replace(/[$,]/g, ""))).filter((n) => Number.isFinite(n));
+            if (nums.length >= Math.max(1, Math.ceil(DATA.rows.length * 0.5)) && nums.length > 0) {{
+              const s = nums.reduce((a, b) => a + b, 0);
+              chips.push(`${{col}} SUM: ${{Number(s.toFixed(2))}} · AVG: ${{Number((s / nums.length).toFixed(2))}}`);
+            }}
+          }});
+          sumBar.textContent = chips.join("   |   ");
+        }};
+        bar.querySelector(".table-filter").oninput = (e) => {{ filterQ = e.target.value.trim().toLowerCase(); drawTbl(); }};
+        bar.querySelector(".tbl-row").onclick = () => {{ DATA.rows.push(DATA.columns.map(() => "")); persist(); drawTbl(); }};
+        bar.querySelector(".tbl-col").onclick = () => {{ DATA.columns.push(`Col ${{DATA.columns.length + 1}}`); DATA.rows.forEach((r) => r.push("")); persist(); drawTbl(); }};
+        drawTbl();
+        return;
+      }}
+
+      if (k === "canvas") {{
+        const colors = ["#f4a261", "#ffcf5c", "#38bdf8", "#34d399", "#a78bfa", "#f8fafc"];
+        const sizes = [2, 5, 10];
+        let curColor = DATA.brush_color || colors[0];
+        let curSize = Number(DATA.brush_size || 5);
+        let erasing = false;
+        const undoStack = [];
+        const tb = document.createElement("div");
+        tb.className = "canvas-toolbar";
+        colors.forEach((c) => {{
+          const sw = document.createElement("button");
+          sw.type = "button"; sw.className = `canvas-swatch${{c === curColor ? " active" : ""}}`;
+          sw.style.background = c;
+          sw.onclick = () => {{ erasing = false; curColor = c; DATA.brush_color = c; tb.querySelectorAll(".canvas-swatch").forEach((x) => x.classList.remove("active")); sw.classList.add("active"); }};
+          tb.appendChild(sw);
+        }});
+        sizes.forEach((sz) => {{
+          const sb = document.createElement("button");
+          sb.type = "button"; sb.className = "sa-btn"; sb.textContent = `${{sz}}px`;
+          sb.onclick = () => {{ curSize = sz; DATA.brush_size = sz; }};
+          tb.appendChild(sb);
+        }});
+        const erBtn = document.createElement("button"); erBtn.type = "button"; erBtn.className = "sa-btn"; erBtn.textContent = "Eraser";
+        erBtn.onclick = () => {{ erasing = !erasing; erBtn.textContent = erasing ? "Pen" : "Eraser"; }};
+        const unBtn = document.createElement("button"); unBtn.type = "button"; unBtn.className = "sa-btn"; unBtn.textContent = "Undo";
+        const clBtn = document.createElement("button"); clBtn.type = "button"; clBtn.className = "sa-btn"; clBtn.textContent = "Clear";
+        tb.append(erBtn, unBtn, clBtn);
+        bodyEl.appendChild(tb);
+        const cv = document.createElement("canvas");
+        cv.className = "hearth-draw-canvas";
+        cv.width = 920; cv.height = 520;
+        bodyEl.appendChild(cv);
+        const ctx = cv.getContext("2d");
+        ctx.fillStyle = DATA.bg || "#0b0d13"; ctx.fillRect(0, 0, cv.width, cv.height);
+        if (DATA.data_url) {{
+          const img = new Image(); img.onload = () => ctx.drawImage(img, 0, 0, cv.width, cv.height); img.src = DATA.data_url;
+        }}
+        let drawing = false;
+        const pt = (e) => {{ const r = cv.getBoundingClientRect(); return [(e.clientX - r.left) * (cv.width / r.width), (e.clientY - r.top) * (cv.height / r.height)]; }};
+        cv.onpointerdown = (e) => {{
+          undoStack.push(cv.toDataURL("image/png")); if (undoStack.length > 20) undoStack.shift();
+          drawing = true; const [x, y] = pt(e);
+          ctx.beginPath(); ctx.moveTo(x, y); ctx.lineCap = "round"; ctx.lineJoin = "round";
+          ctx.strokeStyle = erasing ? (DATA.bg || "#0b0d13") : curColor; ctx.lineWidth = erasing ? curSize * 3 : curSize;
+          cv.setPointerCapture(e.pointerId);
+        }};
+        cv.onpointermove = (e) => {{ if (!drawing) return; const [x, y] = pt(e); ctx.lineTo(x, y); ctx.stroke(); }};
+        const stopDraw = () => {{ if (!drawing) return; drawing = false; DATA.data_url = cv.toDataURL("image/png"); persist(); }};
+        cv.onpointerup = stopDraw; cv.onpointercancel = stopDraw;
+        unBtn.onclick = () => {{ const prev = undoStack.pop(); if (!prev) return; const im = new Image(); im.onload = () => {{ ctx.clearRect(0, 0, cv.width, cv.height); ctx.drawImage(im, 0, 0); DATA.data_url = prev; persist(); }}; im.src = prev; }};
+        clBtn.onclick = () => {{ undoStack.push(cv.toDataURL("image/png")); ctx.fillStyle = DATA.bg || "#0b0d13"; ctx.fillRect(0, 0, cv.width, cv.height); DATA.data_url = ""; persist(); }};
+        badgeEl.textContent = "Canvas Studio";
+        return;
+      }}
+
+      if (k === "flashcards") {{
+        if (!Array.isArray(DATA.cards) || !DATA.cards.length) DATA.cards = [{{ id: "f1", front: "Front", back: "Back", level: 0 }}];
+        let flipped = false;
+        const wrap = document.createElement("div");
+        wrap.className = "hearth-flash-app";
+        wrap.style.flex = "1";
+        const drawFc = () => {{
+          const idx = Math.max(0, Math.min(DATA.cards.length - 1, Number(DATA.current_index || 0)));
+          DATA.current_index = idx;
+          const card = DATA.cards[idx];
+          const mastered = DATA.cards.filter((c) => Number(c.level || 0) >= 2).length;
+          badgeEl.textContent = `${{mastered}}/${{DATA.cards.length}} mastered`;
+          wrap.innerHTML = `
+            <div class="fc-meta"><span>Card ${{idx + 1}} of ${{DATA.cards.length}}</span><button type="button" class="sa-btn fc-shuf">Shuffle</button></div>
+            <button type="button" class="fc-stage${{flipped ? " flipped" : ""}}">
+              <span class="fc-side-lbl">${{flipped ? "BACK" : "FRONT"}}</span>
+              <span class="fc-text">${{esc(flipped ? card.back : card.front)}}</span>
+              <span class="fc-hint">Click to flip</span>
+            </button>
+            <div class="fc-rate-row">
+              <button type="button" class="sa-btn fc-rate" data-lvl="0">Again</button>
+              <button type="button" class="sa-btn fc-rate" data-lvl="1">Good</button>
+              <button type="button" class="inline-add-btn fc-rate" data-lvl="2">Easy</button>
+            </div>
+            <form class="inline-add-form fc-add">
+              <input class="inline-input" name="front" placeholder="Front…" maxlength="120" />
+              <input class="inline-input" name="back" placeholder="Back…" maxlength="120" />
+              <button type="submit" class="inline-add-btn">+ Card</button>
+            </form>`;
+          wrap.querySelector(".fc-stage").onclick = () => {{ flipped = !flipped; drawFc(); }};
+          wrap.querySelector(".fc-shuf").onclick = () => {{ DATA.cards.sort(() => Math.random() - 0.5); DATA.current_index = 0; flipped = false; persist(); drawFc(); }};
+          wrap.querySelectorAll(".fc-rate").forEach((b) => {{ b.onclick = () => {{ card.level = Number(b.dataset.lvl || 0); DATA.current_index = (idx + 1) % DATA.cards.length; flipped = false; persist(); drawFc(); }}; }});
+          wrap.querySelector(".fc-add").onsubmit = (e) => {{
+            e.preventDefault();
+            const f = e.target.front.value.trim(), bk = e.target.back.value.trim();
+            if (!f || !bk) return;
+            DATA.cards.push({{ id: `f_${{Date.now()}}`, front: f, back: bk, level: 0 }});
+            persist(); drawFc();
+          }};
+        }};
+        bodyEl.appendChild(wrap);
+        drawFc();
+        return;
+      }}
+
+      // Fallback structured renderer for tiles, bars, calendar, progress, heatmap, journal, checklist
+      const list = document.createElement("div");
+      list.className = "card-scroll";
+      list.style.flex = "1";
+      const arr = Array.isArray(DATA.items) ? DATA.items : (Array.isArray(DATA.bills) ? DATA.bills : (Array.isArray(DATA.entries) ? DATA.entries : (Array.isArray(DATA.categories) ? DATA.categories : [])));
+      arr.forEach((it) => {{
+        const row = document.createElement("div");
+        row.className = "custom-check-row";
+        const label = it.title || it.text || it.label || it.name || JSON.stringify(it);
+        const done = Boolean(it.done || it.paid);
+        row.innerHTML = `<span class="custom-box">${{done ? "✓" : ""}}</span><span class="custom-text">${{esc(label)}}</span>`;
+        row.onclick = () => {{
+          if ("done" in it) it.done = !it.done;
+          else if ("paid" in it) it.paid = !it.paid;
+          persist(); render();
+        }};
+        list.appendChild(row);
+      }});
+      bodyEl.appendChild(list);
+    }}
+
+    refineForm.addEventListener("submit", async (e) => {{
+      e.preventDefault();
+      const inst = refineInput.value.trim();
+      if (!inst) return;
+      refineBtn.disabled = true;
+      setStatus("Refining with local AI…");
+      try {{
+        const resp = await fetch(`/api/spaces/${{encodeURIComponent(CARD.id)}}/refine`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{ instruction: inst, use_llm: true }}),
+        }});
+        const res = await resp.json();
+        if (res && res.ok && res.data) {{
+          DATA = res.data;
+          refineInput.value = "";
+          setStatus(`Refined · ${{res.engine || "$0 Local"}}`);
+          render();
+        }} else {{
+          setStatus(res?.error || "Refine failed");
+        }}
+      }} catch (_) {{
+        setStatus("Refine failed");
+      }} finally {{
+        refineBtn.disabled = false;
+      }}
+    }});
+
+    undoBtn.addEventListener("click", async () => {{
+      undoBtn.disabled = true;
+      try {{
+        const resp = await fetch(`/api/spaces/${{encodeURIComponent(CARD.id)}}/revert`, {{
+          method: "POST",
+          headers: {{ "Content-Type": "application/json" }},
+          body: JSON.stringify({{}}),
+        }});
+        const res = await resp.json();
+        if (res && res.ok && res.data) {{
+          DATA = res.data;
+          setStatus("Reverted to previous version");
+          render();
+        }}
+      }} finally {{
+        undoBtn.disabled = false;
+      }}
+    }});
+
+    render();
+  }})();
+  </script>
+</body>
+</html>"""
+
+
 class HearthLocalWebServer:
     """Loopback-only HTTP server for hearth-web/ static assets + SameSite/Origin-checked Spaces API."""
 
@@ -6443,14 +8030,19 @@ class HearthLocalWebServer:
                 if path_clean == "/api/state":
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
-                        spaces = outer._collect_spaces_map(st.get("cards") or [])
+                        cards = st.get("cards") or []
+                        before_kinds = [str(c.get("kind") or "") for c in cards]
+                        spaces = outer._collect_spaces_map(cards)
+                        after_kinds = [str(c.get("kind") or "") for c in cards]
+                        if before_kinds != after_kinds:
+                            save_seed_state(st, outer.state_path)
                     snap = collect_hearth_snapshot(home=outer.home)
                     profile = outer._active_shell_profile()
                     self._send_json({
                         "ok": True,
                         "schema": st.get("schema", 2),
                         "scene": st.get("scene", "seed"),
-                        "cards": st.get("cards") or [],
+                        "cards": cards,
                         "spaces": spaces,
                         "telemetry": snap,
                         "active_theme": profile["stage"],
@@ -6590,7 +8182,10 @@ class HearthLocalWebServer:
                     with outer._state_lock:
                         st = load_seed_state(outer.state_path)
                         cards = st.get("cards") or []
+                        before_kinds = [str(c.get("kind") or "") for c in cards]
                         spaces = outer._collect_spaces_map(cards)
+                        if [str(c.get("kind") or "") for c in cards] != before_kinds:
+                            save_seed_state(st, outer.state_path)
                     self._send_json({"ok": True, "cards": cards, "spaces": spaces})
                     return
 
@@ -6606,8 +8201,35 @@ class HearthLocalWebServer:
                         if card is None:
                             self._send_json({"ok": False, "error": "Space not found"}, code=404)
                             return
+                        old_kind = str(card.get("kind") or "")
                         data = load_space_data(card, outer.spaces_dir)
+                        if str(card.get("kind") or "") != old_kind:
+                            save_seed_state(st, outer.state_path)
                     self._send_json({"ok": True, "card": card, "data": data})
+                    return
+
+                if path_clean.startswith("/app/"):
+                    raw_app_id = urllib.parse.unquote(path_clean[len("/app/"):]).strip("/")
+                    cid = sanitize_card_id(raw_app_id)
+                    if not cid:
+                        self._send_text("Invalid app id", code=400)
+                        return
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        card = next((c for c in (st.get("cards") or []) if str(c.get("id") or "") == cid), None)
+                        if card is None:
+                            self._send_text(
+                                f"<!DOCTYPE html><html><body style='background:#07080b;color:#f4f6fa;font-family:sans-serif;padding:32px'><h2>App '{html.escape(cid)}' not found</h2><p><a style='color:#38bdf8' href='/'>Return to Hearth</a></p></body></html>",
+                                content_type="text/html; charset=utf-8",
+                                code=404,
+                            )
+                            return
+                        old_kind = str(card.get("kind") or "")
+                        data = load_space_data(card, outer.spaces_dir)
+                        if str(card.get("kind") or "") != old_kind:
+                            save_seed_state(st, outer.state_path)
+                    page = _inject_win_controls(render_standalone_app_html(card, data))
+                    self._send_text(page, content_type="text/html; charset=utf-8", code=200)
                     return
 
                 if path_clean == "/api/openaw/feed":
@@ -7014,7 +8636,7 @@ class HearthLocalWebServer:
                         self._send_json({"ok": False, "command": text, "intent": "agent_chat", "error": "agent_unreachable", "detail": str(exc)[:180]}, code=502)
                     return
 
-                if path_clean in ("/api/grow", "/api/spaces"):
+                if path_clean in ("/api/grow", "/api/spaces", "/api/spaces/"):
                     prompt = " ".join(str(body.get("prompt") or body.get("title") or "").split()).strip()
                     if not prompt:
                         self._send_json({"ok": False, "error": "prompt is required"}, code=400)
@@ -7034,7 +8656,7 @@ class HearthLocalWebServer:
                         all_spaces = outer._collect_spaces_map(st.get("cards") or [])
                     _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], all_spaces, spaces_dir=outer.spaces_dir)
                     if bool(body.get("spawn_window", False)):
-                        argv = resolve_hearth_action("a2ui.spawn", {"prompt": card["prompt"]}, home=outer.home)
+                        argv = resolve_hearth_action("hearth.popout_app", {"card_id": card["id"], "port": outer.port}, home=outer.home)
                         if argv:
                             outer._on_action(argv)
                     self._send_json({
@@ -7045,6 +8667,59 @@ class HearthLocalWebServer:
                         "engine": str(saved_space.get("engine") or "local-structured"),
                         "billing": str(saved_space.get("billing") or "$0 Sovereign Local"),
                         "cost_usd": float(saved_space.get("cost_usd", 0.0)),
+                    })
+                    return
+
+                if path_clean.startswith("/api/spaces/") and (path_clean.endswith("/refine") or path_clean.endswith("/revert")):
+                    action_tail = path_clean.rsplit("/", 1)[-1]
+                    raw_id = urllib.parse.unquote(path_clean[len("/api/spaces/"):-len(action_tail) - 1]).strip("/")
+                    cid = sanitize_card_id(raw_id)
+                    if not cid:
+                        self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
+                        return
+                    with outer._state_lock:
+                        st = load_seed_state(outer.state_path)
+                        card = next((c for c in (st.get("cards") or []) if str(c.get("id") or "") == cid), None)
+                        if card is None:
+                            self._send_json({"ok": False, "error": "Space not found"}, code=404)
+                            return
+                        cur_data = load_space_data(card, outer.spaces_dir)
+                        if action_tail == "refine":
+                            inst = " ".join(str(body.get("instruction") or body.get("prompt") or "").split()).strip()
+                            if not inst:
+                                self._send_json({"ok": False, "error": "instruction is required"}, code=400)
+                                return
+                            allow_llm_r = bool(body.get("use_llm", True))
+                            next_data = refine_space_app(
+                                card,
+                                cur_data,
+                                inst,
+                                allow_llm=allow_llm_r,
+                                home=outer.home,
+                            )
+                            card["kind"] = str(next_data.get("kind") or "webapp")
+                            save_seed_state(st, outer.state_path)
+                            saved_r = save_space_data(cid, next_data, outer.spaces_dir)
+                        else:
+                            ok_rev, next_data = revert_space_app(cur_data)
+                            if not ok_rev:
+                                self._send_json({"ok": False, "error": "No previous version to revert"}, code=400)
+                                return
+                            card["kind"] = str(next_data.get("kind") or card.get("kind") or "webapp")
+                            save_seed_state(st, outer.state_path)
+                            saved_r = save_space_data(cid, next_data, outer.spaces_dir)
+                        all_spaces = outer._collect_spaces_map(st.get("cards") or [])
+                    _hearth_sync_spaces_to_nexus_async(st.get("cards") or [], all_spaces, spaces_dir=outer.spaces_dir)
+                    self._send_json({
+                        "ok": True,
+                        "card": card,
+                        "space": saved_r,
+                        "data": saved_r,
+                        "state": st,
+                        "versions_count": len(saved_r.get("versions") or []),
+                        "engine": str(saved_r.get("engine") or "local-structured"),
+                        "billing": str(saved_r.get("billing") or "$0 Sovereign Local"),
+                        "cost_usd": float(saved_r.get("cost_usd", 0.0)),
                     })
                     return
 
@@ -7424,7 +9099,7 @@ class HearthLocalWebServer:
                 if not cid:
                     self._send_json({"ok": False, "error": "Invalid space id"}, code=400)
                     return
-                body = self._read_json_body()
+                body = self._read_json_body(max_bytes=2 * 1024 * 1024)
                 if body is None:
                     return
 
@@ -7987,7 +9662,7 @@ if _WEBKIT_AVAILABLE:
                 flags=Gio.ApplicationFlags.NON_UNIQUE,
             )
             self.args = args
-            self._local_url = local_url
+            self._local_url = build_native_webkit_url(local_url)
             self._need_cairo_fallback = False
             self._warm_hidden = False
             self.win: Optional[Gtk.ApplicationWindow] = None
