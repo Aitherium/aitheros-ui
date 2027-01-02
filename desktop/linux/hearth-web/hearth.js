@@ -10221,8 +10221,8 @@
             outright_note: "Free forever · source-available · zero account required · always unlocked",
             monthly_sku: "",
             outright_sku: "",
-            checkout_url: "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
-            outright_checkout_url: "https://github.com/Aitherium/awnix/releases/tag/awnix-iso-homeos-2027.01.01",
+            checkout_url: "https://aitherium.com/download",
+            outright_checkout_url: "https://aitherium.com/download",
           },
         },
         {
