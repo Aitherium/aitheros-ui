@@ -8434,9 +8434,26 @@ def _read_dreaming_health(
 
     errors = last_run.get("errors") if isinstance(last_run.get("errors"), list) else []
     status = str(last_run.get("status") or ("missing" if not last_run_present else "unknown"))
+    try:
+        exit_code = int(last_run.get("exit_code", 0) or 0)
+    except (TypeError, ValueError):
+        exit_code = 1
+    healthy_statuses = (
+        "applied",
+        "ok",
+        "dry_run",
+        "no_changes",
+        "noop",
+        "nothing_new",
+        "pending_review",
+        "proposed",
+        "awaiting_answer",
+        "completed",
+    )
     healthy = bool(
         last_run_present
-        and status in ("applied", "ok", "dry_run", "no_changes", "completed")
+        and exit_code == 0
+        and status in healthy_statuses
         and not errors
         and (age_s is None or age_s < 172800.0)
     )
