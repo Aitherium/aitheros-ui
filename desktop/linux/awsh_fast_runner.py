@@ -588,8 +588,16 @@ def _ensure_local_model_awake(base_url: str, max_wait_s: float = 24.0) -> bool:
             for cand in (target_unit, awzeal_unit):
                 if cand and cand.endswith(".service") and cand not in preferred:
                     preferred.append(cand)
-            gguf = Path.home() / ".local/share/awnix/models/AitherZeal-35B-v2-PTQ1_0-MoTE.gguf"
-            fallbacks = ("awzeal-v2-5070.service", "awnix-model.service") if gguf.is_file() else ("awnix-model.service", "awzeal-v2-5070.service")
+            models_dir = Path.home() / ".local/share/awnix/models"
+            has_35b_gguf = any(
+                (models_dir / name).is_file()
+                for name in (
+                    "AitherZeal-35B-v3-PTQ1_0-MoTE-body.gguf",
+                    "AitherZeal-35B-v3-PTQ1_0-MoTE.gguf",
+                    "AitherZeal-35B-v2-PTQ1_0-MoTE.gguf",
+                )
+            )
+            fallbacks = ("awzeal-v2-5070.service", "awnix-model.service") if has_35b_gguf else ("awnix-model.service", "awzeal-v2-5070.service")
             for fb in fallbacks:
                 if fb not in preferred:
                     preferred.append(fb)

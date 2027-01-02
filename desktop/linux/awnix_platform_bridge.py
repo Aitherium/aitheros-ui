@@ -3990,7 +3990,7 @@ _SAFE_CONNECT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$")
 _STACK_PROBE_TIMEOUT_S = min(1.2, PROBE_TIMEOUT_S)
 STACK_COMPONENT_ORDER: Tuple[str, ...] = ("awdk", "awsh", "awnode", "awdaemons")
 STACK_ACTIONS = frozenset({"connect", "disconnect", "probe"})
-_RETIRED_SPINE_MODELS = frozenset({"deepseek-v4-flash-pool"})
+_RETIRED_SPINE_MODELS = frozenset({"deepseek-v4-flash-pool", "deepseek-v4.1-flash-pool"})
 SOVEREIGN_DAEMON_SPECS: Tuple[Dict[str, Any], ...] = (
     {"id": "awdesk", "name": "awdesk", "port": 47931, "role": "Desktop Companion & Decision Cards", "path": "/health"},
     {"id": "aither-desktop", "name": "aither-desktop", "port": 47936, "role": "DarkGlass Theme & Shell Supervisor", "path": "/health"},
