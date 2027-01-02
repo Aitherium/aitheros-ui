@@ -248,14 +248,24 @@ def test_cycle_window_layer_preserves_pure_tiled_splits_and_routes_stage_manager
     flat = [c for b in batches for c in b]
     assert flat == ["dispatch focuswindow address:0xright"]
 
-    # 2. Stage Manager (`cascade`) mode -> delegates cleanly to awnix-stage next/prev
+    # 2. Stage Manager (`cascade`) mode -> prefers unified `switch` and falls back to `next`/`prev`
     stage_calls: list[dict[str, Any]] = []
     monkeypatch.setattr(g, "_load_layout_mode", lambda: "cascade")
     monkeypatch.setattr(g, "_stage_ipc", lambda payload: (stage_calls.append(payload), {"ok": True})[1])
     res_st = g.cycle_window_layer(+1, now=20.0)
-    assert res_st["mode"] == "stage" and stage_calls == [{"cmd": "next"}]
+    assert res_st["mode"] == "stage-switch" and stage_calls == [{"cmd": "switch", "dir": 1}]
     res_st_prev = g.cycle_window_layer(-1, now=20.5)
-    assert res_st_prev["mode"] == "stage" and stage_calls[-1] == {"cmd": "prev"}
+    assert res_st_prev["mode"] == "stage-switch" and stage_calls[-1] == {"cmd": "switch", "dir": -1}
+
+    # Older daemon without `switch` falls back seamlessly to next/prev
+    stage_calls.clear()
+    monkeypatch.setattr(
+        g,
+        "_stage_ipc",
+        lambda payload: (stage_calls.append(payload), {"ok": False} if payload.get("cmd") == "switch" else {"ok": True})[1],
+    )
+    res_leg = g.cycle_window_layer(+1, now=21.0)
+    assert res_leg["mode"] == "stage" and stage_calls[-1] == {"cmd": "next"}
 
 
 def test_4f_left_right_3f_twist_and_3f_hold_slide_ready(monkeypatch):

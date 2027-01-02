@@ -117,6 +117,7 @@ def test_3f_down_minimize_restores_geometry_and_tiling_and_never_toggles_stage(m
         lambda _args: [{"address": "0xwin1", "workspace": {"id": -66, "name": "special:hotbar"}, "floating": True}],
     )
     monkeypatch.setattr(g.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(g, "_is_mmo_hotbar_enabled", lambda: True)
     monkeypatch.setattr(
         g.subprocess,
         "run",
@@ -271,7 +272,7 @@ def test_4f_vertical_swipes_cycle_stage_manager_permanently(monkeypatch: pytest.
 
     g.trigger_swipe(4, 6.0, -120.0)
     g.trigger_swipe(4, -6.0, 120.0)
-    assert stage_cmds == [{"cmd": "next"}, {"cmd": "prev"}]
+    assert stage_cmds == [{"cmd": "switch", "dir": 1}, {"cmd": "switch", "dir": -1}]
     assert not dispatches
 
 

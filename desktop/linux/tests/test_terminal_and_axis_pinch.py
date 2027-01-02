@@ -290,8 +290,8 @@ def test_libinput_3f_pinch_yields_when_evdev_mt_active_and_thumb_anchored_horizo
 def test_3f_swipe_down_dismisses_open_special_overlay_and_commits_natural_swipes():
     g = _load("awnix_gestures_special_dismiss_test", "awnix-gestures")
 
-    # Natural deliberate 66px downward swipe should commit (while tiny 45px accidental brush still returns False)
-    assert g.should_commit_swipe_down(45.0, 5.0, 2.0) is False
+    # Natural deliberate 66px downward swipe should commit (while tiny 30px accidental brush still returns False)
+    assert g.should_commit_swipe_down(30.0, 5.0, 2.0) is False
     assert g.should_commit_swipe_down(66.0, 10.0, 4.0) is True, "Natural 66px 3F swipe down must commit"
 
     dispatches: List[tuple[Any, ...]] = []

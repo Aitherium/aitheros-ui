@@ -44,6 +44,7 @@ def test_swipe_down_minimize_never_dispatches_settiled_into_special_workspace(mo
     send_calls: list[list[str]] = []
 
     monkeypatch.setattr(gest, "_load_layout_mode", lambda: "tile")
+    monkeypatch.setattr(gest, "_is_mmo_hotbar_enabled", lambda: True)
     monkeypatch.setattr(gest, "_touch_layout_self", lambda: None)
     monkeypatch.setattr(gest, "_hypr_batch", lambda cmds: batches.append(list(cmds)) or True)
     monkeypatch.setattr(gest.time, "sleep", lambda _s: None)
@@ -89,6 +90,7 @@ def test_swipe_down_minimize_failsafe_forces_special_hotbar_for_unknown_new_app(
     batches: list[list[str]] = []
 
     monkeypatch.setattr(gest, "_load_layout_mode", lambda: "tile")
+    monkeypatch.setattr(gest, "_is_mmo_hotbar_enabled", lambda: True)
     monkeypatch.setattr(gest, "_touch_layout_self", lambda: None)
     monkeypatch.setattr(gest, "_hypr_batch", lambda cmds: batches.append(list(cmds)) or True)
     monkeypatch.setattr(gest.time, "sleep", lambda _s: None)
@@ -226,12 +228,12 @@ def test_live_aithershell_terminal_obeys_3f_up_3f_down_minimize_and_restore(monk
         assert gest._is_pinch_ignored_client(term_variant) is False
         assert gest._is_minimizable_client(term_variant) is True
 
-        # 2. 3F Swipe UP dispatches fullscreen-isolate with exact Terminal address (both floating & tiled!)
+        # 2. Explicit opt-in 3F Swipe UP dispatches fullscreen-isolate with exact Terminal address (both floating & tiled!)
         dispatches: list[tuple[str, str]] = []
         monkeypatch.setattr(gest, "_is_super_held", lambda: False)
         monkeypatch.setattr(gest, "_scrubber_is_visible", lambda: False)
         monkeypatch.setattr(gest, "_cursor_pos", lambda: (500, 400))
-        monkeypatch.setattr(gest, "load_config", lambda: dict(gest.DEFAULT_CONFIG))
+        monkeypatch.setattr(gest, "load_config", lambda: {**gest.DEFAULT_CONFIG, "swipe_3f_up": "fullscreen-isolate"})
         monkeypatch.setattr(
             gest,
             "_hypr_json",
@@ -285,9 +287,9 @@ def test_live_aithershell_terminal_obeys_3f_up_3f_down_minimize_and_restore(monk
         assert ctrl.end(cancelled=False) is True
         assert len(min_calls) == 1 and min_calls[0]["addr"] == "0x5572dc283ea0"
         flat = [c for b in batches for c in b]
-        assert "dispatch movetoworkspacesilent special:hotbar,address:0x5572dc283ea0" in flat
-        # Ensure settiled never appears after movetoworkspacesilent special:hotbar
-        park_idx = flat.index("dispatch movetoworkspacesilent special:hotbar,address:0x5572dc283ea0")
+        assert "dispatch movetoworkspacesilent special:minimized,address:0x5572dc283ea0" in flat
+        # Ensure settiled never appears after movetoworkspacesilent special:minimized
+        park_idx = flat.index("dispatch movetoworkspacesilent special:minimized,address:0x5572dc283ea0")
         assert not any("settiled" in c for c in flat[park_idx:])
 
         # 4. Two-phase restore returns Terminal cleanly to workspace 3

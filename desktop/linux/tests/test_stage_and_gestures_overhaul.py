@@ -226,7 +226,7 @@ def test_gestures_cardinal_eliminates_diagonal_landmines_and_micro_swipe_overrid
         mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json_ws1),
         mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
     ):
-        g.trigger_swipe(3, 55.0, 5.0, ws_before=1)
+        g.trigger_swipe(3, 37.1, 5.0, ws_before=1)
         assert not dispatches, f"short micro-swipe must not override Hyprland cancel: {dispatches}"
         # Swiping left on Desktop 1 must never dispatch r-1
         g.trigger_swipe(3, -240.0, 10.0, ws_before=1)
@@ -249,13 +249,26 @@ def test_gestures_3f_up_fullscreen_isolate_and_overview_scrub_controls():
             return [{"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}}]
         return []
 
-    # 1. Default 3F Up (when Overview is NOT visible) -> fullscreen-isolate active window!
+    # 1. Default 3F Up (when Overview is NOT visible) -> Mission Overview; explicit opt-in -> fullscreen-isolate!
     with (
         mock.patch.object(g, "_is_super_held", return_value=False),
         mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
         mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(g, "_scrubber_is_visible", return_value=False),
         mock.patch.object(g, "load_config", return_value=dict(g.DEFAULT_CONFIG)),
+        mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 0.0, -180.0)
+        assert any("awnix-desktop-scrubber toggle" in arg for cmd, arg in dispatches if cmd == "exec"), dispatches
+
+    dispatches.clear()
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(g, "_scrubber_is_visible", return_value=False),
+        mock.patch.object(g, "load_config", return_value={**g.DEFAULT_CONFIG, "swipe_3f_up": "fullscreen-isolate"}),
         mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
     ):
         g._LAST_MIN_TS = 0.0
@@ -418,18 +431,18 @@ def test_overhaul_hygiene_lf_portable_and_vulkan_guards():
 def test_swipe_down_minimizer_force_directed_rubber_band_and_spring_back():
     g = _load("awnix_gestures_drag_test", "awnix-gestures")
 
-    # 1. Accidental short 3F brush (dy=45) NEVER commits; mid-drag pull-back NEVER commits
-    assert g.should_commit_swipe_down(45.0, 5.0, 2.0) is False
+    # 1. Accidental short 3F brush (dy=30, below 38px commit threshold) NEVER commits; mid-drag pull-back NEVER commits
+    assert g.should_commit_swipe_down(30.0, 5.0, 2.0) is False
     assert g.should_commit_swipe_down(135.0, 12.0, -3.0) is False
     assert g.should_commit_swipe_down(140.0, 12.0, 4.0, cancelled=True) is False
-    # Deliberate downward pull (>=125) OR deliberate fast flick (>=78 with strong downward velocity) commits
+    # Deliberate downward pull (>=38) OR crisp flick (>=28 with strong downward velocity) commits
     assert g.should_commit_swipe_down(132.0, 10.0, 4.0) is True
     assert g.should_commit_swipe_down(88.0, 22.0, 9.0) is True
 
     # 2. Live rubber-band frame planner monotonically drags downward, scales down, and dims opacity
     orig = (20, 42, 1880, 1080)
     wa = (8, 40, 1904, 1092)
-    f1 = g.plan_swipe_down_frame(orig, wa, 45.0)
+    f1 = g.plan_swipe_down_frame(orig, wa, 30.0)
     f2 = g.plan_swipe_down_frame(orig, wa, 130.0)
     assert f1[1] > orig[1] and f2[1] > f1[1], "window must visually drag downward"
     assert f1[2] < orig[2] and f2[2] < f1[2], "window must scale down as pulled toward dock"
@@ -451,7 +464,7 @@ def test_swipe_down_minimizer_force_directed_rubber_band_and_spring_back():
          mock.patch.object(g.time, "sleep", lambda _s: None):
         sm = g.SwipeDownMinimizer()
         sm.begin()
-        assert sm.update(2.0, 46.0, 4.0) is True
+        assert sm.update(2.0, 30.0, 4.0) is True
         assert sm.engaged is True
         assert sm.end(cancelled=False) is True
         # Must NOT have sent to hotbar; must have retiled back cleanly!

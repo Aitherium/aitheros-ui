@@ -378,7 +378,8 @@ def test_p06_gestures_2f_3f_4f_contracts_and_zero_polling(monkeypatch: pytest.Mo
     assert "class MultiTouchPinchTracker:" in src
     assert g.DEFAULT_CONFIG["allow_diagonals"] is False
     assert g.DEFAULT_CONFIG["rune_double_tap_enabled"] is False
-    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "fullscreen-isolate"
+    assert g.DEFAULT_CONFIG["schema"] == 2
+    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "overview"
     assert g._should_pinch_resize(2) is False
     assert g._should_pinch_resize(3) is True
     assert g._should_pinch_resize(4) is False
@@ -410,12 +411,12 @@ def test_p06_gestures_2f_3f_4f_contracts_and_zero_polling(monkeypatch: pytest.Mo
     assert pr.end(1.60, 0.0) is True
     assert any(c == {"cmd": "snap", "pos": "max"} for c in stage_cmds)
 
-    # 4F Swipe Up / Down cycles Stage Manager apps forward / backward (never toggles Stage Manager off!)
+    # 4F Swipe Up / Down cycles Stage Manager apps forward / backward via unified `switch` (never toggles Stage Manager off!)
     stage_cmds.clear()
     with mock.patch.object(g, "_is_super_held", return_value=False):
         g.trigger_swipe(4, 5.0, -160.0)
         g.trigger_swipe(4, 5.0, 160.0)
-    assert stage_cmds == [{"cmd": "next"}, {"cmd": "prev"}]
+    assert stage_cmds == [{"cmd": "switch", "dir": 1}, {"cmd": "switch", "dir": -1}]
     assert {"cmd": "toggle"} not in stage_cmds
 
     # Horizontal 3F parallel swipe NEVER latches MultiTouchPinchTracker
