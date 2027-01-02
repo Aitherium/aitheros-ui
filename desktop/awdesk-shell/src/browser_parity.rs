@@ -1657,6 +1657,144 @@ pub fn resolve_smart_pane_posture(
     }
 }
 
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserLayoutRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrowserPaneLayoutInput {
+    pub win_w: u32,
+    pub win_h: u32,
+    pub min_win_w: u32,
+    pub scale: f64,
+    pub chrome_h: u32,
+    pub min_chrome_h: u32,
+    pub rail_open: bool,
+    pub rail_dip: f64,
+    pub sidecar_open: bool,
+    pub sidecar_width_dip: u32,
+    pub terminal_open: bool,
+    pub terminal_height_dip: u32,
+    pub split_open: bool,
+}
+
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserPaneRects {
+    pub container_w: u32,
+    pub container_h: u32,
+    pub chrome: BrowserLayoutRect,
+    pub rail: Option<BrowserLayoutRect>,
+    pub sidecar: Option<BrowserLayoutRect>,
+    pub terminal: Option<BrowserLayoutRect>,
+    pub active_tab: BrowserLayoutRect,
+    pub split_tab: Option<BrowserLayoutRect>,
+}
+
+/// Pure multi-pane geometry calculator for `NativeBrowserWindow`.
+///
+/// Pass `scale = 1.0` with GTK logical DIP dimensions on Linux (eliminating double-scaling and
+/// ensuring zero overlap across chrome, rail, sidecar, terminal, active tab, and split tab),
+/// or `scale = window.scale_factor()` with physical pixel dimensions on Windows.
+#[cfg_attr(not(any(windows, feature = "linux-webview", test)), allow(dead_code))]
+pub fn compute_browser_pane_rects(inp: BrowserPaneLayoutInput) -> BrowserPaneRects {
+    let scale = inp.scale.max(1.0);
+    let ch = inp.chrome_h.max(inp.min_chrome_h).max(1);
+    let w = inp.win_w.max(inp.min_win_w.max(320));
+    let h = inp.win_h.max(ch + 160);
+    let content_h = h.saturating_sub(ch);
+
+    let rw = if inp.rail_open {
+        ((inp.rail_dip * scale).round().max(0.0) as u32).min(w / 3)
+    } else {
+        0
+    };
+    let sw = if inp.sidecar_open {
+        (((inp.sidecar_width_dip.clamp(280, 640) as f64) * scale).round() as u32)
+            .min(w.saturating_sub(rw) / 2)
+    } else {
+        0
+    };
+    let content_w = w.saturating_sub(rw + sw);
+    let term_h = if inp.terminal_open {
+        (((inp.terminal_height_dip.clamp(140, 640) as f64) * scale).round() as u32)
+            .min(content_h / 2)
+    } else {
+        0
+    };
+    let body_h = content_h.saturating_sub(term_h);
+
+    let left_w = if inp.split_open {
+        content_w / 2
+    } else {
+        content_w
+    };
+    let right_w = content_w.saturating_sub(left_w);
+
+    BrowserPaneRects {
+        container_w: w,
+        container_h: h,
+        chrome: BrowserLayoutRect {
+            x: 0,
+            y: 0,
+            w,
+            h: ch,
+        },
+        rail: if inp.rail_open && rw > 0 {
+            Some(BrowserLayoutRect {
+                x: 0,
+                y: ch as i32,
+                w: rw,
+                h: content_h,
+            })
+        } else {
+            None
+        },
+        sidecar: if inp.sidecar_open && sw > 0 {
+            Some(BrowserLayoutRect {
+                x: (rw + content_w) as i32,
+                y: ch as i32,
+                w: sw,
+                h: content_h,
+            })
+        } else {
+            None
+        },
+        terminal: if inp.terminal_open && term_h > 0 {
+            Some(BrowserLayoutRect {
+                x: rw as i32,
+                y: (ch + body_h) as i32,
+                w: content_w,
+                h: term_h,
+            })
+        } else {
+            None
+        },
+        active_tab: BrowserLayoutRect {
+            x: rw as i32,
+            y: ch as i32,
+            w: left_w,
+            h: body_h,
+        },
+        split_tab: if inp.split_open {
+            Some(BrowserLayoutRect {
+                x: (rw + left_w) as i32,
+                y: ch as i32,
+                w: right_w,
+                h: body_h,
+            })
+        } else {
+            None
+        },
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserLayoutConfig {
     #[serde(default = "default_true")]
@@ -4416,5 +4554,121 @@ mod tests {
         // Terminal HTML has zero Windows-only labels on Linux
         assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("Windows Terminal"));
         assert!(!AITHER_BROWSER_TERMINAL_HTML.contains("Popout wt"));
+    }
+
+    #[test]
+    fn linux_logical_dip_browser_pane_layout_fills_edge_to_edge_without_overlap() {
+        // 1. Full tiled Hyprland window (1894x1142 logical DIPs), rail closed -> full 1894x1050 content below 92px chrome
+        let full = compute_browser_pane_rects(BrowserPaneLayoutInput {
+            win_w: 1894,
+            win_h: 1142,
+            min_win_w: 320,
+            scale: 1.0,
+            chrome_h: 92,
+            min_chrome_h: 92,
+            rail_open: false,
+            rail_dip: 0.0,
+            sidecar_open: false,
+            sidecar_width_dip: 380,
+            terminal_open: false,
+            terminal_height_dip: 220,
+            split_open: false,
+        });
+        assert_eq!(full.chrome, BrowserLayoutRect { x: 0, y: 0, w: 1894, h: 92 });
+        assert_eq!(full.rail, None);
+        assert_eq!(full.sidecar, None);
+        assert_eq!(full.terminal, None);
+        assert_eq!(full.active_tab, BrowserLayoutRect { x: 0, y: 92, w: 1894, h: 1050 });
+        assert_eq!(full.split_tab, None);
+
+        // 2. Rail toggled open (240 DIP) -> rail occupies [0..240), tab shifts cleanly to x=240 with w=1654 (ZERO overlap!)
+        let with_rail = compute_browser_pane_rects(BrowserPaneLayoutInput {
+            win_w: 1894,
+            win_h: 1142,
+            min_win_w: 320,
+            scale: 1.0,
+            chrome_h: 92,
+            min_chrome_h: 92,
+            rail_open: true,
+            rail_dip: 240.0,
+            sidecar_open: false,
+            sidecar_width_dip: 380,
+            terminal_open: false,
+            terminal_height_dip: 220,
+            split_open: false,
+        });
+        assert_eq!(with_rail.rail, Some(BrowserLayoutRect { x: 0, y: 92, w: 240, h: 1050 }));
+        assert_eq!(with_rail.active_tab, BrowserLayoutRect { x: 240, y: 92, w: 1654, h: 1050 });
+        assert_eq!(with_rail.rail.unwrap().w + with_rail.active_tab.w, 1894);
+
+        // 3. Rail + Sidecar + Terminal + Split all open -> exact partition with zero overlap
+        let all_open = compute_browser_pane_rects(BrowserPaneLayoutInput {
+            win_w: 1894,
+            win_h: 1142,
+            min_win_w: 320,
+            scale: 1.0,
+            chrome_h: 92,
+            min_chrome_h: 92,
+            rail_open: true,
+            rail_dip: 240.0,
+            sidecar_open: true,
+            sidecar_width_dip: 380,
+            terminal_open: true,
+            terminal_height_dip: 220,
+            split_open: true,
+        });
+        assert_eq!(all_open.rail, Some(BrowserLayoutRect { x: 0, y: 92, w: 240, h: 1050 }));
+        assert_eq!(all_open.sidecar, Some(BrowserLayoutRect { x: 1514, y: 92, w: 380, h: 1050 }));
+        assert_eq!(all_open.terminal, Some(BrowserLayoutRect { x: 240, y: 922, w: 1274, h: 220 }));
+        assert_eq!(all_open.active_tab, BrowserLayoutRect { x: 240, y: 92, w: 637, h: 830 });
+        assert_eq!(all_open.split_tab, Some(BrowserLayoutRect { x: 877, y: 92, w: 637, h: 830 }));
+        assert_eq!(
+            all_open.rail.unwrap().w
+                + all_open.active_tab.w
+                + all_open.split_tab.unwrap().w
+                + all_open.sidecar.unwrap().w,
+            1894
+        );
+        assert_eq!(all_open.chrome.h + all_open.active_tab.h + all_open.terminal.unwrap().h, 1142);
+
+        // 4. Shrinking Hyprland window 1894 -> 940 (side-by-side split tile) recomputes all panes cleanly
+        let shrunk = compute_browser_pane_rects(BrowserPaneLayoutInput {
+            win_w: 940,
+            win_h: 1142,
+            min_win_w: 320,
+            scale: 1.0,
+            chrome_h: 92,
+            min_chrome_h: 92,
+            rail_open: true,
+            rail_dip: 240.0,
+            sidecar_open: false,
+            sidecar_width_dip: 380,
+            terminal_open: false,
+            terminal_height_dip: 220,
+            split_open: false,
+        });
+        assert_eq!(shrunk.chrome, BrowserLayoutRect { x: 0, y: 0, w: 940, h: 92 });
+        assert_eq!(shrunk.rail, Some(BrowserLayoutRect { x: 0, y: 92, w: 240, h: 1050 }));
+        assert_eq!(shrunk.active_tab, BrowserLayoutRect { x: 240, y: 92, w: 700, h: 1050 });
+
+        // 5. Windows 2x HiDPI physical pixel coordinates stay bit-for-bit consistent
+        let win_2x = compute_browser_pane_rects(BrowserPaneLayoutInput {
+            win_w: 3788,
+            win_h: 2284,
+            min_win_w: 480,
+            scale: 2.0,
+            chrome_h: 184,
+            min_chrome_h: 184,
+            rail_open: true,
+            rail_dip: 240.0,
+            sidecar_open: false,
+            sidecar_width_dip: 380,
+            terminal_open: false,
+            terminal_height_dip: 220,
+            split_open: false,
+        });
+        assert_eq!(win_2x.chrome, BrowserLayoutRect { x: 0, y: 0, w: 3788, h: 184 });
+        assert_eq!(win_2x.rail, Some(BrowserLayoutRect { x: 0, y: 184, w: 480, h: 2100 }));
+        assert_eq!(win_2x.active_tab, BrowserLayoutRect { x: 480, y: 184, w: 3308, h: 2100 });
     }
 }

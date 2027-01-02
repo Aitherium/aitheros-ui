@@ -134,6 +134,8 @@ pub(crate) enum UserEvent {
     WindowIpc(WindowId, String),
     PulseReady(Box<PulseSnapshot>),
     EdgeHoverTick,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    BrowserRelayout(u32, u32),
     #[cfg_attr(not(windows), allow(dead_code))]
     MouseChordM4M5,
 }
@@ -780,6 +782,14 @@ fn run_browser_only_gui(
                         scale = scale_factor.max(1.0);
                     }
                 }
+            }
+            Event::UserEvent(UserEvent::BrowserRelayout(w_dip, h_dip)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(ref nb) = native_browser {
+                    nb.layout_logical(w_dip, h_dip);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (w_dip, h_dip);
             }
             Event::UserEvent(UserEvent::EdgeHoverTick) => {
                 edge_tick_pending.store(false, Ordering::Release);
@@ -5068,6 +5078,14 @@ pub fn run_awdesk_gui_with_options(
             }
             Event::UserEvent(UserEvent::MouseChordM4M5) => {
                 cycle_mouse_mode(&surfaces, &mut osd_hide_at);
+            }
+            Event::UserEvent(UserEvent::BrowserRelayout(w_dip, h_dip)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(ref nb) = native_browser {
+                    nb.layout_logical(w_dip, h_dip);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (w_dip, h_dip);
             }
             Event::UserEvent(UserEvent::EdgeHoverTick) => {
                 edge_tick_pending.store(false, Ordering::Release);

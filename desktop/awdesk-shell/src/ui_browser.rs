@@ -54,6 +54,8 @@ pub(crate) struct PopoutBrowserWindow {
 pub(crate) struct NativeBrowserWindow {
     pub(crate) window: Window,
     #[cfg(target_os = "linux")]
+    pub(crate) gtk_scrolled: gtk::ScrolledWindow,
+    #[cfg(target_os = "linux")]
     pub(crate) gtk_fixed: gtk::Fixed,
     pub(crate) chrome: WebView,
     pub(crate) rail: Option<WebView>,
@@ -93,6 +95,7 @@ pub(crate) struct NativeBrowserWindow {
     pub(crate) next_tab_id: u64,
     pub(crate) zoom_pct: i32,
     pub(crate) scale: f64,
+    pub(crate) chrome_h_dip: u32,
     pub(crate) chrome_h_phys: u32,
     pub(crate) port: u16,
     pub(crate) proxy: EventLoopProxy<UserEvent>,
@@ -429,78 +432,59 @@ impl NativeBrowserWindow {
         browser_parity::save_stages(&self.stages);
     }
 
-    pub(crate) fn layout(&self, w_in: u32, h_in: u32) {
-        let live_scale = self.window.scale_factor().max(1.0);
-        let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
-        let ch = self.chrome_h_phys.max(min_ch);
-        let w = w_in.max(480);
-        let h = h_in.max(ch + 160);
-        let content_h = h.saturating_sub(ch);
-        let rw = if self.rail_open {
-            ((self.effective_rail_dip() * live_scale).round() as u32).min(w / 3)
-        } else {
-            0
-        };
-        let sw = if self.sidecar_open {
-            (((self.sidecar_width_dip.clamp(280, 640) as f64) * live_scale).round() as u32)
-                .min(w.saturating_sub(rw) / 2)
-        } else {
-            0
-        };
-        let content_w = w.saturating_sub(rw + sw);
-        let term_h = if self.terminal_open {
-            (((self.terminal_height_dip.clamp(140, 640) as f64) * live_scale).round() as u32)
-                .min(content_h / 2)
-        } else {
-            0
-        };
-        let body_h = content_h.saturating_sub(term_h);
+    #[cfg(target_os = "linux")]
+    fn apply_child_bounds(&self, wv: &WebView, r: browser_parity::BrowserLayoutRect) {
+        use gtk::prelude::*;
+        use wry::dpi::{LogicalPosition, LogicalSize};
+        use wry::WebViewExtUnix;
+
+        let w_dip = r.w.max(1);
+        let h_dip = r.h.max(1);
+        let widget = wv.webview();
+        widget.set_size_request(w_dip as i32, h_dip as i32);
+        self.gtk_fixed.move_(&widget, r.x, r.y);
+        let _ = wv.set_bounds(Rect {
+            position: LogicalPosition::new(r.x, r.y).into(),
+            size: LogicalSize::new(w_dip, h_dip).into(),
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn apply_child_bounds(&self, wv: &WebView, r: browser_parity::BrowserLayoutRect) {
+        let _ = wv.set_bounds(Rect {
+            position: PhysicalPosition::new(r.x, r.y).into(),
+            size: PhysicalSize::new(r.w.max(1), r.h.max(1)).into(),
+        });
+    }
+
+    fn apply_pane_rects(&self, rects: browser_parity::BrowserPaneRects, split_id: Option<u64>) {
         let base_zoom = base_webview_zoom();
         let tab_zoom = base_zoom * ((self.zoom_pct as f64) / 100.0);
 
         let _ = self.chrome.zoom(base_zoom);
-        let _ = self.chrome.set_bounds(Rect {
-            position: PhysicalPosition::new(0, 0).into(),
-            size: PhysicalSize::new(w, ch).into(),
-        });
+        self.apply_child_bounds(&self.chrome, rects.chrome);
+
         if let Some(ref rl) = self.rail {
             let _ = rl.zoom(base_zoom);
             let _ = rl.set_visible(self.rail_open);
-            if self.rail_open {
-                let _ = rl.set_bounds(Rect {
-                    position: PhysicalPosition::new(0, ch as i32).into(),
-                    size: PhysicalSize::new(rw, content_h).into(),
-                });
+            if let Some(rr) = rects.rail {
+                self.apply_child_bounds(rl, rr);
             }
         }
         if let Some(ref sc) = self.sidecar {
             let _ = sc.zoom(base_zoom);
             let _ = sc.set_visible(self.sidecar_open);
-            if self.sidecar_open {
-                let _ = sc.set_bounds(Rect {
-                    position: PhysicalPosition::new((rw + content_w) as i32, ch as i32).into(),
-                    size: PhysicalSize::new(sw, content_h).into(),
-                });
+            if let Some(sr) = rects.sidecar {
+                self.apply_child_bounds(sc, sr);
             }
         }
         if let Some(ref tm) = self.terminal {
             let _ = tm.zoom(base_zoom);
             let _ = tm.set_visible(self.terminal_open);
-            if self.terminal_open {
-                let _ = tm.set_bounds(Rect {
-                    position: PhysicalPosition::new(rw as i32, (ch + body_h) as i32).into(),
-                    size: PhysicalSize::new(content_w, term_h).into(),
-                });
+            if let Some(tr) = rects.terminal {
+                self.apply_child_bounds(tm, tr);
             }
         }
-
-        let split_id = self.resolved_split_tab();
-        let left_w = if split_id.is_some() {
-            content_w / 2
-        } else {
-            content_w
-        };
-        let right_w = content_w.saturating_sub(left_w);
 
         for t in &self.tabs {
             let is_active = t.id == self.active_tab_id;
@@ -508,17 +492,78 @@ impl NativeBrowserWindow {
             let _ = t.webview.set_visible(is_active || is_split);
             if is_active {
                 let _ = t.webview.zoom(tab_zoom);
-                let _ = t.webview.set_bounds(Rect {
-                    position: PhysicalPosition::new(rw as i32, ch as i32).into(),
-                    size: PhysicalSize::new(left_w, body_h).into(),
-                });
+                self.apply_child_bounds(&t.webview, rects.active_tab);
             } else if is_split {
                 let _ = t.webview.zoom(tab_zoom);
-                let _ = t.webview.set_bounds(Rect {
-                    position: PhysicalPosition::new((rw + left_w) as i32, ch as i32).into(),
-                    size: PhysicalSize::new(right_w, body_h).into(),
-                });
+                if let Some(spr) = rects.split_tab {
+                    self.apply_child_bounds(&t.webview, spr);
+                }
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn layout_logical(&self, w_dip: u32, h_dip: u32) {
+        use gtk::prelude::*;
+
+        let split_id = self.resolved_split_tab();
+        let rects = browser_parity::compute_browser_pane_rects(browser_parity::BrowserPaneLayoutInput {
+            win_w: w_dip,
+            win_h: h_dip,
+            min_win_w: 320,
+            scale: 1.0,
+            chrome_h: self.chrome_h_dip,
+            min_chrome_h: BROWSER_CHROME_DIP.ceil() as u32,
+            rail_open: self.rail_open,
+            rail_dip: self.effective_rail_dip(),
+            sidecar_open: self.sidecar_open,
+            sidecar_width_dip: self.sidecar_width_dip,
+            terminal_open: self.terminal_open,
+            terminal_height_dip: self.terminal_height_dip,
+            split_open: split_id.is_some(),
+        });
+        self.gtk_fixed
+            .set_size_request(rects.container_w as i32, rects.container_h as i32);
+        self.apply_pane_rects(rects, split_id);
+    }
+
+    pub(crate) fn layout(&self, w_in: u32, h_in: u32) {
+        #[cfg(target_os = "linux")]
+        {
+            use gtk::prelude::*;
+            let live_scale = self.window.scale_factor().max(1.0);
+            let alloc = self.gtk_scrolled.allocation();
+            let (win_w_dip, win_h_dip) = if alloc.width() > 1 && alloc.height() > 1 {
+                (alloc.width() as u32, alloc.height() as u32)
+            } else {
+                (
+                    ((w_in as f64) / live_scale).round().max(320.0) as u32,
+                    ((h_in as f64) / live_scale).round().max(240.0) as u32,
+                )
+            };
+            self.layout_logical(win_w_dip, win_h_dip);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let live_scale = self.window.scale_factor().max(1.0);
+            let min_ch = (BROWSER_CHROME_DIP * live_scale).ceil() as u32;
+            let split_id = self.resolved_split_tab();
+            let rects = browser_parity::compute_browser_pane_rects(browser_parity::BrowserPaneLayoutInput {
+                win_w: w_in,
+                win_h: h_in,
+                min_win_w: 480,
+                scale: live_scale,
+                chrome_h: self.chrome_h_phys,
+                min_chrome_h: min_ch,
+                rail_open: self.rail_open,
+                rail_dip: self.effective_rail_dip(),
+                sidecar_open: self.sidecar_open,
+                sidecar_width_dip: self.sidecar_width_dip,
+                terminal_open: self.terminal_open,
+                terminal_height_dip: self.terminal_height_dip,
+                split_open: split_id.is_some(),
+            });
+            self.apply_pane_rects(rects, split_id);
         }
     }
 
@@ -1041,6 +1086,7 @@ impl NativeBrowserWindow {
         if let Ok(sc) = sc_res {
             let _ = sc.zoom(base_webview_zoom());
             self.sidecar = Some(sc);
+            self.layout(sz.width, sz.height);
         }
     }
 
@@ -1105,6 +1151,7 @@ impl NativeBrowserWindow {
         if let Ok(tm) = tm_res {
             let _ = tm.zoom(base_webview_zoom());
             self.terminal = Some(tm);
+            self.layout(sz.width, sz.height);
         }
     }
 
@@ -1139,6 +1186,7 @@ impl NativeBrowserWindow {
         if let Ok(rl) = rl_res {
             let _ = rl.zoom(base_webview_zoom());
             self.rail = Some(rl);
+            self.layout(sz.width, sz.height);
         }
     }
 
@@ -1557,7 +1605,8 @@ impl NativeBrowserWindow {
     #[allow(dead_code)]
     pub(crate) fn handle_scale_factor_changed(&mut self, new_scale: f64) {
         self.scale = new_scale.max(1.0);
-        self.chrome_h_phys = (BROWSER_CHROME_DIP * self.scale).ceil() as u32;
+        let eff_chrome_dip = (self.chrome_h_dip as f64).max(BROWSER_CHROME_DIP);
+        self.chrome_h_phys = (eff_chrome_dip * self.scale).ceil() as u32;
         let base_zoom = base_webview_zoom();
         let _ = self.chrome.zoom(base_zoom);
         if let Some(ref sc) = self.sidecar {
@@ -1626,15 +1675,60 @@ pub(crate) fn spawn_native_browser(
     let mut private_ctx: Option<WebContext> = None;
 
     #[cfg(target_os = "linux")]
-    let gtk_fixed = {
+    let (gtk_scrolled, gtk_fixed) = {
         use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
+
+        let scrolled = gtk::ScrolledWindow::new(
+            Option::<&gtk::Adjustment>::None,
+            Option::<&gtk::Adjustment>::None,
+        );
+        scrolled.set_policy(gtk::PolicyType::External, gtk::PolicyType::External);
+        scrolled.set_min_content_width(320);
+        scrolled.set_min_content_height(240);
+        scrolled.set_shadow_type(gtk::ShadowType::None);
+        scrolled.set_overlay_scrolling(false);
+
+        let viewport = gtk::Viewport::new(
+            Option::<&gtk::Adjustment>::None,
+            Option::<&gtk::Adjustment>::None,
+        );
+        viewport.set_shadow_type(gtk::ShadowType::None);
+
         let fixed = gtk::Fixed::new();
-        if let Some(vbox) = window.default_vbox() {
-            vbox.pack_start(&fixed, true, true, 0);
-            fixed.show_all();
-        }
+        viewport.add(&fixed);
+        scrolled.add(&viewport);
+
+        let css = gtk::CssProvider::new();
+        let _ = css.load_from_data(
+            b"scrolledwindow, viewport, fixed { background-color: #07080b; border: 0; }",
+        );
+        scrolled
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        viewport
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         fixed
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+        let last_alloc = std::cell::Cell::new((0i32, 0i32));
+        let proxy_alloc = proxy.clone();
+        scrolled.connect_size_allocate(move |_sw, alloc| {
+            let aw = alloc.width();
+            let ah = alloc.height();
+            if aw > 1 && ah > 1 && last_alloc.get() != (aw, ah) {
+                last_alloc.set((aw, ah));
+                let _ = proxy_alloc.send_event(UserEvent::BrowserRelayout(aw as u32, ah as u32));
+            }
+        });
+
+        if let Some(vbox) = window.default_vbox() {
+            vbox.pack_start(&scrolled, true, true, 0);
+            scrolled.show_all();
+        }
+        (scrolled, fixed)
     };
 
     crate::log_startup("AitherBrowser spawn [1/3]: building chrome webview...");
@@ -1741,6 +1835,8 @@ pub(crate) fn spawn_native_browser(
     let mut nb = NativeBrowserWindow {
         window,
         #[cfg(target_os = "linux")]
+        gtk_scrolled,
+        #[cfg(target_os = "linux")]
         gtk_fixed,
         chrome,
         rail: None,
@@ -1787,6 +1883,7 @@ pub(crate) fn spawn_native_browser(
         next_tab_id: 2,
         zoom_pct: 100,
         scale: live_scale,
+        chrome_h_dip: BROWSER_CHROME_DIP.ceil() as u32,
         chrome_h_phys: chrome_h as u32,
         port,
         proxy,
@@ -1947,14 +2044,16 @@ fn apply_chrome_height(nb: &mut NativeBrowserWindow, v: &Value) {
     // Chrome height grows only for optional Bookmarks Bar (+30 DIPs) and Ctrl+F Find bar (+38 DIPs).
     // The `⋯` overflow menu floats in its own popup window so content NEVER jumps or flashes.
     let clamped_dip = needed_css.clamp(BROWSER_CHROME_DIP, 176.0);
+    let target_dip = clamped_dip.ceil() as u32;
     let live_scale = nb.window.scale_factor().max(1.0);
     nb.scale = live_scale;
     let target = (clamped_dip * live_scale).ceil() as u32;
-    if target != nb.chrome_h_phys {
+    if target != nb.chrome_h_phys || target_dip != nb.chrome_h_dip {
         crate::log_startup(&format!(
-            "AitherBrowser chrome-height layout: neededCss={needed_css:.0} clamped={clamped_dip:.0} scale={live_scale:.2} -> {target}px (was {}px)",
-            nb.chrome_h_phys
+            "AitherBrowser chrome-height layout: neededCss={needed_css:.0} clamped={clamped_dip:.0} scale={live_scale:.2} -> {target}px / {target_dip}dip (was {}px / {}dip)",
+            nb.chrome_h_phys, nb.chrome_h_dip
         ));
+        nb.chrome_h_dip = target_dip;
         nb.chrome_h_phys = target;
         let sz = nb.window.inner_size();
         nb.layout(sz.width, sz.height);
