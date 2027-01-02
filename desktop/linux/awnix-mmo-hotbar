@@ -71,6 +71,22 @@ try:
 except Exception:
     _ctx_env = None  # type: ignore
 
+try:
+    import awnix_agy_roster as _awnix_agy_roster
+except Exception:
+    _awnix_agy_roster = None  # type: ignore
+
+
+def _agy_open_cmd(agent_id: str, fallback_url: str, fallback_icon: str) -> str:
+    """Return canonical ``~/.local/bin/awnix-open-app '<url>' <icon>`` from awnix_agy_roster."""
+    if _awnix_agy_roster is not None:
+        if agent_id in ("agents", "workforce-hub"):
+            return _awnix_agy_roster.launch_command_for_agent(_awnix_agy_roster.AGY_WORKFORCE_HUB)
+        entry = _awnix_agy_roster.get_agy_agent(agent_id)
+        if entry is not None:
+            return _awnix_agy_roster.launch_command_for_agent(entry)
+    return f"~/.local/bin/awnix-open-app '{fallback_url}' {fallback_icon}"
+
 
 def _resolve_bin(name: str) -> str:
     sib = Path(__file__).resolve().parent / name
@@ -1590,7 +1606,7 @@ ADAPTIVE_SKILL_POOL: List[Dict[str, Any]] = [
     {"id": "flame_graph",   "icon": "\uf06d", "color": "#F59E0B", "label": "FlameGraph", "domains": ["ops", "code", "comms"],                 "base": 74, "desc": "Interactive Surgical Context Flame Graph (evict/pin/warm KV)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/brain#flame"},
     {"id": "code_forge",    "icon": "\uf121", "color": "#8B5CF6", "label": "CodeFix",    "domains": ["code", "ops"],                          "base": 82, "desc": "Demi (Demiurge) Code Architect & Forge Studio", "cmd": "~/.local/bin/awnix-demi"},
     {"id": "awgit_status",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",      "domains": ["code"],                                 "base": 58, "desc": "Semantic awgit status, leases & attribution ledger", "cmd": "~/.local/bin/awdesk terminal --title 'awGit Status' --cmd 'awgit --help | head -n 30'"},
-    {"id": "deep_research", "icon": "\uf002", "color": "#38BDF8", "label": "Research",   "domains": ["web", "code", "comms"],                 "base": 79, "desc": "Lyra Evidence-Grounded Research Studio", "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'"},
+    {"id": "deep_research", "icon": "\uf002", "color": "#38BDF8", "label": "Research",   "domains": ["web", "code", "comms"],                 "base": 79, "desc": "Lyra Evidence-Grounded Research Studio", "cmd": _agy_open_cmd("lyra", "https://aitherium.com/lyra", "aither-lyra")},
     {"id": "voice_council", "icon": "\uf0c0", "color": "#38BDF8", "label": "Council",    "domains": ["comms", "web", "ops"],                  "base": 81, "desc": "Parallel Shared-KV Multi-Spirit Voice Room", "cmd": "~/.local/bin/awnix-mission-control"},
     {"id": "read_card",     "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",   "domains": ["comms", "ops", "web"],                  "base": 80, "desc": "Aither Fairy summarizes & reads top Decision Card aloud", "cmd": "~/.local/bin/awnix-fairy-voice --read-now"},
     {"id": "decisions_hub", "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions",  "domains": ["comms", "ops"],                         "base": 79, "desc": "Local Obsidian Decision Center (1-click answer & clear)", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions"},
@@ -1663,7 +1679,7 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     "apps2": [
         {"key": "F1",  "icon": "\uf086", "color": "#38BDF8", "label": "AitherChat", "cmd": "~/.local/bin/awnix-open-app https://app.aitherium.com/workspace/chats", "match": ""},
         {"key": "F2",  "icon": "\uf03d", "color": "#FB7185", "label": "Eusyra",     "cmd": "~/.local/bin/awnix-eusyra-studio", "match": "ext_eusyra-studio"},
-        {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "Iris Studio", "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/studio?mode=media&embed=1&host=os'", "match": ""},
+        {"key": "F3",  "icon": "\uf03e", "color": "#FB923C", "label": "Iris Studio", "cmd": _agy_open_cmd("iris", "https://eusyra.com", "aither-eusyra"), "match": ""},
         {"key": "F4",  "icon": "\uf21e", "color": "#FB7185", "label": "Pulse",      "cmd": "~/.local/bin/awnix-open-app 'https://pulse.aitherium.com/?embed=1&host=os'", "match": ""},
         {"key": "F5",  "icon": "\uf57d", "color": "#38BDF8", "label": "openAW",     "cmd": "~/.local/bin/awnix-open-app https://www.openaw.org/", "match": ""},
         {"key": "F6",  "icon": "\uf53f", "color": "#E879F9", "label": "Artcraft",   "cmd": "~/.local/bin/artcraft", "match": ""},
@@ -1697,12 +1713,12 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
         {"key": "F10", "icon": "\uf303", "color": "#FBBF24", "label": "DrawType", "cmd": "~/.local/bin/awnix-draw-type", "match": ""},
     ],
     "skills": [
-        {"key": "F1",  "icon": "\uf002", "color": "#38BDF8", "label": "Research",  "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
+        {"key": "F1",  "icon": "\uf002", "color": "#38BDF8", "label": "Research",  "cmd": _agy_open_cmd("lyra", "https://aitherium.com/lyra", "aither-lyra"), "match": ""},
         {"key": "F2",  "icon": "\uf0c0", "color": "#38BDF8", "label": "Council",   "cmd": "~/.local/bin/awnix-mission-control", "match": ""},
         {"key": "F3",  "icon": "\uf06e", "color": "#60A5FA", "label": "ScreenAI",  "cmd": "~/.local/bin/awnix-vision region", "match": ""},
         {"key": "F4",  "icon": "\uf028", "color": "#A78BFA", "label": "ReadCard",  "cmd": "~/.local/bin/awnix-fairy-voice --read-now", "match": ""},
         {"key": "F5",  "icon": "\uf0f0", "color": "#4ADE80", "label": "Doctor",    "cmd": "~/.local/bin/awdesk terminal --title 'AitherOS Doctor' --cmd 'adk doctor'", "match": ""},
-        {"key": "F6",  "icon": "\uf121", "color": "#F59E0B", "label": "CodeFix",   "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
+        {"key": "F6",  "icon": "\uf121", "color": "#F59E0B", "label": "CodeFix",   "cmd": _agy_open_cmd("demiurge", "https://aitherium.com/demiurge", "aither-demiurge"), "match": ""},
         {"key": "F7",  "icon": "\uf03e", "color": "#EC4899", "label": "MediaGen",  "cmd": "~/.local/bin/awnix-media-director", "match": ""},
         {"key": "F8",  "icon": "\uf017", "color": "#FBBF24", "label": "awRise",    "cmd": "~/.local/bin/awdesk terminal --title 'awRise Wakes' --cmd 'awrise list'", "match": ""},
         {"key": "F9",  "icon": "\uf126", "color": "#FB923C", "label": "awGit",     "cmd": "~/.local/bin/awdesk terminal --title 'awGit Status' --cmd 'awgit --help | head -n 30'", "match": ""},
@@ -1722,27 +1738,27 @@ DEFAULT_PAGES: Dict[str, List[Dict[str, str]]] = {
     ],
     "spirits": [
         {"key": "F1",  "icon": "\uf005", "color": "#38BDF8", "label": "Aither",    "cmd": "~/.local/bin/awnix-mission-control", "match": "command center"},
-        {"key": "F2",  "icon": "\uf57d", "color": "#38BDF8", "label": "Atlas",     "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os'", "match": ""},
-        {"key": "F3",  "icon": "\uf121", "color": "#F59E0B", "label": "Demiurge",  "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os'", "match": ""},
-        {"key": "F4",  "icon": "\uf02d", "color": "#A78BFA", "label": "Lyra",      "cmd": "~/.local/bin/awnix-open-app 'https://lyra.aitherium.com/lyra?embed=1&host=os'", "match": ""},
-        {"key": "F5",  "icon": "\uf53f", "color": "#FB7185", "label": "Iris",      "cmd": "~/.local/bin/awnix-media-director", "match": ""},
-        {"key": "F6",  "icon": "\uf058", "color": "#4ADE80", "label": "Vera",      "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/vera?embed=1&host=os'", "match": ""},
-        {"key": "F7",  "icon": "\uf518", "color": "#FB923C", "label": "Saga",      "cmd": "~/.local/bin/awnix-open-app 'https://saga.aitherium.com/?view=creative&embed=1&host=os'", "match": ""},
-        {"key": "F8",  "icon": "\uf1ea", "color": "#F87171", "label": "Hera",      "cmd": "~/.local/bin/awnix-open-app 'https://app.aitherium.com/workspace/agents/hera?embed=1&host=os'", "match": ""},
+        {"key": "F2",  "icon": "\uf57d", "color": "#60A5FA", "label": "Atlas",     "cmd": _agy_open_cmd("atlas", "https://aitherium.com/atlas", "aither-atlas"), "match": ""},
+        {"key": "F3",  "icon": "\uf121", "color": "#38BDF8", "label": "Demiurge",  "cmd": _agy_open_cmd("demiurge", "https://aitherium.com/demiurge", "aither-demiurge"), "match": ""},
+        {"key": "F4",  "icon": "\uf02d", "color": "#38BDF8", "label": "Lyra",      "cmd": _agy_open_cmd("lyra", "https://aitherium.com/lyra", "aither-lyra"), "match": ""},
+        {"key": "F5",  "icon": "\uf53f", "color": "#FB7185", "label": "Eusyra",    "cmd": _agy_open_cmd("iris", "https://eusyra.com", "aither-eusyra"), "match": ""},
+        {"key": "F6",  "icon": "\uf058", "color": "#34D399", "label": "Vera",      "cmd": _agy_open_cmd("vera", "https://aitherium.com/vera", "aither-vera"), "match": ""},
+        {"key": "F7",  "icon": "\uf518", "color": "#F5A642", "label": "Saga",      "cmd": _agy_open_cmd("saga", "https://aitherium.com/saga", "aither-saga"), "match": ""},
+        {"key": "F8",  "icon": "\uf1ea", "color": "#F5A642", "label": "Hera",      "cmd": _agy_open_cmd("hera", "https://aitherium.com/hera", "aither-hera"), "match": ""},
         {"key": "F9",  "icon": "\uf0f3", "color": "#FACC15", "label": "Decisions", "cmd": "~/.local/bin/awnix-open-app http://127.0.0.1:9446/decisions", "match": ""},
         {"key": "F10", "icon": "\uf2d2", "color": "#94A3B8", "label": "Shell",     "cmd": "~/.local/bin/awnix-shell-mode toggle", "match": ""},
     ],
     "crew": [
-        {"key": "F1",  "icon": "\uf3ed", "color": "#38BDF8", "label": "Athena",     "cmd": "~/.local/bin/awdesk terminal --agent athena", "match": ""},
-        {"key": "F2",  "icon": "\uf0e7", "color": "#FACC15", "label": "Apollo",     "cmd": "~/.local/bin/awdesk terminal --agent apollo", "match": ""},
-        {"key": "F3",  "icon": "\uf188", "color": "#FB7185", "label": "Chaos",      "cmd": "~/.local/bin/awdesk terminal --agent chaos", "match": ""},
-        {"key": "F4",  "icon": "\uf06d", "color": "#FB923C", "label": "Prometheus", "cmd": "~/.local/bin/awdesk terminal --agent prometheus", "match": ""},
-        {"key": "F5",  "icon": "\uf085", "color": "#38BDF8", "label": "Genesis",    "cmd": "~/.local/bin/awdesk terminal --agent genesis", "match": ""},
-        {"key": "F6",  "icon": "\uf303", "color": "#C084FC", "label": "Scribe",     "cmd": "~/.local/bin/awdesk terminal --agent scribe", "match": ""},
-        {"key": "F7",  "icon": "\uf233", "color": "#4ADE80", "label": "Terra",      "cmd": "~/.local/bin/awdesk terminal --agent terra", "match": ""},
-        {"key": "F8",  "icon": "\uf06d", "color": "#F87171", "label": "Ignis",      "cmd": "~/.local/bin/awdesk terminal --agent ignis", "match": ""},
-        {"key": "F9",  "icon": "\uf126", "color": "#60A5FA", "label": "Hydra",      "cmd": "~/.local/bin/awdesk terminal --agent hydra", "match": ""},
-        {"key": "F10", "icon": "\uf72e", "color": "#34D399", "label": "Aeros",      "cmd": "~/.local/bin/awdesk terminal --agent aeros", "match": ""},
+        {"key": "F1",  "icon": "\uf3ed", "color": "#34D399", "label": "Athena",     "cmd": _agy_open_cmd("athena", "https://aitherium.com/microsec", "aither-athena"), "match": ""},
+        {"key": "F2",  "icon": "\uf06d", "color": "#FB7185", "label": "Prometheus", "cmd": _agy_open_cmd("prometheus", "https://aitherium.com/prometheus", "aither-prometheus"), "match": ""},
+        {"key": "F3",  "icon": "\uf126", "color": "#10B981", "label": "Hydra",      "cmd": _agy_open_cmd("hydra", "https://aitherium.com/hydra", "aither-hydra"), "match": ""},
+        {"key": "F4",  "icon": "\uf24e", "color": "#818CF8", "label": "Themis",     "cmd": _agy_open_cmd("themis", "https://aitherium.com/themis", "aither-themis"), "match": ""},
+        {"key": "F5",  "icon": "\uf51e", "color": "#34D399", "label": "Plutus",     "cmd": _agy_open_cmd("plutus", "https://aitherium.com/plutus", "aither-plutus"), "match": ""},
+        {"key": "F6",  "icon": "\uf201", "color": "#FACC15", "label": "Prospero",   "cmd": _agy_open_cmd("prospero", "https://aitherium.com/prospero", "aither-prospero"), "match": ""},
+        {"key": "F7",  "icon": "\uf005", "color": "#F5A642", "label": "AGY",        "cmd": _agy_open_cmd("aither", "https://aitherium.com/agy", "aither-agy"), "match": ""},
+        {"key": "F8",  "icon": "\uf0c0", "color": "#38BDF8", "label": "Agents",     "cmd": _agy_open_cmd("agents", "https://aitherium.com/agents", "aither-agy"), "match": ""},
+        {"key": "F9",  "icon": "\uf53f", "color": "#FB7185", "label": "Eusyra",     "cmd": _agy_open_cmd("iris", "https://eusyra.com", "aither-eusyra"), "match": ""},
+        {"key": "F10", "icon": "\uf544", "color": "#38BDF8", "label": "awsh",       "cmd": "~/.local/bin/awdesk terminal --awsh", "match": "aithershell"},
     ],
 }
 
@@ -2678,16 +2694,21 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
         "https://mail.aitherium.com/": "https://app.aitherium.com/workspace/one?tab=mail&embed=1&host=os",
         "https://app.aitherium.com/mail": "https://app.aitherium.com/workspace/one?tab=mail&embed=1&host=os",
         "https://relay.aitherium.com/?embed=1": "https://relay.aitherium.com/?embed=1&host=os",
-        "http://127.0.0.1:8200/": "https://app.aitherium.com/studio?mode=media&embed=1&host=os",
+        "http://127.0.0.1:8200/": "https://eusyra.com",
         "https://pulse.aitherium.com/": "https://pulse.aitherium.com/?embed=1&host=os",
-        "https://demiurge.aitherium.com/demiurge?embed=1": "https://app.aitherium.com/workspace/agents/demiurge?embed=1&host=os",
-        "https://atlas.aitherium.com/atlas?embed=1": "https://app.aitherium.com/workspace/agents/atlas?embed=1&host=os",
-        "https://lyra.aitherium.com/lyra?embed=1": "https://lyra.aitherium.com/lyra?embed=1&host=os",
-        "https://vera.aitherium.com/vera?embed=1": "https://app.aitherium.com/workspace/agents/vera?embed=1&host=os",
-        "https://saga.aitherium.com/?view=creative&embed=1": "https://saga.aitherium.com/?view=creative&embed=1&host=os",
-        "https://hera.aitherium.com/hera?embed=1": "https://app.aitherium.com/workspace/agents/hera?embed=1&host=os",
+        "https://demiurge.aitherium.com/demiurge?embed=1": "https://aitherium.com/demiurge",
+        "https://atlas.aitherium.com/atlas?embed=1": "https://aitherium.com/atlas",
+        "https://vera.aitherium.com/vera?embed=1": "https://aitherium.com/vera",
+        "https://saga.aitherium.com/?view=creative&embed=1": "https://aitherium.com/saga",
+        "https://hera.aitherium.com/hera?embed=1": "https://aitherium.com/hera",
         "https://app.aitherium.com/skills?embed=1": "https://app.aitherium.com/skills?embed=1&host=os",
     }
+    if _awnix_agy_roster is not None and cmd:
+        migrated_cmd, did_migrate = _awnix_agy_roster.migrate_legacy_agent_command(cmd)
+        if did_migrate:
+            slot["cmd"] = migrated_cmd
+            slot["match"] = ""
+            return True
     if lbl == "AitherRelay" or "relay.aitherium.com" in cmd:
         slot["label"] = "Copilot"
         slot["icon"] = "\uf086"
@@ -2697,13 +2718,15 @@ def _normalize_slot_cmd(slot: Dict[str, str]) -> bool:
     if cmd.startswith("chromium-browser --app="):
         url = cmd.split("--app=", 1)[1].strip().strip("'\"")
         url = url_rewrites.get(url, url)
-        if "aitherium.com" in url and "host=os" not in url:
+        if _awnix_agy_roster is not None:
+            url = _awnix_agy_roster.rewrite_legacy_agent_url(url)
+        if "app.aitherium.com" in url and "host=os" not in url:
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}embed=1&host=os" if "embed=1" not in url else f"{url}&host=os"
         slot["cmd"] = f"~/.local/bin/awnix-open-app '{url}'"
         slot["match"] = ""
-        if lbl == "MediaForge" and "studio?mode=media" in url:
-            slot["label"] = "Studio"
+        if lbl == "MediaForge" and ("eusyra.com" in url or "studio?mode=media" in url):
+            slot["label"] = "Eusyra"
         changed = True
     elif lbl == "AGY" and cmd == "chromium-browser" and slot.get("key") == "F2":
         slot["label"] = "awsh"
@@ -2883,7 +2906,7 @@ def sanitize_slot_for_tenant(
         slot["cmd"] = "/usr/bin/awdesk"
         slot["match"] = "Desk"
         return True
-    if lbl == "saga" or "saga.aitherium.com" in cmd:
+    if lbl == "saga" or "saga.aitherium.com" in cmd or "aitherium.com/saga" in cmd:
         url = (_resolve_tenant_portal_url(home=home) if portal_url is None else portal_url).strip()
         if url:
             slot["label"] = "Portal"

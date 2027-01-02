@@ -1766,6 +1766,19 @@ def build_palette_css(pal: Optional[Dict[str, str]] = None, *, reduce_motion: bo
         font-weight: 700;
         letter-spacing: 0.5px;
     }}
+    .row-badge-agy {{
+        background-color: rgba(56, 189, 248, 0.12);
+        color: #7DD3FC;
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        border-radius: 6px;
+        padding: 2px 6px;
+        min-width: 50px;
+        font-family: "JetBrains Mono", monospace;
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
+    }}
+    row.palette-row:selected .row-badge-agy,
     row.palette-row:selected .row-badge-rolodex,
     row.palette-row:selected .row-badge {{
         background-color: {ar22};
@@ -2841,6 +2854,34 @@ def _context_envelope_mod() -> Any:
         return None
 
 
+def _agy_roster_mod() -> Any:
+    try:
+        for cand in (Path(__file__).resolve().parent, Path.home() / ".local" / "bin"):
+            cs = str(cand)
+            if cand.is_dir() and cs not in sys.path:
+                sys.path.insert(0, cs)
+        import awnix_agy_roster as _ar  # type: ignore[import-not-found]
+        return _ar
+    except Exception:
+        return None
+
+
+def load_agy_agent_items(
+    *,
+    include_hub: bool = True,
+    customer_tenant: Optional[bool] = None,
+) -> List[Dict[str, str]]:
+    """Load the first-class 'AGY Agents' catalog items (14 workbenches + AGY Workforce Hub)."""
+    ar = _agy_roster_mod()
+    if ar is None:
+        return []
+    is_cust = is_customer_tenant() if customer_tenant is None else bool(customer_tenant)
+    try:
+        return list(ar.build_palette_agy_items(include_hub=include_hub, customer_tenant=is_cust))
+    except Exception:
+        return []
+
+
 def _model_router_mod() -> Any:
     try:
         sib = str(Path(__file__).resolve().parent)
@@ -2960,6 +3001,9 @@ def build_catalog(
             "cmd": rolodex_cmd_for_item(r),
         })
     _cust = is_customer_tenant()
+    agy_items = load_agy_agent_items(include_hub=True, customer_tenant=_cust)
+    for ag in agy_items:
+        items.append(ag)
     for q in QUICK_CONTROLS:
         if _cust and is_internal_game_item(q):
             continue
@@ -2973,6 +3017,8 @@ def build_catalog(
         items.append(ext_it)
     for a in load_desktop_apps(app_dirs):
         if _cust and is_internal_game_item(a):
+            continue
+        if agy_items and str(a.get("id") or "").startswith("app:awnix-agy-"):
             continue
         items.append({**a, "badge": "APP"})
     for b in load_bindings_items(bindings_path):
@@ -3030,7 +3076,7 @@ def search_grouped(
         else _habit_scores_map()
     )
     buckets: Dict[str, List[Tuple[int, float, int, Dict[str, str]]]] = {}
-    order = ("Cluster Ops", "Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
+    order = ("Cluster Ops", "AGY Agents", "Rolodex", "Quick Controls", "Extensions", "Apps", "Keybindings", "Capture", "Themes", "System")
     for idx, item in enumerate(catalog):
         hs = max(
             h_scores.get(str(item.get("id") or "").lower(), 0.0),
@@ -3043,6 +3089,11 @@ def search_grouped(
             item.get("keywords", ""),
             recent_score=hs if term else 0.0,
         )
+        if term and item.get("group") == "AGY Agents":
+            q_low = term.strip().lower()
+            raw_aliases = str(item.get("aliases") or "").split("|")
+            if q_low and (q_low == str(item.get("agy_id") or "").lower() or q_low in raw_aliases):
+                score = max(score, 10050)
         if score <= 0:
             continue
         grp = item.get("group") or "Actions"
@@ -4914,7 +4965,12 @@ def _run_gtk(
 
                 badge_txt = item.get("badge") or ("APP" if item.get("kind") == "app" else "CMD")
                 badge_lbl = Gtk.Label(label=badge_txt, xalign=0.5)
-                badge_lbl.add_css_class("row-badge-rolodex" if item.get("kind") == "rolodex" else "row-badge")
+                if item.get("group") == "AGY Agents":
+                    badge_lbl.add_css_class("row-badge-agy")
+                elif item.get("kind") == "rolodex":
+                    badge_lbl.add_css_class("row-badge-rolodex")
+                else:
+                    badge_lbl.add_css_class("row-badge")
                 badge_lbl.set_valign(Gtk.Align.CENTER)
                 hbox.append(badge_lbl)
 
@@ -7740,6 +7796,17 @@ def self_test() -> int:
         assert any(h["title"] == "alpha_notes.md" for h in fhits)
         assert not any("alpha_ignored" in h["title"] for h in fhits)
 
+    # 15. Canonical 14 AGY Agents + AGY Workforce Hub group
+    agy_cat = build_catalog(app_dirs=[], include_bundled_extensions=False)
+    agy_entries = [it for it in agy_cat if it.get("group") == "AGY Agents"]
+    assert len(agy_entries) == 15, f"expected 14 AGY workbenches + hub, got {len(agy_entries)}"
+    assert any(it.get("url") == "https://aitherium.com/agents" for it in agy_entries)
+    assert any(it.get("agy_id") == "iris" and it.get("url") == "https://eusyra.com" for it in agy_entries)
+    _, _, iris_g = search_grouped("umbra", agy_cat, recent_scores={})
+    assert any(it.get("agy_id") == "iris" and it.get("url") == "https://eusyra.com" for g in iris_g for it in g["items"])
+    _, _, chaos_g = search_grouped("chaos", agy_cat, recent_scores={})
+    assert any(it.get("agy_id") == "athena" and it.get("url") == "https://aitherium.com/microsec" for g in chaos_g for it in g["items"])
+
     print("awnix-palette self-test: PASS")
     return 0
 
@@ -7770,9 +7837,14 @@ def headless_search(
             item.get("keywords", ""),
             recent_score=hs if term else 0.0,
         )
+        if term and item.get("group") == "AGY Agents":
+            q_low = term.strip().lower()
+            raw_aliases = str(item.get("aliases") or "").split("|")
+            if q_low and (q_low == str(item.get("agy_id") or "").lower() or q_low in raw_aliases):
+                score = max(score, 10050)
         if score <= 0:
             continue
-        is_core = 0 if item.get("group") == "Quick Controls" else 1
+        is_core = 0 if item.get("group") in ("AGY Agents", "Quick Controls") else 1
         scored.append((-score, is_core, item))
     scored.sort(key=lambda row: (row[0], row[1], row[2]["title"].lower()))
     return [row[2] for row in scored]
@@ -7885,8 +7957,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"{q['title']}\t{q['cmd']}")
         return 0
     if args.search is not None:
-        for item in headless_search(args.search):
-            print(f"{item['title']}\t{item['subtitle']}\t{item['cmd']}")
+        try:
+            for item in headless_search(args.search):
+                print(f"{item['title']}\t{item['subtitle']}\t{item['cmd']}")
+        except BrokenPipeError:
+            pass
         return 0
     mode = (
         "rolodex"
