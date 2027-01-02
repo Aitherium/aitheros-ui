@@ -120,3 +120,45 @@ jobs:
 
       - name: Build renderer
         run: npm run build
+
+  m3-wasm-verify:
+    name: M3 WASM & Workflow Signing Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Run W001/W002 workflow gate and self-test
+        run: |
+          node apps/desk/scripts/check-workflows.cjs --self-test
+          node apps/desk/scripts/check-workflows.cjs
+
+      - name: Verify WASM binaries magic header & onboarding-state v1 schema
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const schema = JSON.parse(fs.readFileSync("packages/shell-contract/onboarding-state.v1.schema.json", "utf8"));
+            if (schema.properties.schema_version.const !== 1) throw new Error("bad onboarding schema version");
+            function walk(dir) {
+              for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (ent.name === "node_modules" || ent.name === ".git") continue;
+                const full = path.join(dir, ent.name);
+                if (ent.isDirectory()) walk(full);
+                else if (ent.name.endsWith(".wasm")) {
+                  const hdr = fs.readFileSync(full).subarray(0, 4);
+                  if (!hdr.equals(Buffer.from([0x00, 0x61, 0x73, 0x6d]))) {
+                    throw new Error("Invalid WASM magic header: " + full);
+                  }
+                }
+              }
+            }
+            walk(".");
+            console.log("m3-wasm-verify: OK");
+          '
+

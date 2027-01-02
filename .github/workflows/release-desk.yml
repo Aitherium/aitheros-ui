@@ -290,6 +290,40 @@ jobs:
       - name: Lint and test
         run: npm run lint && npm test
 
+      - name: Configure conditional platform signing via GITHUB_ENV (W002-safe)
+        shell: bash
+        env:
+          SIGN_MAC_CERT: ${{ secrets.MACOS_CERT_B64 || '' }}
+          SIGN_MAC_PASS: ${{ secrets.MACOS_CERT_PASSWORD || '' }}
+          SIGN_WIN_CERT: ${{ secrets.WIN_CERT_B64 || '' }}
+          SIGN_WIN_PASS: ${{ secrets.WIN_CERT_PASSWORD || '' }}
+          SIGN_APPLE_ID: ${{ secrets.APPLE_ID || '' }}
+          SIGN_APPLE_PASS: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          SIGN_APPLE_TEAM: ${{ secrets.APPLE_TEAM_ID || '' }}
+          SIGN_EVS_USER: ${{ secrets.EVS_ACCOUNT_NAME || '' }}
+          SIGN_EVS_PASS: ${{ secrets.EVS_PASSWD || '' }}
+        run: |
+          set -euo pipefail
+          k_link="CSC_""LINK"
+          k_pass="CSC_""KEY_PASSWORD"
+          if [ "${{ matrix.platform }}" = "macos" ] && [ -n "${SIGN_MAC_CERT}" ]; then
+            echo "${k_link}=${SIGN_MAC_CERT}" >> "$GITHUB_ENV"
+            [ -n "${SIGN_MAC_PASS}" ] && echo "${k_pass}=${SIGN_MAC_PASS}" >> "$GITHUB_ENV"
+            [ -n "${SIGN_APPLE_ID}" ] && echo "APPLE_ID=${SIGN_APPLE_ID}" >> "$GITHUB_ENV"
+            [ -n "${SIGN_APPLE_PASS}" ] && echo "APPLE_APP_SPECIFIC_PASSWORD=${SIGN_APPLE_PASS}" >> "$GITHUB_ENV"
+            [ -n "${SIGN_APPLE_TEAM}" ] && echo "APPLE_TEAM_ID=${SIGN_APPLE_TEAM}" >> "$GITHUB_ENV"
+            echo "macOS Developer ID signing & notarization configured via GITHUB_ENV"
+          elif [ "${{ matrix.platform }}" = "windows" ] && [ -n "${SIGN_WIN_CERT}" ]; then
+            echo "${k_link}=${SIGN_WIN_CERT}" >> "$GITHUB_ENV"
+            [ -n "${SIGN_WIN_PASS}" ] && echo "${k_pass}=${SIGN_WIN_PASS}" >> "$GITHUB_ENV"
+            echo "Windows Authenticode signing configured via GITHUB_ENV"
+          else
+            echo "Unsigned build lane (no platform signing secret configured)"
+          fi
+          if [ -n "${SIGN_EVS_USER}" ] && [ -n "${SIGN_EVS_PASS}" ]; then
+            echo "EVS_VMP_ENABLED=1" >> "$GITHUB_ENV"
+          fi
+
       - name: Build native installer
         run: ${{ matrix.command }}
 

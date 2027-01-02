@@ -75,19 +75,86 @@ class WizardError extends Error {
   }
 }
 
-/** adk's AuthStore shape (awdk/adk/auth.py): version 1, profiles.portal, active_profile. */
+/** adk's AuthStore shape (v1/v2 non-clobbering): preserves sibling profiles & entitlements. */
 function mergeAuthStore(existingText, tokenBody, endpoint) {
   let store;
   try { store = JSON.parse(existingText || ""); } catch { store = null; }
-  if (!store || typeof store !== "object" || store.version !== 1) store = { version: 1, profiles: {} };
+  if (!store || typeof store !== "object" || Array.isArray(store) || (store.version !== 1 && store.version !== 2)) {
+    store = { version: 1, profiles: {} };
+  }
   store.profiles = store.profiles && typeof store.profiles === "object" ? store.profiles : {};
   const user = tokenBody.user || {};
   store.profiles.portal = {
+    ...(store.profiles.portal && typeof store.profiles.portal === "object" ? store.profiles.portal : {}),
     endpoint, genesis_url: user.genesis_url || "", token_type: tokenBody.token_type || "bearer",
     access_token: tokenBody.access_token, expires_at: tokenBody.expires_at || "", user,
   };
   store.active_profile = "portal";
   return `${JSON.stringify(store, null, 2)}\n`;
+}
+
+const ONBOARDING_STATE_FILE = path.join(os.homedir(), ".aither", "onboarding-state.v1.json");
+const FORBIDDEN_ONBOARDING_KEYS = new Set(["access_token", "refresh_token", "device_code", "password", "secret"]);
+
+function sanitizeOnboardingState(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new WizardError("onboarding state must be a JSON object", "bad_onboarding_state");
+  }
+  const checkForbidden = (obj) => {
+    if (!obj || typeof obj !== "object") return;
+    for (const [k, v] of Object.entries(obj)) {
+      if (FORBIDDEN_ONBOARDING_KEYS.has(k)) {
+        throw new WizardError(`forbidden secret key in onboarding state: ${k}`, "secret_in_onboarding_state");
+      }
+      if (v && typeof v === "object") checkForbidden(v);
+    }
+  };
+  checkForbidden(raw);
+  const tier = OS_TIERS.includes(raw.tier) ? raw.tier : "homeos";
+  const mode = ["local_only", "hybrid", "cloud"].includes(raw.mode) ? raw.mode : "local_only";
+  const surface = ["linux", "desktop", "android", "web"].includes(raw.surface) ? raw.surface : "desktop";
+  const defaultStage = { status: "pending", updated_at: null };
+  const stagesIn = raw.stages && typeof raw.stages === "object" ? raw.stages : {};
+  return {
+    schema_version: 1,
+    surface,
+    tier,
+    mode,
+    stages: {
+      welcome: stagesIn.welcome || defaultStage,
+      tier_choice: stagesIn.tier_choice || defaultStage,
+      network_or_local: stagesIn.network_or_local || defaultStage,
+      pairing: stagesIn.pairing || defaultStage,
+      model_or_voice: stagesIn.model_or_voice || defaultStage,
+      ready: stagesIn.ready || defaultStage,
+    },
+    pairing: raw.pairing && typeof raw.pairing === "object" ? raw.pairing : { method: "none", paired_device_ids: [] },
+    resume_token_id: typeof raw.resume_token_id === "string" ? raw.resume_token_id.slice(0, 64) : "",
+    completed_at: raw.completed_at || null,
+    skipped: Boolean(raw.skipped),
+  };
+}
+
+function readOnboardingState({ file = ONBOARDING_STATE_FILE, fsImpl = fs } = {}) {
+  try {
+    const parsed = JSON.parse(fsImpl.readFileSync(file, "utf8"));
+    return sanitizeOnboardingState(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function writeOnboardingState(state, { file = ONBOARDING_STATE_FILE, fsImpl = fs } = {}) {
+  const clean = sanitizeOnboardingState(state);
+  fsImpl.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fsImpl.writeFileSync(tmp, `${JSON.stringify(clean, null, 2)}\n`, { mode: 0o600 });
+  if (typeof fsImpl.renameSync === "function") {
+    fsImpl.renameSync(tmp, file);
+  } else {
+    fsImpl.writeFileSync(file, `${JSON.stringify(clean, null, 2)}\n`, { mode: 0o600 });
+  }
+  return clean;
 }
 
 const AUTH_PROFILE_ORDER = Object.freeze(["portal", "cloud", "local"]);
@@ -559,4 +626,5 @@ module.exports = {
   AUTH_PROFILE_ORDER, maintenanceLock, MAINT_LOCK, BRAIN_PRESETS, COMPANION_IDS, OS_TIERS,
   CREATE_ACCOUNT_URL, DEFAULT_JOIN_SERVER_URL, JOIN_CODE_RE, validateJoinServerUrl,
   AWNIX_INSTALL_COMMAND, AWNIX_ALT_INSTALL_COMMAND,
+  ONBOARDING_STATE_FILE, sanitizeOnboardingState, readOnboardingState, writeOnboardingState,
 };
