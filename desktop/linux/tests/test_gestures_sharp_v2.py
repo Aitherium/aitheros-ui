@@ -1,6 +1,7 @@
-"""Tests for P0 UX Track 3 (#574): sharp gesture physics, 3F Up Mission Overview default +
-schema v2 migration, 3F Down clean special:minimized when mmo_hotbar is disabled, instant
-Overview dismiss (dist >= 16), and unified 4F Stage-aware app switching.
+"""Tests for sharp gesture physics, 3F Up cursor-targeted fullscreen default + schema v3
+migration, Overview 1-click fullscreen button, 3F Down clean special:minimized when
+mmo_hotbar is disabled, instant Overview dismiss (dist >= 16), and unified 4F Stage-aware
+app switching.
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ def test_sharp_v2_constants_thresholds_axis_lock_and_cooldowns():
     src = GESTURES_PATH.read_text(encoding="utf-8")
 
     # Sharp physics constants
-    assert g.GESTURES_CFG_SCHEMA == 2
+    assert g.GESTURES_CFG_SCHEMA == 3
     assert g.SWIPE_NATIVE_SETTLE_S == pytest.approx(0.035)
     assert g.SWIPE_FALLBACK_MIN_DIST == pytest.approx(52.0)
     assert g.SWIPE_DOWN_COMMIT_DIST == pytest.approx(38.0)
@@ -47,8 +48,8 @@ def test_sharp_v2_constants_thresholds_axis_lock_and_cooldowns():
     assert g.PINCH_COOLDOWN_S == pytest.approx(0.18)
 
     # DEFAULT_CONFIG alignment
-    assert g.DEFAULT_CONFIG["schema"] == 2
-    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "overview"
+    assert g.DEFAULT_CONFIG["schema"] == 3
+    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "maximize"
     assert g.DEFAULT_CONFIG["swipe_min_dist"] == pytest.approx(26.0)
     assert g.DEFAULT_CONFIG["swipe_3f_fallback_min_dist"] == pytest.approx(52.0)
     assert g.DEFAULT_CONFIG["swipe_3f_down_commit_dist"] == pytest.approx(38.0)
@@ -72,62 +73,80 @@ def test_sharp_v2_constants_thresholds_axis_lock_and_cooldowns():
     assert g.should_commit_swipe_down(55.0, 16.0, 8.0, cancelled=True) is False
 
 
-def test_gestures_config_schema_v2_migration_one_time_and_preserves_opt_ins(
+def test_gestures_config_schema_v3_migration_one_time_and_preserves_opt_ins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    g = _load_gestures("awnix_gestures_sharp_v2_mig")
+    g = _load_gestures("awnix_gestures_sharp_v3_mig")
 
-    # 1. Missing gestures.json returns schema=2 + swipe_3f_up='overview' without creating file
+    # 1. Missing gestures.json returns schema=3 + swipe_3f_up='maximize' without creating file
     missing = tmp_path / "missing" / "gestures.json"
     monkeypatch.setattr(g, "GESTURES_CFG_FILE", missing)
     cfg0 = g.load_config()
-    assert cfg0["schema"] == 2 and cfg0["swipe_3f_up"] == "overview"
+    assert cfg0["schema"] == 3 and cfg0["swipe_3f_up"] == "maximize"
     assert not missing.exists()
 
-    # 2. Legacy file with old default 'fullscreen-isolate' (no schema) migrates once to 'overview' + schema=2
+    # 2. Legacy file with old v1 default 'fullscreen-isolate' (no schema) migrates once to 'maximize' + schema=3
     p_legacy = tmp_path / "legacy_gestures.json"
     p_legacy.write_text(json.dumps({"swipe_3f_up": "fullscreen-isolate", "osd_enabled": False}), encoding="utf-8")
     monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_legacy)
     cfg1 = g.load_config()
-    assert cfg1["schema"] == 2
-    assert cfg1["swipe_3f_up"] == "overview"
+    assert cfg1["schema"] == 3
+    assert cfg1["swipe_3f_up"] == "maximize"
     assert cfg1["osd_enabled"] is False
     persisted1 = json.loads(p_legacy.read_text(encoding="utf-8"))
-    assert persisted1["schema"] == 2 and persisted1["swipe_3f_up"] == "overview" and persisted1["osd_enabled"] is False
+    assert persisted1["schema"] == 3 and persisted1["swipe_3f_up"] == "maximize" and persisted1["osd_enabled"] is False
 
-    # 3. Legacy schema=1 with unset swipe_3f_up migrates to 'overview' while preserving custom keys
-    p_unset = tmp_path / "unset_gestures.json"
-    p_unset.write_text(json.dumps({"schema": 1, "swipe_min_dist": 29.0}), encoding="utf-8")
-    monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_unset)
+    # 3. Previous schema=2 default 'overview' migrates once to 'maximize' + schema=3 while preserving custom keys
+    p_v2 = tmp_path / "v2_gestures.json"
+    p_v2.write_text(json.dumps({"schema": 2, "swipe_3f_up": "overview", "swipe_min_dist": 29.0}), encoding="utf-8")
+    monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_v2)
     cfg2 = g.load_config()
-    assert cfg2["schema"] == 2 and cfg2["swipe_3f_up"] == "overview" and cfg2["swipe_min_dist"] == pytest.approx(29.0)
+    assert cfg2["schema"] == 3 and cfg2["swipe_3f_up"] == "maximize" and cfg2["swipe_min_dist"] == pytest.approx(29.0)
+    assert json.loads(p_v2.read_text(encoding="utf-8"))["swipe_3f_up"] == "maximize"
 
-    # 4. Legacy schema=1 with explicit non-default 'maximize' preserves 'maximize' and bumps schema=2
-    p_max = tmp_path / "max_gestures.json"
-    p_max.write_text(json.dumps({"schema": 1, "swipe_3f_up": "maximize"}), encoding="utf-8")
-    monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_max)
+    # 4. Schema=2 explicit opt-in to 'fullscreen-isolate' is preserved and bumped to schema=3
+    p_v2_iso = tmp_path / "v2_iso_gestures.json"
+    p_v2_iso.write_text(json.dumps({"schema": 2, "swipe_3f_up": "fullscreen-isolate"}), encoding="utf-8")
+    monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_v2_iso)
     cfg3 = g.load_config()
-    assert cfg3["schema"] == 2 and cfg3["swipe_3f_up"] == "maximize"
-    assert json.loads(p_max.read_text(encoding="utf-8"))["swipe_3f_up"] == "maximize"
+    assert cfg3["schema"] == 3 and cfg3["swipe_3f_up"] == "fullscreen-isolate"
+    assert json.loads(p_v2_iso.read_text(encoding="utf-8"))["swipe_3f_up"] == "fullscreen-isolate"
 
-    # 5. Schema >= 2 explicit user opt-in back to 'fullscreen-isolate' is NEVER overwritten
+    # 5. Schema >= 3 explicit user opt-in back to 'overview' is NEVER overwritten
     p_optin = tmp_path / "optin_gestures.json"
-    p_optin.write_text(json.dumps({"schema": 2, "swipe_3f_up": "fullscreen-isolate"}), encoding="utf-8")
+    p_optin.write_text(json.dumps({"schema": 3, "swipe_3f_up": "overview"}), encoding="utf-8")
     monkeypatch.setattr(g, "GESTURES_CFG_FILE", p_optin)
     cfg4 = g.load_config()
-    assert cfg4["schema"] == 2 and cfg4["swipe_3f_up"] == "fullscreen-isolate"
-    assert json.loads(p_optin.read_text(encoding="utf-8"))["swipe_3f_up"] == "fullscreen-isolate"
+    assert cfg4["schema"] == 3 and cfg4["swipe_3f_up"] == "overview"
+    assert json.loads(p_optin.read_text(encoding="utf-8"))["swipe_3f_up"] == "overview"
 
 
-def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
+def test_3f_up_defaults_to_cursor_fullscreen_with_toggle_smart_context_and_opt_ins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    g = _load_gestures("awnix_gestures_sharp_v2_3f_up")
-    active_win = {
+    g = _load_gestures("awnix_gestures_sharp_v3_3f_up")
+    focused_left = {
         "address": "0xapp1",
         "class": "antigravity",
         "title": "Workspace",
         "workspace": {"id": 2, "name": "2"},
+        "at": [16, 42],
+        "size": [900, 1000],
+        "focusHistoryID": 0,
+        "mapped": True,
+        "floating": False,
+        "pinned": False,
+        "fullscreen": 0,
+        "fullscreenClient": 0,
+    }
+    hovered_right = {
+        "address": "0xhover2",
+        "class": "aitherbrowser",
+        "title": "AitherBrowser",
+        "workspace": {"id": 2, "name": "2"},
+        "at": [940, 42],
+        "size": [940, 1000],
+        "focusHistoryID": 1,
         "mapped": True,
         "floating": False,
         "pinned": False,
@@ -135,6 +154,7 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
         "fullscreenClient": 0,
     }
     dispatches: list[tuple[str, str]] = []
+    batches: list[list[str]] = []
     scrubber_calls: list[tuple[dict[str, Any], bool]] = []
     stage_calls: list[dict[str, Any]] = []
     restore_calls: list[dict[str, Any]] = []
@@ -144,9 +164,11 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     monkeypatch.setattr(g, "DESKTOP_CFG_FILE", desk_cfg)
     monkeypatch.setattr(g, "load_config", lambda: dict(g.DEFAULT_CONFIG))
     monkeypatch.setattr(g, "_is_super_held", lambda: False)
-    monkeypatch.setattr(g, "_cursor_pos", lambda: (700, 500))
+    monkeypatch.setattr(g, "_cursor_pos", lambda: (1200, 500))  # cursor over hovered_right (NOT focused_left!)
     monkeypatch.setattr(g, "_is_cursor_on_bottom_hotbar", lambda _cy: False)
     monkeypatch.setattr(g, "_scrubber_is_visible", lambda: False)
+    monkeypatch.setattr(g, "_osd", lambda *_a, **_k: None)
+    monkeypatch.setattr(g, "_touch_layout_self", lambda: None)
     monkeypatch.setattr(
         g,
         "_scrubber_ipc",
@@ -154,28 +176,56 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     )
     monkeypatch.setattr(g, "_stage_ipc", lambda payload, **_k: (stage_calls.append(payload), {"ok": True})[1])
     monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
     monkeypatch.setattr(
         g,
         "_hypr_json",
         lambda args: (
             {"id": 2, "name": "2"}
             if args == ["activeworkspace"]
-            else dict(active_win)
+            else dict(focused_left)
             if args == ["activewindow"]
-            else [dict(active_win)]
+            else [dict(focused_left), dict(hovered_right)]
             if args == ["clients"]
             else []
         ),
     )
 
-    # 1. Default 3F Up (even a sharp 30px swipe!) opens Mission Overview instead of fullscreen-isolate
+    # 1. Default 3F Up fullscreens the EXACT app under the cursor (0xhover2), NOT keyboard-focused 0xapp1!
     g._LAST_MIN_TS = 0.0
     g.trigger_swipe(3, 0.0, -30.0)
-    assert scrubber_calls == [({"cmd": "toggle"}, True)]
+    assert len(batches) == 1
+    assert batches[0] == [
+        "dispatch focuswindow address:0xhover2",
+        "dispatch alterzorder top,address:0xhover2",
+        "dispatch fullscreenstate 1 0",
+    ]
+    assert scrubber_calls == []
     assert not any("fullscreen-isolate" in arg for _, arg in dispatches)
+
+    # 1b. Swiping 3F Up again when the hovered app is ALREADY fullscreen toggles it back out cleanly
+    batches.clear()
+    hovered_fs = {**hovered_right, "at": [0, 32], "size": [1920, 1168], "fullscreen": 1}
+    bg_floating = {**focused_left, "floating": True}
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda args: (
+            {"id": 2, "name": "2"}
+            if args == ["activeworkspace"]
+            else dict(hovered_fs)
+            if args == ["activewindow"]
+            else [dict(bg_floating), dict(hovered_fs)]
+            if args == ["clients"]
+            else []
+        ),
+    )
+    g.trigger_swipe(3, 0.0, -32.0)
+    assert batches == [["dispatch focuswindow address:0xhover2", "dispatch fullscreenstate 0 0"]]
 
     # 2. If Overview is already open -> 3F Up commits highlighted desktop
     scrubber_calls.clear()
+    batches.clear()
     monkeypatch.setattr(g, "_scrubber_is_visible", lambda: True)
     g.trigger_swipe(3, 0.0, -32.0)
     assert scrubber_calls == [({"cmd": "commit"}, False)]
@@ -184,6 +234,7 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     scrubber_calls.clear()
     dispatches.clear()
     monkeypatch.setattr(g, "_scrubber_is_visible", lambda: False)
+    monkeypatch.setattr(g, "_cursor_pos", lambda: (700, 1185))
     monkeypatch.setattr(g, "_is_cursor_on_bottom_hotbar", lambda _cy: True)
     g.trigger_swipe(3, 0.0, -40.0)
     assert any(cmd == "exec" and "awnix-mmo-hotbar" in arg and "summon 700" in arg for cmd, arg in dispatches)
@@ -191,7 +242,8 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
 
     # 4. Empty active workspace with a minimized app in special:minimized (hotbar OFF) -> restores via awnix_wm
     monkeypatch.setattr(g, "_is_cursor_on_bottom_hotbar", lambda _cy: False)
-    min_win = {**active_win, "address": "0xmin2", "workspace": {"id": -88, "name": "special:minimized"}}
+    monkeypatch.setattr(g, "_cursor_pos", lambda: (700, 500))
+    min_win = {**focused_left, "address": "0xmin2", "workspace": {"id": -88, "name": "special:minimized"}}
     monkeypatch.setattr(
         g,
         "_hypr_json",
@@ -224,7 +276,7 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     assert scrubber_calls == []
 
     # 5. Empty active workspace with a staged app in special:stage-2 -> promotes via _stage_ipc
-    staged_win = {**active_win, "address": "0xstg2", "workspace": {"id": -77, "name": "special:stage-2"}}
+    staged_win = {**focused_left, "address": "0xstg2", "workspace": {"id": -77, "name": "special:stage-2"}}
     monkeypatch.setattr(
         g,
         "_hypr_json",
@@ -243,16 +295,28 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     g.trigger_swipe(3, 0.0, -36.0)
     assert stage_calls == [{"cmd": "promote", "addr": "0xstg2"}]
 
-    # 6. Explicit opt-in swipe_3f_up='fullscreen-isolate' still dispatches fullscreen-isolate
+    # 5b. Truly empty desktop (no windows, no docked/staged, no desktop surface) -> falls back to Overview cleanly
+    monkeypatch.setattr(g, "_forward_gesture_to_desktop_surface", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        g,
+        "_hypr_json",
+        lambda args: {"id": 2, "name": "2"} if args == ["activeworkspace"] else ({} if args == ["activewindow"] else []),
+    )
+    scrubber_calls.clear()
+    g.trigger_swipe(3, 0.0, -36.0)
+    assert scrubber_calls == [({"cmd": "toggle"}, True)]
+
+    # 6. Explicit opt-in swipe_3f_up='fullscreen-isolate' targets app under cursor
+    monkeypatch.setattr(g, "_cursor_pos", lambda: (1200, 500))
     monkeypatch.setattr(
         g,
         "_hypr_json",
         lambda args: (
             {"id": 2, "name": "2"}
             if args == ["activeworkspace"]
-            else dict(active_win)
+            else dict(focused_left)
             if args == ["activewindow"]
-            else [dict(active_win)]
+            else [dict(focused_left), dict(hovered_right)]
             if args == ["clients"]
             else []
         ),
@@ -260,14 +324,67 @@ def test_3f_up_defaults_to_mission_overview_with_smart_context_and_opt_ins(
     monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "fullscreen-isolate"})
     dispatches.clear()
     g.trigger_swipe(3, 0.0, -40.0)
-    assert any(cmd == "exec" and "fullscreen-isolate 0xapp1" in arg for cmd, arg in dispatches)
+    assert any(cmd == "exec" and "fullscreen-isolate 0xhover2" in arg for cmd, arg in dispatches)
 
-    # 7. Explicit opt-in swipe_3f_up='maximize' still dispatches fullscreenstate 1 0
-    batches: list[list[str]] = []
-    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
-    monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "maximize"})
+    # 7. Explicit opt-in swipe_3f_up='overview' still opens Mission Overview
+    scrubber_calls.clear()
+    monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "overview"})
     g.trigger_swipe(3, 0.0, -40.0)
-    assert any("dispatch fullscreenstate 1 0" in b for b in batches)
+    assert scrubber_calls == [({"cmd": "toggle"}, True)]
+
+
+def test_overview_scrubber_fullscreen_button_and_batch_commands():
+    scrubber_path = LINUX_DIR / "awnix-desktop-scrubber"
+    loader = importlib.machinery.SourceFileLoader("awnix_scrubber_fs_mod", str(scrubber_path))
+    spec = importlib.util.spec_from_loader("awnix_scrubber_fs_mod", loader)
+    assert spec is not None
+    sc = importlib.util.module_from_spec(spec)
+    sys.modules["awnix_scrubber_fs_mod"] = sc
+    loader.exec_module(sc)
+
+    src = scrubber_path.read_text(encoding="utf-8")
+    assert 'b_fs = Gtk.Button(label="⤢")' in src
+    assert 'set_tooltip_text("Fullscreen app")' in src
+    assert "_fullscreen_window(item, cd)" in src
+
+    # Active window on its own desktop: no redundant move, atomic focus + raise + fullscreenstate 1 0
+    cmds_active = sc.build_fullscreen_window_cmds(
+        {"address": "0xab1", "staged": False, "minimized": False, "home_ws": 2, "workspace_name": "2"},
+        2,
+    )
+    assert cmds_active == [
+        "dispatch workspace 2",
+        "dispatch alterzorder top,address:0xab1",
+        "dispatch focuswindow address:0xab1",
+        "dispatch fullscreenstate 1 0",
+    ]
+
+    # Staged window: moves out of special:stage-2 onto Desktop 2 and fullscreens
+    cmds_staged = sc.build_fullscreen_window_cmds(
+        {"address": "0xstg1", "staged": True, "minimized": False, "home_ws": 2, "workspace_name": "special:stage-2"},
+        2,
+    )
+    assert cmds_staged == [
+        "dispatch movetoworkspacesilent 2,address:0xstg1",
+        "dispatch workspace 2",
+        "dispatch alterzorder top,address:0xstg1",
+        "dispatch focuswindow address:0xstg1",
+        "dispatch fullscreenstate 1 0",
+    ]
+
+    # Minimized / shelved window: restores to target desktop, resets alpha 1.00, and fullscreens
+    cmds_min = sc.build_fullscreen_window_cmds(
+        {"address": "0xmin1", "staged": False, "minimized": True, "home_ws": 0, "workspace_name": "special:minimized"},
+        3,
+    )
+    assert cmds_min == [
+        "dispatch movetoworkspacesilent 3,address:0xmin1",
+        "dispatch setprop address:0xmin1 alpha 1.00 lock",
+        "dispatch workspace 3",
+        "dispatch alterzorder top,address:0xmin1",
+        "dispatch focuswindow address:0xmin1",
+        "dispatch fullscreenstate 1 0",
+    ]
 
 
 def test_3f_down_minimizes_to_special_minimized_when_hotbar_disabled_and_dismisses_overview_at_16px(
