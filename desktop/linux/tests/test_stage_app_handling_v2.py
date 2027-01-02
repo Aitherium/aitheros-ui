@@ -297,6 +297,54 @@ def test_user_conf_scrubber_and_stage_ui_placement_contracts() -> None:
         'label="◧"',
         'label="◨"',
         '"cmd": "place"',
-        '"cmd": "restore-all"',
+        '"cmd": "restore-all", "ws": wid',
+        'plan_show_all_targets(',
     ):
         assert token in scrubber_src, f"Missing {token!r} in awnix-desktop-scrubber"
+
+
+def test_scrubber_show_all_targets_cross_desktop_and_shelved_never_noops() -> None:
+    """Mission Overview `⊞ Show All` must target explicit off-desktop workspaces & Shelved
+    windows when the active desktop has 0 hidden apps (never silently no-op on active ws!)."""
+    sc = _load("awnix_scrubber_show_all_mod", "awnix-desktop-scrubber")
+
+    # 1. Active desktop (D2) has 0 hidden apps; D1 has 2 staged/minimized apps -> targets ws_ids=[1] with explicit D1 label
+    cards_off = [
+        {"kind": "workspace", "id": 1, "active": False, "staged_count": 1, "minimized_count": 1, "count": 2},
+        {"kind": "workspace", "id": 2, "active": True, "staged_count": 0, "minimized_count": 0, "count": 1},
+    ]
+    p_off = sc.plan_show_all_targets(cards_off, active_ws_id=2)
+    assert p_off["count"] == 2
+    assert p_off["ws_ids"] == [1]
+    assert p_off["include_shelved"] is False
+    assert "D1" in p_off["label"] and "(2)" in p_off["label"]
+
+    # 2. Active desktop (D2) HAS hidden apps -> targets active desktop [2] cleanly
+    cards_cur = [
+        {"kind": "workspace", "id": 1, "active": False, "staged_count": 2, "minimized_count": 0, "count": 2},
+        {"kind": "workspace", "id": 2, "active": True, "staged_count": 1, "minimized_count": 1, "count": 3},
+    ]
+    p_cur = sc.plan_show_all_targets(cards_cur, active_ws_id=2)
+    assert p_cur["count"] == 2
+    assert p_cur["ws_ids"] == [2]
+    assert p_cur["include_shelved"] is False
+    assert p_cur["label"] == "⊞ Show All (2)"
+
+    # 3. Multiple off-desktop workspaces + Shelved card -> targets ALL of them + include_shelved=True
+    cards_multi = [
+        {"kind": "workspace", "id": 1, "active": False, "staged_count": 1, "minimized_count": 0, "count": 1},
+        {"kind": "workspace", "id": 2, "active": True, "staged_count": 0, "minimized_count": 0, "count": 1},
+        {"kind": "workspace", "id": 4, "active": False, "staged_count": 0, "minimized_count": 2, "count": 2},
+        {"kind": "stage", "id": -99, "active": False, "staged_count": 1, "minimized_count": 1, "count": 1},
+    ]
+    p_multi = sc.plan_show_all_targets(cards_multi, active_ws_id=2)
+    assert p_multi["count"] == 4
+    assert p_multi["ws_ids"] == [1, 4]
+    assert p_multi["include_shelved"] is True
+
+    # 4. Zero hidden apps anywhere -> hidden button (count=0, empty targets)
+    p_none = sc.plan_show_all_targets(
+        [{"kind": "workspace", "id": 2, "active": True, "staged_count": 0, "minimized_count": 0, "count": 1}],
+        active_ws_id=2,
+    )
+    assert p_none["count"] == 0 and p_none["ws_ids"] == [] and p_none["include_shelved"] is False

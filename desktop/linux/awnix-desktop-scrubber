@@ -527,6 +527,68 @@ def build_desktop_cards(
     return cards
 
 
+def plan_show_all_targets(cards: List[Dict[str, Any]], active_ws_id: int) -> Dict[str, Any]:
+    """Compute exact desktop(s) and Shelved windows to restore for Mission Overview's `⊞ Show All` button.
+
+    Guarantees clicking `⊞ Show All` NEVER silently no-ops when hidden apps live on another
+    desktop or in the Shelved card while the active desktop has 0 hidden apps.
+    """
+    active_card = next(
+        (c for c in cards if c.get("kind") == "workspace" and (c.get("active") or int(c.get("id") or 0) == int(active_ws_id))),
+        None,
+    )
+    hidden_active = int((active_card or {}).get("staged_count") or 0) + int((active_card or {}).get("minimized_count") or 0)
+    if hidden_active > 0 and active_card is not None:
+        aid = int(active_card["id"])
+        return {
+            "count": hidden_active,
+            "ws_ids": [aid],
+            "include_shelved": False,
+            "label": f"⊞ Show All ({hidden_active})",
+            "tooltip": f"Restore all {hidden_active} staged & minimized apps on Desktop {aid}",
+        }
+
+    other_ws_ids: List[int] = []
+    other_n = 0
+    shelved_n = 0
+    for c in cards:
+        if c.get("kind") == "workspace":
+            hn = int(c.get("staged_count") or 0) + int(c.get("minimized_count") or 0)
+            if hn > 0:
+                other_ws_ids.append(int(c["id"]))
+                other_n += hn
+        elif c.get("kind") == "stage":
+            shelved_n += int(c.get("count") or 0)
+
+    total_n = other_n + shelved_n
+    if total_n <= 0:
+        return {
+            "count": 0,
+            "ws_ids": [],
+            "include_shelved": False,
+            "label": "⊞ Show All",
+            "tooltip": "Restore staged & minimized apps",
+        }
+
+    if len(other_ws_ids) == 1 and shelved_n == 0:
+        wid = other_ws_ids[0]
+        return {
+            "count": total_n,
+            "ws_ids": [wid],
+            "include_shelved": False,
+            "label": f"⊞ Show All · D{wid} ({total_n})",
+            "tooltip": f"Restore all {total_n} staged & minimized apps on Desktop {wid}",
+        }
+
+    return {
+        "count": total_n,
+        "ws_ids": other_ws_ids,
+        "include_shelved": shelved_n > 0,
+        "label": f"⊞ Show All ({total_n})",
+        "tooltip": f"Restore all {total_n} staged & minimized apps across desktops",
+    }
+
+
 def step_selection(cur_idx: int, delta: int, total: int) -> int:
     if total <= 0:
         return 0
@@ -1136,15 +1198,45 @@ def _run_daemon() -> int:
                 )
 
         def _restore_all_hidden() -> None:
+            plan = state.get("show_all_plan") or {}
+            cards_snap = list(state.get("cards") or [])
             _hide()
-            if not _stage_ipc({"cmd": "restore-all"}, timeout=1.0):
-                subprocess.Popen(
-                    [str(Path.home() / ".local/bin/awnix-stage"), "restore-all"],
-                    env=_hypr_env(),
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+            ws_ids = [int(w) for w in (plan.get("ws_ids") or []) if int(w) > 0]
+            for wid in ws_ids:
+                if not _stage_ipc({"cmd": "restore-all", "ws": wid}, timeout=1.0):
+                    subprocess.Popen(
+                        [str(Path.home() / ".local/bin/awnix-stage"), "restore-all", str(wid)],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            if plan.get("include_shelved"):
+                dest_ws = _pick_real_restore_ws(prefer_empty=False)
+                for c in cards_snap:
+                    if c.get("kind") != "stage":
+                        continue
+                    for w in (c.get("windows") or []):
+                        addr = str(w.get("address") or "")
+                        if not addr:
+                            continue
+                        if not _stage_ipc({"cmd": "place", "addr": addr, "slot": "here", "ws": dest_ws}, timeout=0.9):
+                            if _awnix_wm is not None:
+                                _awnix_wm.restore_window(addr, target_ws=dest_ws, focus=True)
+                            else:
+                                hypr_dispatch("movetoworkspacesilent", f"{dest_ws},address:{addr}")
+                                hypr_dispatch("workspace", str(dest_ws))
+                                hypr_dispatch("focuswindow", f"address:{addr}")
+                                _release_minimized_home(addr)
+            if not ws_ids and not plan.get("include_shelved"):
+                if not _stage_ipc({"cmd": "restore-all"}, timeout=1.0):
+                    subprocess.Popen(
+                        [str(Path.home() / ".local/bin/awnix-stage"), "restore-all"],
+                        env=_hypr_env(),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
 
         def _focus_window(w: Dict[str, Any], card: Dict[str, Any]) -> None:
             _hide()
@@ -1236,16 +1328,11 @@ def _run_daemon() -> int:
 
             total_wins = sum(c["count"] for c in cards)
             meta_lbl.set_text(f"{len(cards)} desktops  ·  {total_wins} windows")
-            active_card = next((c for c in cards if c.get("active") and c.get("kind") == "workspace"), None)
-            hidden_active = int((active_card or {}).get("staged_count") or 0) + int((active_card or {}).get("minimized_count") or 0)
-            hidden_total = sum(
-                int(c.get("staged_count") or 0) + int(c.get("minimized_count") or 0)
-                for c in cards
-                if c.get("kind") == "workspace"
-            ) + sum(int(c.get("count") or 0) for c in cards if c.get("kind") == "stage")
-            show_n = hidden_active if hidden_active > 0 else hidden_total
-            if show_n > 0:
-                btn_show_all.set_label(f"⊞ Show All ({show_n})")
+            show_plan = plan_show_all_targets(cards, active_id)
+            state["show_all_plan"] = show_plan
+            if int(show_plan.get("count") or 0) > 0:
+                btn_show_all.set_label(str(show_plan["label"]))
+                btn_show_all.set_tooltip_text(str(show_plan["tooltip"]))
                 btn_show_all.set_visible(True)
             else:
                 btn_show_all.set_visible(False)
