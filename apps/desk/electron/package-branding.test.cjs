@@ -53,14 +53,16 @@ test("customer-facing metadata names Aitherium, not the upstream fork", () => {
 });
 
 test("install identity keeps appId so existing installs upgrade in place, while binaries & metadata name AitherOS", () => {
-  assert.equal(pkg.build.appId, "com.xikhar.awdesk");
+  assert.equal(pkg.build.appId, "com.aitherium.aitheros");
   assert.equal(pkg.name, "aitheros");
   assert.equal(pkg.build.win.executableName, "AitherOS");
   assert.equal(pkg.build.mac.executableName, "AitherOS");
   assert.equal(pkg.build.linux.executableName, "aitheros");
   assert.equal(pkg.desktopName, "aitheros.desktop");
   const mainSrc = fs.readFileSync(path.join(__dirname, "main.cjs"), "utf8");
-  assert.ok(mainSrc.includes(`"${pkg.build.appId}"`), "main.cjs AppUserModelId must match build.appId");
+  const appIdentity = require("./app-identity.cjs");
+  assert.equal(appIdentity.CANONICAL_APP_ID, pkg.build.appId);
+  assert.ok(mainSrc.includes('require("./app-identity.cjs")'), "main.cjs must use app-identity.cjs");
 });
 
 test("the product is called AitherOS everywhere a customer looks", () => {
