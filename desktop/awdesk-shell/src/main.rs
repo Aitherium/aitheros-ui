@@ -24,6 +24,7 @@ mod ui_gui;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 pub(crate) fn log_startup(msg: &str) {
@@ -48,7 +49,7 @@ struct SingleInstanceGuard {
 
 #[cfg(windows)]
 impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
+    fn acquire(browser_only: bool) -> Option<Self> {
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateMutexW(
@@ -60,9 +61,12 @@ impl SingleInstanceGuard {
             fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
         }
         const ERROR_ALREADY_EXISTS: u32 = 183;
-        let name: Vec<u16> = "Local\\AitherOS_AwdeskShell_SingleInstance_v1\0"
-            .encode_utf16()
-            .collect();
+        let mutex_name = if browser_only {
+            "Local\\AitherOS_AwdeskShell_BrowserOnly_v1\0"
+        } else {
+            "Local\\AitherOS_AwdeskShell_SingleInstance_v1\0"
+        };
+        let name: Vec<u16> = mutex_name.encode_utf16().collect();
         unsafe {
             let h = CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr());
             if h.is_null() {
@@ -102,23 +106,47 @@ struct SingleInstanceGuard {
 
 #[cfg(not(windows))]
 impl SingleInstanceGuard {
-    fn acquire() -> Option<Self> {
-        std::net::TcpListener::bind("127.0.0.1:47939")
+    fn acquire(browser_only: bool) -> Option<Self> {
+        let addr = if browser_only {
+            "127.0.0.1:47942"
+        } else {
+            "127.0.0.1:47939"
+        };
+        std::net::TcpListener::bind(addr)
             .ok()
             .map(|l| Self { _lock: l })
     }
 }
 
-fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
-    let args: Vec<String> = std::env::args().collect();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliArgs {
+    ui_dir: Option<PathBuf>,
+    port: Option<u16>,
+    zen_override: Option<bool>,
+    smoke_server: bool,
+    browser_only: bool,
+    initial_url: Option<String>,
+    show_version: bool,
+}
+
+fn parse_args_from<I, S>(iter: I) -> CliArgs
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = iter.into_iter().map(Into::into).collect();
     let mut ui_dir = None;
     let mut port = None;
     let mut zen_override = None;
     let mut smoke_server = false;
+    let mut browser_only = false;
+    let mut initial_url = None;
+    let mut show_version = false;
 
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg = args[i].as_str();
+        match arg {
             "--ui-dir" if i + 1 < args.len() => {
                 ui_dir = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -139,13 +167,59 @@ fn parse_args() -> (Option<PathBuf>, Option<u16>, Option<bool>, bool) {
                 smoke_server = true;
                 i += 1;
             }
-            _ => i += 1,
+            "--browser-only" | "--browser" => {
+                browser_only = true;
+                i += 1;
+            }
+            "--url" if i + 1 < args.len() => {
+                let trimmed = args[i + 1].trim();
+                if !trimmed.is_empty() {
+                    initial_url = Some(trimmed.to_string());
+                }
+                i += 2;
+            }
+            "--version" | "-V" => {
+                show_version = true;
+                i += 1;
+            }
+            _ => {
+                if let Some(val) = arg.strip_prefix("--url=") {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        initial_url = Some(trimmed.to_string());
+                    }
+                } else if let Some(val) = arg.strip_prefix("--port=") {
+                    port = val.trim().parse::<u16>().ok();
+                }
+                i += 1;
+            }
         }
     }
-    (ui_dir, port, zen_override, smoke_server)
+    if browser_only && initial_url.is_none() {
+        initial_url = Some(daemon::DEFAULT_OPENAW_BROWSER_URL.to_string());
+    }
+    CliArgs {
+        ui_dir,
+        port,
+        zen_override,
+        smoke_server,
+        browser_only,
+        initial_url,
+        show_version,
+    }
+}
+
+fn parse_args() -> CliArgs {
+    parse_args_from(std::env::args())
 }
 
 fn main() {
+    let cli = parse_args();
+    if cli.show_version {
+        println!("awdesk-shell {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     #[cfg(windows)]
     {
         let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
@@ -178,11 +252,9 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let (ui_override, port_override, zen_override, smoke_server) = parse_args();
-
-    // Single-instance guard for GUI mode (Win32 Named Mutex on Windows; zero TCP port collisions)
-    let _single_instance_lock = if !smoke_server {
-        match SingleInstanceGuard::acquire() {
+    // Single-instance guard for GUI mode (Win32 Named Mutex on Windows; distinct port for --browser-only on Linux)
+    let _single_instance_lock = if !cli.smoke_server {
+        match SingleInstanceGuard::acquire(cli.browser_only) {
             Some(g) => Some(g),
             None => {
                 log_startup("Already running (single-instance guard held); exiting.");
@@ -193,15 +265,17 @@ fn main() {
         None
     };
 
-    let ui_dir = daemon::resolve_ui_dir(&exe_dir, ui_override.as_deref());
+    let ui_dir = daemon::resolve_ui_dir(&exe_dir, cli.ui_dir.as_deref());
 
-    let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), port_override) {
+    let handle = match daemon::start_awdesk_daemon(ui_dir.clone(), cli.port) {
         Ok(h) => {
+            h.browser_only.store(cli.browser_only, Ordering::Relaxed);
             log_startup(&format!(
-                "Started awdesk-shell v{} on 127.0.0.1:{} (owns_47931={}, ui_dir={})",
+                "Started awdesk-shell v{} on 127.0.0.1:{} (owns_47931={}, browser_only={}, ui_dir={})",
                 env!("CARGO_PKG_VERSION"),
                 h.port,
                 h.owns_47931,
+                cli.browser_only,
                 h.ui_dir.display()
             ));
             h
@@ -212,13 +286,13 @@ fn main() {
         }
     };
 
-    if let Some(z) = zen_override {
+    if let Some(z) = cli.zen_override {
         if let Ok(mut st) = handle.state.lock() {
             st.layout_mode = if z { "zen" } else { "command" }.to_string();
         }
     }
 
-    if smoke_server {
+    if cli.smoke_server {
         let house = handle
             .state
             .lock()
@@ -233,6 +307,7 @@ fn main() {
                 "version": env!("CARGO_PKG_VERSION"),
                 "port": handle.port,
                 "owns47931": handle.owns_47931,
+                "browserOnly": cli.browser_only,
                 "house": house,
                 "user": daemon::resolve_user_label(),
                 "uiDir": handle.ui_dir.to_string_lossy(),
@@ -245,7 +320,11 @@ fn main() {
 
     #[cfg(any(windows, feature = "linux-webview"))]
     {
-        if let Err(e) = ui_gui::run_awdesk_gui(&handle) {
+        if let Err(e) = ui_gui::run_awdesk_gui_with_options(
+            &handle,
+            cli.browser_only,
+            cli.initial_url.as_deref(),
+        ) {
             log_startup(&format!("GUI error: {e}"));
             std::process::exit(1);
         }
@@ -254,11 +333,55 @@ fn main() {
     #[cfg(not(any(windows, feature = "linux-webview")))]
     {
         eprintln!(
-            "[awdesk-shell] Headless Linux daemon listening on http://127.0.0.1:{} (owns_47931={})",
-            handle.port, handle.owns_47931
+            "[awdesk-shell] Headless Linux daemon listening on http://127.0.0.1:{} (owns_47931={}, browser_only={})",
+            handle.port, handle.owns_47931, cli.browser_only
         );
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_browser_only_url_port_and_version() {
+        let c1 = parse_args_from(["awdesk-shell", "--port", "47941", "--browser-only"]);
+        assert_eq!(c1.port, Some(47941));
+        assert!(c1.browser_only);
+        assert_eq!(
+            c1.initial_url.as_deref(),
+            Some(daemon::DEFAULT_OPENAW_BROWSER_URL)
+        );
+        assert!(!c1.show_version);
+
+        let c2 = parse_args_from([
+            "awdesk-shell",
+            "--port=47941",
+            "--browser-only",
+            "--url",
+            "https://aitherium.com/",
+        ]);
+        assert_eq!(c2.port, Some(47941));
+        assert!(c2.browser_only);
+        assert_eq!(c2.initial_url.as_deref(), Some("https://aitherium.com/"));
+
+        let c3 = parse_args_from([
+            "awdesk-shell",
+            "--browser",
+            "--url=https://www.openaw.org/feed",
+        ]);
+        assert!(c3.browser_only);
+        assert_eq!(
+            c3.initial_url.as_deref(),
+            Some("https://www.openaw.org/feed")
+        );
+
+        let c4 = parse_args_from(["awdesk-shell", "--version", "--smoke-server", "--port", "0"]);
+        assert!(c4.show_version);
+        assert!(c4.smoke_server);
+        assert_eq!(c4.port, Some(0));
     }
 }

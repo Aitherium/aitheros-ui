@@ -48,7 +48,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tao::{
     dpi::{PhysicalPosition, PhysicalSize},
-    event::{ElementState, Event, WindowEvent},
+    event::{ElementState, Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget},
     keyboard::KeyCode,
     window::{Window, WindowBuilder, WindowId},
@@ -663,7 +663,258 @@ fn resolve_surface_role(
     sender_wid.and_then(|id| win_to_role.get(&id).cloned())
 }
 
+fn run_browser_only_gui(
+    handle: &AwdeskDaemonHandle,
+    initial_url: Option<&str>,
+) -> Result<(), String> {
+    let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let (mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys, mut scale) = event_loop
+        .primary_monitor()
+        .map(|m| {
+            let p = m.position();
+            let s = m.size();
+            (p.x, p.y, s.width as i32, s.height as i32, m.scale_factor().max(1.0))
+        })
+        .unwrap_or((0, 0, 1920, 1080, 1.0));
+    let (wa_x_phys, wa_y_phys, wa_w_phys, wa_h_phys) =
+        win32_ops::get_work_area(mon_x_phys, mon_y_phys, mon_w_phys, mon_h_phys);
+
+    let start_url = initial_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(crate::daemon::DEFAULT_OPENAW_BROWSER_URL)
+        .to_string();
+    crate::log_startup(&format!(
+        "Browser-only mode: starting AitherBrowser on port={} url={} work_area=({wa_x_phys},{wa_y_phys},{wa_w_phys}x{wa_h_phys}) scale={scale:.2}",
+        handle.port, start_url
+    ));
+
+    // Coalesced 60ms ticker to drain HTTP /browser/* and /commands/run browser.* requests.
+    let edge_tick_pending = Arc::new(AtomicBool::new(false));
+    let edge_tick_pending_bg = edge_tick_pending.clone();
+    let proxy_edge = proxy.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(60));
+        if edge_tick_pending_bg
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+            && proxy_edge.send_event(UserEvent::EdgeHoverTick).is_err()
+        {
+            break;
+        }
+    });
+
+    let port = handle.port;
+    let browser_arc = handle.browser_state.clone();
+    let cp_bus = handle.control_plane.clone();
+    let page_ctx_arc = handle.page_context.clone();
+    let mut native_browser: Option<NativeBrowserWindow> = None;
+
+    event_loop.run(move |event, elwt, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                if native_browser.is_none() {
+                    browser_open(
+                        &mut native_browser,
+                        elwt,
+                        &proxy,
+                        port,
+                        &start_url,
+                        "human",
+                        wa_x_phys,
+                        wa_y_phys,
+                        wa_w_phys.max(760),
+                        wa_h_phys.max(480),
+                        scale,
+                        &browser_arc,
+                    );
+                    if native_browser.is_none() {
+                        crate::log_startup(
+                            "Browser-only mode: failed to initialize AitherBrowser window; exiting.",
+                        );
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if let Some(ref mut nb) = native_browser {
+                    if nb.window.id() == window_id {
+                        nb.close_menu();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    let before = nb.popouts.len();
+                    nb.popouts.retain(|p| p.window.id() != window_id);
+                    if nb.popouts.len() != before {
+                        return;
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(new_size),
+                ..
+            } => {
+                if let Some(ref nb) = native_browser {
+                    if nb.window.id() == window_id {
+                        nb.layout(new_size.width, new_size.height);
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ScaleFactorChanged { scale_factor, .. },
+                ..
+            } => {
+                if let Some(ref mut nb) = native_browser {
+                    if nb.window.id() == window_id {
+                        nb.handle_scale_factor_changed(scale_factor);
+                        scale = scale_factor.max(1.0);
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::EdgeHoverTick) => {
+                edge_tick_pending.store(false, Ordering::Release);
+                handle_browser_http_cmds(
+                    &mut native_browser,
+                    elwt,
+                    &proxy,
+                    port,
+                    wa_x_phys,
+                    wa_y_phys,
+                    wa_w_phys.max(760),
+                    wa_h_phys.max(480),
+                    scale,
+                    &browser_arc,
+                );
+                for item in cp_bus.drain_cmds() {
+                    let cmd = item.get("cmd").and_then(|x| x.as_str()).unwrap_or("");
+                    let arg = item.get("arg");
+                    match cmd {
+                        "browser.open" | "browser.agent-open" => {
+                            let default_prof = if cmd == "browser.agent-open" {
+                                "agent"
+                            } else {
+                                "human"
+                            };
+                            let u = arg
+                                .and_then(|a| {
+                                    a.as_str()
+                                        .or_else(|| a.get("url").and_then(|x| x.as_str()))
+                                })
+                                .unwrap_or(crate::daemon::DEFAULT_OPENAW_BROWSER_URL);
+                            let prof = arg
+                                .and_then(|a| a.get("profile").and_then(|x| x.as_str()))
+                                .unwrap_or(default_prof);
+                            browser_open(
+                                &mut native_browser,
+                                elwt,
+                                &proxy,
+                                port,
+                                u,
+                                prof,
+                                wa_x_phys,
+                                wa_y_phys,
+                                wa_w_phys.max(760),
+                                wa_h_phys.max(480),
+                                scale,
+                                &browser_arc,
+                            );
+                        }
+                        "browser.switch" => {
+                            let tid = arg
+                                .and_then(|a| {
+                                    a.as_u64()
+                                        .or_else(|| a.get("id").and_then(|x| x.as_u64()))
+                                        .or_else(|| a.get("tabId").and_then(|x| x.as_u64()))
+                                })
+                                .unwrap_or(0);
+                            if let Some(ref mut nb) = native_browser {
+                                nb.window.set_visible(true);
+                                nb.window.set_focus();
+                                nb.switch_tab(tid, &browser_arc);
+                            }
+                        }
+                        "browser.rail" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.toggle_rail(&browser_arc);
+                            }
+                        }
+                        "browser.bookmarks-bar" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.toggle_bookmarks_bar(&browser_arc);
+                            }
+                        }
+                        "browser.terminal" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.toggle_terminal(&browser_arc);
+                            }
+                        }
+                        "browser.reopen-tab" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.reopen_closed_tab(&browser_arc);
+                            }
+                        }
+                        "browser.close" => {
+                            if let Some(ref mut nb) = native_browser {
+                                nb.close_menu();
+                            }
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::IpcMessage(raw))
+            | Event::UserEvent(UserEvent::WindowIpc(_, raw)) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if typ == "browser:ctl"
+                        && v.get("action").and_then(|x| x.as_str()) == Some("win-close")
+                    {
+                        if let Some(ref mut nb) = native_browser {
+                            nb.close_menu();
+                        }
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    let _ = handle_browser_ipc(
+                        typ,
+                        &v,
+                        &mut native_browser,
+                        elwt,
+                        &browser_arc,
+                        &page_ctx_arc,
+                    );
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+#[allow(dead_code)]
 pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
+    run_awdesk_gui_with_options(handle, handle.browser_only.load(Ordering::Relaxed), None)
+}
+
+pub fn run_awdesk_gui_with_options(
+    handle: &AwdeskDaemonHandle,
+    browser_only: bool,
+    initial_url: Option<&str>,
+) -> Result<(), String> {
+    if browser_only {
+        return run_browser_only_gui(handle, initial_url);
+    }
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -1340,7 +1591,23 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
     }));
 
     // Global Hotkeys (Unified Alt+Space + Alt+Shift+Space / Ctrl+Alt+Space fallbacks + Ctrl+Alt+R alias)
-    let hk_manager = GlobalHotKeyManager::new().ok();
+    // Skip on Linux Wayland, headless/no-DISPLAY, or secondary (!owns_47931) instances to avoid
+    // global-hotkey's unguarded X11 XGrabKey BadAccess / XOpenDisplay(NULL) SIGSEGV.
+    let enable_global_hotkeys = crate::daemon::should_enable_global_hotkeys(
+        cfg!(target_os = "linux"),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("DISPLAY").ok().as_deref(),
+        false,
+        handle.owns_47931,
+    );
+    let hk_manager = if enable_global_hotkeys {
+        GlobalHotKeyManager::new().ok()
+    } else {
+        crate::log_startup(
+            "GlobalHotKeyManager skipped (Linux Wayland/no-DISPLAY/secondary mode)",
+        );
+        None
+    };
     let hk_alt_space = HotKey::new(Some(Modifiers::ALT), Code::Space);
     let hk_alt_shift_space = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
     let hk_alt_space_fb = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
@@ -1372,15 +1639,15 @@ pub fn run_awdesk_gui(handle: &AwdeskDaemonHandle) -> Result<(), String> {
         if let Err(e) = mgr.register(hk_std) {
             crate::log_startup(&format!("RegisterHotKey Ctrl+Alt+Shift+A failed: {e}"));
         }
-    } else {
+        let proxy_hk = proxy.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
+            if ev.state == HotKeyState::Pressed {
+                let _ = proxy_hk.send_event(UserEvent::Hotkey(ev.id));
+            }
+        }));
+    } else if enable_global_hotkeys {
         crate::log_startup("GlobalHotKeyManager::new() failed; global hotkeys disabled");
     }
-    let proxy_hk = proxy.clone();
-    GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-        if ev.state == HotKeyState::Pressed {
-            let _ = proxy_hk.send_event(UserEvent::Hotkey(ev.id));
-        }
-    }));
 
     // Win32 WH_MOUSE_LL M4+M5 Mouse Mode Chord Hook
     #[cfg(windows)]
