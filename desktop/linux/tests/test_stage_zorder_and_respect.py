@@ -159,19 +159,23 @@ def test_cascade_mode_enforces_stage_manager_on_focus_when_multiple_unpaired_win
         },
     ]
 
+    monkeypatch.setattr(st, "effective_stage_mode", lambda: "cascade")
     monkeypatch.setattr(st, "load_layout_mode", lambda: "cascade")
+    monkeypatch.setattr(st, "load_stage_config", lambda: {"autohide": True, "auto_park_on_open": False, "strip_width": 208})
     monkeypatch.setattr(st, "work_area", lambda *a, **k: (8, 40, 1904, 1092))
     monkeypatch.setattr(st, "hypr_json", lambda cmd: {"id": 4} if cmd == ["activeworkspace"] else (clients if cmd == ["clients"] else []))
     monkeypatch.setattr(st, "hypr_batch", lambda cmds: dispatched.extend(cmds))
     monkeypatch.setattr(st, "stage_workspace", lambda ws_id=None, focus_addr="", **kw: staged_calls.append({"ws": ws_id, "focus": focus_addr}) or {"ok": True})
 
-    # Two overlapping floating windows on WS 4 while Stage Manager (cascade) is ON -> focusing 0x2 MUST park 0x1 via stage_workspace!
+    # Two overlapping visible windows on WS 4: focusing 0x2 MUST clamp/raise/focus WITHOUT silently absorbing 0x1!
     st.enforce_stage_on_focus("0x2")
-    assert staged_calls == [{"ws": 4, "focus": "0x2"}], (
-        f"Stage Manager must park overlapping background windows on focus change, got: {staged_calls}"
+    assert staged_calls == [], (
+        f"Focusing a visible window must NEVER silently absorb overlapping windows into special:stage-<ws>: {staged_calls}"
     )
+    assert "dispatch alterzorder top,address:0x2" in dispatched
+    assert "dispatch focuswindow address:0x2" in dispatched
 
-    # Two non-overlapping side-by-side paired windows on WS 4 -> focusing 0x2 must NOT destroy the pair!
+    # Two non-overlapping side-by-side paired windows on WS 4 -> focusing 0x2 also keeps the pair intact!
     staged_calls.clear()
     dispatched.clear()
     clients[0]["at"], clients[0]["size"] = [230, 42], [820, 1086]

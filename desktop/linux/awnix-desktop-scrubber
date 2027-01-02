@@ -694,7 +694,7 @@ def _run_daemon() -> int:
       border: 1px solid rgba(255, 255, 255, 0.09);
       border-radius: 12px;
       padding: 11px 12px;
-      min-width: 234px;
+      min-width: 268px;
       min-height: 152px;
       transition: background-color 140ms ease, border-color 140ms ease;
     }
@@ -776,6 +776,25 @@ def _run_daemon() -> int:
       outline-offset: 1px;
       border-radius: 6px;
     }
+    .win-act {
+      background: transparent;
+      background-image: none;
+      box-shadow: none;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: #94A3B8;
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 10.5px;
+      padding: 2px 5px;
+      min-width: 22px;
+      min-height: 22px;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .win-act:hover {
+      background-color: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.42);
+      color: #38BDF8;
+    }
     .win-close {
       background: transparent;
       background-image: none;
@@ -808,6 +827,7 @@ def _run_daemon() -> int:
     .reduced-motion .scrubber-search,
     .reduced-motion .desk-card,
     .reduced-motion .win-row,
+    .reduced-motion .win-act,
     .reduced-motion .win-close {
       transition: none;
     }
@@ -873,6 +893,13 @@ def _run_daemon() -> int:
         search_entry.set_placeholder_text("Filter windows… (/)")
         search_entry.add_css_class("scrubber-search")
         hdr_row.append(search_entry)
+
+        btn_show_all = Gtk.Button(label="⊞ Show All")
+        btn_show_all.add_css_class("scrubber-pill")
+        btn_show_all.add_css_class("stage-on")
+        btn_show_all.set_tooltip_text("Restore all staged & minimized apps onto the active desktop")
+        btn_show_all.set_visible(False)
+        hdr_row.append(btn_show_all)
 
         btn_stage = Gtk.Button(label="Stage: OFF")
         btn_stage.add_css_class("scrubber-pill")
@@ -1088,12 +1115,45 @@ def _run_daemon() -> int:
                 if last_addr:
                     hypr_dispatch("focuswindow", f"address:{last_addr}")
 
+        def _place_window(w: Dict[str, Any], slot: str, card: Optional[Dict[str, Any]] = None) -> None:
+            _hide()
+            addr = str(w.get("address") or "")
+            if not addr:
+                return
+            payload: Dict[str, Any] = {"cmd": "place", "addr": addr, "slot": slot}
+            if card is not None and card.get("kind") == "workspace" and slot == "here":
+                payload["ws"] = int(card["id"])
+            if not _stage_ipc(payload, timeout=0.9):
+                cli_args = [str(Path.home() / ".local/bin/awnix-stage"), "place", addr, slot]
+                if "ws" in payload:
+                    cli_args.append(str(payload["ws"]))
+                subprocess.Popen(
+                    cli_args,
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
+        def _restore_all_hidden() -> None:
+            _hide()
+            if not _stage_ipc({"cmd": "restore-all"}, timeout=1.0):
+                subprocess.Popen(
+                    [str(Path.home() / ".local/bin/awnix-stage"), "restore-all"],
+                    env=_hypr_env(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+
         def _focus_window(w: Dict[str, Any], card: Dict[str, Any]) -> None:
             _hide()
             addr = str(w.get("address") or "")
             if card["kind"] == "stage":
                 target_ws = _pick_real_restore_ws(prefer_empty=False)
                 if addr:
+                    if _stage_ipc({"cmd": "place", "addr": addr, "slot": "here", "ws": target_ws}, timeout=0.9):
+                        return
                     if _awnix_wm is not None:
                         _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
                     else:
@@ -1103,7 +1163,9 @@ def _run_daemon() -> int:
                         _release_minimized_home(addr)
                 return
             target_ws = int(card["id"])
-            if w.get("minimized") and addr:
+            if (w.get("minimized") or w.get("staged")) and addr:
+                if _stage_ipc({"cmd": "place", "addr": addr, "slot": "here", "ws": target_ws}, timeout=0.9):
+                    return
                 if _awnix_wm is not None:
                     _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
                 else:
@@ -1112,15 +1174,7 @@ def _run_daemon() -> int:
                     hypr_dispatch("focuswindow", f"address:{addr}")
                     _release_minimized_home(addr)
                 return
-            if w.get("staged") and addr:
-                hypr_dispatch("workspace", str(target_ws))
-                if not _stage_ipc({"cmd": "promote", "addr": addr}):
-                    if _awnix_wm is not None:
-                        _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
-                    else:
-                        hypr_dispatch("movetoworkspacesilent", f"{target_ws},address:{addr}")
-                        hypr_dispatch("focuswindow", f"address:{addr}")
-            elif addr:
+            if addr:
                 if _awnix_wm is not None:
                     _awnix_wm.focus_or_raise(addr, switch_to_window_ws=True)
                 else:
@@ -1182,6 +1236,19 @@ def _run_daemon() -> int:
 
             total_wins = sum(c["count"] for c in cards)
             meta_lbl.set_text(f"{len(cards)} desktops  ·  {total_wins} windows")
+            active_card = next((c for c in cards if c.get("active") and c.get("kind") == "workspace"), None)
+            hidden_active = int((active_card or {}).get("staged_count") or 0) + int((active_card or {}).get("minimized_count") or 0)
+            hidden_total = sum(
+                int(c.get("staged_count") or 0) + int(c.get("minimized_count") or 0)
+                for c in cards
+                if c.get("kind") == "workspace"
+            ) + sum(int(c.get("count") or 0) for c in cards if c.get("kind") == "stage")
+            show_n = hidden_active if hidden_active > 0 else hidden_total
+            if show_n > 0:
+                btn_show_all.set_label(f"⊞ Show All ({show_n})")
+                btn_show_all.set_visible(True)
+            else:
+                btn_show_all.set_visible(False)
 
             if not cards:
                 nl = Gtk.Label(label="No matching windows", xalign=0.0)
@@ -1255,8 +1322,21 @@ def _run_daemon() -> int:
                         wl.set_hexpand(True)
                         w_inner.append(wl)
                         wb.set_child(w_inner)
+                        wb.set_tooltip_text("Open / focus app without hiding other windows")
                         wb.connect("clicked", lambda _b, item=w, cd=card: _focus_window(item, cd))
                         row.append(wb)
+
+                        b_left = Gtk.Button(label="◧")
+                        b_left.add_css_class("win-act")
+                        b_left.set_tooltip_text("Place Left (50%) on active desktop")
+                        b_left.connect("clicked", lambda _b, item=w, cd=card: _place_window(item, "left", cd))
+                        row.append(b_left)
+
+                        b_right = Gtk.Button(label="◨")
+                        b_right.add_css_class("win-act")
+                        b_right.set_tooltip_text("Place Right (50%) on active desktop")
+                        b_right.connect("clicked", lambda _b, item=w, cd=card: _place_window(item, "right", cd))
+                        row.append(b_right)
 
                         bx = Gtk.Button(label="✕")
                         bx.add_css_class("win-close")
@@ -1315,6 +1395,7 @@ def _run_daemon() -> int:
             win.set_focus(None)
             GLib.idle_add(lambda: (_scroll_to_selected(), False)[1])
 
+        btn_show_all.connect("clicked", lambda _b: _restore_all_hidden())
         btn_stage.connect("clicked", lambda _b: _toggle_stage())
         btn_new_ws.connect("clicked", lambda _b: _new_desktop())
         search_entry.connect("changed", lambda _e: _rebuild_cards() if state["visible"] else None)
