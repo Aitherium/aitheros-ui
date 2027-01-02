@@ -378,8 +378,8 @@ def test_p06_gestures_2f_3f_4f_contracts_and_zero_polling(monkeypatch: pytest.Mo
     assert "class MultiTouchPinchTracker:" in src
     assert g.DEFAULT_CONFIG["allow_diagonals"] is False
     assert g.DEFAULT_CONFIG["rune_double_tap_enabled"] is False
-    assert g.DEFAULT_CONFIG["schema"] == 2
-    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "overview"
+    assert g.DEFAULT_CONFIG["schema"] == 3
+    assert g.DEFAULT_CONFIG["swipe_3f_up"] == "maximize"
     assert g._should_pinch_resize(2) is False
     assert g._should_pinch_resize(3) is True
     assert g._should_pinch_resize(4) is False

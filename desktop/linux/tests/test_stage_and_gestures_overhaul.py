@@ -249,13 +249,37 @@ def test_gestures_3f_up_fullscreen_isolate_and_overview_scrub_controls():
             return [{"address": "0x1", "class": "antigravity", "workspace": {"id": 2, "name": "2"}}]
         return []
 
-    # 1. Default 3F Up (when Overview is NOT visible) -> Mission Overview; explicit opt-in -> fullscreen-isolate!
+    # 1. Default 3F Up (when Overview is NOT visible) -> fullscreens app under cursor;
+    #    explicit opt-ins -> overview / fullscreen-isolate!
+    batches: list[list[str]] = []
     with (
         mock.patch.object(g, "_is_super_held", return_value=False),
         mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
         mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
         mock.patch.object(g, "_scrubber_is_visible", return_value=False),
         mock.patch.object(g, "load_config", return_value=dict(g.DEFAULT_CONFIG)),
+        mock.patch.object(g, "_hypr_batch", side_effect=lambda cmds: batches.append(list(cmds))),
+        mock.patch.object(g, "_osd", return_value=None),
+        mock.patch.object(g, "_touch_layout_self", return_value=None),
+        mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
+    ):
+        g._LAST_MIN_TS = 0.0
+        g.trigger_swipe(3, 0.0, -180.0)
+        assert batches == [
+            [
+                "dispatch focuswindow address:0x1",
+                "dispatch alterzorder top,address:0x1",
+                "dispatch fullscreenstate 1 0",
+            ]
+        ], batches
+
+    dispatches.clear()
+    with (
+        mock.patch.object(g, "_is_super_held", return_value=False),
+        mock.patch.object(g, "_cursor_pos", return_value=(600, 500)),
+        mock.patch.object(g, "_hypr_json", side_effect=fake_hypr_json),
+        mock.patch.object(g, "_scrubber_is_visible", return_value=False),
+        mock.patch.object(g, "load_config", return_value={**g.DEFAULT_CONFIG, "swipe_3f_up": "overview"}),
         mock.patch.object(g, "hypr_dispatch", side_effect=lambda cmd, arg="": dispatches.append((cmd, arg))),
     ):
         g._LAST_MIN_TS = 0.0

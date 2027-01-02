@@ -6,7 +6,7 @@
   2F Pinch In / Out         -> Native in-app zoom, plus automatic Ctrl+= / Ctrl+- bridge for keyboard-zoom apps (Antigravity, VS Code, Cursor, Obsidian, Terminals, AitherShell)
   2F Hold (~280ms) + Drag   -> Grab & Smooth 60Hz Move Window (zero scroll bleed, auto-raises & floats in place)
   3F Left / Right           -> Native Hyprland 1:1 smooth workspace swipe
-  3F Up                     -> Full Screen / Maximize active window (or hover MMO Bar to summon / recall docked app)
+  3F Up                     -> Full Screen / Maximize app under cursor (or recall recently minimized / hover MMO Bar)
   3F Down                   -> Dismiss Overview / Exit Fullscreen / Park to Stage Strip (Stage ON) or Dock to Hotbar (Tile)
   3F Pinch In / Out         -> Silky 60Hz Direct-Socket 1:1 Window Resize (+ auto-unfullscreen & snap detents)
   3F Hold + Slide L / R     -> Live Desktop Scrubber
@@ -139,7 +139,7 @@ SWIPE_4F_VERT_LOCK_PX: float = 16.0
 SWIPE_4F_VERT_LOCK_RATIO: float = 1.25
 SWIPE_COOLDOWN_S: float = 0.12
 PINCH_COOLDOWN_S: float = 0.18
-GESTURES_CFG_SCHEMA: int = 2
+GESTURES_CFG_SCHEMA: int = 3
 SWIPE_CLOSE_ENGAGE_DY: float = 10.0
 SWIPE_CLOSE_COMMIT_DIST: float = 40.0
 SWIPE_CLOSE_FLICK_MIN_DIST: float = 28.0
@@ -155,7 +155,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "swipe_3f_fallback_min_dist": 52.0,
     "swipe_3f_down_commit_dist": 38.0,
     "super_3f_down_close_commit_dist": 40.0,
-    "swipe_3f_up": "overview",           # "overview" (Mission Overview default) | "maximize" | "fullscreen-isolate"
+    "swipe_3f_up": "maximize",           # "maximize" (fullscreen app under cursor default) | "overview" | "fullscreen-isolate"
     "swipe_4f_ud_mode": "stage_layers",  # "stage_layers" (4F Up/Down cycles Stage Manager & layers forward/back) | "legacy" (Mission Control / toggle Stage)
     "swipe_4f_lr_mode": "carry",         # "carry" (carry active app prev/next desktop) | "layers" (cycle window layers & Stage)
     "hold_2f_drag": True,                # Hold 2 fingers steady (~280ms) then slide to drag window around
@@ -367,10 +367,12 @@ _CFG_PATH: Path | None = None
 
 
 def migrate_gestures_config(cfg_path: Path | None = None) -> dict[str, Any]:
-    """One-time migration (schema < 2 -> 2): default 3F Up from 'fullscreen-isolate' to 'overview'.
+    """One-time migration (schema < 3 -> 3): default 3F Up to 'maximize' (fullscreen app under cursor).
 
-    Preserves explicit user choices already saved under schema >= 2 as well as explicit
-    non-default values (e.g. 'maximize') saved under schema < 2.
+    Migrates prior schema defaults (schema < 2: unset/''/'fullscreen-isolate'/'overview';
+    schema == 2: unset/''/'overview') once to 'maximize' and bumps schema to 3.
+    Preserves explicit user choices already saved under schema >= 3 (and explicit
+    'fullscreen-isolate' opt-ins saved under schema == 2).
     """
     path = cfg_path if cfg_path is not None else GESTURES_CFG_FILE
     merged = dict(DEFAULT_CONFIG)
@@ -391,8 +393,9 @@ def migrate_gestures_config(cfg_path: Path | None = None) -> dict[str, Any]:
 
     if cur_schema < GESTURES_CFG_SCHEMA:
         up_val = str(data.get("swipe_3f_up") or "").strip().lower()
-        if "swipe_3f_up" not in data or up_val in ("", "fullscreen-isolate"):
-            data["swipe_3f_up"] = "overview"
+        legacy_defaults = ("", "overview") if cur_schema >= 2 else ("", "fullscreen-isolate", "overview")
+        if "swipe_3f_up" not in data or up_val in legacy_defaults:
+            data["swipe_3f_up"] = "maximize"
         data["schema"] = GESTURES_CFG_SCHEMA
         try:
             tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
@@ -1266,10 +1269,10 @@ def _window_under_cursor(clients: list[Any], ws_id: int) -> dict[str, Any] | Non
             hits.append(c)
     if not hits:
         return None
-    # Topmost floating window under cursor wins over tiled windows beneath it; tie-break by most recent focusHistoryID.
+    # Visual z-order on ws_id: fullscreen window > floating window > tiled window; tie-break by most recent focusHistoryID.
     hits.sort(
         key=lambda c: (
-            0 if c.get("floating") else 1,
+            0 if _is_win_fullscreen(c) else (1 if c.get("floating") else 2),
             int(c.get("focusHistoryID") if c.get("focusHistoryID") is not None else 999),
         )
     )
@@ -4647,33 +4650,48 @@ def trigger_swipe(
                 if not (_stage_ipc({"cmd": "promote", "addr": st_addr}) or {}).get("ok"):
                     hypr_dispatch("exec", f"{_bin('awnix-stage')} promote {st_addr}")
                 return
-            # 3) Configurable 3F Up primary action (default: Mission Overview!)
-            up_mode = str(cfg.get("swipe_3f_up") or "overview").strip().lower()
+            # 3) Configurable 3F Up primary action (default: fullscreen/maximize app under cursor!)
+            up_mode = str(cfg.get("swipe_3f_up") or "maximize").strip().lower()
+            if up_mode not in ("maximize", "overview", "fullscreen-isolate"):
+                up_mode = "maximize"
             if up_mode == "overview":
                 print(f"[gesture] swipe_3f_up action=overview ws={active_ws_id}", flush=True)
                 if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
                     hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
                 return
             if up_mode == "maximize":
-                aw = _resolve_active_user_window()
+                aw = _resolve_active_user_window(prefer_cursor=True)
                 if aw:
                     addr = str(aw.get("address") or "").strip()
                     print(f"[gesture] swipe_3f_up action=maximize addr={addr} ws={active_ws_id}", flush=True)
                     if _is_win_fullscreen(aw):
-                        hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
+                        if addr:
+                            _touch_layout_self()
+                            _hypr_batch([f"dispatch focuswindow address:{addr}", "dispatch fullscreenstate 0 0"])
+                        else:
+                            hypr_dispatch("exec", f"{_bin('awnix-layout-mode')} exit-fullscreen")
+                        _osd("◫ Restored")
                     elif addr:
-                        _hypr_batch([f"dispatch focuswindow address:{addr}", "dispatch fullscreenstate 1 0"])
+                        _touch_layout_self()
+                        _hypr_batch([
+                            f"dispatch focuswindow address:{addr}",
+                            f"dispatch alterzorder top,address:{addr}",
+                            "dispatch fullscreenstate 1 0",
+                        ])
+                        _osd("⤢ Fullscreen")
                     else:
                         hypr_dispatch("fullscreen", "1")
+                        _osd("⤢ Fullscreen")
                     return
-            # Explicit opt-in: fullscreen-isolate (push other windows to next free desktop & fullscreen active)
-            aw = _resolve_active_user_window()
-            if aw:
-                addr = str(aw.get("address") or "").strip()
-                cmd = f"{_bin('awnix-layout-mode')} fullscreen-isolate {addr}".strip()
-                print(f"[gesture] swipe_3f_up action=fullscreen-isolate addr={addr} ws={active_ws_id}", flush=True)
-                hypr_dispatch("exec", cmd)
-                return
+            elif up_mode == "fullscreen-isolate":
+                # Explicit opt-in: push other windows to next free desktop & fullscreen app under cursor
+                aw = _resolve_active_user_window(prefer_cursor=True)
+                if aw:
+                    addr = str(aw.get("address") or "").strip()
+                    cmd = f"{_bin('awnix-layout-mode')} fullscreen-isolate {addr}".strip()
+                    print(f"[gesture] swipe_3f_up action=fullscreen-isolate addr={addr} ws={active_ws_id}", flush=True)
+                    hypr_dispatch("exec", cmd)
+                    return
             if docked_here:
                 if not _is_mmo_hotbar_enabled() and _awnix_wm is not None:
                     rec_addr = str((docked_here[0] or {}).get("address") or "").strip()
@@ -4697,6 +4715,11 @@ def trigger_swipe(
             surf_resp = _forward_gesture_to_desktop_surface("3f_up", {"dir": "U"})
             if surf_resp and surf_resp.get("ok"):
                 _osd("↑ Focus / Maximize")
+                return
+            if up_mode == "maximize":
+                print(f"[gesture] swipe_3f_up action=overview_empty_fallback ws={active_ws_id}", flush=True)
+                if not _scrubber_ipc({"cmd": "toggle"}, auto_start=True):
+                    hypr_dispatch("exec", f"{_bin('awnix-desktop-scrubber')} toggle")
             return
 
         if d == "D":
@@ -5404,14 +5427,14 @@ def _run_self_test() -> int:
     mt_test.finish_syn_drop()
     assert mt_test.active_items() == [], f"SYN_DROPPED failed to clear stale slots: {mt_test.active_items()}"
 
-    assert DEFAULT_CONFIG["schema"] == 2 and DEFAULT_CONFIG["swipe_3f_up"] == "overview"
+    assert DEFAULT_CONFIG["schema"] == 3 and DEFAULT_CONFIG["swipe_3f_up"] == "maximize"
     assert SWIPE_COOLDOWN_S == 0.12 and PINCH_COOLDOWN_S == 0.18
     assert SWIPE_4F_VERT_LOCK_PX == 16.0 and SWIPE_4F_VERT_LOCK_RATIO == 1.25
     assert SWIPE_DOWN_COMMIT_DIST == 38.0 and SWIPE_DOWN_FLICK_MIN_DIST == 28.0
     assert should_commit_swipe_down(30.0, 12.0, 5.0) is True
     assert should_commit_swipe_down(24.0, 6.0, 2.0) is False
 
-    print(f"awnix-gestures --self-test: PASS dev={dev} (direct-socket IPC + zero-polling + sharp-v2 overview/stage-switch + 3F-pinch unfullscreen + MT_TOOL_PALM filter + cardinal 3F/4F + dynamic EVIOCGABS + {len(runes)}/{len(runes)} runes)")
+    print(f"awnix-gestures --self-test: PASS dev={dev} (direct-socket IPC + zero-polling + sharp-v3 cursor-fullscreen/stage-switch + 3F-pinch unfullscreen + MT_TOOL_PALM filter + cardinal 3F/4F + dynamic EVIOCGABS + {len(runes)}/{len(runes)} runes)")
     return 0
 
 

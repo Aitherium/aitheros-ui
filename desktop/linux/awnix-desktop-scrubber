@@ -302,6 +302,29 @@ def hypr_dispatch(action: str, arg: str = "") -> None:
         pass
 
 
+def hypr_batch(cmds: List[str]) -> bool:
+    clean = [str(c).strip() for c in cmds if str(c or "").strip()]
+    if not clean:
+        return True
+    if _awnix_wm is not None:
+        return bool(_awnix_wm.hypr_batch(clean))
+    joined = " ; ".join(clean)
+    if _hypr_socket("[[BATCH]]" + joined, timeout=1.0) is not None:
+        return True
+    try:
+        res = subprocess.run(
+            ["hyprctl", "--batch", joined],
+            env=_hypr_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def _stage_mode_active() -> bool:
     if _awnix_wm is not None and LAYOUT_STATE_FILE.is_file():
         return _awnix_wm.load_layout_mode() in ("cascade", "stage")
@@ -587,6 +610,32 @@ def plan_show_all_targets(cards: List[Dict[str, Any]], active_ws_id: int) -> Dic
         "label": f"⊞ Show All ({total_n})",
         "tooltip": f"Restore all {total_n} staged & minimized apps across desktops",
     }
+
+
+def build_fullscreen_window_cmds(w: Dict[str, Any], target_ws: int) -> List[str]:
+    """Build atomic Hyprland batch commands to restore (if staged/minimized), focus, and fullscreen one app."""
+    addr = str(w.get("address") or "").strip()
+    ws_id = max(1, int(target_ws or 1))
+    if not addr:
+        return [f"dispatch workspace {ws_id}"]
+    cmds: List[str] = []
+    ws_name = str(w.get("workspace_name") or "").strip()
+    home_ws = int(w.get("home_ws") or 0)
+    needs_move = bool(
+        w.get("minimized")
+        or w.get("staged")
+        or ws_name.startswith("special:")
+        or (home_ws > 0 and home_ws != ws_id)
+    )
+    if needs_move:
+        cmds.append(f"dispatch movetoworkspacesilent {ws_id},address:{addr}")
+    if w.get("minimized"):
+        cmds.append(f"dispatch setprop address:{addr} alpha 1.00 lock")
+    cmds.append(f"dispatch workspace {ws_id}")
+    cmds.append(f"dispatch alterzorder top,address:{addr}")
+    cmds.append(f"dispatch focuswindow address:{addr}")
+    cmds.append("dispatch fullscreenstate 1 0")
+    return cmds
 
 
 def step_selection(cur_idx: int, delta: int, total: int) -> int:
@@ -1275,6 +1324,33 @@ def _run_daemon() -> int:
             else:
                 hypr_dispatch("workspace", str(target_ws))
 
+        def _fullscreen_window(w: Dict[str, Any], card: Dict[str, Any]) -> None:
+            _hide()
+            addr = str(w.get("address") or "").strip()
+            target_ws = (
+                _pick_real_restore_ws(prefer_empty=False)
+                if card.get("kind") == "stage"
+                else max(1, int(card.get("id") or 1))
+            )
+            if not addr:
+                hypr_dispatch("workspace", str(target_ws))
+                return
+            is_hidden = bool(w.get("minimized") or w.get("staged") or card.get("kind") == "stage")
+            if is_hidden and _awnix_wm is not None:
+                _awnix_wm.restore_window(addr, target_ws=target_ws, focus=True)
+                hypr_batch(
+                    [
+                        f"dispatch workspace {target_ws}",
+                        f"dispatch alterzorder top,address:{addr}",
+                        f"dispatch focuswindow address:{addr}",
+                        "dispatch fullscreenstate 1 0",
+                    ]
+                )
+                return
+            hypr_batch(build_fullscreen_window_cmds(w, target_ws))
+            if is_hidden:
+                _release_minimized_home(addr)
+
         def _close_window(addr: str) -> None:
             if not addr:
                 return
@@ -1412,6 +1488,12 @@ def _run_daemon() -> int:
                         wb.set_tooltip_text("Open / focus app without hiding other windows")
                         wb.connect("clicked", lambda _b, item=w, cd=card: _focus_window(item, cd))
                         row.append(wb)
+
+                        b_fs = Gtk.Button(label="⤢")
+                        b_fs.add_css_class("win-act")
+                        b_fs.set_tooltip_text("Fullscreen app")
+                        b_fs.connect("clicked", lambda _b, item=w, cd=card: _fullscreen_window(item, cd))
+                        row.append(b_fs)
 
                         b_left = Gtk.Button(label="◧")
                         b_left.add_css_class("win-act")
@@ -1673,6 +1755,12 @@ def _self_test() -> int:
     assert step_selection(41, 1, len(cards)) == 42
     assert step_selection(0, -1, len(cards)) == 0
     assert step_selection(len(cards) - 1, 5, len(cards)) == len(cards) - 1
+    fs_cmds = build_fullscreen_window_cmds(
+        {"address": "0xfeed", "staged": True, "minimized": False, "home_ws": 2, "workspace_name": "special:stage-2"},
+        2,
+    )
+    assert "dispatch movetoworkspacesilent 2,address:0xfeed" in fs_cmds
+    assert fs_cmds[-2:] == ["dispatch focuswindow address:0xfeed", "dispatch fullscreenstate 1 0"]
 
     import gi
 

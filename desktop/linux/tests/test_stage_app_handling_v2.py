@@ -294,11 +294,13 @@ def test_user_conf_scrubber_and_stage_ui_placement_contracts() -> None:
     scrubber_src = (LINUX_DIR / "awnix-desktop-scrubber").read_text(encoding="utf-8")
     for token in (
         'label="⊞ Show All"',
+        'label="⤢"',
         'label="◧"',
         'label="◨"',
         '"cmd": "place"',
         '"cmd": "restore-all", "ws": wid',
         'plan_show_all_targets(',
+        'build_fullscreen_window_cmds(',
     ):
         assert token in scrubber_src, f"Missing {token!r} in awnix-desktop-scrubber"
 

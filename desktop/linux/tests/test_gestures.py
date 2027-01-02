@@ -583,12 +583,28 @@ def test_3f_up_does_not_get_stolen_by_disabled_hotbar_or_other_ws_minimize(monke
             )
         ),
     )
+    batches: list[list[str]] = []
     monkeypatch.setattr(g, "hypr_dispatch", lambda cmd, arg="": dispatches.append((cmd, arg)))
+    monkeypatch.setattr(g, "_hypr_batch", lambda cmds: batches.append(list(cmds)))
+    monkeypatch.setattr(g, "_osd", lambda *_a, **_k: None)
+    monkeypatch.setattr(g, "_touch_layout_self", lambda: None)
     # Simulate a recent minimize on Desktop 1 — must NOT hijack 3F Up on Desktop 2!
     g._LAST_MIN_TS = g.time.monotonic()
     g._LAST_MIN_WS = 1
     assert g._is_cursor_on_bottom_hotbar(1185) is False
-    # Default 3F Up opens Mission Overview (never hijacked by disabled hotbar or WS1 minimize)
+    # Default 3F Up fullscreens the app under cursor (0xws2app) — never hijacked by disabled hotbar or WS1 minimize
+    g.trigger_swipe(3, 5.0, -90.0, super_held_override=False)
+    assert batches == [
+        [
+            "dispatch focuswindow address:0xws2app",
+            "dispatch alterzorder top,address:0xws2app",
+            "dispatch fullscreenstate 1 0",
+        ]
+    ], batches
+    assert not any("awnix-mmo-hotbar" in arg for _, arg in dispatches), dispatches
+    # Explicit opt-in swipe_3f_up='overview' opens Mission Overview cleanly (still never hijacked)
+    dispatches.clear()
+    monkeypatch.setattr(g, "load_config", lambda: {**g.DEFAULT_CONFIG, "swipe_3f_up": "overview"})
     g.trigger_swipe(3, 5.0, -90.0, super_held_override=False)
     assert any(cmd == "exec" and "awnix-desktop-scrubber toggle" in arg for cmd, arg in dispatches), dispatches
     assert not any("awnix-mmo-hotbar" in arg for _, arg in dispatches), dispatches
