@@ -313,8 +313,18 @@ def test_p05_stage_manager_full_lifecycle_isolation_and_safety(monkeypatch: pyte
     assert wa_uni == (8, 40, 1904, 1092)
     wa_dual = st.work_area([{"focused": True, "width": 1920, "height": 1200, "scale": 1.0, "reserved": [8, 60, 0, 56]}], include_strip=False)
     assert wa_dual == (8, 76, 1904, 1056)
-    wa_strip = st.work_area([{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}], include_strip=True)
+    wa_strip = st.work_area(
+        [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}],
+        include_strip=True,
+        stage_cfg={"autohide": False, "strip_width": 208},
+    )
     assert wa_strip[0] >= wa_uni[0] + 208
+    wa_strip_auto = st.work_area(
+        [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}],
+        include_strip=True,
+        stage_cfg={"autohide": True, "strip_width": 208},
+    )
+    assert wa_strip_auto == wa_uni
 
     # Portal / Modal / Desk orb / Sidepanel / Pinned windows are NEVER stageable
     assert st.is_stageable_window({"address": "0x1", "class": "Desk", "mapped": True}) is False

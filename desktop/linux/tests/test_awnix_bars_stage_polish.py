@@ -736,3 +736,72 @@ def test_waybar_fallback_overlay_filtering_truthful_nav_left_and_fleet_handoff(
     migrated = json.loads(live_cfg.read_text(encoding="utf-8"))
     assert migrated["modules-left"] == []
     assert migrated["hyprland/workspaces"]["window-rewrite"]["title<^(Aither spirit.*|Aither swarm|Aither pinned fairy|awconnect)$>"] == ""
+
+
+def test_stage_strip_autohide_default_and_rule9_schema_v1_to_v2_migration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Left Stage Strip defaults to autohide=True when Stage Top Bar is active, with
+    a one-time Rule 9 schema 1 -> 2 migration that never overwrites later v2 opt-ins."""
+    st = _load_script("awnix_stage_autohide_mig_test", "awnix-stage")
+    monkeypatch.delenv("AWKIT_UNIFIED_SHELL", raising=False)
+    fake_home = tmp_path / "home"
+    cfg_dir = fake_home / ".config" / "awnix"
+    cfg_dir.mkdir(parents=True)
+    desk_uni = cfg_dir / "desktop.json"
+    desk_uni.write_text(json.dumps({"top_bar_mode": "single", "layout_mode": "zen", "ui_shell": "aitheros"}), encoding="utf-8")
+    stage_cfg = cfg_dir / "stage-manager.json"
+    monkeypatch.setattr(st, "STAGE_CFG_FILE", stage_cfg)
+
+    # 1. Fresh install with unified Stage Top Bar active -> autohide=True, schema=2 (no stray file written)
+    fresh = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
+    assert fresh["schema"] == 2
+    assert fresh["autohide"] is True
+    assert not stage_cfg.exists()
+
+    # Fresh install in dual-bar command mode -> autohide=False (no Stage Top Bar pop-outs)
+    desk_dual = tmp_path / "desktop-dual.json"
+    desk_dual.write_text(json.dumps({"top_bar_mode": "dual", "layout_mode": "command", "ui_shell": "aitheros"}), encoding="utf-8")
+    fresh_dual = st.load_stage_config(stage_cfg, desktop_cfg=desk_dual, home=fake_home)
+    assert fresh_dual["autohide"] is False
+
+    # 2. Legacy pre-schema (implicit v1) stage-manager.json with autohide=False migrates ONCE to schema=2 + autohide=True
+    legacy_payload = {
+        "autohide": False,
+        "strip_width": 224,
+        "max_visible_cards": 8,
+        "capture_thumbnails": True,
+        "auto_park_on_open": True,
+        "auto_activate": True,
+    }
+    stage_cfg.write_text(json.dumps(legacy_payload, indent=2) + "\n", encoding="utf-8")
+    st._invalidate_json_cache(stage_cfg)
+    migrated = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
+    assert migrated["schema"] == 2
+    assert migrated["autohide"] is True
+    assert migrated["strip_width"] == 224 and migrated["max_visible_cards"] == 8
+    on_disk = json.loads(stage_cfg.read_text(encoding="utf-8"))
+    assert on_disk["schema"] == 2 and on_disk["autohide"] is True and on_disk["strip_width"] == 224
+
+    # Explicit schema: 1 with autohide: False also migrates once cleanly
+    stage_cfg.write_text(json.dumps({"schema": 1, "autohide": False, "strip_width": 208}), encoding="utf-8")
+    st._invalidate_json_cache(stage_cfg)
+    mig_v1 = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
+    assert mig_v1["schema"] == 2 and mig_v1["autohide"] is True
+
+    # 3. Explicit user opt-in to pin the strip under schema >= 2 (`awnix-stage autohide off`) is preserved forever
+    mig_v1["autohide"] = False
+    st.save_stage_config(mig_v1, cfg_path=stage_cfg)
+    saved_v2 = json.loads(stage_cfg.read_text(encoding="utf-8"))
+    assert saved_v2["schema"] == 2 and saved_v2["autohide"] is False
+
+    reloaded = st.load_stage_config(stage_cfg, desktop_cfg=desk_uni, home=fake_home)
+    assert reloaded["schema"] == 2 and reloaded["autohide"] is False
+
+    # 4. work_area gives full 1920px width under autohide=True and reserves strip only when pinned (autohide=False)
+    mon_uni = [{"focused": True, "width": 2560, "height": 1600, "scale": 1.33, "reserved": [8, 32, 0, 56]}]
+    wa_full = st.work_area(mon_uni, include_strip=False)
+    assert st.work_area(mon_uni, include_strip=True, stage_cfg={"autohide": True, "strip_width": 208}) == wa_full
+    wa_pin = st.work_area(mon_uni, include_strip=True, stage_cfg={"autohide": False, "strip_width": 208})
+    assert wa_pin[0] >= wa_full[0] + 208 and wa_pin[2] <= wa_full[2] - 208
