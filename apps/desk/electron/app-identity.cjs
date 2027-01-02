@@ -1,31 +1,31 @@
 "use strict";
 
 /**
- * Canonical Desk application identity & one-time legacy userData migration (Action #079).
- *
- * Migrates packaged Desk installs cleanly from the historical `com.xikhar.awdesk`
- * bundle ID to `com.aitherium.aitheros` without losing existing user data.
+ * app-identity -- the two names this app carries, kept apart on purpose, plus
+ * canonical `com.aitherium.aitheros` bundle ID & one-time legacy migration (#079).
  */
 
 const fs = require("node:fs");
 const path = require("node:path");
 
+const PRODUCT_NAME = "AitherOS";
+const INTERNAL_APP_NAME = "Desk";
 const CANONICAL_APP_ID = "com.aitherium.aitheros";
 const LEGACY_APP_ID = "com.xikhar.awdesk";
 const MIGRATION_SENTINEL = ".migrated-from-awdesk";
 
-/**
- * Resolve the Windows AUMID / desktop application identifier.
- */
-function resolveAppUserModelId({ isPackaged, internalAppName }) {
-  return isPackaged ? CANONICAL_APP_ID : String(internalAppName || CANONICAL_APP_ID);
+/** The userData dir under Electron's appData dir. Pure; main.cjs pins it with
+ *  app.setPath("userData", ...) so a later setName() cannot move it. */
+function userDataDirFor(appDataDir) {
+  return path.join(appDataDir, INTERNAL_APP_NAME);
 }
 
-/**
- * Copy legacy userData directory contents into the new canonical userData directory
- * once, if the legacy directory exists and the canonical directory has not yet been
- * migrated or populated. Never deletes the legacy directory so rollback remains safe.
- */
+/** Resolve Windows AUMID / packaged app identifier. */
+function resolveAppUserModelId({ isPackaged, internalAppName }) {
+  return isPackaged ? CANONICAL_APP_ID : String(internalAppName || INTERNAL_APP_NAME);
+}
+
+/** One-time idempotent copy of legacy userData into canonical directory (non-destructive). */
 function migrateLegacyUserData({ legacyDir, canonicalDir }) {
   if (!legacyDir || !canonicalDir || legacyDir === canonicalDir) {
     return { migrated: false, reason: "same_or_missing_path" };
@@ -56,9 +56,12 @@ function migrateLegacyUserData({ legacyDir, canonicalDir }) {
 }
 
 module.exports = {
+  PRODUCT_NAME,
+  INTERNAL_APP_NAME,
   CANONICAL_APP_ID,
   LEGACY_APP_ID,
   MIGRATION_SENTINEL,
+  userDataDirFor,
   resolveAppUserModelId,
   migrateLegacyUserData,
 };
